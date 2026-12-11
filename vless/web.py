@@ -99,7 +99,7 @@ class _Auth:
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "telemetry", "history")}
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "telemetry", "history", "dns", "dns_status")}
     for role in ("main", "backup"):
         item = data.get(role) or {}
         result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual")}
@@ -209,6 +209,16 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path == "/api/dns":
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    settings = config.update_dns(data, directory=server.directory)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+                return self.reply(200, {"dns": settings})
             if post and self.path == "/api/tuning":
                 bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400)}
                 if not data:

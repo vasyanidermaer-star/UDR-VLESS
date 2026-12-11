@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry
+from . import pbr, telemetry, dns as dns_control
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
 
 MAIN, BACKUP = NAMES
@@ -218,6 +218,7 @@ def run():
     dns = pending = None
     policy = Failover()
     sampler = telemetry.Sampler()
+    dns_manager = dns_control.Manager()
     history = []
     ips = []
     failed = {name: 0 for name in NAMES}
@@ -265,6 +266,7 @@ def run():
                     if start >= dns and pending is None:
                         pending = pool.submit(refresh, servers, ips)
                         dns = start + 300
+                    dns_manager.protect_endpoints(ips)
                     effective, test_token = transient_config(cfg, generation, last_active)
                     configs = render(effective, ips)
                     jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in NAMES}
@@ -292,6 +294,7 @@ def run():
                         pbr.reconcile(cfg, None)
                     except RuntimeError:
                         pass
+                dns_manager.reconcile(cfg, active, ips)
                 if active != last_active:
                     if last_active and shutil.which("conntrack"):
                         # Evict only NAT state belonging to the previous TUN.
@@ -310,9 +313,11 @@ def run():
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,
+                                         "dns": dns_manager.status(),
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
+            dns_manager.close()
             if cfg:
                 try:
                     pbr.reconcile(cfg, None)

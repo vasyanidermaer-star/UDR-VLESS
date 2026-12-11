@@ -6,6 +6,7 @@ import shutil
 import socket
 import socketserver
 import struct
+import subprocess
 import threading
 import time
 
@@ -18,6 +19,8 @@ PORT = wire.PORT
 CHAINS = (
     ("iptables", "filter", "INPUT"),
     ("iptables", "filter", "OUTPUT"),
+    ("ip6tables", "filter", "OUTPUT"),
+    ("ip6tables", "mangle", "PREROUTING"),
     ("iptables", "mangle", "FORWARD"),
     ("iptables", "mangle", "PREROUTING"),
     ("iptables", "mangle", "OUTPUT"),
@@ -47,6 +50,8 @@ def _specs(cfg, d, bridges, active, protected):
                          "-j REDIRECT --to-ports %d" % (TUN_SOURCE, proto, PORT))
             # If a NAT hook disappears but our filter remains, don't fall through to WAN.
             out.append("! -o vl+ -p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % proto)
+            rules[("ip6tables", "filter", "OUTPUT")].append(
+                "-p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % proto)
     if d["intercept"] or d["block_dot"]:
         for iface in bridges:
             for net in wire.scopes(d):
@@ -61,6 +66,12 @@ def _specs(cfg, d, bridges, active, protected):
                         fwd.append("%s -p %s --dport 53 -j DROP" % (src, proto))
                     if d["block_dot"]:
                         pre.append("%s -p %s --dport 853 -j DROP" % (src, proto))
+            if d["block_dot"] and not d["clients"]:
+                for proto in ("udp", "tcp"):
+                    rules[("ip6tables", "mangle", "PREROUTING")].extend([
+                        "-i %s -p %s --dport 853 -j DROP" % (iface, proto),
+                        "-i %s -p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % (iface, proto),
+                    ])
     if d["router"] or d["intercept"]:
         for proto in ("udp", "tcp"):
             inp.append("-p %s --dport %d -j DROP" % (proto, PORT))
@@ -237,16 +248,18 @@ class Manager:
                         if self.active != active or self.settings != d:
                             break
                         if special:
-                            for address, ttl in wire.cloud_answers(answer):
-                                if address not in self.protected:
-                                    try:
-                                        pbr._run("ipset", "add", UISET, address, "timeout", str(ttl), "-exist")
-                                    except RuntimeError:
-                                        # Do not advertise newly resolved cloud IPs if
-                                        # their routing set could not be populated.
-                                        raise ValueError("UniFi routing set update failed") from None
+                            skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
+                            records = [(address, ttl) for address, ttl in wire.cloud_answers(answer)
+                                       if address not in skip]
+                            if records:
+                                commands = "".join("add %s %s timeout %d -exist\n" % (UISET, ip, ttl)
+                                                   for ip, ttl in records)
+                                result = subprocess.run(["ipset", "restore"], input=commands, text=True,
+                                                        capture_output=True, timeout=3)
+                                if result.returncode:
+                                    raise ValueError("UniFi routing set update failed")
                     return answer
-                except (OSError, ValueError, RuntimeError):
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     continue
         with self.lock:
             self.failed += 1
@@ -270,21 +283,30 @@ class Manager:
         d = wire.normalize(cfg.get("dns"))
         enabled = d["router"] or d["intercept"] or d["block_dot"]
         if not enabled and not self.initialized:
-            # Fresh default-off config must also remove stale rules left by an
-            # earlier run, without touching unrelated chains.
-            cleanup()
+            # Remove stale tagged DNS rules from earlier runs, but a DNS
+            # cleanup failure must not stop existing PBR or Xray.
+            try:
+                cleanup()
+            except (OSError, RuntimeError) as exc:
+                self.error = "DNS cleanup failed: " + str(exc)[:180]
+                return
             self.initialized = True
+            self.error = None
+            self.settings = d
             return
         if not enabled and self.initialized and not self.servers and not any(
                 self.settings[x] for x in ("router", "intercept", "block_dot")) and not self.error:
             self.settings = d
             return
         bridges = bridge_names(cfg["wan"]) if d["intercept"] or d["block_dot"] else []
-        protected = set(ips) | {d["primary"], d["secondary"], d["cloud_ip"]}
+        protected = set(ips) | set(cfg.get("ips", []))
         with self.lock:
-            # Fail closed while updating route/firewall state.
+            changed = (self.settings != d or self.active != active or self.bridges != bridges
+                       or self.protected != protected or self.error)
+            # Do not interrupt ordinary DNS on every unchanged monitor tick.
+            if changed:
+                self.active = None
             self.settings = d
-            self.active = None
             self.bridges = bridges
             self.protected = protected
         try:
@@ -293,7 +315,7 @@ class Manager:
                     raise RuntimeError("ipset is required for UniFi cloud routing.")
                 pbr._run("ipset", "create", UISET, "hash:ip", "family", "inet",
                          "timeout", "600", "maxelem", "4096", "-exist")
-                for ip in protected:
+                for ip in protected | {d["primary"], d["secondary"], d["cloud_ip"]}:
                     pbr._run("ipset", "del", UISET, ip, "-exist")
             rules = _specs(cfg, d, bridges, active, protected)
             for key in CHAINS:
@@ -316,6 +338,18 @@ class Manager:
             # Keep existing rules/listeners; no direct upstream fallback.
             # Monitor will retry. Do not stop PBR or other tunnel traffic.
             self.initialized = True
+
+    def protect_endpoints(self, ips):
+        # Remove newly resolved endpoint IPs before any Xray reconnect.
+        with self.lock:
+            added = set(ips) - self.protected
+            self.protected.update(ips)
+            if self.settings["cloud"] and added:
+                for ip in added:
+                    try:
+                        pbr._run("ipset", "del", UISET, ip, "-exist")
+                    except RuntimeError:
+                        self.error = "Failed to exclude VLESS endpoint from UniFi routing set."
 
     def close(self):
         with self.lock:

@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web
+from vless import bench, config, monitor, pbr, vps, web, dns
 from vless.config import BASE, read, save
 
 
@@ -229,6 +229,7 @@ def setup(args):
         service("stop", "udr-vless")
     try:
         if changing:
+            dns.cleanup()
             pbr.cleanup(old)
         config.update(route=route)
     except Exception:
@@ -284,6 +285,10 @@ def main():
     p = sub.add_parser("web")
     p.add_argument("bind", metavar="LAN_IP")
     p.add_argument("--port", type=int, default=4443)
+    p = sub.add_parser("dns", help="DNS settings and emergency disable")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--off", action="store_true")
+    modes.add_argument("--config", type=Path, metavar="JSON_FILE")
     p = sub.add_parser("set")
     p.add_argument("--recover", type=int)
     p.add_argument("--mtu", type=int)
@@ -311,9 +316,24 @@ def main():
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred))
+    elif args.cmd == "dns":
+        if args.off:
+            d = config.status()["dns"]
+            d.update(intercept=False, router=False, block_dot=False, cloud=False, encrypted_ips="")
+            config.update_dns(d)
+            if subprocess.run(["systemctl", "is-active", "--quiet", "udr-vless"], timeout=8).returncode:
+                dns.cleanup()
+            print("DNS override disabled; wait for the next monitor pass.")
+        elif args.config:
+            config.update_dns(read(args.config))
+            print("DNS settings saved; check status after the next monitor pass.")
+        else:
+            view = config.status()
+            print(json.dumps({"dns": view["dns"], "dns_status": view["dns_status"]}, indent=2, ensure_ascii=False))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "cleanup":
+        dns.cleanup()
         if (BASE / "config.json").exists():
             pbr.cleanup(read(BASE / "config.json"))
     elif args.cmd == "passwd":

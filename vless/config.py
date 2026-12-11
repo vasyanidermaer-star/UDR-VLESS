@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from .links import parse_pair, xray_conf
+from . import dnswire
 
 BASE = Path("/data/udr-vless")
 RUN = Path("/run/udr-vless")
@@ -156,6 +157,27 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         return cfg
 
 
+def update_dns(value, directory=BASE):
+    """Atomic independent DNS edit: no URL, route or endpoint re-resolution."""
+    d = dnswire.normalize(value)
+    target = directory / "config.json"
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = read(target, {})
+        if not cfg.get("rail"):
+            raise ValueError("Сначала настройте профиль PBR.")
+        if (d["router"] or d["intercept"] or d["block_dot"]) and not (cfg.get("main") and cfg.get("backup")):
+            raise ValueError("Сначала подключите оба VLESS-сервера.")
+        if d["cloud"]:
+            import shutil
+            if not shutil.which("ipset"):
+                raise ValueError("Для маршрутизации облака UniFi нужен ipset на UDR.")
+        if cfg.get("dns") != d:
+            cfg["dns"] = d
+            save(target, cfg)
+    return d
+
+
 def status(directory=BASE, runtime=RUN):
     path = directory / "config.json"
     try:
@@ -173,7 +195,9 @@ def status(directory=BASE, runtime=RUN):
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
                running=fresh, active=state.get("active") if fresh else None,
                preferred=preference(cfg), telemetry=state.get("telemetry") if fresh else None,
-               history=state.get("history", []) if fresh else [])
+               history=state.get("history", []) if fresh else [],
+               dns=dnswire.normalize(cfg.get("dns")),
+               dns_status=state.get("dns") if fresh else None)
     servers = settings(cfg) if cfg.get("main") else ({}, {})
     for role, name, server in zip(ROLES, NAMES, servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
