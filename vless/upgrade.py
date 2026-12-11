@@ -72,6 +72,14 @@ def snapshot(base, backup):
             dest.chmod(0o600)
     if signature(target) != before or signature(base) != before:
         raise ValueError("Настройки изменились во время резервного копирования. Повторите обновление.")
+    # Persist the directory entries as well as file contents. A backup
+    # must survive a normal filesystem sync before old binaries are moved.
+    for path, is_dir in reversed(list(_entries(target, STATE))):
+        if is_dir:
+            _sync_dir(path)
+    _sync_dir(target)
+    _sync_dir(backup)
+    _sync_dir(backup.parent)
     return before
 
 
@@ -92,7 +100,7 @@ def validate(base, stage):
     config.preference(cfg)
     for role in config.ROLES:
         config.mtu_for(cfg, role)
-    config.integer(cfg["recover"], 0, 86400, "Время возврата")
+    config.integer(cfg.get("recover", 60), 0, 86400, "Время возврата")
     dnswire.normalize(cfg.get("dns"))
     routeconfig.normalize(cfg.get("routing"))
     if cfg.get("main") or cfg.get("backup"):
@@ -241,6 +249,9 @@ def install_update(base, stage, units):
                 for name in SERVICES:
                     if active[name] and name in stopped:
                         service("start", name)
+                for name in SERVICES:
+                    if active[name] and not service("is-active", "--quiet", name, check=False):
+                        raise RuntimeError("Прежняя служба не запустилась: " + name)
                 print("Обновление отменено; прежние файлы программы и службы восстановлены.", flush=True)
             except BaseException:
                 print("Автооткат не завершён. Прежние файлы и настройки находятся в " + str(backup),

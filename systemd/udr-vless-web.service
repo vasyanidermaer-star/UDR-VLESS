@@ -17,6 +17,7 @@ PrivateDevices=yes
 ProtectSystem=strict
 ReadWritePaths=/data/udr-vless
 ReadOnlyPaths=/data/udr-vless/app /data/udr-vless/xray
+InaccessiblePaths=-/data/udr-vless/backups
 ProtectHome=yes
 CapabilityBoundingSet=
 LimitCORE=0
