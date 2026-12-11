@@ -325,9 +325,8 @@ def run():
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
             dns_manager.close()
-            if cfg:
-                # Preserve classification and close forced guards on stop.
-                route_manager.reconcile(cfg, None, ips)
+            # Existing routing guards stay in place; closing both TUNs and
+            # the PBR blackhole prevents forced traffic using the WAN.
             if cfg:
                 try:
                     pbr.reconcile(cfg, None)

@@ -219,6 +219,8 @@ class Lists:
             ready = name
         else:
             self.count, self.updated = 0, None
+            if completed and completed[0] == key:
+                self.next_try = min(self.next_try, time.monotonic())
         req = config.read(self.runtime / "routes-refresh.json", {})
         token = req.get("token")
         forced = bool(token and token != self.last_request)

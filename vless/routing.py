@@ -216,6 +216,7 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
     m6["UVR6P"].append("-m conntrack --ctdir REPLY -j RETURN")
     g6["UVR6G"].append("-m conntrack --ctdir REPLY -j RETURN")
     g6["UVR6G"] += [rule("-i " + iface, "-g UVR6Q") for iface in sorted(bridges)]
+    g6["UVR6Q"].append(rule(marked.replace("--mark", "! --mark") + " " + empty.replace("--mark", "! --mark"), "-j RETURN"))
     g6["UVR6Q"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
     for mac, mode in sorted(devices.items()):
         for iface in bridges:
@@ -407,7 +408,6 @@ class Manager:
                     # Don't clear an obsolete mark or force traffic using an
                     # unknown routing table. Keep the independent guards.
                     active = None
-                    self.listset = None
                     self.keep = None
                     effective = dict(d, mode="all", direct_domains="", direct_subnets="",
                         devices="\n".join(mac+" vpn" for mac,mode in policy.device_map(d["devices"]).items()
