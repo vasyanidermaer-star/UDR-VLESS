@@ -116,7 +116,7 @@ def wait_candidate(role, generation, token, mtu, seconds=30):
         state = state_for(role, generation)
         if state.get("mtu_test") == token and state.get("mtu_actual", {}).get(name) == mtu:
             if state.get("latency", {}).get(name) is not None:
-                return
+                return state
         time.sleep(0.5)
     raise ValueError("Туннель не подтвердил новый MTU и HTTPS.")
 
@@ -136,11 +136,14 @@ def score(role, ip):
 
 
 def recommend(rows, original):
-    baseline = next((r["mbps"] for r in rows if r["mtu"] == original and r.get("mbps") is not None), None)
+    baseline = next((r for r in rows if r["mtu"] == original and r.get("mbps") is not None), None)
     if baseline is None:
         return original
-    best = max((r for r in rows if r.get("mbps") is not None), key=lambda r: r["mbps"])
-    return best["mtu"] if best["mbps"] > baseline * 1.10 else original
+    # UDP DNS success is a conservative filter, not an estimate of generic packet loss.
+    eligible = [r for r in rows if r.get("mbps") is not None
+                and r.get("udp_dns_ok", 0) >= baseline.get("udp_dns_ok", 0)]
+    best = max(eligible, key=lambda r: r["mbps"])
+    return best["mtu"] if best["mbps"] > baseline["mbps"] * 1.10 else original
 
 
 def tune(role, progress=lambda message: None):
@@ -155,26 +158,29 @@ def tune(role, progress=lambda message: None):
     ip = config.resolve(bench.HOST)
     override = config.RUN / "mtu-test.json"
     rows = []
-    token = None
+    owned = set()
     try:
         for mtu in candidates:
             state_for(role, generation)
             progress("Проверяю MTU %d через %s…" % (mtu, name))
             token = secrets.token_hex(16)
+            owned.add(token)
             config.save(override, dict(role=role, mtu=mtu, generation=generation, token=token,
                                        deadline=time.monotonic() + 235))
             try:
-                wait_candidate(role, generation, token, mtu)
+                state = wait_candidate(role, generation, token, mtu)
+                dns_ok = sum(safe(dns_probe, name) is True for _ in range(3))
+                state_for(role, generation)
                 rate = score(role, ip)
                 state_for(role, generation)
-                rows.append(dict(mtu=mtu, mbps=rate))
+                rows.append(dict(mtu=mtu, mbps=rate, https_ms=state["latency"][name], udp_dns_ok=dns_ok))
             except ValueError:
                 # A switch of the active channel or a concurrent edit aborts the whole run.
                 state_for(role, generation)
                 rows.append(dict(mtu=mtu, mbps=None))
     finally:
-        if token and config.read(override, {}).get("token") == token:
+        if owned and config.read(override, {}).get("token") in owned:
             override.unlink(missing_ok=True)
     return {"original": original, "recommended": recommend(rows, original), "samples": rows,
             "note": "Сохранённый MTU не изменён. Дождитесь восстановления фактического MTU. "
-                    "Это ориентировочный HTTP download-тест, не PMTU и не измерение UDP throughput."}
+                    "Учитываются HTTPS и три UDP DNS-запроса, но это не PMTU, не оценка общих потерь и не UDP throughput."}

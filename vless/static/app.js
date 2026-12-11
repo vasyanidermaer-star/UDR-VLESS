@@ -77,7 +77,7 @@ function showTool(job) {
     if (r.comparison) for (const [mode,row] of Object.entries(r.comparison)) lines.push(mode.toUpperCase()+" (метка оператора): "+row.download_mbps+" / "+(row.upload_mbps ?? "—")+" Мбит/с");
   }
   if (r && job.kind === "mtu") {
-    r.samples.forEach(s => lines.push("MTU " + s.mtu + ": " + (s.mbps == null ? "нет результата" : s.mbps + " Мбит/с")));
+    r.samples.forEach(s => lines.push("MTU " + s.mtu + ": " + (s.mbps == null ? "нет результата" : s.mbps + " Мбит/с · HTTPS " + s.https_ms + " мс · DNS " + s.udp_dns_ok + "/3")));
     lines.push("Исходный MTU: " + r.original, "Рекомендуемый: " + r.recommended, r.note);
   }
   el("tool-result").textContent = lines.join("\n");
