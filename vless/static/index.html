@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>UDR · VLESS</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><div class="wrap row">
+    <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">UDR <span>VLESS</span></div>
+    <button id="logout" class="quiet" hidden>Выйти</button>
+  </div></header>
+  <main class="wrap">
+    <noscript>Для управления роутером включите JavaScript.</noscript>
+    <p id="notice" role="alert" hidden></p>
+    <form id="login" class="box" method="post" hidden>
+      <h1>Вход в панель</h1>
+      <label>Имя пользователя<input id="user" value="admin" autocomplete="username" readonly></label>
+      <label>Пароль<input id="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+      <button type="submit">Войти</button>
+    </form>
+    <section id="dashboard" hidden>
+      <div class="row heading">
+        <h1>Туннели VLESS</h1>
+        <span id="timestamp"></span>
+      </div>
+      <div class="box overview">
+        <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
+        <div><span>Профиль PBR</span><strong id="rail"></strong></div>
+        <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
+        <div><span>Возврат на основной</span><strong id="recover"></strong></div>
+      </div>
+      <div id="channels" class="grid"></div>
+      <form id="config" class="box" method="post" autocomplete="off">
+        <h2 id="form-title">Изменить серверы</h2>
+        <p id="hint"></p>
+        <div class="grid">
+          <label>Основной<input id="main" type="password" placeholder="vless://" autocomplete="off" spellcheck="false"></label>
+          <label>Резервный<input id="backup" type="password" placeholder="vless://" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <div class="row actions">
+          <span id="result" role="status"></span>
+          <button type="submit" disabled>Применить</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <template id="channel">
+    <article class="box">
+      <div class="row"><h2></h2><span class="state"></span></div>
+      <div class="address"></div>
+      <div class="row details"><span class="transport"></span><span class="ms"></span></div>
+    </article>
+  </template>
+</body>
+</html>

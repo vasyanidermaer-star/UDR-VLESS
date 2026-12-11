@@ -1,0 +1,204 @@
+"""Одно выделенное правило UniFi PBR. Основа: awg-detect.sh, failover.sh и
+guard.sh из stebasha/UDR-Amnezia. Таблицы main и правил ip rule не меняем.
+"""
+import os
+import re
+import shlex
+import subprocess
+
+TUNNELS = ("vlmain", "vlbackup")
+PROTO = "196"  # локальный номер для отличия своих маршрутов при удалении
+# В таблице UniFi встречается default dev wgcltN metric 37. Оба наших
+# маршрута обязаны быть приоритетнее, в том числе при исчезновении TUN.
+METRIC, BLOCK_METRIC = 5, 6
+RAIL = re.compile(r"wgclt[0-9]{1,10}")
+RULE = re.compile(
+    r"^\s*\d+:\s+from\s+all\s+fwmark\s+(\S+)\s+lookup\s+(\d+)\.(wgclt[0-9]+)(?:\s|$)"
+)
+IFNAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
+
+
+def _run(*cmd):
+    try:
+        proc = subprocess.run(cmd, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=8, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("Не удалось запустить " + cmd[0]) from exc
+    if proc.returncode:
+        # После загрузки UniFi правило уже может быть, а таблица ещё пуста.
+        if (cmd[:6] == ("ip", "-4", "-N", "route", "show", "table")
+                and "FIB table does not exist" in proc.stderr):
+            return ""
+        raise RuntimeError("%s: %s" % (" ".join(cmd), proc.stderr.strip()[:200] or proc.returncode))
+    return proc.stdout
+
+
+def _mark(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"0x[0-9a-fA-F]{1,8}(?:/0x[0-9a-fA-F]{1,8})?", value):
+        raise RuntimeError("Некорректная метка UniFi PBR")
+    num, _, mask = value.partition("/")
+    num, mask = int(num, 16), int(mask or "ffffffff", 16)
+    if not num or num & ~mask:
+        raise RuntimeError("Метка UniFi PBR равна нулю или не соответствует маске")
+    return hex(num) if mask == 0xffffffff else "%s/%s" % (hex(num), hex(mask))
+
+
+def _validate(cfg):
+    if not isinstance(cfg, dict):
+        raise RuntimeError("Нет настроек UniFi PBR")
+    table, rail, wan = cfg.get("table"), cfg.get("rail"), cfg.get("wan")
+    if type(table) is not int or table in (253, 254, 255) or not 1 <= table <= 0xffffffff:
+        raise RuntimeError("Недопустимая или системная таблица маршрутов")
+    if not isinstance(rail, str) or not RAIL.fullmatch(rail):
+        raise RuntimeError("Нужен профиль UniFi вида wgclt1")
+    if (not isinstance(wan, str) or not IFNAME.fullmatch(wan)
+            or wan.startswith(("wg", "tun", "awg", "vlmain", "vlbackup", "lo"))):
+        raise RuntimeError("Не определён внешний интерфейс WAN")
+    return {"rail": rail, "table": table, "mark": _mark(cfg.get("mark")), "wan": wan}
+
+
+def detect(rail=None):
+    """Ищем только именованные правила VPN Client из iproute2 на UniFi."""
+    rules = {m.groups() for line in _run("ip", "-4", "rule", "show").splitlines()
+             if (m := RULE.match(line))}
+    matches = [r for r in rules if rail is None or r[2] == rail]
+    if not matches:
+        raise RuntimeError("Не найдено правило UniFi PBR для %s" % (rail or "wgcltN"))
+    if len(matches) > 1:
+        raise RuntimeError("Укажите один профиль с однозначной меткой PBR: " +
+                           ", ".join(sorted({r[2] for r in matches})))
+    mark, table, name = matches[0]
+    if any(n != name and (int(t) == int(table) or _mark(m) == _mark(mark)) for m, t, n in rules):
+        raise RuntimeError("Метка или таблица используется другим профилем UniFi")
+    route = _run("ip", "-4", "route", "get", "1.1.1.1")
+    wan = re.search(r"\bdev\s+(\S+)", route)
+    return _validate({"rail": name, "table": int(table), "mark": mark,
+                      "wan": wan.group(1) if wan else ""})
+
+
+def _sync_chain(cmd, table, chain, tag, rules):
+    """Держим свой блок в начале цепочки, в том числе после настройки UniFi.
+
+    Новый блок вставляем перед удалением старого. Разные номера поколений
+    позволяют удалить точную старую копию через -D, не полагаясь на позиции
+    правил во время работы контроллера. Чужих цепочек не очищаем.
+    """
+    base = (cmd, "-w", "3", "-t", table)
+    lines = [line for line in _run(*base, "-S", chain).splitlines() if line.startswith("-A ")]
+    old = []
+    for pos, line in enumerate(lines):
+        if tag not in line:
+            continue
+        args = shlex.split(line)
+        if "--comment" not in args:
+            continue
+        label = args[args.index("--comment") + 1]
+        if label.startswith(tag):
+            old.append((pos, label, args[2:]))
+
+    # Метка содержит номер поколения и сигнатуру правила. Не сравниваем
+    # вывод -S целиком: legacy и nft по-разному печатают маски и флаги.
+    labels = [rule[0] for rule in rules]
+    if len(old) == len(rules) and all(
+            pos == i and label.split(".")[-1] == labels[i]
+            for i, (pos, label, _) in enumerate(old)):
+        return
+    used = {label[len(tag):].split(".")[0] for _, label, _ in old}
+    generation = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
+    for key, spec in reversed(rules):
+        label = tag + generation + "." + key
+        _run(*base, "-I", chain, "1", "-m", "comment", "--comment", label, *spec.split())
+    for _, _, args in old:
+        _run(*base, "-D", chain, *args)
+
+
+def _firewall(cfg, active, remove=False):
+    mark = cfg["mark"]
+    tag = "udr-vless.%d.%s." % (cfg["table"], mark.replace("/", "-"))
+    marked = "-m mark --mark " + mark
+    forward = []
+    if active:
+        forward += [
+            ("out" + active, "-o %s %s -j ACCEPT" % (active, marked)),
+            ("in" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active),
+        ]
+    # Последнее правило ставится первым. Срабатывает и при смене WAN, и
+    # при пропавшей таблице PBR. Защита касается только метки этого профиля.
+    forward.append(("block", marked + " -j DROP"))
+    mss, nat = [], []
+    for dev in TUNNELS:
+        nat.append((dev, "-o %s -j MASQUERADE" % dev))
+        for direction in ("i", "o"):
+            mss.append((direction + dev, "-%s %s -p tcp -m tcp --tcp-flags SYN,RST SYN "
+                        "-j TCPMSS --clamp-mss-to-pmtu" % (direction, dev)))
+    chains = [
+        ("iptables", "filter", "FORWARD", forward),
+        ("ip6tables", "filter", "FORWARD", [("block6", marked + " -j DROP")]),
+        ("iptables", "mangle", "FORWARD", mss),
+        ("iptables", "nat", "POSTROUTING", nat),
+    ]
+    for cmd, table, chain, rules in (reversed(chains) if remove else chains):
+        _sync_chain(cmd, table, chain, tag, [] if remove else rules)
+
+
+def _routes(cfg, active, remove=False):
+    """Меняем только свои два default. Никогда не заменяем чужой маршрут."""
+    table = str(cfg["table"])
+    raw = _run("ip", "-4", "-N", "route", "show", "table", table)
+    block, current = False, []
+    for line in raw.splitlines():
+        fields = line.split()
+        if "default" not in fields[:2]:
+            continue
+        try:
+            metric = int(fields[fields.index("metric") + 1]) if "metric" in fields else 0
+            own = "proto" in fields and fields[fields.index("proto") + 1] == PROTO
+        except (IndexError, ValueError):
+            raise RuntimeError("Нераспознанный маршрут в таблице " + table) from None
+        # iproute2 с -N может печатать тип RTN_BLACKHOLE числом 6.
+        if own and metric == BLOCK_METRIC and fields[:2] in (["blackhole", "default"], ["6", "default"]):
+            block = True
+        elif own and metric == METRIC and fields[:2] == ["default", "dev"] and fields[2] in TUNNELS:
+            current.append(fields[2])
+        elif not remove and metric <= BLOCK_METRIC:
+            raise RuntimeError("Посторонний default с метрикой ≤ %d в таблице %s. "
+                               "Нужен отдельный профиль PBR." % (BLOCK_METRIC, table))
+
+    def change(op, dev):
+        spec = ("default", "dev", dev) if dev else ("blackhole", "default")
+        _run("ip", "-4", "route", op, *spec, "metric", str(METRIC if dev else BLOCK_METRIC),
+             "proto", PROTO, "table", table)
+
+    if not block and not remove:
+        change("add", None)
+    for dev in current:
+        if dev != active:
+            change("del", dev)
+    if active and active not in current:
+        change("add", active)
+    if block and remove:
+        change("del", None)
+
+
+def reconcile(cfg, active):
+    """Вызывать до запуска (None), после каждой проверки и при остановке (None)."""
+    cfg = _validate(cfg)
+    if active is not None and active not in TUNNELS:
+        raise RuntimeError("Неверный интерфейс VLESS")
+    try:
+        if detect(cfg["rail"]) != cfg:
+            raise RuntimeError("Изменились таблица, метка PBR или WAN. Повторите настройку.")
+    except RuntimeError:
+        # Не пишем маршруты в таблицу, которую UniFi мог отдать другому профилю.
+        _firewall(cfg, None)
+        raise
+    _firewall(cfg, active)
+    _routes(cfg, active)
+
+
+def cleanup(cfg):
+    """Удаление при деинсталляции, не при перезапуске службы."""
+    cfg = _validate(cfg)
+    _routes(cfg, None, remove=True)
+    _firewall(cfg, None, remove=True)

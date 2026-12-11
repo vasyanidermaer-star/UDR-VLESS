@@ -1,8 +1,13 @@
-# конфиги с ключами и токены не коммитить
-*.conf
-telegram.env
-awg.env
-*.tgz
-*.enc
-backups/
 __pycache__/
+*.py[cod]
+*.conf
+*.key
+*.crt
+*.auth
+*.zip
+*.tgz
+*.bundle
+*.json
+xray
+.env
+.venv/

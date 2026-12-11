@@ -1,0 +1,235 @@
+"""One supervisor, two Xray processes. All decisions are based on end-to-end HTTPS."""
+import os
+import signal
+import shutil
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from . import pbr
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings
+
+MAIN, BACKUP = NAMES
+INTERVAL = 5
+FAILS = 3
+TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
+
+
+class Failover:
+    def __init__(self):
+        self.active = None
+        self.failed = 0
+        self.healthy_since = None
+
+    def choose(self, main_ok, backup_ok, now, recover):
+        if not main_ok:
+            self.healthy_since = None
+        elif self.healthy_since is None:
+            self.healthy_since = now
+        if self.active is None:
+            self.active = MAIN if main_ok else BACKUP if backup_ok else None
+        elif self.active == MAIN:
+            self.failed = 0 if main_ok else self.failed + 1
+            if self.failed >= FAILS:
+                self.active = BACKUP if backup_ok else None
+        else:
+            self.failed = 0 if backup_ok else self.failed + 1
+            if self.failed >= FAILS:
+                self.active = MAIN if main_ok else None
+            elif main_ok and now - self.healthy_since >= recover:
+                self.active = MAIN
+        if self.failed >= FAILS or (self.active == MAIN and main_ok):
+            self.failed = 0
+        return self.active
+
+
+def probe(name):
+    # Pin the socket to the actual device; never fall back to hostname
+    # resolution, the environment proxy or a direct request through WAN.
+    for url in TARGETS:
+        start = time.monotonic()
+        try:
+            proc = subprocess.run(
+                ["curl", "-q", "--noproxy", "*", "-4", "--interface", "if!" + name,
+                 "-s", "--max-time", "2", "--output", "/dev/null", "-w", "%{http_code}", url],
+                capture_output=True, timeout=3)
+            if not proc.returncode and proc.stdout[:1] in (b"2", b"3", b"4"):
+                return max(1, round((time.monotonic() - start) * 1000))
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+class Tunnel:
+    def __init__(self, name):
+        self.name = name
+        self.child = self.config = None
+        self.dev = Path("/sys/class/net") / name
+
+    def close(self):
+        if self.child and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+        self.child = self.config = None
+
+    def ensure(self, config):
+        if (self.child and self.child.poll() is None and config == self.config
+                and self.dev.exists() and (self.dev / "flags").exists()
+                and int((self.dev / "flags").read_text().strip(), 16) & 1):
+            return
+        self.close()
+        if self.dev.exists():
+            raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
+        path = RUN / (self.name + ".json")
+        save(path, config)
+        self.child = subprocess.Popen([str(BASE / "xray"), "run", "-c", str(path)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      stdin=subprocess.DEVNULL)
+        try:
+            for _ in range(40):
+                if self.child.poll() is not None:
+                    raise RuntimeError(self.name + " не запустился. Проверьте Xray и /dev/net/tun.")
+                if self.dev.exists():
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Нет интерфейса " + self.name)
+            mtu = config["inbounds"][0]["settings"]["mtu"]
+            for args in (["ip", "-4", "addr", "replace", TUN_IP[self.name] + "/32", "dev", self.name],
+                         ["ip", "link", "set", "dev", self.name, "mtu", str(mtu), "up"],
+                         ["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % self.name]):
+                subprocess.run(args, check=True, timeout=4)
+            self.config = config
+        except Exception:
+            self.close()
+            raise
+
+    def measure(self, config):
+        try:
+            self.ensure(config)
+            return probe(self.name)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(self.name, "не удалось поднять TUN.", exc, flush=True)
+            return None
+
+
+def refresh(servers, ips):
+    # A DNS outage shouldn't take down either already configured tunnel.
+    result = list(ips)
+    for i, srv in enumerate(servers):
+        try:
+            result[i] = resolve(srv["host"])
+        except ValueError:
+            continue
+    if result[0] == result[1]:
+        print("DNS вернул один IP для двух серверов. Сохраняю прежнюю пару.", flush=True)
+        return ips
+    return result
+
+
+def run():
+    os.umask(0o077)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = BASE / "config.json"
+    tunnels = {n: Tunnel(n) for n in NAMES}
+    generation = cfg = last_active = last_error = None
+    dns = pending = None
+    policy = Failover()
+    ips = []
+    failed = {name: 0 for name in NAMES}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            while not stop.is_set():
+                start = time.monotonic()
+                version = path.stat().st_mtime_ns
+                if version != generation:
+                    # A replacement is a complete snapshot. Never load URLs from
+                    # two different generations in the same pair.
+                    candidate = read(path)
+                    if path.stat().st_mtime_ns != version:
+                        continue
+                    if cfg and cfg.get("main") and candidate.get("main"):
+                        edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
+                        if "main" in edits:
+                            policy.healthy_since = None
+                        if ((policy.active == MAIN and "main" in edits)
+                                or (policy.active == BACKUP and "backup" in edits)):
+                            policy = Failover()
+                        kept = [candidate["ips"][i] if role in edits else ips[i]
+                                for i, role in enumerate(("main", "backup"))]
+                        ips = kept if kept[0] != kept[1] else candidate["ips"]
+                    else:
+                        ips = candidate.get("ips", [])
+                    cfg, generation = candidate, version
+                    if cfg.get("main"):
+                        servers = settings(cfg)
+                    dns, pending = start + 300, None
+                    failed = {name: 0 for name in NAMES}
+                    if last_active is None:
+                        try:
+                            pbr.reconcile(cfg, None)
+                        except RuntimeError as exc:
+                            print("PBR ещё не готов.", exc, flush=True)
+                latency = dict.fromkeys(NAMES)
+                if cfg.get("main"):
+                    if pending is not None and pending.done():
+                        ips, pending = pending.result(), None
+                    if start >= dns and pending is None:
+                        pending = pool.submit(refresh, servers, ips)
+                        dns = start + 300
+                    configs = render(cfg, ips)
+                    jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in NAMES}
+                    latency = {n: jobs[n].result() for n in NAMES}
+                    for n in NAMES:
+                        failed[n] = failed[n] + 1 if latency[n] is None else 0
+                        if failed[n] >= 12:
+                            tunnels[n].close()
+                            failed[n] = 0
+                            dns = 0
+                if stop.is_set():
+                    break
+                active = policy.choose(latency[MAIN] is not None, latency[BACKUP] is not None,
+                                       time.monotonic(), cfg["recover"])
+                try:
+                    pbr.reconcile(cfg, active)
+                    last_error = None
+                except RuntimeError as exc:
+                    active = None
+                    if last_error != str(exc):
+                        print("Ошибка PBR.", exc, flush=True)
+                        last_error = str(exc)
+                    try:
+                        pbr.reconcile(cfg, None)
+                    except RuntimeError:
+                        pass
+                if active != last_active:
+                    if last_active and shutil.which("conntrack"):
+                        # Evict only NAT state belonging to the previous TUN.
+                        try:
+                            subprocess.run(["conntrack", "-D", "-q", TUN_IP[last_active]],
+                                           capture_output=True, timeout=3)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    print("Активный канал", active or "отсутствует", flush=True)
+                    last_active = active
+                save(RUN / "state.json", {"active": active, "latency": latency,
+                                         "stamp": time.monotonic(), "generation": generation})
+                stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
+        finally:
+            if cfg:
+                try:
+                    pbr.reconcile(cfg, None)
+                except RuntimeError as exc:
+                    print("Не удалось проверить блокировку PBR.", exc, flush=True)
+            for tunnel in tunnels.values():
+                tunnel.close()
+            (RUN / "state.json").unlink(missing_ok=True)

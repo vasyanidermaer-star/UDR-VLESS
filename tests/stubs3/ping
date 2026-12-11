@@ -1,3 +1,0 @@
-#!/bin/bash
-for a; do [ "$a" = -M ] && DF=1; done
-exit 0

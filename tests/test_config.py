@@ -1,0 +1,116 @@
+"""Credential handling, updates, rollback, and independence of the two clients."""
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import ctl
+from vless import config
+
+UUID = "11111111-2222-3333-4444-555555555555"
+MAIN = f"vless://{UUID}@192.0.2.10:443?type=tcp&security=tls&sni=server.example#primary"
+BACKUP = f"vless://{UUID}@192.0.2.20:443?type=ws&security=tls&path=%2Fsecret#backup"
+CFG = dict(rail="wgclt2", table=179, mark="0x21660000/0x3ffe0000", wan="eth3")
+XRAY = os.getenv("XRAY_BIN") or shutil.which("xray")
+
+
+class Configuration(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.path = self.base / "config.json"
+        config.update(route=CFG, directory=self.base)
+        if XRAY:
+            (self.base / "xray").symlink_to(Path(XRAY).absolute())
+        else:
+            fake = patch("vless.config.check")
+            fake.start()
+            self.addCleanup(fake.stop)
+
+    def update(self, *args, **kwargs):
+        config.update(*args, directory=self.base, **kwargs)
+
+    def test_first_install_and_first_url_both_required(self):
+        self.assertFalse(config.status(self.base, self.base)["main"]["host"])
+        with self.assertRaises(ValueError):
+            self.update(MAIN)
+        self.assertFalse(config.read(self.path)["main"])
+
+    def test_single_update_and_rollback(self):
+        self.update(MAIN, BACKUP)
+        new = BACKUP.replace(".20:", ".21:")
+        self.update("", new)
+        pair = config.read(self.path)
+        self.assertEqual((pair["main"], pair["backup"]), (MAIN, new))
+        for name in ("config.json", "previous.json"):
+            self.assertEqual((self.base / name).stat().st_mode & 0o777, 0o600)
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path)["backup"], BACKUP)
+
+    def test_bad_or_colliding_resolved_pair_preserves_known_good(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            with self.assertRaisesRegex(ValueError, "совпадает"):
+                self.update("", BACKUP.replace("192.0.2.20", "alias.example"))
+        with patch("vless.config.check", side_effect=ValueError("Xray")):
+            with self.assertRaisesRegex(ValueError, "Xray"):
+                self.update("", BACKUP.replace(".20:", ".22:"))
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertFalse((self.base / "previous.json").exists())
+
+    def test_unavailable_dns_on_unchanged_server(self):
+        self.update(MAIN, BACKUP)
+        with patch("vless.config.resolve", side_effect=[ValueError(), "192.0.2.25"]):
+            self.update("", BACKUP.replace(".20:", ".25:"))
+        self.assertEqual(config.read(self.path)["ips"], ["192.0.2.10", "192.0.2.25"])
+
+    def test_sanitized_status_and_stale_state(self):
+        self.update(MAIN, BACKUP)
+        state = dict(active="vlbackup", generation=self.path.stat().st_mtime_ns,
+                     stamp=time.monotonic(), latency={"vlmain": None, "vlbackup": 51})
+        config.save(self.base / "state.json", state)
+        view = config.status(self.base, self.base)
+        self.assertTrue(view["running"])
+        self.assertEqual(view["active"], "vlbackup")
+        self.assertTrue(view["backup"]["ok"])
+        self.assertFalse(view["main"]["ok"])
+        for value in (UUID, "vless://", "secret", "server.example"):
+            self.assertNotIn(value, json.dumps(view))
+        config.save(self.base / "state.json", dict(state, stamp=state["stamp"] - 35))
+        self.assertIsNone(config.status(self.base, self.base)["active"])
+
+    def test_boundaries(self):
+        self.update(MAIN, BACKUP)
+        self.update(recover=0, mtu=1380)
+        self.assertEqual(config.read(self.path)["recover"], 0)
+        for change in (dict(mtu=1200), dict(mtu=1550), dict(recover=-1), dict(recover=86401)):
+            with self.assertRaises(ValueError):
+                self.update(**change)
+
+    def test_forbid_wan_panel_even_if_private(self):
+        with patch.object(ctl, "BASE", self.base), patch.object(
+            ctl.subprocess, "check_output", return_value="3: eth3 inet 172.20.10.19/24 brd 172.20.10.255"
+        ):
+            with self.assertRaisesRegex(ValueError, "WAN"):
+                ctl.web_setup("172.20.10.19", 4443)
+
+    def test_absent_config(self):
+        self.path.unlink()
+        self.assertFalse(config.status(self.base, self.base)["running"])
+
+    def test_two_tun_configs(self):
+        self.update(MAIN, BACKUP)
+        cfg = config.read(self.path)
+        outputs = config.render(cfg, cfg["ips"])
+        self.assertEqual(set(outputs), set(config.NAMES))
+        for i, name in enumerate(config.NAMES):
+            out = outputs[name]
+            self.assertEqual(out["inbounds"][0]["settings"]["name"], name)
+            self.assertEqual(out["outbounds"][0]["settings"]["address"], cfg["ips"][i])
+            self.assertEqual(out["outbounds"][0]["streamSettings"]["sockopt"]["interface"], "eth3")

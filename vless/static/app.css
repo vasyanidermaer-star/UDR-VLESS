@@ -1,0 +1,61 @@
+:root {
+  color-scheme: light dark;
+  --bg:#f4f6f9; --panel:#fff; --line:#dfe4eb; --text:#172134; --dim:#5c687a;
+  --blue:#0865ef; --ok:#087449; --alert:#b52330; --focus:#639fff;
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark) {
+  :root {--bg:#10151d; --panel:#19202d; --line:#303c50; --text:#edf3ff; --dim:#acb9cd; --ok:#49d9a4; --alert:#ff969e}
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {margin:0; color:var(--text); background:var(--bg)}
+.wrap {width:min(900px,92%); margin:auto}
+.row,.brand {display:flex; align-items:center; justify-content:space-between; gap:10px}
+header {background:var(--panel); border-bottom:1px solid var(--line); margin-bottom:36px}
+header .row {height:68px}
+.brand {font-weight:700; font-size:18px; gap:6px; letter-spacing:-.3px}
+.brand img {margin-right:5px}
+.brand span {font-weight:400; color:var(--dim)}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(21px,4vw,27px); letter-spacing:-.7px}
+h2 {font-size:17px}
+p {margin:7px 0 18px; color:var(--dim)}
+.box {border-radius:14px; background:var(--panel); border:1px solid var(--line); padding:24px; box-shadow:0 2px 4px #1231}
+.heading,.overview,.grid {margin-bottom:18px}
+#timestamp {font-size:13px; color:var(--dim); text-align:right}
+.overview,.grid {display:grid; gap:18px; grid-template-columns:repeat(2,minmax(0,1fr))}
+.overview {grid-template-columns:1.15fr 1fr 1fr 1.2fr; padding-block:19px}
+.overview span,.details,.state {color:var(--dim); font-size:14px}
+.overview strong {display:block; margin-top:3px; font-size:17px; overflow-wrap:anywhere}
+article {position:relative}
+article.active {box-shadow:inset 0 3px var(--blue)}
+.address {font:16px/1.45 ui-monospace,monospace; margin:18px 0; overflow-wrap:anywhere}
+.state::before {content:""; display:inline-block; width:8px; height:8px; margin:0 7px 1px 0; border-radius:50%; background:currentColor}
+[data-ok="true"] {color:var(--ok)}
+[data-ok="false"],#notice {color:var(--alert)}
+.ms {font-variant-numeric:tabular-nums}
+input,button {display:block; font:inherit; border-radius:8px; padding:10px 13px}
+input {font-size:16px; width:100%; margin-top:6px; border:1px solid var(--line); background:var(--bg); color:inherit}
+label {font-size:14px; font-weight:500}
+button {cursor:pointer; border:none; padding-inline:22px; font-weight:600; color:white; background:var(--blue)}
+button:disabled {opacity:.5; cursor:default}
+button:enabled:hover {filter:brightness(1.09)}
+button.quiet {color:var(--dim); background:none; padding-inline:10px}
+button:focus-visible,input:focus {outline:2px solid var(--focus); outline-offset:2px}
+#login {max-width:380px; margin:10vh auto 0; display:grid; gap:18px; padding:30px}
+#config {margin-bottom:30px}
+#result {font-size:14px}
+#notice {text-align:center}
+@media (max-width:720px) {
+  .grid {grid-template-columns:minmax(0,1fr)}
+  .overview {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .box {padding:18px}
+  .heading,.overview,.grid {margin-bottom:12px; gap:12px}
+  header {margin-bottom:20px}
+  .overview span,.details,.state,p {font-size:13px}
+  .overview strong,.address {font-size:15px}
+  .address {margin:12px 0}
+  #timestamp {font-size:12px; max-width:106px}
+  .actions {display:grid; grid-template-columns:1fr}
+}

@@ -1,0 +1,24 @@
+[Unit]
+Description=UDR-VLESS priority failover for UniFi PBR
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /data/udr-vless/app/ctl.py run
+WorkingDirectory=/data/udr-vless
+RuntimeDirectory=udr-vless
+RuntimeDirectoryMode=0700
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=40
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+LimitCORE=0
+Environment=GOMEMLIMIT=128MiB
+
+[Install]
+WantedBy=multi-user.target

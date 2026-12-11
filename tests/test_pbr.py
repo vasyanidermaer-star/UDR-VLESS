@@ -1,0 +1,190 @@
+"""Проверки PBR без root и без изменений маршрутов машины, запускающей тесты."""
+import shlex
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from vless import pbr
+
+
+RULE = "32504:\tfrom all fwmark 0x21540000/0x3ffe0000 lookup 178.wgclt1\n"
+MORE = "32505: from all fwmark 0x21520000/0x3ffe0000 lookup 179.wgclt2\n"
+CFG = dict(rail="wgclt1", table=178, mark="0x21540000/0x3ffe0000", wan="eth3")
+FILTER = ("iptables", "filter", "FORWARD")
+V6 = ("ip6tables", "filter", "FORWARD")
+
+
+class Router:
+    """Понимает только разрешённые операции с выделенной таблицей и правилами."""
+    def __init__(self):
+        self.rules = "0: from all lookup local\n" + RULE + "32766: from all lookup main\n"
+        self.wan = "eth3"
+        self.routes = ["default dev wgclt1 metric 37", "192.168.1.0/24 dev br0"]
+        self.chains = {FILTER: [("-j", "UBIOS_FORWARD")], V6: [("-j", "UBIOS_FORWARD")]}
+        self.changes = []
+        self.block = "6"
+
+    def run(self, *args):
+        if args == ("ip", "-4", "rule", "show"):
+            return self.rules
+        if args == ("ip", "-4", "route", "get", "1.1.1.1"):
+            return "1.1.1.1 via 192.0.2.1 dev %s table 201.%s" % (self.wan, self.wan)
+        if args == ("ip", "-4", "-N", "route", "show", "table", "178"):
+            return "\n".join(self.routes)
+        if args[0] == "ip":
+            assert args[:3] == ("ip", "-4", "route")
+            assert args[-4:] == ("proto", "196", "table", "178")
+            self.changes.append(args)
+            if args[4:6] == ("blackhole", "default"):
+                assert args[6:8] == ("metric", "6")
+                line = self.block + " default proto 196 metric 6"
+            else:
+                assert args[4:6] == ("default", "dev") and args[6] in ("vlmain", "vlbackup")
+                assert args[7:9] == ("metric", "5")
+                line = "default dev %s proto 196 scope 253 metric 5" % args[6]
+            if args[3] == "add":
+                assert line not in self.routes
+                self.routes.append(line)
+            else:
+                assert args[3] == "del"
+                self.routes.remove(line)
+            return ""
+        assert args[0] in ("iptables", "ip6tables") and args[1:4] == ("-w", "3", "-t")
+        cmd, table, action, chain = args[0], args[4], args[5], args[6]
+        entries = self.chains.setdefault((cmd, table, chain), [])
+        if action == "-S":
+            return "\n".join(["-P %s ACCEPT" % chain] +
+                             [shlex.join(("-A", chain) + r) for r in entries])
+        self.changes.append(args)
+        if action == "-I":
+            assert args[7] == "1"
+            entries.insert(0, args[8:])
+        else:
+            assert action == "-D"
+            entries.remove(args[7:])
+        return ""
+
+    def has_route(self, dev):
+        return any(line.startswith("default dev %s " % dev) for line in self.routes)
+
+    def guarded(self):
+        return any("DROP" in row and CFG["mark"] in row for row in self.chains[FILTER])
+
+
+class PBRTest(unittest.TestCase):
+    def setUp(self):
+        self.r = Router()
+        patcher = patch.object(pbr, "_run", self.r.run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_detect(self):
+        self.assertEqual(pbr.detect(), CFG)
+        self.r.rules += MORE
+        with self.assertRaisesRegex(RuntimeError, "wgclt1, wgclt2"):
+            pbr.detect()
+        self.assertEqual(pbr.detect("wgclt2")["table"], 179)
+        with self.assertRaises(RuntimeError):
+            pbr.detect("wgclt3")
+        self.r.rules = RULE + MORE.replace("179.", "178.")
+        with self.assertRaises(RuntimeError):
+            pbr.detect("wgclt1")
+        self.r.rules = RULE.replace("0x21540000/0x3ffe0000", "0x6a0000/0x7e0000")
+        self.assertEqual(pbr.detect()["mark"], "0x6a0000/0x7e0000")
+        self.r.wan = "vlmain"
+        with self.assertRaises(RuntimeError):
+            pbr.detect()
+
+    def test_refuse_bad_input_before_changes(self):
+        for table in (0, -1, 253, 254, 255, "main", True, 2**32):
+            with self.subTest(table=table), self.assertRaises(RuntimeError):
+                pbr.cleanup(dict(CFG, table=table))
+        for mark in ("0x0", "0x1/0x0", "0x01/0xff; reboot", "", "0x100000000"):
+            with self.subTest(mark=mark), self.assertRaises(RuntimeError):
+                pbr.reconcile(dict(CFG, mark=mark), None)
+        with self.assertRaises(RuntimeError):
+            pbr.reconcile(CFG, "eth3")
+        self.assertFalse(self.r.changes)
+
+    def test_activation_failover_block_and_cleanup(self):
+        initial = list(self.r.routes)
+        pbr.reconcile(CFG, None)
+        self.assertTrue(self.r.guarded())
+        self.assertTrue(any("DROP" in row and CFG["mark"] in row for row in self.r.chains[V6]))
+        self.assertIn("6 default proto 196 metric 6", self.r.routes)
+        for dev in ("vlmain", "vlbackup", "vlmain", None):
+            pbr.reconcile(CFG, dev)
+            for name in ("vlmain", "vlbackup"):
+                self.assertEqual(self.r.has_route(name), name == dev)
+            if dev:
+                self.assertIn(dev, self.r.chains[FILTER][0])
+                self.assertIn("ACCEPT", self.r.chains[FILTER][0])
+            else:
+                self.assertIn("DROP", self.r.chains[FILTER][0])
+            self.r.changes.clear()
+            pbr.reconcile(CFG, dev)
+            self.assertFalse(self.r.changes, "Повторная сверка не должна создавать правила")
+        pbr.reconcile(CFG, "vlmain")
+        pbr.cleanup(CFG)
+        self.assertEqual(self.r.routes, initial)
+        self.assertEqual(self.r.chains[FILTER], [("-j", "UBIOS_FORWARD")])
+        self.assertEqual(self.r.chains[V6], [("-j", "UBIOS_FORWARD")])
+        self.assertFalse(self.r.chains[("iptables", "mangle", "FORWARD")])
+        self.assertFalse(self.r.chains[("iptables", "nat", "POSTROUTING")])
+        self.r.changes.clear()
+        pbr.cleanup(CFG)
+        self.assertFalse(self.r.changes)
+
+    def test_unifi_rebuild(self):
+        self.r.block = "blackhole"
+        pbr.reconcile(CFG, "vlmain")
+        self.r.routes.clear()
+        self.r.chains[FILTER].insert(0, ("-j", "OTHER"))
+        self.r.chains[V6].clear()
+        pbr.reconcile(CFG, "vlmain")
+        self.assertIn("blackhole default proto 196 metric 6", self.r.routes)
+        self.assertTrue(self.r.has_route("vlmain"))
+        self.assertEqual(self.r.chains[FILTER][3:], [("-j", "OTHER"), ("-j", "UBIOS_FORWARD")])
+        self.assertIn("DROP", self.r.chains[V6][0])
+
+    def test_profile_drift(self):
+        pbr.reconcile(CFG, "vlmain")
+        self.r.rules = MORE
+        self.r.changes.clear()
+        with self.assertRaises(RuntimeError):
+            pbr.reconcile(CFG, "vlbackup")
+        self.assertIn("DROP", self.r.chains[FILTER][0])
+        self.assertFalse(any(cmd[0] == "ip" for cmd in self.r.changes))
+        self.r.rules = RULE.replace("178.", "179.")
+        with self.assertRaises(RuntimeError):
+            pbr.reconcile(CFG, "vlmain")
+        self.r.rules = RULE
+        self.r.wan = "eth2"
+        with self.assertRaises(RuntimeError):
+            pbr.reconcile(CFG, "vlmain")
+
+    def test_conflicting_default_not_replaced(self):
+        self.r.routes.append("default dev eth2 proto static metric 5")
+        self.r.routes.append("6 default proto 98 metric 6")
+        initial = list(self.r.routes)
+        with self.assertRaises(RuntimeError):
+            pbr.reconcile(CFG, "vlmain")
+        self.assertTrue(self.r.guarded())
+        pbr.cleanup(CFG)
+        self.assertEqual(self.r.routes, initial)
+
+
+class CommandTest(unittest.TestCase):
+    @patch("vless.pbr.subprocess.run")
+    def test_lock_timeout_not_treated_as_absence(self, run):
+        run.return_value = subprocess.CompletedProcess([], 4, "", "xtables lock")
+        with self.assertRaisesRegex(RuntimeError, "xtables lock"):
+            pbr._firewall(CFG, "vlmain")
+        run.assert_called_once()
+        run.side_effect = subprocess.TimeoutExpired("ip", 8)
+        with self.assertRaises(RuntimeError):
+            pbr.detect()
+
+
+if __name__ == "__main__":
+    unittest.main()

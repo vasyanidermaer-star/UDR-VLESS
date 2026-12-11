@@ -1,0 +1,234 @@
+"""Небольшая локальная HTTPS-панель для двух туннелей UDR-VLESS."""
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import secrets
+import ssl
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+_ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+           "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
+_LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+_COOKIE = "__Host-udr-vless"
+_LIFETIME = 1800
+
+
+def _local(address):
+    ip = ipaddress.IPv4Address(address)
+    return any(ip in net for net in _LOCAL)
+
+
+def _digest(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
+
+
+def set_password(directory, password):
+    """Смена пароля атомарно отзывает прежние сеансы, даже без перезапуска."""
+    if not isinstance(password, str) or not 12 <= len(password) <= 256 or not password.strip():
+        raise ValueError("Пароль должен содержать от 12 до 256 символов.")
+    salt = secrets.token_bytes(16)
+    record = salt + _digest(password, salt)
+    fd, name = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(record)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, Path(directory) / "web.auth")
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+class _Auth:
+    def __init__(self, directory):
+        self.file = Path(directory) / "web.auth"
+        self.lock = threading.Lock()
+        self.failures = {}
+        self.sessions = {}
+        self.record = None
+        self.refresh()
+
+    def refresh(self):
+        record = self.file.read_bytes()
+        if len(record) != 48:
+            raise ValueError("Повреждён web.auth. Задайте пароль заново.")
+        if record != self.record:
+            self.sessions.clear()
+            self.failures.clear()
+            self.record = record
+
+    def login(self, ip, user, password):
+        with self.lock:
+            self.refresh()
+            now = time.monotonic()
+            self.failures = {k: v for k, v in self.failures.items() if v[1] > now}
+            count = self.failures.get(ip, (0, 0))[0]
+            if count >= 5 or len(self.failures) >= 128:
+                return 429, ""
+            valid = isinstance(password, str) and len(password) <= 256 and hmac.compare_digest(
+                _digest(password, self.record[:16]), self.record[16:])
+            if not valid or user != "admin":
+                self.failures[ip] = count + 1, now + 900
+                return 401, ""
+            self.failures.pop(ip, None)
+            if len(self.sessions) >= 16:
+                self.sessions.pop(next(iter(self.sessions)))
+            token = secrets.token_hex(32)
+            self.sessions[token] = ip, secrets.token_hex(32), now + _LIFETIME
+            return 200, token
+
+    def session(self, ip, token):
+        with self.lock:
+            self.refresh()
+            owner, csrf, expiry = self.sessions.get(token, (None, "", 0))
+            return csrf if owner == ip and expiry > time.monotonic() else ""
+
+    def logout(self, token):
+        with self.lock:
+            self.sessions.pop(token, None)
+
+
+def _public(data):
+    # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover")}
+    for role in ("main", "backup"):
+        item = data.get(role) or {}
+        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms")}
+    return result
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "UDR-VLESS"
+    sys_version = ""
+    timeout = 12
+
+    def log_message(self, *args):
+        pass  # URL или текст ошибки не должны передаваться в журналы.
+
+    def reply(self, code, data, ctype="application/json", cookie=None):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'; object-src 'none'; form-action 'none'")
+        if cookie is not None:
+            self.send_header("Set-Cookie", f"{_COOKIE}={cookie}; Path=/; Secure; HttpOnly; "
+                             f"SameSite=Strict; Max-Age={_LIFETIME if cookie else 0}")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.dispatch()
+
+    def do_POST(self):
+        self.dispatch()
+
+    def body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
+                or not 0 < length <= 32768):
+            raise ValueError
+        obj = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError
+        return obj
+
+    def dispatch(self):
+        server, ip = self.server, self.client_address[0]
+        post = self.command == "POST"
+        try:
+            data = self.body() if post else {}
+        except (ValueError, RecursionError):
+            return self.reply(400, {"error": "Неверный запрос."})
+        if self.headers.get_all("Host") != [server.host]:
+            return self.reply(421, {"error": "Откройте панель по IP-адресу роутера."})
+        if post and self.headers.get_all("Origin") != ["https://" + server.host]:
+            return self.reply(403, {"error": "Неверный источник запроса."})
+        if not post and self.path in _ASSETS:
+            filename, mime = _ASSETS[self.path]
+            return self.reply(200, (Path(__file__).parent / "static" / filename).read_bytes(), mime)
+        try:
+            if post and self.path == "/api/login":
+                code, token = server.auth.login(ip, data.get("user"), data.get("password"))
+                if code == 429:
+                    return self.reply(429, {"error": "Слишком много попыток. Повторите через 15 минут."})
+                if not token:
+                    return self.reply(401, {"error": "Проверьте имя пользователя и пароль."})
+                return self.reply(200, {}, cookie=token)
+            token = next((part.strip().split("=", 1)[1] for part in self.headers.get("Cookie", "").split(";")
+                          if part.strip().startswith(_COOKIE + "=")), "")
+            csrf = server.auth.session(ip, token)
+            if not csrf:
+                return self.reply(401, {"error": "Войдите в панель."})
+            if not post and self.path == "/api/status":
+                return self.reply(200, dict(_public(server.status()), csrf=csrf))
+            if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
+                return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
+            if post and self.path == "/api/logout":
+                server.auth.logout(token)
+                return self.reply(200, {}, cookie="")
+            if post and self.path == "/api/configure":
+                links = [data.get(role, "") for role in ("main", "backup")]
+                if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
+                    return self.reply(400, {"error": "Вставьте хотя бы одну ссылку vless://."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Настройки уже применяются."})
+                try:
+                    server.configure(*(link.strip() for link in links))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+                return self.reply(200, {})
+            return self.reply(404, {"error": "Страница не найдена."})
+        except Exception:
+            return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
+
+
+class _Panel(ThreadingHTTPServer):
+    def __init__(self, bind, port, directory, status, configure):
+        if not _local(bind):
+            raise ValueError("Укажите частный IPv4-адрес роутера в локальной сети.")
+        self.auth = _Auth(directory)
+        self.status, self.configure = status, configure
+        self.updating = threading.Lock()
+        self.workers = threading.BoundedSemaphore(12)
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.tls.load_cert_chain(Path(directory) / "web.crt", Path(directory) / "web.key")
+        super().__init__((bind, port), _Handler)
+        self.host = bind if self.server_port == 443 else f"{bind}:{self.server_port}"
+
+    def verify_request(self, request, client_address):
+        return _local(client_address[0]) and self.workers.acquire(blocking=False)
+
+    def process_request_thread(self, request, client_address):
+        # TLS в отдельном потоке, чтобы медленный клиент не останавливал приём новых.
+        try:
+            request.settimeout(_Handler.timeout)
+            with self.tls.wrap_socket(request, server_side=True) as conn:
+                self.finish_request(conn, client_address)
+                self.shutdown_request(conn)
+        except OSError:
+            pass
+        finally:
+            request.close()
+            self.workers.release()
+
+
+def serve(bind, port, directory, status, configure):
+    with _Panel(bind, port, directory, status, configure) as panel:
+        panel.serve_forever()
