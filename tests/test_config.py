@@ -202,3 +202,44 @@ class Configuration(unittest.TestCase):
         result = config.apply_tuning(directory=self.base, runtime=self.base, mtu_backup=1480)
         self.assertIn("не проверялись", result)
         self.assertEqual(config.mtu_for(config.read(self.path), "backup"), 1480)
+
+
+    def test_legacy_rail_adds_dns_without_replacing_keys(self):
+        path = self.base / "rail.conf"
+        original = ("[Interface]\nPrivateKey = private-test-key\nAddress = 10.255.254.2/32\n\n"
+                    "[Peer]\nPublicKey = public-test-key\nAllowedIPs = 0.0.0.0/0\n"
+                    "Endpoint = 192.0.2.1:51820\n")
+        path.write_text(original, encoding="utf-8")
+        with patch.object(ctl, "BASE", self.base), patch("builtins.print"):
+            with patch.object(ctl.subprocess, "check_output", side_effect=AssertionError("keys regenerated")):
+                ctl.rail_file()
+                fixed = path.read_text()
+                self.assertEqual(fixed, original.replace("Address = 10.255.254.2/32\n",
+                                                          "Address = 10.255.254.2/32\nDNS = 1.1.1.1\n"))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                before = path.stat().st_mtime_ns
+                ctl.rail_file()
+                self.assertEqual(path.stat().st_mtime_ns, before)
+
+    def test_rail_preserves_explicit_dns(self):
+        path = self.base / "rail.conf"
+        original = "[Interface]\nAddress = 10.255.254.2/32\nDNS = 9.9.9.9\n\n[Peer]\n"
+        path.write_text(original)
+        with patch.object(ctl, "BASE", self.base), patch("builtins.print"):
+            ctl.rail_file()
+        self.assertEqual(path.read_text(), original)
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires openssl")
+    def test_new_rail_has_required_dns_and_disposable_keys(self):
+        import base64
+        path = self.base / "rail.conf"
+        with patch.object(ctl, "BASE", self.base), patch("builtins.print"):
+            ctl.rail_file()
+        raw = path.read_text()
+        self.assertIn("Address = 10.255.254.2/32\nDNS = 1.1.1.1\n", raw)
+        self.assertEqual(raw.count("DNS ="), 1)
+        self.assertIn("Endpoint = 192.0.2.1:51820", raw)
+        for key in ("PrivateKey", "PublicKey"):
+            value = next(line.split(" = ", 1)[1] for line in raw.splitlines() if line.startswith(key + " = "))
+            self.assertEqual(len(base64.b64decode(value, validate=True)), 32)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)

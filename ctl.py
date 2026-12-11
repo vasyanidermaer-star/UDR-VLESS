@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,7 +28,27 @@ def secret(prompt):
 
 def rail_file():
     path = BASE / "rail.conf"
-    if not path.exists():
+    if path.exists():
+        original = path.read_text(encoding="utf-8")
+        lines = original.splitlines()
+        # UniFi requires an IPv4 DNS in imported WireGuard profiles. Repair
+        # only our legacy profile when the DNS field is absent. Keep keys.
+        try:
+            first = next(i for i, line in enumerate(lines) if line.strip() == "[Interface]")
+            last = next((i for i in range(first + 1, len(lines))
+                         if lines[i].strip().startswith("[")), len(lines))
+            address = next(i for i in range(first + 1, last)
+                           if lines[i].partition("=")[0].strip().lower() == "address")
+        except StopIteration:
+            raise ValueError("Invalid rail.conf: missing [Interface] or Address.") from None
+        if not any(lines[i].partition("=")[0].strip().lower() == "dns"
+                   for i in range(first + 1, last)):
+            lines.insert(address + 1, "DNS = 1.1.1.1")
+            contents = "\n".join(lines) + "\n"
+        else:
+            contents = original
+    else:
+        original = None
         # Disposable keys for a disconnected profile. Only UniFi uses this file.
         def key(public):
             der = subprocess.check_output(["openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER"])
@@ -35,15 +56,25 @@ def rail_file():
                 der = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout",
                                                "-outform", "DER"], input=der)
             return base64.b64encode(der[-32:]).decode()
-        path.write_text("[Interface]\nPrivateKey = %s\nAddress = 10.255.254.2/32\n\n"
-                        "[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n"
-                        "Endpoint = 192.0.2.1:51820\n" % (key(False), key(True)))
-    print("В UniFi импортируйте файл /data/udr-vless/rail.conf как VPN Client WireGuard.")
-    print("Это отдельный служебный профиль UDR-VLESS. Он останется без соединения.")
-    print("Создайте Policy-Based Route для тестового устройства через него с Kill Switch On.")
-    print("Конфиг можно скопировать в rail.conf на компьютере или скачать по SCP.\n")
-    print(path.read_text())
-
+        contents = ("[Interface]\nPrivateKey = %s\nAddress = 10.255.254.2/32\n"
+                    "DNS = 1.1.1.1\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n"
+                    "Endpoint = 192.0.2.1:51820\n" % (key(False), key(True)))
+    if contents != original:
+        fd, tmp = tempfile.mkstemp(prefix=".rail-", dir=BASE)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(contents)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    # ASCII onboarding works even in older SSH clients with broken Cyrillic.
+    print("Import /data/udr-vless/rail.conf in UniFi as a WireGuard VPN Client.")
+    print("This is a dedicated UDR-VLESS routing profile. It will stay disconnected.")
+    print("Create a Policy-Based Route for ONE test device via this profile, with Kill Switch ON.")
+    print("Copy the configuration below to rail.conf or download it via SCP.\n")
+    print(contents)
 
 def dedicated(route):
     root = Path("/data/awg")
@@ -67,15 +98,15 @@ def choose_rail(name):
         rules = subprocess.check_output(["ip", "-4", "rule", "show"], text=True)
         options = sorted({m[3] for row in rules.splitlines() if (m := pbr.RULE.match(row))})
         if options:
-            print("Профили UniFi с PBR", ", ".join(options))
+            print("UniFi PBR profiles:", ", ".join(options))
         else:
-            print("UniFi пока не создал правило PBR.")
-        reply = input("Имя выделенного профиля (wgcltN), Enter для создания профиля или q для выхода > ").strip()
+            print("No UniFi PBR rule found yet.")
+        reply = input("Dedicated profile (wgcltN), Enter to create rail.conf, q to quit > ").strip()
         if reply == "q":
             raise SystemExit(1)
         if not reply:
             rail_file()
-            input("После создания правила в UniFi нажмите Enter > ")
+            input("After creating the UniFi PBR rule, press Enter > ")
             continue
         try:
             return dedicated(pbr.detect(reply))
@@ -227,6 +258,11 @@ def setup(args):
 
 
 def main():
+    # UniFi SSH environments may advertise a non-UTF-8 locale. The client
+    # terminal should be configured to decode UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)

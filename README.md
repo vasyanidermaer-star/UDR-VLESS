@@ -13,7 +13,7 @@
 Выполните по SSH на UDR от root. На время перезапуска служб соединения могут прерваться. Сохраняются выбранный профиль, пара серверов, адрес и пароль панели.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --update
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.3/install.sh) --update
 ```
 
 Откройте панель по прежнему адресу и обновите страницу. Если она была выключена, включите её командой `/data/udr-vless/udr-vless web 192.168.10.1 --port 4444` со своим LAN-адресом. Для первой установки и перехода с UDR-Amnezia используйте инструкцию ниже.
@@ -27,6 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 **Подготовьте отдельный профиль UniFi VPN Client и правило Policy-Based Route (PBR)**. Как и в оригинале, штатный профиль WireGuard нужен UniFi для назначения метки и таблицы маршрутизации. Его фиктивный сервер не используется для передачи трафика. Оба рабочих канала — VLESS через Xray.
 
 1. Если свободного профиля нет, в мастере оставьте имя профиля пустым и нажмите Enter. Он создаст `/data/udr-vless/rail.conf` и напечатает содержимое. Сохраните его на компьютере как `rail.conf`.
+   С версии 1.3.3 в секцию `[Interface]` добавляется `DNS = 1.1.1.1`, необходимый для импорта в UniFi. Если `rail.conf` создан старой версией, команда `rail` допишет отсутствующий DNS без смены ключей. Это служебный профиль, а не работающий VPN; DNS и IPv6 конечных устройств всё равно нужно проверить отдельно. Если при импорте старого файла появляется `Invalid DNS in [Interface]`, добавьте эту строку после `Address` и импортируйте заново. Начальные подсказки PBR теперь на английском (ASCII), а остальные сообщения CLI выводятся в UTF-8; настройте SSH-клиент на UTF-8.
 2. В UniFi выберите **Settings → VPN → VPN Client → WireGuard**, загрузите файл и назовите профиль `UDR-VLESS`. Оставьте его включённым. Статус «Не подключён» для фиктивного профиля ожидаем.
 3. В **Policy-Based Routes** создайте правило через этот профиль. Для первого запуска выберите одно тестовое устройство, назначение **Any**, **Kill Switch On**. Управляйте роутером с другого устройства. До запуска туннелей у тестового клиента может отсутствовать доступ в интернет.
 4. Вернитесь в мастер, нажмите Enter и укажите имя нового профиля вида `wgclt2`. Список формируется по `ip -4 rule show`. Если профилей несколько, сверяйте список до и после добавления правила. Не выбирайте действующий VPN и профиль старой установки UDR-Amnezia.
@@ -38,7 +39,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 По SSH на роутере выполните команду, заменив `192.168.10.1` на **LAN-адрес вашего UDR**. Если порт 4443 уже занят, используйте, например, 4444.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --web 192.168.10.1 --port 4443
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.3/install.sh) --web 192.168.10.1 --port 4443
 ```
 
 Мастер предложит выбрать профиль и задать пароль администратора от 12 символов. Параметр `--rail wgclt2` пропускает интерактивный выбор, когда имя выделенного профиля уже известно.
@@ -87,7 +88,7 @@ sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control
 ## Установка через SSH без панели
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.3/install.sh)
 ```
 
 Мастер предложит ввести две ссылки или настроить VPS. Флаг `--vps` сразу открывает настройку VPS с выбором способа подключения для каждого канала. Ввод паролей и ссылок скрыт. Не вставляйте ссылки в аргументы команд или в отчёты об ошибках. Для работы мастера нужен интерактивный терминал.
@@ -100,14 +101,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 
 ```bash
 PROXY=socks5h://192.168.1.1:1078
-bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
+bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.3/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
 ```
 
 Адрес прокси и LAN_IP — примеры. Для обновления вместо параметров `--web` и `--port` передайте `--update`. При локальном запуске можно просто выполнить `bash install.sh --socks5 192.168.1.1:1078 --update`. Дополнительно поддерживается переменная `UDR_VLESS_PROXY` и стандартные переменные curl (`https_proxy`, `ALL_PROXY`, `NO_PROXY`); явный аргумент имеет приоритет над `UDR_VLESS_PROXY` и правилами обхода NO_PROXY. Если требуется аутентификация, curl поддерживает SOCKS5 URL с учётными данными; не вводите секреты в историю команд. Прокси установки UDR не передаётся в удалённый мастер VPS.
 
 При обрыве HTTPS-загрузки установщик повторит запрос (на curl с поддержкой `--retry-all-errors`); при окончательной ошибке установка прекращается до замены файлов. Альтернативный вариант — скачать проверяемый ZIP Xray отдельно и указать `XRAY_ZIP`.
 
-При недоступности GitHub с роутера скачайте [исходники 1.3.2](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.3.2.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
+При недоступности GitHub с роутера скачайте [исходники 1.3.3](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.3.3.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
 
 ```bash
 work=$(mktemp -d)

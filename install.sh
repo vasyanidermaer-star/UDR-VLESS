@@ -165,7 +165,7 @@ if [[ ! -e "$KIT/SHA256SUMS" ]]; then
 fi
 verify_kit "$KIT"
 if [[ "${1:-}" == --rail-file ]]; then
-    /usr/bin/python3 -IB "$KIT/ctl.py" rail
+    /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" rail
     exit 0
 fi
 [[ $(df -Pm "$BASE" | awk 'NR==2 {print $4}') -ge 85 ]] || die "Освободите 85 МБ в /data."
@@ -184,7 +184,7 @@ set -eu
 cd /data/udr-vless
 case "${1:-}" in
     restore|uninstall) exec bash ./app/install.sh "--$1" ;;
-    *) exec /usr/bin/python3 -IB ./app/ctl.py "$@" ;;
+    *) exec /usr/bin/python3 -X utf8 -IB ./app/ctl.py "$@" ;;
 esac
 CMD
 chmod 700 "$TMP/udr-vless"
