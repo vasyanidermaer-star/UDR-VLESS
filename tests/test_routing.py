@@ -72,6 +72,20 @@ class Policy(unittest.TestCase):
         self.assertEqual(r[1]["UVR4B"],["! -o vlbackup -j DROP"])
         self.assertFalse(any("UVR_L_test" in x for x in routing.decision_rules(d,cfg,["br7"],[],[],None,[],None)[0]["UVR4C"]))
 
+    def test_current_list_not_pruned_when_worker_finishes_during_reconcile(self):
+        mgr=routing.Manager()
+        cfg=dict(rail="wgclt1",table=179,mark="0x200000/0x3ffe0000",wan="eth3",
+                 routing={"mode":"geoip","countries":"cn"})
+        with patch("vless.routing.shutil.which",return_value="/sbin/ipset"), \
+             patch("vless.routing.ensure_domains"), \
+             patch("vless.routing.local_routes",return_value=(["br7"],[],[],[])), \
+             patch.object(mgr.lists,"prepare",return_value=None), \
+             patch.object(mgr.lists,"prune") as prune, \
+             patch.object(mgr.chains,"sync"):
+            mgr.reconcile(cfg,"vlmain",[])
+            prune.assert_called_once_with(routelists.PREFIX+routelists.key_for(policy.normalize(cfg["routing"])))
+        self.assertTrue(mgr.ready)
+
     def test_dns_answer_records(self):
         m=query()
         self.assertEqual(routing.answer_records(answer(m,"8.8.8.8")),

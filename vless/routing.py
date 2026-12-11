@@ -434,7 +434,10 @@ class Manager:
                         (dns["intercept"] and dns["intercept_target"] == "proxy")):
                     self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
                 if not (self.lists.thread and self.lists.thread.is_alive()):
-                    self.lists.prune(self.listset)
+                    key = routelists.key_for(d)
+                    # A worker may have finished AFTER prepare() took its
+                    # readiness snapshot. Never prune the current key.
+                    self.lists.prune(self.listset or (routelists.PREFIX + key if key else None))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.error = str(exc)[:220]
                 self.ready = False
