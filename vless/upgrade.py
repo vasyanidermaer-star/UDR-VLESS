@@ -165,7 +165,6 @@ def install_update(base, stage, units):
     old_units = release / "units"
     old_units.mkdir(mode=0o700)
     moved, deployed, unit_changes, stopped = [], [], [], []
-    reloaded = False
     with (base / ".config.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -206,7 +205,6 @@ def install_update(base, stage, units):
             if signature(base) != expected:
                 raise RuntimeError("Настройки изменились во время обновления.")
             service("daemon-reload")
-            reloaded = True
             for name in SERVICES:
                 if active[name]:
                     service("start", name)
@@ -250,7 +248,10 @@ def install_update(base, stage, units):
             raise
     # Successful upgrades retain the private settings backup only. Never
     # delete another backup or any files in the live settings directory.
-    shutil.rmtree(release)
+    try:
+        shutil.rmtree(release)
+    except OSError:
+        print("Прежние файлы программы оставлены в " + str(release), flush=True)
     print("Настройки, пароль admin, TLS и ключи SSH сохранены без изменений.", flush=True)
     print("Обновление завершено. Сеансы веб-панели нужно открыть заново.", flush=True)
     return backup

@@ -114,7 +114,7 @@ uninstall() {
     for unit in udr-vless-web udr-vless; do
         if [[ -e "$UNITS/$unit.service" ]]; then systemctl disable --now "$unit"; fi
     done
-    "$BASE/udr-vless" cleanup
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" cleanup
     rm -f "$UNITS/udr-vless.service" "$UNITS/udr-vless-web.service"
     systemctl daemon-reload
     echo "Службы и правила UDR-VLESS удалены. Настройки в $BASE сохранены."
@@ -143,11 +143,18 @@ exec 9>"$BASE/install.lock"
 flock -n 9 || die "Установщик уже работает."
 case "${1:-}" in
     --update)
-        [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку." ;;
+        [[ $# == 1 ]] || die "Для обновления используйте только --update (и необязательный прокси)."
+        [[ -s "$BASE/config.json" && -x "$BASE/xray" && -d "$BASE/app" && -x "$BASE/udr-vless" ]] ||
+            die "Нет полной установленной версии UDR-VLESS." ;;
     --uninstall) uninstall; exit 0 ;;
     --restore)
         [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку."
         register_services; exit 0 ;;
+    --rail-file) ;;
+    *)
+        if [[ -e "$BASE/config.json" || -L "$BASE/config.json" ]]; then
+            die "Настройки UDR-VLESS уже существуют. Для обновления используйте --update, для восстановления служб --restore. Настройка панели: udr-vless web LAN_IP --port PORT."
+        fi ;;
 esac
 for cmd in curl openssl sha256sum tar ip iptables ip6tables sysctl systemctl install; do
     command -v "$cmd" >/dev/null || die "Нет $cmd."
@@ -184,14 +191,23 @@ set -eu
 cd /data/udr-vless
 case "${1:-}" in
     restore|uninstall) exec bash ./app/install.sh "--$1" ;;
-    *) exec /usr/bin/python3 -X utf8 -IB ./app/ctl.py "$@" ;;
+    *)
+        # Prevent CLI mutations during an installer transaction. The
+        # installer itself calls ctl.py directly while holding the lock.
+        exec 8>install.lock
+        flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
+        exec /usr/bin/python3 -X utf8 -IB ./app/ctl.py "$@" ;;
 esac
 CMD
 chmod 700 "$TMP/udr-vless"
+if [[ "${1:-}" == --update ]]; then
+    /usr/bin/python3 -X utf8 -IB "$TMP/app/vless/upgrade.py" "$BASE" "$TMP" "$UNITS"
+    exit 0
+fi
 if [[ -e "$BASE/app" ]]; then mv "$BASE/app" "$TMP/old-app"; fi
 mv "$TMP/app" "$BASE/app"
 mv -f "$TMP/xray" "$BASE/xray"
 mv -f "$TMP/udr-vless" "$BASE/udr-vless"
-if [[ "${1:-}" != --update ]]; then "$BASE/udr-vless" setup "$@"; fi
+/usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" setup "$@"
 register_services
 if ! command -v ssh >/dev/null; then echo 'Для автоматической установки на VPS нужен клиент OpenSSH. Ссылки vless:// можно вводить без него.'; fi

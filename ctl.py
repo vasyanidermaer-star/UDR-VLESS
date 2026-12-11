@@ -268,8 +268,10 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "panel", "configure", "rollback", "status", "rail", "cleanup", "passwd", "web-off"):
+    for name in ("run", "panel", "configure", "rollback", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
+    p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
+    p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
     p.add_argument("role", nargs="?", choices=("main", "backup"))
     p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
@@ -366,7 +368,12 @@ def main():
         if (BASE / "config.json").exists():
             pbr.cleanup(read(BASE / "config.json"))
     elif args.cmd == "passwd":
-        password()
+        if args.check:
+            if not web.verify_password(BASE, secret("Текущий пароль admin   ")):
+                raise ValueError("Пароль не совпадает с сохранённым web.auth.")
+            print("Пароль совпадает. Настройки не изменены.")
+        else:
+            password()
     elif args.cmd == "web":
         web_setup(args.bind, args.port)
         service("enable", "udr-vless-web")

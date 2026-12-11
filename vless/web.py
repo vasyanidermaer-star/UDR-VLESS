@@ -48,6 +48,19 @@ def set_password(directory, password):
         Path(name).unlink(missing_ok=True)
 
 
+def verify_password(directory, password):
+    """Read-only CLI password check; do not alter login rate limiting."""
+    if not isinstance(password, str) or len(password) > 256:
+        return False
+    try:
+        record = (Path(directory) / "web.auth").read_bytes()
+    except OSError:
+        raise ValueError("Не удалось прочитать web.auth. Задайте пароль командой passwd.") from None
+    if len(record) != 48:
+        raise ValueError("Повреждён web.auth. Задайте пароль командой passwd.")
+    return hmac.compare_digest(_digest(password, record[:16]), record[16:])
+
+
 class _Auth:
     def __init__(self, directory):
         self.file = Path(directory) / "web.auth"
