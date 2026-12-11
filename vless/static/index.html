@@ -32,7 +32,7 @@
         <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
         <div><span>Профиль PBR</span><strong id="rail"></strong></div>
         <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
-        <div><span>Возврат на основной</span><strong id="recover"></strong></div>
+        <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
       <section id="metrics" class="box tuning" hidden>
@@ -41,13 +41,13 @@
         <div class="grid">
           <div class="metric">
             <h3>Основной · vlmain</h3><div id="vlmain-rates"></div>
-            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость основного туннеля за последние десять минут">
+            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость основного туннеля, до 120 последних отсчётов">
               <path class="axis" d="M0 0 V95 H320"/><path id="vlmain-rx" class="rx-line"/><path id="vlmain-tx" class="tx-line"/>
             </svg><div id="vlmain-scale" class="small"></div>
           </div>
           <div class="metric">
             <h3>Резервный · vlbackup</h3><div id="vlbackup-rates"></div>
-            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость резервного туннеля за последние десять минут">
+            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость резервного туннеля, до 120 последних отсчётов">
               <path class="axis" d="M0 0 V95 H320"/><path id="vlbackup-rx" class="rx-line"/><path id="vlbackup-tx" class="tx-line"/>
             </svg><div id="vlbackup-scale" class="small"></div>
           </div>

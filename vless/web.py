@@ -280,7 +280,12 @@ class _Panel(ThreadingHTTPServer):
                 cfg = config.read(self.directory / "config.json")
                 fingerprint = hashlib.sha256(cfg[role].encode()).hexdigest()
                 mtu = config.mtu_for(cfg, role)
+                actual = self.status().get(role, {}).get("mtu_actual")
+                if actual != mtu:
+                    raise ValueError("Дождитесь применения сохранённого MTU перед замером.")
                 result = diagnostics.speed(role, streams, mib)
+                if self.status().get(role, {}).get("mtu_actual") != mtu:
+                    raise ValueError("MTU изменился во время замера.")
                 result["mtu"] = mtu
                 result["mode"] = mode
                 if mode:
