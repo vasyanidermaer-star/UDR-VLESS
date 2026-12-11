@@ -192,11 +192,10 @@ def xray_conf(name, s, ip, mtu, wan):
     if s["flow"]:
         client["flow"] = s["flow"]
     return {
-        "log": {"loglevel": "warning", "access": "none"},
+        "log": {"loglevel": "none", "access": "none", "error": "none"},
         "inbounds": [{"tag": "tun", "protocol": "tun",
                       "settings": {"name": name, "mtu": mtu, "userLevel": 0}}],
+        # Each TUN belongs to a dedicated process. Its only outbound is the
+        # default, so per-connection rule matching would always pick the same one.
         "outbounds": [{"tag": "vless", "protocol": "vless", "settings": client, "streamSettings": stream}],
-        "routing": {"domainStrategy": "AsIs", "rules": [
-            {"type": "field", "inboundTag": ["tun"], "outboundTag": "vless"},
-        ]},
     }

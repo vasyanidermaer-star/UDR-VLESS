@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import config, monitor, pbr, vps, web
+from vless import bench, config, monitor, pbr, vps, web
 from vless.config import BASE, read, save
 
 
@@ -106,9 +106,11 @@ def server_questions():
     user = input("Пользователь с правами root или sudo без пароля [root] > ").strip() or "root"
     port = vps.port_number(input("Порт VLESS TCP [443] > ").strip() or 443)
     domain = input("Домен REALITY [%s] > " % vps.DEFAULT_SNI).strip() or vps.DEFAULT_SNI
+    logs = input("Писать предупреждения и ошибки Xray в журнал VPS? [y/N] ").strip().lower() in ("y", "yes", "д", "да")
+    bbr = input("Использовать BBR для TCP Xray (нужна поддержка ядра VPS)? [y/N] ").strip().lower() in ("y", "yes", "д", "да")
     pwd = secret("Пароль SSH (Enter для ключа ssh/id_ed25519)   ")
     return vps.normalize(dict(host=host, ssh_port=ssh_port, user=user, password=pwd, port=port,
-                              sni=domain, ip=result["ip"], fingerprint=result["fingerprint"]))
+                              sni=domain, ip=result["ip"], fingerprint=result["fingerprint"], logs=logs, bbr=bbr))
 
 
 def setup_vps(only=None):
@@ -140,7 +142,11 @@ def setup_vps(only=None):
     for role, item in data.items():
         if isinstance(item, dict):
             print("%s VPS  %s  TCP %d  REALITY %s" % (vps.LABEL[role], item["ip"], item["port"], item["sni"]))
+            print("  Логи Xray — %s. Алгоритм TCP — %s." % (
+                "предупреждения и ошибки" if item["logs"] else "выкл",
+                "BBR" if item["bbr"] else "системный"))
     print("Мастер установит службу Xray и при активном UFW разрешит выбранный TCP-порт.")
+    print("Изменение логов или алгоритма TCP перезапустит Xray на выбранном VPS.")
     if input("Установить и подключить? [y/N] ").strip().lower() not in ("y", "yes", "д", "да"):
         raise ValueError("Установка отменена.")
     vps.provision(data, progress=lambda msg: print(msg, flush=True))
@@ -228,6 +234,10 @@ def main():
         sub.add_parser(name)
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
     p.add_argument("role", nargs="?", choices=("main", "backup"))
+    p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
+    p.add_argument("role", choices=config.ROLES)
+    p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
+    p.add_argument("--mib", type=int, choices=bench.SIZES, default=16, help="МиБ для каждого из двух замеров (16)")
     for name in ("setup", "rebind"):
         p = sub.add_parser(name)
         p.add_argument("--rail")
@@ -254,6 +264,8 @@ def main():
         change_links()
     elif args.cmd == "vps":
         setup_vps(args.role)
+    elif args.cmd == "bench":
+        bench.run(args.role, args.streams, args.mib)
     elif args.cmd == "rollback":
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")

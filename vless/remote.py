@@ -1,4 +1,4 @@
-"""VPS installer streamed to python3 -I - PORT SNI over SSH. No router imports."""
+"""VPS installer streamed to python3 -I - PORT SNI [LOGS [BBR]] over SSH."""
 import contextlib
 import fcntl
 import hashlib
@@ -23,6 +23,7 @@ BASE = Path("/opt/udr-vless")
 SERVICE = "udr-vless-server.service"
 UNIT = Path("/etc/systemd/system") / SERVICE
 LOCK = Path("/run/udr-vless-server.lock")
+TCP_SETTINGS = Path("/proc/sys/net/ipv4")
 VERSION = "26.11.9"
 # XTLS/Xray-core v26.11.9. Verify both the release archive and an existing executable.
 BUILDS = {
@@ -60,17 +61,33 @@ LimitCORE=0
 [Install]
 WantedBy=multi-user.target
 """
+# Xray emits a banner and some startup diagnostics before applying loglevel.
+# Keep the original unit verbatim when logging is requested (also used in 1.1.0).
+QUIET_UNIT = UNIT_TEXT.replace("[Service]\n", "[Service]\nStandardOutput=null\nStandardError=null\n")
 
 
 class Failure(Exception):
     """Only these fixed codes may cross SSH on failure."""
 
 
-def validate(port, sni):
+def validate(port, sni, logs=False, bbr=False):
+    if type(port) is not int or not isinstance(sni, str) or type(logs) is not bool or type(bbr) is not bool:
+        raise Failure("ARGUMENTS")
     labels = sni.split(".")
     if (not 1 <= port <= 65535 or len(sni) > 253 or len(labels) < 2 or labels[-1].isdigit()
             or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels)):
         raise Failure("ARGUMENTS")
+
+
+def require_bbr():
+    # The service runs without CAP_NET_ADMIN. Linux must also allow unprivileged
+    # sockets to select BBR. Never load modules or change the host's sysctls.
+    try:
+        for name in ("tcp_available_congestion_control", "tcp_allowed_congestion_control"):
+            if "bbr" not in (TCP_SETTINGS / name).read_text().split():
+                raise Failure("BBR")
+    except OSError:
+        raise Failure("BBR") from None
 
 
 def command(*args, error="SERVICE", check=True):
@@ -150,18 +167,23 @@ def core(directory):
     return exe
 
 
-def server_config(port, sni, private, client):
+def server_config(port, sni, private, client, logs=False, bbr=False):
     user = {"id": client["uuid"], "flow": "xtls-rprx-vision"}
     reality = {"target": sni + ":443", "serverNames": [sni],
                "privateKey": private, "shortIds": [client["short_id"]]}
     inbound = {"listen": "0.0.0.0", "port": port, "protocol": "vless",
                "settings": {"users": [user], "decryption": "none"},
                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": reality}}
-    return {"log": {"loglevel": "warning", "access": "none"},
-            "inbounds": [inbound], "outbounds": [{"protocol": "freedom"}]}
+    outbound = {"protocol": "freedom"}
+    if bbr:
+        inbound["streamSettings"]["sockopt"] = {"tcpCongestion": "bbr"}
+        outbound["streamSettings"] = {"sockopt": {"tcpCongestion": "bbr"}}
+    log = ({"loglevel": "warning", "access": "none"} if logs
+           else {"loglevel": "none", "error": "none", "access": "none"})
+    return {"log": log, "inbounds": [inbound], "outbounds": [outbound]}
 
 
-def prepare(directory, port, sni):
+def prepare(directory, port, sni, logs=False, bbr=False):
     exe = core(directory)
     output = command(str(exe), "x25519", error="XRAY").stdout.decode("ascii")
     fields = dict(line.split(": ", 1) for line in output.splitlines() if ": " in line)
@@ -169,7 +191,7 @@ def prepare(directory, port, sni):
     if not all(re.fullmatch(r"[a-zA-Z0-9_-]{43}", x) for x in (private, public)):
         raise Failure("XRAY")
     client = {"uuid": str(uuid.uuid4()), "public_key": public, "short_id": secrets.token_hex(8)}
-    data = {"server.json": server_config(port, sni, private, client), "client.json": client}
+    data = {"server.json": server_config(port, sni, private, client, logs, bbr), "client.json": client}
     for name, obj in data.items():
         with (directory / name).open("x") as dst:
             os.fchmod(dst.fileno(), 0o600)
@@ -178,14 +200,15 @@ def prepare(directory, port, sni):
     return client
 
 
-def existing(port, sni):
+def existing(port, sni, logs=False, bbr=False):
     # Refuse partial installs, edits and foreign units. Never rotate a working
     # client's credentials merely because the router retried after a timeout.
     try:
         for path in (BASE, UNIT, BASE / "xray", BASE / "server.json", BASE / "client.json"):
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
                 raise Failure("CONFLICT")
-        if (UNIT.read_text() != UNIT_TEXT or digest(BASE / "xray") != BUILDS[platform.machine()][2]
+        unit = UNIT.read_text()
+        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(BASE / "xray") != BUILDS[platform.machine()][2]
                 or (BASE / "server.json").stat().st_mode & 0o077
                 or (BASE / "client.json").stat().st_mode & 0o077):
             raise Failure("CONFLICT")
@@ -195,9 +218,15 @@ def existing(port, sni):
         if (set(client) != {"uuid", "short_id", "public_key"} or str(uuid.UUID(client["uuid"])) != client["uuid"]
                 or not re.fullmatch(r"[0-9a-f]{16}", client["short_id"])
                 or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", client["public_key"])
-                or saved != server_config(port, sni, private, client)):
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", private)):
             raise Failure("CONFLICT")
-        return client
+        # Accept exactly the managed profiles, including 1.1.0 (logs on, BBR off).
+        if not any(saved == server_config(port, sni, private, client, old_logs, old_bbr)
+                   for old_logs in (False, True) for old_bbr in (False, True)):
+            raise Failure("CONFLICT")
+        desired = server_config(port, sni, private, client, logs, bbr)
+        changed = saved != desired or unit != (UNIT_TEXT if logs else QUIET_UNIT)
+        return client, desired if changed else None
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise Failure("CONFLICT") from None
 
@@ -231,10 +260,63 @@ def firewall(port):
             command("ufw", "allow", "%d/tcp" % port, error="FIREWALL")
 
 
-def deploy(port, sni):
+def replace_unit(text):
+    # /etc and /opt may be different filesystems.
+    with tempfile.TemporaryDirectory(prefix=".udr-vless-", dir=UNIT.parent) as tmp:
+        stage = Path(tmp) / SERVICE
+        stage.write_text(text)
+        stage.chmod(0o644)
+        os.replace(stage, UNIT)
+    system("daemon-reload")
+
+
+@contextlib.contextmanager
+def update_config(desired, active, port):
+    if desired is None:
+        yield
+        return
+    current = BASE / "server.json"
+    old_unit = UNIT.read_text()
+    new_unit = QUIET_UNIT if desired["log"]["loglevel"] == "none" else UNIT_TEXT
+    if old_unit not in (UNIT_TEXT, QUIET_UNIT):
+        raise Failure("CONFLICT")
+    with tempfile.TemporaryDirectory(prefix=".update-", dir=BASE) as tmp:
+        candidate, backup = Path(tmp) / "new.json", Path(tmp) / "old.json"
+        with candidate.open("x") as dst:
+            os.fchmod(dst.fileno(), 0o600)
+            json.dump(desired, dst)
+        command(str(BASE / "xray"), "run", "-test", "-c", str(candidate), error="XRAY")
+        os.link(current, backup)
+        try:
+            os.replace(candidate, current)
+            if old_unit != new_unit:
+                replace_unit(new_unit)
+            # LoadCredential takes a snapshot during service startup.
+            if active:
+                system("restart", SERVICE)
+            yield
+        except BaseException:
+            if candidate.exists():  # Replacement itself failed. The running config is untouched.
+                raise
+            os.replace(backup, current)
+            if old_unit != new_unit and UNIT.read_text() == new_unit:
+                replace_unit(old_unit)
+            if active:
+                # A failed activation may have hit systemd's start rate limit.
+                with contextlib.suppress(Failure):
+                    system("reset-failed", SERVICE, check=False)
+                system("restart", SERVICE)
+                ready(port)
+            raise
+
+
+def deploy(port, sni, logs=False, bbr=False):
+    if bbr:
+        require_bbr()
+    desired = None
     present = os.path.lexists(BASE) or os.path.lexists(UNIT)
     if present:
-        client = existing(port, sni)
+        client, desired = existing(port, sni, logs, bbr)
         command(str(BASE / "xray"), "run", "-test", "-c", str(BASE / "server.json"), error="XRAY")
     else:
         state = system("show", "-p", "LoadState", "--value", SERVICE, check=False)
@@ -252,7 +334,7 @@ def deploy(port, sni):
                 BASE.parent.chmod(0o755)
             with tempfile.TemporaryDirectory(prefix=".udr-vless-", dir=BASE.parent) as tmp:
                 stage = Path(tmp)
-                client = prepare(stage, port, sni)
+                client = prepare(stage, port, sni, logs, bbr)
                 # mkdir and O_EXCL preserve unrelated files created during download.
                 BASE.mkdir()
                 created = True
@@ -261,17 +343,18 @@ def deploy(port, sni):
                 BASE.chmod(0o755)
             with UNIT.open("x") as f:
                 linked = True
-                f.write(UNIT_TEXT)
+                f.write(UNIT_TEXT if logs else QUIET_UNIT)
                 os.fchmod(f.fileno(), 0o644)
             system("daemon-reload")
-        if not active:
-            started = True
-            system("start", SERVICE)
-        ready(port)
-        if not enabled:
-            enabled_now = True
-            system("enable", SERVICE)
-        firewall(port)
+        with update_config(desired, active, port):
+            if not active:
+                started = True
+                system("start", SERVICE)
+            ready(port)
+            if not enabled:
+                enabled_now = True
+                system("enable", SERVICE)
+            firewall(port)
         return client
     except BaseException:
         if enabled_now:
@@ -292,19 +375,28 @@ def deploy(port, sni):
         raise
 
 
-def install(port, sni):
-    validate(port, sni)
+def install(port, sni, logs=False, bbr=False):
+    validate(port, sni, logs, bbr)
     platform_check()
     with LOCK.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("BUSY") from None
-        return deploy(port, sni)
+        return deploy(port, sni, logs, bbr)
 
 
 def interrupted(*_):
     raise Failure("INSTALL")
+
+
+def parse_args(args):
+    if (not 2 <= len(args) <= 4 or not re.fullmatch("[0-9]{1,5}", args[0])
+            or any(x not in ("0", "1") for x in args[2:])):
+        raise Failure("ARGUMENTS")
+    logs = len(args) >= 3 and args[2] == "1"
+    bbr = len(args) == 4 and args[3] == "1"
+    return int(args[0]), args[1].lower(), logs, bbr
 
 
 def main():
@@ -314,9 +406,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        if len(sys.argv) != 3 or not re.fullmatch("[0-9]{1,5}", sys.argv[1]):
-            raise Failure("ARGUMENTS")
-        result = install(int(sys.argv[1]), sys.argv[2].lower())
+        result = install(*parse_args(sys.argv[1:]))
     except Failure as exc:
         print(json.dumps({"error": str(exc)}))
         return 1

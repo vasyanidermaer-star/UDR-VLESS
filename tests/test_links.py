@@ -80,6 +80,8 @@ class TestLinks(unittest.TestCase):
 
     def test_tun_and_single_vless_outbound(self):
         cfg = config(MAIN)
+        self.assertEqual(cfg["log"], {"loglevel": "none", "access": "none", "error": "none"})
+        self.assertNotIn("routing", cfg)
         self.assertEqual(len(cfg["inbounds"]), 1)
         self.assertEqual(cfg["inbounds"][0]["protocol"], "tun")
         self.assertEqual(cfg["inbounds"][0]["settings"], {"name": "vlmain", "mtu": 1400, "userLevel": 0})

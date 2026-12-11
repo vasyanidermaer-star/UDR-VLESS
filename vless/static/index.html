@@ -43,6 +43,7 @@
           <div id="install-info" hidden>
             <strong>Установка Xray · VLESS с REALITY</strong>
             <p>Для установки нужен root или пользователь с sudo без запроса пароля. Проверьте, открыт ли входящий TCP-порт VLESS в панели хостинга.</p>
+            <p>При изменении настроек Xray ненадолго перезапустится. Если выбрать BBR на VPS без поддержки этого алгоритма, установка завершится ошибкой.</p>
             <p>При ошибке роутер сохранит прежние настройки. Уже установленный Xray останется на VPS.</p>
             <details>
               <summary>Как проверить ключ SSH и войти без пароля</summary>
@@ -97,6 +98,17 @@
               <input data-name="port" type="number" inputmode="numeric" value="443" min="1" max="65535" required>
             </label>
           </div>
+          <label class="tcp-choice">Алгоритм TCP
+            <select data-name="bbr" autocomplete="off">
+              <option value="system">Системный</option>
+              <option value="bbr">BBR (нужна поддержка ядра)</option>
+            </select>
+          </label>
+          <label class="log-toggle">
+            <span>Логи Xray на VPS</span>
+            <input data-name="logs" type="checkbox" role="switch" autocomplete="off">
+          </label>
+          <div class="log-hint">При включении в journald попадут только предупреждения и ошибки. Журнал посещений отключён.</div>
         </fieldset>
       </fieldset>
     </fieldset>

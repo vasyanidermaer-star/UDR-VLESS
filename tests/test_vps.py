@@ -71,6 +71,18 @@ class Deployment(unittest.TestCase):
         self.assertEqual(config.read(self.path / "previous.json")["backup"], BACKUP)
         self.check.assert_called_once()
 
+    def test_options_per_server_and_fallback(self):
+        spare = dict(SPEC, host="192.0.2.21", ip="192.0.2.21", logs=True)
+        self.apply(main=dict(SPEC, bbr=True), backup=spare)
+        options = [args.args[0] for args in self.ssh.call_args_list]
+        self.assertEqual([(o["logs"], o["bbr"]) for o in options], [(False, True), (True, False)])
+        self.assertNotIn("bbr", self.target.read_text())
+        old = self.target.read_bytes()
+        self.ssh.return_value = {"error": "BBR"}
+        with self.assertRaisesRegex(ValueError, "BBR"):
+            self.apply(backup=dict(spare, bbr=True))
+        self.assertEqual(old, self.target.read_bytes())
+
     def test_change_both_mixed(self):
         self.apply(main=SPEC, backup=BACKUP)
         self.assertEqual(config.read(self.target)["backup"], BACKUP)
@@ -91,7 +103,8 @@ class Deployment(unittest.TestCase):
         bad = (dict(ip="192.0.2.33"), dict(ssh_port=443), dict(user="-oControlMaster"),
                dict(ssh_port=0), dict(sni="a.b;touch bad"), dict(sni="127.0.0.1"),
                dict(port=99999), dict(password="\nsecret"), dict(password="ы" * 513), dict(host="-test.com"),
-               dict(fingerprint=""), dict(port=False), dict(ssh_port=[]), dict(sni=SPEC["host"]))
+               dict(fingerprint=""), dict(port=False), dict(ssh_port=[]), dict(sni=SPEC["host"]),
+               dict(logs="false"), dict(logs=None), dict(bbr=1), dict(bbr=[]))
         for mutation in bad:
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self.apply(main=dict(SPEC, **mutation), backup=BACKUP)

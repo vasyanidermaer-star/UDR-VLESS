@@ -1,12 +1,18 @@
 """One supervisor, two Xray processes. All decisions are based on end-to-end HTTPS."""
+import functools
+import ipaddress
 import os
+import re
 import signal
 import shutil
+import socket
+import ssl
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import pbr
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings
@@ -45,19 +51,54 @@ class Failover:
         return self.active
 
 
+@functools.lru_cache(maxsize=1)
+def _tls():
+    # Share the CA store between probes, but always check a new TCP/TLS session.
+    return ssl.create_default_context()
+
+
+def https_status(name, url, timeout=2):
+    """Check a literal IPv4 destination on this TUN only. No proxy, DNS or redirects."""
+    target = urlsplit(url)
+    ip = str(ipaddress.IPv4Address(target.hostname))
+    if name not in NAMES or target.scheme != "https" or target.port is not None:
+        raise ValueError("Проверьте интерфейс и адрес проверки.")
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("HTTPS timeout")
+        return left
+
+    request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", ip)).encode("ascii")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+        sock.settimeout(remaining())
+        sock.connect((ip, 443))
+        sock.settimeout(remaining())
+        with _tls().wrap_socket(sock, server_hostname=ip) as conn:
+            conn.settimeout(remaining())
+            conn.sendall(request)
+            header = bytearray()
+            while b"\r\n" not in header:
+                if len(header) >= 4096:
+                    return False
+                conn.settimeout(remaining())
+                chunk = conn.recv(4096 - len(header))
+                if not chunk:
+                    return False
+                header.extend(chunk)
+            return bool(re.match(rb"HTTP/1\.[01] [234][0-9]{2}(?: |\r\n)", header))
+
+
 def probe(name):
-    # Pin the socket to the actual device; never fall back to hostname
-    # resolution, the environment proxy or a direct request through WAN.
     for url in TARGETS:
         start = time.monotonic()
         try:
-            proc = subprocess.run(
-                ["curl", "-q", "--noproxy", "*", "-4", "--interface", "if!" + name,
-                 "-s", "--max-time", "2", "--output", "/dev/null", "-w", "%{http_code}", url],
-                capture_output=True, timeout=3)
-            if not proc.returncode and proc.stdout[:1] in (b"2", b"3", b"4"):
+            if https_status(name, url):
                 return max(1, round((time.monotonic() - start) * 1000))
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError):
             continue
     return None
 
@@ -222,6 +263,8 @@ def run():
                     print("Активный канал", active or "отсутствует", flush=True)
                     last_active = active
                 save(RUN / "state.json", {"active": active, "latency": latency,
+                                         "pids": {n: t.child.pid for n, t in tunnels.items()
+                                                  if t.child and t.child.poll() is None},
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:

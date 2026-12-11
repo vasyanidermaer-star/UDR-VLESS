@@ -35,14 +35,14 @@ article.active {box-shadow:inset 0 3px var(--blue)}
 [data-ok="true"] {color:var(--ok)}
 [data-ok="false"],#notice {color:var(--alert)}
 .ms {font-variant-numeric:tabular-nums}
-input,button {display:block; font:inherit; border-radius:8px; padding:10px 13px}
-input {font-size:16px; width:100%; margin-top:6px; border:1px solid var(--line); background:var(--bg); color:inherit}
+input,button,select {display:block; font:inherit; border-radius:8px; padding:10px 13px}
+input,select {font-size:16px; width:100%; margin-top:6px; border:1px solid var(--line); background:var(--bg); color:inherit}
 label {font-size:14px; font-weight:500}
 button {cursor:pointer; border:none; padding-inline:22px; font-weight:600; color:white; background:var(--blue)}
 button:disabled {opacity:.5; cursor:default}
 button:enabled:hover {filter:brightness(1.09)}
 button.quiet {color:var(--dim); background:none; padding-inline:10px}
-button:focus-visible,input:focus {outline:2px solid var(--focus); outline-offset:2px}
+button:focus-visible,input:focus,select:focus {outline:2px solid var(--focus); outline-offset:2px}
 #login {max-width:380px; margin:10vh auto 0; display:grid; gap:18px; padding:30px}
 #config {margin-bottom:30px}
 #result {font-size:14px}
@@ -78,7 +78,24 @@ legend {padding:0; font-weight:600; font-size:16px}
 .scan-result {background:var(--bg); border-radius:8px; padding:12px; margin:10px 0 0; font-size:13px; overflow-wrap:anywhere}
 .scan-result strong {display:block; font-weight:600; margin-bottom:3px}
 .scan-result code {font:12.5px/1.4 ui-monospace,monospace; user-select:all; color:var(--text)}
-.connection .pair {margin-top:12px}
+.connection .pair,.tcp-choice {margin-top:12px}
+.tcp-choice {display:block}
+.tcp-choice select {height:44px; padding:0 8px; min-width:0}
+.log-toggle {display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:12px; min-height:40px; cursor:pointer}
+.log-toggle input {appearance:none; flex:none; width:42px; height:24px; border-radius:24px; margin:0; padding:3px; border:0; background:#727e90; cursor:pointer}
+.log-toggle input::before {content:""; display:block; width:18px; height:18px; border-radius:50%; background:#fff; box-shadow:0 1px 3px #15213533}
+.log-toggle input:checked {background:var(--blue)}
+.log-toggle input:checked::before {transform:translateX(18px)}
+.log-toggle input:disabled {cursor:default; opacity:.6}
+.log-hint {font-size:13px; color:var(--dim); line-height:1.45}
+@media (prefers-reduced-motion:no-preference) {
+  .log-toggle input {transition:background .15s}
+  .log-toggle input::before {transition:transform .15s}
+}
+@media (forced-colors:active) {
+  .log-toggle input {appearance:auto}
+  .log-toggle input::before {display:none}
+}
 #install-info {border-top:1px solid var(--line); padding-top:16px; margin:20px 0; font-size:14px}
 #install-info p {margin:4px 0 10px; font-size:14px}
 details {color:var(--dim); overflow-wrap:anywhere}
@@ -101,6 +118,6 @@ details p {padding-left:16px}
   .switch button {font-size:13px; min-height:40px}
 }
 @media (max-width:365px) {
-  .connection .pair:first-child,.connection .pair:last-child {grid-template-columns:1fr}
+  .connection .pair:first-child,.connection .pair {grid-template-columns:1fr}
   .switch button {font-size:12px}
 }

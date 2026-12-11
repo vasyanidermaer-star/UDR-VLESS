@@ -219,6 +219,9 @@ def deploy(spec, directory, script):
         _endpoint(ip, port)
         user, password, sni = spec["user"], spec["password"].encode(), spec["sni"]
         listen = _port(spec["port"])
+        logs, bbr = spec.get("logs", False), spec.get("bbr", False)
+        if type(logs) is not bool or type(bbr) is not bool:
+            raise _Failure("Некорректные параметры Xray.")
         if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,31}", user)
                 or len(sni) > 253 or len(sni.split(".")) < 2
                 or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
@@ -251,7 +254,7 @@ def deploy(spec, directory, script):
             args.append(user + "@" + ip)
             if user != "root":
                 args += ["sudo", "-n", "--"]
-            args += ["python3", "-I", "-", listen, sni]
+            args += ["python3", "-I", "-", listen, sni, str(int(logs)), str(int(bbr))]
             return _response(*_execute(args, work, script, password))
     except _Failure:
         raise

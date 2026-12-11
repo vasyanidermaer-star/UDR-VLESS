@@ -27,6 +27,7 @@ ERRORS = {
     "XRAY": "Xray не принял конфигурацию на VPS.",
     "SERVICE": "Служба VPS не запустилась. Проверьте журнал udr-vless-server.",
     "FIREWALL": "Не удалось проверить или настроить UFW.",
+    "BBR": "BBR недоступен для службы Xray на этом VPS. Выберите системный алгоритм TCP.",
     "INSTALL": "Не удалось установить сервер. Проверьте систему и свободное место на VPS.",
 }
 
@@ -76,8 +77,11 @@ def normalize(data):
     sni = links._host(sni.strip())
     if "." not in sni or sni.rsplit(".", 1)[1].isdigit() or sni == host:
         raise ValueError("SNI должен указывать на отдельный сайт с TLS 1.3.")
+    logs, bbr = data.get("logs", False), data.get("bbr", False)
+    if type(logs) is not bool or type(bbr) is not bool:
+        raise ValueError("Проверьте параметры логов и алгоритма TCP.")
     return dict(host=host, ip=ip, ssh_port=ssh_port, user=user, password=password,
-                fingerprint=fp, port=port, sni=sni)
+                fingerprint=fp, port=port, sni=sni, logs=logs, bbr=bbr)
 
 
 def make_link(spec, reply):
@@ -112,7 +116,6 @@ def verify_link(directory, link, wan):
     cfg["inbounds"] = [{"tag": "probe", "listen": "127.0.0.1", "port": port,
                         "protocol": "socks", "settings": {"auth": "password", "udp": False,
                         "accounts": [{"user": "check", "pass": token}]}}]
-    cfg.pop("routing")
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         path = Path(tmp) / "probe.json"
         config.save(path, cfg)

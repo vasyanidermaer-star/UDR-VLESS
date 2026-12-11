@@ -34,11 +34,15 @@ class Installer(unittest.TestCase):
         self.base = self.tmp / "opt" / "udr-vless"
         self.service = self.tmp / remote.SERVICE
         self.lock = self.tmp / "lock"
+        self.available = self.tmp / "tcp_available_congestion_control"
+        self.allowed = self.tmp / "tcp_allowed_congestion_control"
+        self.available.write_text("reno cubic bbr\n")
+        self.allowed.write_text("reno bbr\n")
         self.active = self.enabled = False
         self.calls = []
         self.dummy = self.tmp / "vendor"
         self.dummy.write_bytes(b"mock-core")
-        items = dict(BASE=self.base, UNIT=self.service, LOCK=self.lock,
+        items = dict(BASE=self.base, UNIT=self.service, LOCK=self.lock, TCP_SETTINGS=self.tmp,
                      BUILDS={platform.machine(): ("zip", "", remote.digest(self.dummy))})
         stack.enter_context(patch.multiple(remote, **items))
         for key, stub in (("platform_check", lambda: None), ("system", self.system),
@@ -56,8 +60,8 @@ class Installer(unittest.TestCase):
             return proc(code=int(not self.active))
         if cmd == "is-enabled":
             return proc(code=int(not self.enabled))
-        if cmd in ("start", "stop"):
-            self.active = cmd == "start"
+        if cmd in ("start", "restart", "stop"):
+            self.active = cmd != "stop"
         elif cmd in ("enable", "disable"):
             self.enabled = cmd == "enable"
         return proc()
@@ -81,13 +85,18 @@ class Installer(unittest.TestCase):
         self.assertEqual(set(reply), set(DATA))
         self.assertNotIn("X" * 43, json.dumps(reply))
         self.assertTrue(self.active and self.enabled)
-        self.assertEqual(self.service.read_text(), remote.UNIT_TEXT)
+        self.assertEqual(self.service.read_text(), remote.QUIET_UNIT)
+        self.assertIn("StandardOutput=null", self.service.read_text())
+        self.assertIn("StandardError=null", self.service.read_text())
         self.assertIn("DynamicUser=yes", remote.UNIT_TEXT)
         self.assertEqual((self.base / "xray").stat().st_mode & 0o777, 0o755)
         for name in ("server.json", "client.json"):
             self.assertEqual((self.base / name).stat().st_mode & 0o777, 0o600)
         saved = json.loads((self.base / "server.json").read_text())
+        self.assertEqual(saved["log"], {"loglevel": "none", "access": "none", "error": "none"})
+        self.assertEqual(saved["outbounds"], [{"protocol": "freedom"}])
         inbound = saved["inbounds"][0]
+        self.assertNotIn("sockopt", inbound["streamSettings"])
         self.assertEqual(inbound["settings"]["users"][0]["id"], reply["uuid"])
         self.assertEqual(inbound["settings"]["users"][0]["flow"], "xtls-rprx-vision")
         self.assertEqual(inbound["streamSettings"]["realitySettings"]["target"], SNI + ":443")
@@ -103,7 +112,156 @@ class Installer(unittest.TestCase):
                            (443, "a.example/path"), (443, "bad\n.ex"), (443, "a..example")):
             with self.assertRaisesRegex(remote.Failure, "ARGUMENTS"):
                 remote.install(port, name)
+        for flags in ((0, False), (False, "0"), ("1", True), (True, None)):
+            with self.assertRaisesRegex(remote.Failure, "ARGUMENTS"):
+                remote.install(443, SNI, *flags)
         self.assertFalse(self.calls)
+
+    def test_cli_flags(self):
+        args = ["443", SNI.upper()]
+        for flags, logs, bbr in (([], False, False), (["1"], True, False),
+                                 (["0", "1"], False, True), (["1", "1"], True, True)):
+            self.assertEqual(remote.parse_args(args + flags), (443, SNI, logs, bbr))
+        for invalid in ([], ["443"], ["+443", SNI], args + ["true"], args + ["01"],
+                        args + ["1", "2"], args + ["0", "0", "0"]):
+            with self.assertRaisesRegex(remote.Failure, "ARGUMENTS"):
+                remote.parse_args(invalid)
+
+    def test_bbr_requires_available_and_allowed_without_changing_host(self):
+        self.available.write_text("cubic bbr2")
+        with self.assertRaisesRegex(remote.Failure, "BBR"):
+            remote.install(443, SNI, bbr=True)
+        self.assertEqual(self.available.read_text(), "cubic bbr2")
+        self.assertFalse(self.calls or self.base.exists())
+        remote.install(443, SNI)
+        original = (self.base / "server.json").read_bytes()
+        self.calls.clear()
+        self.available.write_text("cubic bbr")
+        self.allowed.write_text("cubic")
+        with self.assertRaisesRegex(remote.Failure, "BBR"):
+            remote.install(443, SNI, bbr=True)
+        self.assertEqual(self.allowed.read_text(), "cubic")
+        self.allowed.unlink()
+        with self.assertRaisesRegex(remote.Failure, "BBR"):
+            remote.install(443, SNI, bbr=True)
+        self.assertFalse(self.calls)
+        self.assertEqual((self.base / "server.json").read_bytes(), original)
+
+    def test_legacy_upgrade_keeps_credentials_and_restarts_only_on_change(self):
+        client = remote.install(443, SNI, logs=True)
+        path = self.base / "server.json"
+        legacy = json.loads(path.read_text())
+        self.assertEqual(legacy["log"], {"loglevel": "warning", "access": "none"})
+        self.assertEqual(legacy["outbounds"], [{"protocol": "freedom"}])
+        self.assertNotIn("sockopt", legacy["inbounds"][0]["streamSettings"])
+        self.calls.clear()
+        for logs, bbr, changes in ((True, False, 0), (False, True, 1), (False, True, 1),
+                                   (True, True, 2), (True, False, 3), (True, False, 3)):
+            self.assertEqual(remote.install(443, SNI, logs, bbr), client)
+            self.assertEqual(self.calls.count(("restart", remote.SERVICE)), changes)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            config = json.loads(path.read_text())
+            if bbr:
+                for section in ("inbounds", "outbounds"):
+                    self.assertEqual(config[section][0]["streamSettings"]["sockopt"], {"tcpCongestion": "bbr"})
+            self.assertEqual(config["log"]["loglevel"], "warning" if logs else "none")
+            self.assertEqual(self.service.read_text(), remote.UNIT_TEXT if logs else remote.QUIET_UNIT)
+        self.assertEqual(config, legacy)
+        self.assertEqual(json.loads((self.base / "client.json").read_text()), client)
+        self.assertFalse(any("x25519" in call for call in self.calls))
+
+    def test_changed_bbr_config_not_managed(self):
+        remote.install(443, SNI, bbr=True)
+        path = self.base / "server.json"
+        modified = json.loads(path.read_text())
+        modified["outbounds"][0].pop("streamSettings")
+        path.write_text(json.dumps(modified))
+        self.calls.clear()
+        with self.assertRaisesRegex(remote.Failure, "CONFLICT"):
+            remote.install(443, SNI, logs=True)
+        self.assertFalse(self.calls)
+        self.assertEqual(json.loads(path.read_text()), modified)
+
+    def test_rejected_candidate_preserves_running_service(self):
+        remote.install(443, SNI)
+        path = self.base / "server.json"
+        original = path.read_bytes()
+        with patch.object(remote, "command", side_effect=[proc(), remote.Failure("XRAY")]):
+            with self.assertRaisesRegex(remote.Failure, "XRAY"):
+                remote.install(443, SNI, logs=True)
+        self.assertNotIn(("restart", remote.SERVICE), self.calls)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(self.active and self.enabled)
+
+    def test_failed_replace_never_restarts_service(self):
+        remote.install(443, SNI)
+        path = self.base / "server.json"
+        original = path.read_bytes()
+        with patch.object(remote.os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                remote.install(443, SNI, logs=True)
+        self.assertNotIn(("restart", remote.SERVICE), self.calls)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_update_stopped_service_starts_once(self):
+        client = remote.install(443, SNI)
+        self.active = False
+        self.calls.clear()
+        with patch.object(remote, "ready", side_effect=remote.Failure("SERVICE")):
+            with self.assertRaisesRegex(remote.Failure, "SERVICE"):
+                remote.install(443, SNI, logs=True)
+        self.assertFalse(self.active)
+        self.assertEqual(json.loads((self.base / "server.json").read_text())["log"]["loglevel"], "none")
+        self.calls.clear()
+        self.assertEqual(remote.install(443, SNI, logs=True), client)
+        self.assertEqual(self.calls.count(("start", remote.SERVICE)), 1)
+        self.assertNotIn(("restart", remote.SERVICE), self.calls)
+
+    def test_update_rollback_restores_configuration_and_running_service(self):
+        client = remote.install(443, SNI)
+        path = self.base / "server.json"
+        original = path.read_bytes()
+        for fn, error in (("ready", "SERVICE"), ("firewall", "FIREWALL")):
+            self.calls.clear()
+            with patch.object(remote, fn, side_effect=[remote.Failure(error), None]):
+                with self.assertRaisesRegex(remote.Failure, error):
+                    remote.install(443, SNI, logs=True, bbr=True)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(self.calls.count(("restart", remote.SERVICE)), 2)
+            self.assertTrue(self.active and self.enabled)
+            self.assertEqual(remote.install(443, SNI), client)
+
+    def test_recover_failed_restart(self):
+        remote.install(443, SNI)
+        path = self.base / "server.json"
+        original = path.read_bytes()
+
+        def fail_new_config(*args, **kwargs):
+            if args[0] == "restart" and path.read_bytes() != original:
+                self.active = False
+                raise remote.Failure("SERVICE")
+            return self.system(*args, **kwargs)
+
+        with patch.object(remote, "system", fail_new_config):
+            with self.assertRaisesRegex(remote.Failure, "SERVICE"):
+                remote.install(443, SNI, bbr=True)
+        self.assertIn(("reset-failed", remote.SERVICE), self.calls)
+        self.assertTrue(self.active and self.enabled)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_reload_error_rolls_back_unit_and_credentials(self):
+        remote.install(443, SNI, logs=True)
+        original = (self.base / "server.json").read_bytes()
+        def fail_first_reload(*args, **kwargs):
+            if args[0] == "daemon-reload" and self.service.read_text() == remote.QUIET_UNIT:
+                raise remote.Failure("SERVICE")
+            return self.system(*args, **kwargs)
+        with patch.object(remote, "system", fail_first_reload):
+            with self.assertRaisesRegex(remote.Failure, "SERVICE"):
+                remote.install(443, SNI, logs=False)
+        self.assertEqual(self.service.read_text(), remote.UNIT_TEXT)
+        self.assertEqual((self.base / "server.json").read_bytes(), original)
+        self.assertTrue(self.active and self.enabled)
 
     def test_different_settings_or_modified_files_are_not_overwritten(self):
         remote.install(443, SNI)
@@ -180,6 +338,12 @@ class Core(unittest.TestCase):
             self.assertEqual(len(client["short_id"]), 16)
             self.assertEqual(len(client["public_key"]), 43)
             self.assertNotIn("private", json.dumps(client).lower())
+            path = Path(tmp) / "server.json"
+            config = json.loads(path.read_text())
+            key = config["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"]
+            for logs, bbr in ((False, True), (True, True), (True, False)):
+                path.write_text(json.dumps(remote.server_config(443, SNI, key, client, logs, bbr)))
+                remote.command(str(Path(tmp) / "xray"), "run", "-test", "-c", str(path), error="XRAY")
 
 
 if __name__ == "__main__":

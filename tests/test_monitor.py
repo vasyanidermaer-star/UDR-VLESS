@@ -1,6 +1,7 @@
 """Выбор VLESS-канала, пробы и DNS без доступа к сети и часам роутера."""
 import os
-import subprocess
+import socket
+import ssl
 import unittest
 from unittest.mock import call, patch
 
@@ -65,47 +66,58 @@ class FailoverTest(unittest.TestCase):
         self.select(50, True, True, MAIN)
 
 
-def response(code, rc=0):
-    return subprocess.CompletedProcess(["curl"], rc, code.encode("ascii"), b"")
-
-
 class ProbeTest(unittest.TestCase):
     @patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:3128", "ALL_PROXY": "socks5://proxy.invalid:1080"})
-    @patch("vless.monitor.subprocess.run")
-    def test_bound_interface_no_proxy_or_curlrc(self, run):
-        run.return_value = response("204")
-        for name in (MAIN, BACKUP):
-            self.assertGreaterEqual(monitor.probe(name), 1)
-            args = run.call_args.args[0]
-            self.assertEqual(args[:2], ["curl", "-q"])
-            self.assertEqual(args[args.index("--interface") + 1], "if!" + name)
-            self.assertEqual(args[args.index("--noproxy") + 1], "*")
-            self.assertIn("-4", args)
-            self.assertNotIn("--insecure", args)
-            self.assertNotIn("-k", args)
-            self.assertTrue(args[-1].startswith("https://"))
-            self.assertGreater(run.call_args.kwargs["timeout"], 0)
-        self.assertEqual(run.call_count, 2)
+    @patch("vless.monitor._tls")
+    @patch("vless.monitor.socket.socket")
+    def test_bound_socket_tls_identity_no_proxy_or_lookup(self, factory, tls):
+        raw = factory.return_value.__enter__.return_value
+        conn = tls.return_value.wrap_socket.return_value.__enter__.return_value
+        with patch("socket.getaddrinfo", side_effect=AssertionError("No DNS")):
+            for name in (MAIN, BACKUP):
+                conn.recv.side_effect = [b"HTTP/1", b".1 204 Success\r\n"]
+                self.assertGreaterEqual(monitor.probe(name), 1)
+                raw.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                                   name.encode() + b"\0")
+                raw.connect.assert_called_with(("1.1.1.1", 443))
+                tls.return_value.wrap_socket.assert_called_with(raw, server_hostname="1.1.1.1")
+                self.assertIn(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\n", conn.sendall.call_args.args[0])
+        self.assertEqual(factory.call_count, 2)
 
-    @patch("vless.monitor.subprocess.run")
-    def test_http_000_is_not_success(self, run):
-        run.return_value = response("000")
+    @patch("vless.monitor.socket.socket")
+    def test_no_unbound_retry(self, factory):
+        raw = factory.return_value.__enter__.return_value
+        raw.setsockopt.side_effect = OSError("device missing")
         self.assertIsNone(monitor.probe(MAIN))
-        self.assertEqual([c.args[0][-1] for c in run.call_args_list], list(monitor.TARGETS))
+        raw.connect.assert_not_called()
 
-    @patch("vless.monitor.subprocess.run")
-    def test_nonzero_exit_and_network_errors(self, run):
-        for failure in (response("200", 7), response("503"), OSError(), subprocess.TimeoutExpired("curl", 3)):
+    @patch("vless.monitor.https_status")
+    def test_network_and_certificate_failures(self, status):
+        for failure in (False, OSError(), TimeoutError(), ssl.SSLCertVerificationError()):
             with self.subTest(failure=failure):
-                run.side_effect = [failure] * len(monitor.TARGETS)
+                status.side_effect = [failure] * len(monitor.TARGETS)
                 self.assertIsNone(monitor.probe(BACKUP))
-
-    @patch("vless.monitor.subprocess.run")
-    def test_second_target_can_confirm_tunnel(self, run):
-        run.side_effect = [subprocess.TimeoutExpired("curl", 3), response("200")]
+        status.side_effect = [TimeoutError(), True]
         self.assertIsNotNone(monitor.probe(BACKUP))
-        self.assertEqual(run.call_count, 2)
-        self.assertNotEqual(run.call_args_list[0].args[0][-1], run.call_args_list[1].args[0][-1])
+        self.assertEqual(status.call_args_list[-2:], [call(BACKUP, url) for url in monitor.TARGETS])
+
+    @patch("vless.monitor._tls")
+    @patch("vless.monitor.socket.socket")
+    def test_only_complete_http_status(self, factory, tls):
+        conn = tls.return_value.wrap_socket.return_value.__enter__.return_value
+        for line in (b"", b"HTTP/1.1 200", b"HTTP/1.1 500 Error\r\n", b"X" * 4096, b"HTTP/1.1 2000\r\n"):
+            conn.recv.side_effect = [line, b""]
+            self.assertFalse(monitor.https_status(MAIN, monitor.TARGETS[0]))
+        for line in (b"HTTP/1.0 301 Moved\r\n", b"HTTP/1.1 404 Not Found\r\n"):
+            conn.recv.side_effect = [line]
+            self.assertTrue(monitor.https_status(MAIN, monitor.TARGETS[0]))
+
+    def test_certificate_validation_and_real_literal_ip(self):
+        self.assertTrue(monitor._tls().check_hostname)
+        self.assertEqual(monitor._tls().verify_mode, ssl.CERT_REQUIRED)
+        for url in ("http://1.1.1.1/", "https://example.org/"):
+            with self.assertRaises(ValueError):
+                monitor.https_status(MAIN, url)
 
 
 class RefreshTest(unittest.TestCase):

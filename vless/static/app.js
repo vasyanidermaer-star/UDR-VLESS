@@ -52,6 +52,13 @@ function editor(key, name) {
     fields[input.dataset.name] = input;
     input.id = key + "-" + input.dataset.name;
   }
+  const logHint = get(".log-hint");
+  logHint.id = key + "-logs-hint";
+  fields.logs.setAttribute("aria-describedby", logHint.id);
+  function resetOptions() {
+    fields.logs.checked = false;
+    fields.bbr.value = "system";
+  }
   const scan = get(".scan"), info = get(".scan-result"), connection = get(".connection");
   // Only trust a scan for this exact SSH host and port. An outstanding scan
   // may return after a role was edited, switched to a URL, or signed out.
@@ -67,6 +74,7 @@ function editor(key, name) {
   }
   function select(vps) {
     invalidate();
+    resetOptions();
     link.value = "";
     ssh.disabled = ssh.hidden = !vps;
     link.disabled = get(".link-block").hidden = vps;
@@ -79,7 +87,10 @@ function editor(key, name) {
   const matches = target => target && target.host === endpoint().host && target.ssh_port === endpoint().ssh_port;
   const valid = field => Boolean(field.value.trim()) && field.validity.valid;
   const canScan = () => !scanning && valid(fields.host) && valid(fields.ssh_port);
-  fields.host.oninput = fields.ssh_port.oninput = invalidate;
+  fields.host.oninput = fields.ssh_port.oninput = () => {
+    invalidate();
+    resetOptions();
+  };
   get(".link-mode").onclick = () => {if (!ssh.hidden) select(false);};
   get(".vps-mode").onclick = () => {if (ssh.hidden) select(true);};
   scan.onclick = async () => {
@@ -127,7 +138,8 @@ function editor(key, name) {
     payload() {
       if (ssh.hidden) return link.value.trim();
       return {...verified, user:fields.user.value.trim(), password:fields.password.value,
-              port:fields.port.valueAsNumber, sni:fields.sni.value.trim()};
+              port:fields.port.valueAsNumber, sni:fields.sni.value.trim(),
+              logs:fields.logs.checked, bbr:fields.bbr.value === "bbr"};
     }
   };
 }

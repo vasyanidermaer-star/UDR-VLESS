@@ -68,7 +68,7 @@ class Transport(unittest.TestCase):
             self.assertIn("-oGlobalKnownHostsFile=/dev/null", cmd)
             self.assertIn("-oNumberOfPasswordPrompts=1", cmd)
             self.assertIn("-oPubkeyAuthentication=no", cmd)
-            self.assertEqual(cmd[-6:], ["root@192.0.2.4", "python3", "-I", "-", "443", "www.example.org"])
+            self.assertEqual(cmd[-8:], ["root@192.0.2.4", "python3", "-I", "-", "443", "www.example.org", "0", "0"])
             self.assertEqual(password, SPEC["password"].encode())
             self.assertNotIn(SPEC["password"], repr(cmd))
             self.assertEqual(data, SCRIPT)
@@ -82,7 +82,7 @@ class Transport(unittest.TestCase):
 
     @patch("vless.ssh._discover", return_value=(FP, RECORD))
     def test_signing_key_permissions_and_sudo(self, _):
-        spec = dict(SPEC, user="ubuntu", password="")
+        spec = dict(SPEC, user="ubuntu", password="", logs=True, bbr=False)
         identity = ssh._folder(self.base) / "id_ed25519"
         with patch("vless.ssh._execute", return_value=(2, b'{"error":"PORT"}\n')) as run:
             with self.assertRaisesRegex(ValueError, "0600"):
@@ -98,7 +98,8 @@ class Transport(unittest.TestCase):
             self.assertIn("-oBatchMode=yes", cmd)
             self.assertIn("-oPasswordAuthentication=no", cmd)
             self.assertEqual(cmd[cmd.index("-i") + 1], str(identity))
-            self.assertEqual(cmd[-9:-5], ["ubuntu@192.0.2.4", "sudo", "-n", "--"])
+            self.assertEqual(cmd[-11:-7], ["ubuntu@192.0.2.4", "sudo", "-n", "--"])
+            self.assertEqual(cmd[-2:], ["1", "0"])
             self.assertEqual(pw, b"")
 
     @patch("vless.ssh._discover", return_value=host_key(b"b"))
@@ -115,7 +116,8 @@ class Transport(unittest.TestCase):
         with patch("vless.ssh._execute") as run:
             for change in (dict(ip="-oProxyCommand=cmd"), dict(user="x;id"), dict(sni="a.org\nid"),
                            dict(sni="a.org$(id)"), dict(password="hello\nworld"), dict(ssh_port=False),
-                           dict(port=65536), dict(port=2222), dict(port="443;id")):
+                           dict(port=65536), dict(port=2222), dict(port="443;id"),
+                           dict(logs="0"), dict(bbr="0;cmd")):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     ssh.deploy(dict(SPEC, **change), self.base, SCRIPT)
             run.assert_not_called()
