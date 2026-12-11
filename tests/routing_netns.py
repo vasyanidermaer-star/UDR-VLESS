@@ -164,6 +164,7 @@ def router(lan,extra,base):
         ask("9.9.9.9","BLOCK")
         ask("1.0.0.1","WAN")
         print("Explicit full-Internet scope and fail-closed VPN: OK",flush=True)
+        apply("vlbackup")
         cfg["routing"]={}
         mgr.reconcile(cfg,"vlbackup",[])
         ask("8.8.8.8","BACKUP")
