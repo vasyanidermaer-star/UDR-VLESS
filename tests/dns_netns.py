@@ -1,0 +1,215 @@
+"""Root-only isolated Linux network integration. No traffic leaves test namespaces."""
+import ipaddress
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vless import dns, dnswire as wire
+
+SCRIPT = str(Path(__file__).resolve())
+PYTHON = sys.executable
+MAIN_ANSWER, BACKUP_ANSWER, WAN_ANSWER, LOCAL_ANSWER = "8.8.4.4", "8.8.8.8", "192.0.2.33", "192.0.2.44"
+
+
+def command(*args, capture=False, timeout=15):
+    return subprocess.run(list(args), check=True, text=True, timeout=timeout,
+                          stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.PIPE if capture else None).stdout
+
+
+def query(name="example.com"):
+    return (b"\x42\xab" + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+            + b"".join(bytes([len(p)]) + p.encode() for p in name.split("."))
+            + b"\0" + struct.pack("!HH", 1, 1))
+
+
+def reply(msg, address):
+    _, end = wire.question(msg)
+    return (msg[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + msg[12:end]
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 120, 4)
+            + ipaddress.IPv4Address(address).packed)
+
+
+def server(address, marker, port):
+    class UDP(socketserver.BaseRequestHandler):
+        def handle(self):
+            msg, sock = self.request
+            sock.sendto(reply(msg, marker), self.client_address)
+    class TCP(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(3)
+            size = struct.unpack("!H", wire.exact(self.request, 2))[0]
+            raw = reply(wire.exact(self.request, size), marker)
+            self.request.sendall(struct.pack("!H", len(raw)) + raw)
+    with socketserver.UDPServer((address, port), UDP) as udp, socketserver.TCPServer((address, port), TCP) as tcp:
+        thread = threading.Thread(target=udp.serve_forever, daemon=True)
+        thread.start()
+        print("READY", flush=True)
+        tcp.serve_forever()
+
+
+def client(address, source, proto, port, domain):
+    msg = query(domain)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            if source != "-":
+                sock.bind((source, 0))
+            sock.connect((address, port))
+            if proto == "udp":
+                sock.sendall(msg)
+                answer = sock.recv(65535)
+            else:
+                sock.sendall(struct.pack("!H", len(msg)) + msg)
+                size = struct.unpack("!H", wire.exact(sock, 2))[0]
+                answer = wire.exact(sock, size)
+            flags = wire.validate_answer(msg, answer)
+            print("SERVFAIL" if flags & 15 == 2 else str(ipaddress.IPv4Address(answer[-4:])))
+    except (OSError, ValueError):
+        print("TIMEOUT")
+
+
+def router(client_ns):
+    manager = dns.Manager()
+    cfg = dict(wan="wan0", mark="0x1234/0xffffffff", table=179,
+               dns=dict(router=True, intercept=True, block_dot=True, clients="10.77.0.10",
+                        mode="udp", primary="203.0.113.53", secondary="203.0.113.53"))
+    def apply(active):
+        manager.reconcile(cfg, active, [])
+        state = manager.status()
+        if state["error"]:
+            raise AssertionError(state)
+    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com"):
+        prefix = ["ip", "netns", "exec", ns] if ns else []
+        got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
+                      str(port), name, capture=True, timeout=8).strip()
+        assert got == expected, (ns, source, protocol, port, name, got, expected)
+    try:
+        apply("vlmain")
+        assert manager.status()["listeners"] == ["br7", "lo"]
+        ask(client_ns, MAIN_ANSWER, "10.77.0.10")
+        ask(client_ns, MAIN_ANSWER, "10.77.0.10", "tcp")
+        ask(client_ns, WAN_ANSWER, "10.77.0.11")
+        ask(client_ns, LOCAL_ANSWER, "10.77.0.10", address="10.77.0.1")
+        ask(None, MAIN_ANSWER)
+        ask(None, MAIN_ANSWER, protocol="tcp")
+        ask(client_ns, "TIMEOUT", "10.77.0.10", port=853)
+        ask(client_ns, WAN_ANSWER, "10.77.0.11", port=853)
+        print("Scoped UDP/TCP interception, local DNS preservation, router OUTPUT and DoT block OK", flush=True)
+        apply("vlbackup")
+        ask(client_ns, BACKUP_ANSWER, "10.77.0.10")
+        ask(None, BACKUP_ANSWER)
+        apply(None)
+        ask(client_ns, "SERVFAIL", "10.77.0.10")
+        ask(None, "SERVFAIL")
+        ask(client_ns, WAN_ANSWER, "10.77.0.11")
+        print("Active channel switch and no WAN fallback for selected DNS OK", flush=True)
+        cfg["dns"].update(cloud=True, cloud_ip="203.0.113.53")
+        apply("vlmain")
+        ask(None, MAIN_ANSWER, name="www.ui.com")
+        command("ipset", "test", dns.UISET, MAIN_ANSWER)
+        # Verify learned destinations have a mark and fail-closed output
+        # guard; the namespace has no public internet route.
+        assert dns.UISET in command("iptables", "-t", "mangle", "-S", "OUTPUT", capture=True)
+        assert dns.UISET in command("iptables", "-t", "filter", "-S", "OUTPUT", capture=True)
+        print("UniFi cloud DNS answer learned in kernel ipset; mark and guard installed", flush=True)
+        cfg["dns"] = {}
+        apply(None)
+        ask(client_ns, WAN_ANSWER, "10.77.0.10")
+        ask(None, WAN_ANSWER)
+        for key in dns.CHAINS:
+            tool, table, chain = key
+            assert dns.TAG not in command(tool, "-t", table, "-S", chain, capture=True)
+        assert dns.UISET not in command("ipset", "list", "-n", capture=True)
+        print("Disable restores original DNS path and removes only project rules", flush=True)
+    finally:
+        manager.close()
+        dns.cleanup()
+
+
+def run():
+    token = secrets.token_hex(3)
+    r, c, m, b, w = ["uv-" + token + "-" + x for x in "rcmbw"]
+    processes, interfaces, namespaces = [], [], []
+    def ns(ns, *args):
+        return command("ip", "netns", "exec", ns, *args)
+    def ip(ns, *args):
+        return command("ip", "-n", ns, *args)
+    def link(ns1, name1, address1, ns2, name2, address2, n):
+        a, z = "uv" + token + str(n) + "a", "uv" + token + str(n) + "b"
+        interfaces.extend([a, z])
+        command("ip", "link", "add", a, "type", "veth", "peer", "name", z)
+        command("ip", "link", "set", a, "netns", ns1)
+        command("ip", "link", "set", z, "netns", ns2)
+        for space, old, name, address in ((ns1,a,name1,address1),(ns2,z,name2,address2)):
+            ip(space, "link", "set", old, "name", name)
+            ip(space, "addr", "add", address, "dev", name)
+            ip(space, "link", "set", name, "up")
+            ns(space, "sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % name)
+    def start(space, address, marker, port=53):
+        proc = subprocess.Popen(["ip", "netns", "exec", space, PYTHON, SCRIPT, "server",
+                                 address, marker, str(port)], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        processes.append(proc)
+        ready, _, _ = select.select([proc.stdout], [], [], 5)
+        if not ready or proc.stdout.readline().strip() != "READY":
+            raise RuntimeError("DNS test server did not start")
+    try:
+        for space in (r,c,m,b,w):
+            command("ip", "netns", "add", space)
+            namespaces.append(space)
+            ip(space, "link", "set", "lo", "up")
+            ns(space, "sysctl", "-qw", "net.ipv4.conf.all.rp_filter=0", "net.ipv4.conf.default.rp_filter=0")
+        link(r,"br7","10.77.0.1/24",c,"eth0","10.77.0.10/24",1)
+        ip(c,"addr","add","10.77.0.11/24","dev","eth0")
+        link(r,"vlmain","198.18.253.1/32",m,"eth0","203.0.113.53/32",2)
+        link(r,"vlbackup","198.18.253.2/32",b,"eth0","203.0.113.53/32",3)
+        link(r,"wan0","192.0.2.1/24",w,"eth0","192.0.2.53/24",4)
+        ns(r,"sysctl","-qw","net.ipv4.ip_forward=1")
+        ip(c,"route","add","default","via","10.77.0.1")
+        ip(r,"route","add","default","via","192.0.2.53")
+        ip(w,"route","add","10.77.0.0/24","via","192.0.2.1")
+        ip(r,"route","add","203.0.113.53/32","dev","vlmain","scope","link","metric","5")
+        ip(r,"route","add","203.0.113.53/32","dev","vlbackup","scope","link","metric","10")
+        ip(m,"route","add","198.18.253.1/32","dev","eth0","scope","link")
+        ip(b,"route","add","198.18.253.2/32","dev","eth0","scope","link")
+        start(m,"203.0.113.53",MAIN_ANSWER)
+        start(b,"203.0.113.53",BACKUP_ANSWER)
+        start(w,"192.0.2.53",WAN_ANSWER)
+        start(w,"192.0.2.53",WAN_ANSWER,853)
+        start(r,"10.77.0.1",LOCAL_ANSWER)
+        command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,timeout=100)
+    finally:
+        for proc in processes:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        for space in reversed(namespaces):
+            subprocess.run(["ip","netns","del",space],capture_output=True,timeout=5)
+        for iface in interfaces:
+            subprocess.run(["ip","link","del",iface],capture_output=True,timeout=5)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        if os.geteuid() != 0:
+            sys.exit("Run this isolated integration test as root.")
+        run()
+    elif sys.argv[1] == "server":
+        server(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    elif sys.argv[1] == "client":
+        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
+    elif sys.argv[1] == "router":
+        router(sys.argv[2])
