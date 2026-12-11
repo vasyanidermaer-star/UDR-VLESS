@@ -149,9 +149,18 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
 
 
 def status(directory=BASE, runtime=RUN):
-    cfg = read(directory / "config.json", {})
+    path = directory / "config.json"
+    try:
+        version = path.stat().st_mtime_ns
+    except FileNotFoundError:
+        version = None
+    cfg = read(path, {})
     state = read(runtime / "state.json", {})
-    fresh = (bool(cfg) and state.get("generation") == (directory / "config.json").stat().st_mtime_ns
+    try:
+        current = path.stat().st_mtime_ns
+    except FileNotFoundError:
+        current = None
+    fresh = (bool(cfg) and version == current == state.get("generation")
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
                running=fresh, active=state.get("active") if fresh else None)
@@ -164,3 +173,36 @@ def status(directory=BASE, runtime=RUN):
                     mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view
     return out
+
+
+def tune(*, directory=BASE, runtime=RUN, timeout=40, **changes):
+    """Apply MTU/recovery settings, then check changed live healthy channels.
+    Roll back only our exact candidate; never undo another writer's changes.
+    The probe verifies basic HTTPS, not optimal throughput or every UDP flow.
+    """
+    target = directory / "config.json"
+    old = read(target, {})
+    before = status(directory, runtime)
+    new = update(directory=directory, expected=old, **changes)
+    changed = [role for role in ROLES if mtu_for(old, role) != mtu_for(new, role)]
+    verify = [role for role in changed if before["running"] and before[role]["ok"] is True]
+    if not verify:
+        return "Настройки сохранены. Изменённые MTU не проверялись: нет ранее доступного канала." if changed else "Настройки сохранены."
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if read(target, {}) != new:
+            raise ValueError("Настройки изменились параллельно; автоматический откат отменён.")
+        view = status(directory, runtime)
+        if all(view[role]["ok"] is True and view[role]["mtu_actual"] == mtu_for(new, role)
+               for role in verify):
+            if len(verify) == len(changed):
+                return "MTU применён, HTTPS через изменённые каналы работает."
+            return "MTU применён, ранее доступные каналы проверены. Остальные проверьте отдельно."
+        time.sleep(1)
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if read(target, {}) != new:
+            raise ValueError("Настройки изменились параллельно; автоматический откат отменён.")
+        # Old snapshot was already running. A separate URL rollback is untouched.
+        save(target, old)
+    raise ValueError("Не подтверждён новый MTU или HTTPS. Прежняя конфигурация восстановлена; дождитесь восстановления туннеля.")

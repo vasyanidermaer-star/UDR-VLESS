@@ -50,14 +50,15 @@ def snapshot(name):
         raise ValueError("Не удалось прочитать счётчики CPU Xray для " + name) from None
 
 
-def run(role, streams=4, mib=16):
+def run(role, streams=4, mib=16, report=None):
+    emit = report if report is not None else lambda message: print(message, flush=True)
     if role not in config.ROLES or streams not in STREAMS or mib not in SIZES:
         raise ValueError("Проверьте канал, число соединений и объём теста.")
     name = config.NAMES[config.ROLES.index(role)]
     identity, _ = snapshot(name)
     ip = config.resolve(HOST)
-    print("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %
-          (name, HOST, mib, 2 * mib), flush=True)
+    emit("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %
+         (name, HOST, mib, 2 * mib))
     results = []
     total = mib * MIB
     with ThreadPoolExecutor(max_workers=streams) as pool:
@@ -75,7 +76,7 @@ def run(role, streams=4, mib=16):
                 raise ValueError("Во время замера изменился туннель. Повторите тест.")
             mbps = total * 8 / elapsed / 1e6
             results.append(mbps)
-            print("Соединений %d   %8.2f Мбит/с   %.2f с   CPU Xray на UDR %.1f%%" %
-                  (count, mbps, elapsed, 100 * (used - cpu) / elapsed), flush=True)
-    print("Отношение скоростей %.2f×. Загрузка одного ядра соответствует 100%% CPU." %
-          (results[1] / results[0]))
+            emit("Соединений %d   %8.2f Мбит/с   %.2f с   CPU Xray на UDR %.1f%%" %
+                 (count, mbps, elapsed, 100 * (used - cpu) / elapsed))
+    emit("Отношение скоростей %.2f×. Загрузка одного ядра соответствует 100%% CPU." %
+         (results[1] / results[0]))

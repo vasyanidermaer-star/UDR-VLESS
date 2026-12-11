@@ -122,6 +122,48 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/status")[0], 401)
 
+    def test_tuning_api_validation_and_lock(self):
+        data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90}
+        self.assertEqual(self.call("/api/tuning", data)[0], 401)
+        self.assertEqual(self.call("/api/tools/job")[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/tuning", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        for bad in ({}, {"mtu_main": True}, {"mtu_backup": 1501}, {"mtu_main": "1400"},
+                    {"recover": -1}, {"recover": 86401}, {"main": "vless://secret"}):
+            self.assertEqual(self.call("/api/tuning", bad)[0], 400)
+        self.assertEqual(self.call("/api/tuning", data, Origin="null")[0], 403)
+        with self.panel.updating:
+            self.assertEqual(self.call("/api/tuning", data)[0], 409)
+        with patch("vless.web.config.tune", return_value="OK") as tune:
+            self.assertEqual(self.call("/api/tuning", data)[0], 202)
+            # Wait for the worker using the same operation lock, not a sleep.
+            self.assertTrue(self.panel.updating.acquire(timeout=4))
+            self.panel.updating.release()
+            tune.assert_called_once_with(directory=self.dir, **data)
+            job = json.loads(self.call("/api/tools/job")[1])
+            self.assertTrue(job["ok"])
+            self.assertIn("OK", job["lines"])
+
+    def test_tools_api(self):
+        self.headers["X-CSRF"] = self.login()
+        for bad in ({"tool": "shell", "role": "main"}, {"tool": "bench", "role": "eth3"},
+                    {"tool": "bench", "role": "main", "mib": 1000},
+                    {"tool": "diagnostics", "role": "main", "url": "https://example.net"}):
+            self.assertEqual(self.call("/api/tools/run", bad)[0], 400)
+        with patch("vless.web.bench.run") as run:
+            self.assertEqual(self.call("/api/tools/run", {"tool": "bench", "role": "backup", "streams": 8, "mib": 32})[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=4))
+            self.panel.updating.release()
+            self.assertEqual(run.call_args.args, ("backup", 8, 32))
+            self.assertTrue(json.loads(self.call("/api/tools/job")[1])["ok"])
+
+    def test_tuning_status_allowlist(self):
+        public = web._public({"main": {"mtu": 1380, "mtu_actual": 1380, "uuid": "secret"}})
+        self.assertEqual(public["main"]["mtu"], 1380)
+        self.assertEqual(public["main"]["mtu_actual"], 1380)
+        self.assertNotIn("secret", json.dumps(public))
+
     def test_vps_access_control_and_scan(self):
         host = {"host": "192.0.2.20", "ssh_port": 2222}
         job = {"main": host}

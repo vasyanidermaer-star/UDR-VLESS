@@ -272,8 +272,8 @@ def main():
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
     elif args.cmd == "set":
-        config.update(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
-                      mtu_backup=args.mtu_backup)
+        print(config.tune(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
+                          mtu_backup=args.mtu_backup))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "cleanup":

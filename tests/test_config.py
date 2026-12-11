@@ -166,3 +166,21 @@ class Configuration(unittest.TestCase):
         self.update(MAIN, BACKUP)
         cfg = config.read(self.path)
         self.assertEqual((config.mtu_for(cfg, "main"), config.mtu_for(cfg, "backup")), (1380, 1420))
+
+    def test_tune_rolls_back_on_unconfirmed_runtime(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        live = dict(running=True, main=dict(ok=True), backup=dict(ok=True))
+        with patch("vless.config.status", return_value=live):
+            with self.assertRaisesRegex(ValueError, "восстановлена"):
+                config.tune(directory=self.base, runtime=self.base, timeout=0, mtu_backup=1450)
+        self.assertEqual(config.read(self.path), json.loads(before))
+
+    def test_tune_accepts_live_mtu(self):
+        self.update(MAIN, BACKUP)
+        live = dict(running=True, main=dict(ok=True, mtu_actual=1400),
+                    backup=dict(ok=True, mtu_actual=1460))
+        with patch("vless.config.status", return_value=live):
+            result = config.tune(directory=self.base, runtime=self.base, mtu_backup=1460)
+        self.assertIn("HTTPS", result)
+        self.assertEqual(config.mtu_for(config.read(self.path), "backup"), 1460)

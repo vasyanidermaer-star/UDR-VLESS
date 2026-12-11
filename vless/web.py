@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps
+from . import bench, config, diagnostics, vps
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -102,7 +102,7 @@ def _public(data):
     result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover")}
     for role in ("main", "backup"):
         item = data.get(role) or {}
-        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms")}
+        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual")}
     return result
 
 
@@ -179,6 +179,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, dict(_public(server.status()), csrf=csrf))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
+            if not post and self.path == "/api/tools/job":
+                return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post and self.path == "/api/logout":
@@ -207,6 +209,33 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path in ("/api/tuning", "/api/tools/run"):
+                if self.path == "/api/tuning":
+                    bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400)}
+                    if not data or any(k not in bounds or type(v) is not int or not bounds[k][0] <= v <= bounds[k][1]
+                                       for k, v in data.items()):
+                        return self.reply(400, {"error": "MTU: 1280–1500, возврат: 0–86400 с (целые числа)."})
+                    task = "tuning"
+                else:
+                    task = data.get("tool")
+                    role = data.get("role")
+                    streams, mib = data.get("streams", 4), data.get("mib", 16)
+                    if (task not in ("bench", "diagnostics") or role not in config.ROLES
+                            or type(streams) is not int or streams not in bench.STREAMS
+                            or type(mib) is not int or mib not in bench.SIZES
+                            or any(k not in ("tool", "role", "streams", "mib") for k in data)):
+                        return self.reply(400, {"error": "Проверьте параметры диагностики."})
+                    data = {"role": role, "streams": streams, "mib": mib}
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Уже выполняется другая операция."})
+                server.tool_job = dict(running=True, ok=None, task=task, lines=["Запускаю…"])
+                try:
+                    threading.Thread(target=server.run_tool, args=(task, data), daemon=True).start()
+                except RuntimeError:
+                    server.updating.release()
+                    server.tool_job = dict(running=False, ok=False, task=task, lines=["Не удалось запустить операцию."])
+                    return self.reply(503, {"error": "Не удалось запустить операцию."})
+                return self.reply(202, {"running": True})
             if post and self.path == "/api/configure":
                 links = [data.get(role, "") for role in ("main", "backup")]
                 if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
@@ -226,6 +255,29 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
+    def run_tool(self, task, data):
+        lines = []
+        def report(message):
+            lines.append(message)
+            self.tool_job = dict(running=True, ok=None, task=task, lines=lines[:])
+        ok = False
+        try:
+            if task == "tuning":
+                report("Применяю параметры и проверяю ранее доступные каналы…")
+                report(config.tune(directory=self.directory, **data))
+            elif task == "bench":
+                bench.run(data["role"], data["streams"], data["mib"], report=report)
+            else:
+                diagnostics.run(data["role"], report)
+            ok = True
+        except ValueError as exc:
+            lines.append(str(exc))
+        except Exception:
+            lines.append("Не удалось выполнить операцию. Проверьте службу на роутере.")
+        finally:
+            self.tool_job = dict(running=False, ok=ok, task=task, lines=lines[:])
+            self.updating.release()
+
     def setup(self, data):
         # Only sanitized progress is visible to the browser. A refresh never
         # replays the SSH credentials or starts the installation twice.
@@ -250,6 +302,7 @@ class _Panel(ThreadingHTTPServer):
         self.status, self.configure = status, configure
         self.directory = Path(directory)
         self.job = dict(running=False, ok=None, message="")
+        self.tool_job = dict(running=False, ok=None, task=None, lines=[])
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
         self.workers = threading.BoundedSemaphore(12)
