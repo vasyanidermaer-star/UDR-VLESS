@@ -76,6 +76,48 @@ class Policy(unittest.TestCase):
         self.assertIn("маска", reason)
         self.assertIsNone(routing.native_keep(mark, "-A PREROUTING -j UVR4V\n-A UVR4V -j MARK --set-xmark 0x21660000/0x3ffe0000", set()))
 
+    def test_unifi_617_internet_pbr_local_dns_companions(self):
+        # Exact shape from the UDR7 UniFi OS 6.1.7 mangle rules.
+        mark = "0x21660000/0x3ffe0000"
+        chain = "UBIOS_PREROUTING_PBR"
+        src = "-m set --match-set UBIOS_trafficroute_net4_1 src"
+        local = "-m set --match-set UBIOS_local_network dst"
+        broad = src + " " + local.replace("--match-set", "! --match-set")
+        assignment = " -j MARK --set-xmark 0x21670000/0x3fff0000"
+        base = ["-A PREROUTING -j UBIOS_PREROUTING_JUMP",
+                "-A UBIOS_PREROUTING_JUMP -j " + chain]
+        prefix = "-A " + chain + " "
+        base += [prefix + broad + " -m comment --comment 00000001095216670481" + assignment,
+                 prefix + broad + " -j RETURN"]
+        companions = []
+        for proto in ("tcp", "udp"):
+            selectors = "-p " + proto + " " + src + " " + local + " -m " + proto + " --dport 53"
+            companions += [prefix + selectors + " -m state --state NEW -m limit --limit 50/sec -j NFLOG --nflog-prefix \"test;TRAFFIC_ROUTE;NONE;wgclt1\"",
+                           prefix + selectors + " -m comment --comment 00000000004294977298" + assignment,
+                           prefix + selectors + " -j RETURN"]
+        other = [prefix + broad.replace("net4_1", "net4_2") + assignment.replace("21670000","21690000"),
+                 prefix + broad.replace("net4_1", "net4_2") + " -j RETURN"]
+        rules = "\n".join(base + companions + other)
+        kept, reason = routing.native_keep_detail(mark, rules, {"UBIOS_local_network"})
+        self.assertEqual(kept, [])
+        self.assertIn("DNS-правил: 2", reason)
+        # Native explicit destinations are still preserved.
+        explicit = prefix + "-d 8.8.8.8/32" + assignment
+        self.assertEqual(routing.native_keep(mark, rules + "\n" + explicit,
+                                             {"UBIOS_local_network"}), ["-d 8.8.8.8/32"])
+        # Narrowing stays disabled if any unrecognized restricted route
+        # targets the same PBR, even if a legitimate companion also exists.
+        for modified in (rules.replace("--dport 53", "--dport 443", 2),
+                         rules.replace(" -p tcp", " -p tcp -d 8.8.8.8/32"),
+                         rules.replace("net4_1 src -m set --match-set", "net4_3 src -m set --match-set"),
+                         rules.replace(" -m set --match-set UBIOS_local_network dst", " -m set --match-set UBIOS_public dst"),
+                         "\n".join(base[:2] + companions),
+                         "\n".join(base[:3] + companions),
+                         rules.replace("21670000/0x3fff0000", "21660000/0x3ffe0000", 1),
+                         rules + "\n" + prefix + "-p udp --dport 53" + assignment):
+            with self.subTest(modified=modified):
+                self.assertIsNone(routing.native_keep(mark, modified, {"UBIOS_local_network","UBIOS_public"}))
+
     def test_explicit_full_scope_is_not_default(self):
         cfg = {"mark": "0x21660000/0x3ffe0000", "routing": {"mode": "geoip", "countries": "cn"}}
         with patch("vless.routing.pbr._run", side_effect=RuntimeError("test")):

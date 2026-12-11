@@ -16,6 +16,8 @@ ROOT=Path(__file__).resolve().parents[1]
 OLD=Path(os.environ["OLD_KIT"]).resolve()
 ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
+OLD_VERSION=(OLD/"VERSION").read_text().strip()
+NEW_VERSION=(ROOT/"VERSION").read_text().strip()
 sys.path.insert(0,str(ROOT))
 from vless import config, upgrade
 from test_config import CFG, MAIN, BACKUP
@@ -96,7 +98,7 @@ with p.with_suffix(".log").open("a") as f:f.write(" ".join(a)+"\n")
 if action=="is-active":sys.exit(0 if s.get(name,False) else 3)
 if action=="stop":s[name]=False
 elif action=="start":
-    if os.environ.get("FAIL_NEW") and name=="udr-vless-web" and (Path(os.environ["MOCK_BASE"])/"app"/"VERSION").read_text().strip()=="1.5.2":
+    if os.environ.get("FAIL_NEW") and name=="udr-vless-web" and (Path(os.environ["MOCK_BASE"])/"app"/"VERSION").read_text().strip()==os.environ["MOCK_NEW_VERSION"]:
         sys.exit(1)
     s[name]=True
 elif action!="daemon-reload":sys.exit(2)
@@ -105,17 +107,17 @@ p.write_text(json.dumps(s))
         mock.chmod(0o700)
         state=tmp/"systemd.json"
         state.write_text(json.dumps({"udr-vless":True,"udr-vless-web":True}))
-        env=dict(os.environ,XRAY_ZIP=str(ZIP),MOCK_SYSTEMD=str(state),MOCK_BASE=str(base))
+        env=dict(os.environ,XRAY_ZIP=str(ZIP),MOCK_SYSTEMD=str(state),MOCK_BASE=str(base),MOCK_NEW_VERSION=NEW_VERSION)
         # Deliberately fail first, then execute a normal upgrade. Both
         # transactions must retain the exact old password and settings.
         fail=subprocess.run(["bash",str(kit/"install.sh"),"--update"],
                             env=dict(env,FAIL_NEW="1"),capture_output=True,text=True,timeout=120)
         assert fail.returncode!=0,fail.stdout
-        assert (base/"app"/"VERSION").read_text().strip()=="1.5.1",fail.stderr
+        assert (base/"app"/"VERSION").read_text().strip()==OLD_VERSION,fail.stderr
         assert upgrade.signature(base)==before
         password_login(base/"app",base)
         result=command(["bash",kit/"install.sh","--update"],env=env)
-        assert (base/"app"/"VERSION").read_text().strip()=="1.5.2",result.stdout
+        assert (base/"app"/"VERSION").read_text().strip()==NEW_VERSION,result.stdout
         assert upgrade.signature(base)==before
         assert (base/"custom.conf").read_text()=="keep"
         assert json.loads(state.read_text())=={"udr-vless":True,"udr-vless-web":True}
@@ -129,7 +131,7 @@ p.write_text(json.dumps(s))
                               env=env,capture_output=True,text=True,timeout=20)
         assert repeat.returncode!=0
         assert upgrade.signature(base)==before
-        print("Full installer 1.5.1 -> 1.5.2: rollback, exact state, same admin password, reinstall guard OK")
+        print(f"Full installer {OLD_VERSION} -> {NEW_VERSION}: rollback, exact state, same admin password, reinstall guard OK")
 
 
 if __name__=="__main__":

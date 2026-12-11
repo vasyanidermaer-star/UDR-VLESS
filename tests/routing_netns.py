@@ -61,11 +61,25 @@ def router(lan,extra,base):
     mgr=routing.Manager(p,p)
     cmd("iptables","-t","mangle","-N","UBIOS_PREROUTING_PBR")
     cmd("iptables","-t","mangle","-A","PREROUTING","-j","UBIOS_PREROUTING_PBR")
-    cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR","-i","br7","-s","10.77.0.10/32",
-        "-j","MARK","--set-xmark","0x210000/0x3fff0000")
-    # Explicit native destination must stay in the tunnel even in a direct country.
+    # Match the UDR7's Internet PBR plus local TCP/UDP DNS companions.
+    # An explicit native destination remains protected before the broad rule.
     cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR","-i","br7","-d","1.0.0.1/32",
         "-j","MARK","--set-xmark","0x210000/0x3fff0000")
+    cmd("ipset","create","UBIOS_trafficroute_net4_1","hash:net","family","inet")
+    cmd("ipset","add","UBIOS_trafficroute_net4_1","10.77.0.10/32")
+    cmd("ipset","create","UBIOS_local_network","hash:net","family","inet")
+    cmd("ipset","add","UBIOS_local_network","10.77.0.0/24")
+    cmd("ipset","add","UBIOS_local_network","10.88.0.0/24")
+    src=["-m","set","--match-set","UBIOS_trafficroute_net4_1","src"]
+    mark=["-j","MARK","--set-xmark","0x210000/0x3fff0000"]
+    broad=src+["-m","set","!","--match-set","UBIOS_local_network","dst"]
+    for action in (mark,["-j","RETURN"]):
+        cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR",*broad,*action)
+    for proto in ("tcp","udp"):
+        local=["-p",proto,*src,"-m","set","--match-set","UBIOS_local_network","dst",
+               "-m",proto,"--dport","53"]
+        for action in (mark,["-j","RETURN"]):
+            cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR",*local,*action)
     cmd("ip","-4","rule","add","priority","1000","fwmark",cfg["mark"],"lookup","179")
     cmd("ip","-4","rule","add","priority","2000","fwmark","0x10000/0x10000","blackhole")
 
@@ -99,7 +113,8 @@ def router(lan,extra,base):
 
     try:
         cache(["1.1.1.1/32","1.0.0.1/32"])
-        apply("vlmain")
+        state=apply("vlmain")
+        assert "DNS-правил: 2" in state["native_reason"], state
         mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
         ask("1.1.1.1","MAIN")

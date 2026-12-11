@@ -13,7 +13,7 @@
 Выполните по SSH на UDR от root. На время остановки и перезапуска служб соединения могут прерваться. Перед обновлением завершите настройку VPS и другие операции. С версии 1.5.2 установщик делает проверенную резервную копию постоянных данных и обновляет только приложение, бинарник Xray, CLI и файлы systemd.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.2/install.sh) --update
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.3/install.sh) --update
 ```
 
 ### Сохранность настроек (1.5.2)
@@ -55,7 +55,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 По SSH на роутере выполните команду, заменив `192.168.10.1` на **LAN-адрес вашего UDR**. Если порт 4443 уже занят, используйте, например, 4444.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.2/install.sh) --web 192.168.10.1 --port 4443
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.3/install.sh) --web 192.168.10.1 --port 4443
 ```
 
 Мастер предложит выбрать профиль и задать пароль администратора от 12 символов. Параметр `--rail wgclt2` пропускает интерактивный выбор, когда имя выделенного профиля уже известно.
@@ -104,7 +104,7 @@ sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control
 ## Установка через SSH без панели
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.2/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.3/install.sh)
 ```
 
 Мастер предложит ввести две ссылки или настроить VPS. Флаг `--vps` сразу открывает настройку VPS с выбором способа подключения для каждого канала. Ввод паролей и ссылок скрыт. Не вставляйте ссылки в аргументы команд или в отчёты об ошибках. Для работы мастера нужен интерактивный терминал.
@@ -117,14 +117,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 
 ```bash
 PROXY=socks5h://192.168.1.1:1078
-bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.2/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
+bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.3/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
 ```
 
 Адрес прокси и LAN_IP — примеры. Для обновления вместо параметров `--web` и `--port` передайте `--update`. При локальном запуске можно просто выполнить `bash install.sh --socks5 192.168.1.1:1078 --update`. Дополнительно поддерживается переменная `UDR_VLESS_PROXY` и стандартные переменные curl (`https_proxy`, `ALL_PROXY`, `NO_PROXY`); явный аргумент имеет приоритет над `UDR_VLESS_PROXY` и правилами обхода NO_PROXY. Если требуется аутентификация, curl поддерживает SOCKS5 URL с учётными данными; не вводите секреты в историю команд. Прокси установки UDR не передаётся в удалённый мастер VPS.
 
 При обрыве HTTPS-загрузки установщик повторит запрос (на curl с поддержкой `--retry-all-errors`); при окончательной ошибке установка прекращается до замены файлов. Альтернативный вариант — скачать проверяемый ZIP Xray отдельно и указать `XRAY_ZIP`.
 
-При недоступности GitHub с роутера скачайте [исходники 1.5.2](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.5.2.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
+При недоступности GitHub с роутера скачайте [исходники 1.5.3](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.5.3.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
 
 ```bash
 work=$(mktemp -d)
@@ -257,6 +257,10 @@ cd /data/udr-vless
 ```
 
 Команда domain и панель показывают оценку IPv4 по DNS роутера, текущему ipset и ip route get для предполагаемого выбранного PBR-клиента. Это не захват пакетов и не проверка доступности сайта. При удалении или отключении модуля убираются его цепочки и наборы, а нативный PBR и настройки DNS остаются. Для пакетного интеграционного теста на изолированном Linux: `sudo python3 tests/routing_netns.py`.
+
+### Исправление 1.5.3: UniFi OS 6.1.7
+
+На UDR7 прошивка добавляет к маршруту Internet / All Traffic служебные правила TCP и UDP 53 к локальному ipset. Автоматический анализ ранее ошибочно отключал GeoIP из-за этих двух правил. Теперь распознаётся точная пара с тем же исходным ipset, локальным ipset и полной меткой/маской, если ей предшествует штатная пара MARK + RETURN для нелокального трафика. Другие правила с ограничениями по протоколу/порту по-прежнему не разрешают автоматическое сужение. Чужие метки (WAN и другие VPN) не перезаписываются. Режим `native_scope` и все сохранённые настройки остаются неизменными при обновлении. Если ранее вручную выбрали `full`, можно проверить `auto` и его причину в статусе.
 
 ### Исправления 1.5.1: совместимость PBR и обновление списков
 

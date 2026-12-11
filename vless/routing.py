@@ -80,6 +80,50 @@ def _dest_terms(args, sets):
     return terms, None
 
 
+def _native_local_dns_companion(chain, args, previous):
+    """Recognize the exact UniFi local DNS companion to an Internet PBR.
+
+    UniFi OS 6.1.7 emits a non-local source-set MARK + RETURN and two
+    local-network-only TCP/UDP 53 MARK + RETURN rules for that same source
+    set and mark. Local destinations are already handled by our policy.
+    Do not ignore arbitrary port/protocol-specific routes, external DNS,
+    different source sets, or unfamiliar rule shapes.
+    """
+    if chain != "UBIOS_PREROUTING_PBR":
+        return False
+
+    def without_comment(rule):
+        result = list(rule)
+        for i in range(len(result)-3):
+            if result[i:i+3] == ["-m", "comment", "--comment"]:
+                del result[i:i+4]
+                break
+        return result
+
+    a = without_comment(args)
+    if len(a) != 20 or a[0] != "-p" or a[1] not in ("tcp", "udp"):
+        return False
+    proto = a[1]
+    if (a[2:5] != ["-m", "set", "--match-set"]
+            or not re.fullmatch(r"UBIOS(?:4)?_?trafficroute_net4_[0-9]+", a[5], re.I)
+            or a[6:10] != ["src", "-m", "set", "--match-set"]
+            or not _local_set(a[10])
+            or a[11:16] != ["dst", "-m", proto, "--dport", "53"]
+            or a[16:19] != ["-j", "MARK", "--set-xmark"]):
+        return False
+    source, local, assignment = a[5], a[10], a[19]
+    broad = ["-m", "set", "--match-set", source, "src",
+             "-m", "set", "!", "--match-set", local, "dst"]
+    mark_rule = broad + ["-j", "MARK", "--set-xmark", assignment]
+    return_rule = broad + ["-j", "RETURN"]
+    # Require the preceding MARK and adjacent RETURN, not just another
+    # rule sharing the same masked PBR value. The raw assignment (including
+    # kill-switch bit and mask) must match exactly.
+    earlier = [without_comment(rule) for rule in previous]
+    return any(x == mark_rule and y == return_rule
+               for x, y in zip(earlier, earlier[1:]))
+
+
 def native_keep_detail(mark, lines, sets):
     """Recognize native PBR marks, also in reachable nested chains.
 
@@ -118,14 +162,16 @@ def native_keep_detail(mark, lines, sets):
     if not roots:
         return None, "Не найдена цепочка PBR UniFi."
     found = 0
+    local_dns = 0
     keep = []
     visits = 0
 
     def walk(chain, inherited=(), inherited_error=None, trail=()):
-        nonlocal found, visits
+        nonlocal found, visits, local_dns
         if chain in trail or len(trail) >= 16:
             raise ValueError("Цикл или слишком глубокая цепочка PBR.")
-        for args in chains.get(chain, ()):
+        rules = chains.get(chain, ())
+        for index, args in enumerate(rules):
             visits += 1
             if visits > 20000:
                 raise ValueError("Слишком много правил для безопасного анализа PBR.")
@@ -146,6 +192,10 @@ def native_keep_detail(mark, lines, sets):
                 if changed & mask != mask:
                     raise ValueError("Метка PBR найдена, но маска неполная: " + raw)
                 found += 1
+                if (not inherited_error and not inherited and
+                        _native_local_dns_companion(chain, args, rules[:index])):
+                    local_dns += 1
+                    continue
                 terms, error = _dest_terms(args, sets)
                 if inherited_error or error:
                     raise ValueError(inherited_error or error)
@@ -164,7 +214,8 @@ def native_keep_detail(mark, lines, sets):
         return None, str(exc)[:180] or "Неподдерживаемый формат правила UniFi."
     if not found:
         return None, "Не найдено присваивание метки %s в доступных цепочках PBR UniFi." % mark
-    return list(dict.fromkeys(keep)), "Распознано правил UniFi: %d; явных назначений: %d." % (found, len(set(keep)))
+    return list(dict.fromkeys(keep)), ("Распознано правил UniFi: %d; явных назначений: %d; "
+                                      "служебных DNS-правил: %d." % (found, len(set(keep)), local_dns))
 
 
 def native_keep(mark, lines, sets):
