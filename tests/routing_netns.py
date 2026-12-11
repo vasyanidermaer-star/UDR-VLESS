@@ -24,12 +24,20 @@ def cmd(*args, capture=False, timeout=15):
 
 
 def server(marker):
-    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
-        sock.bind(("0.0.0.0",5300))
+    sockets=[]
+    try:
+        for ip in IPS:
+            sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            sock.bind((ip,5300))
+            sockets.append(sock)
         print("READY",flush=True)
         while True:
-            data,addr=sock.recvfrom(1024)
-            sock.sendto(marker.encode(),addr)
+            ready,_,_=select.select(sockets,[],[])
+            for sock in ready:
+                data,addr=sock.recvfrom(1024)
+                sock.sendto(marker.encode(),addr)
+    finally:
+        for sock in sockets: sock.close()
 
 
 def client(ip,source):
