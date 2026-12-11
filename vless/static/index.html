@@ -35,6 +35,33 @@
         <div><span>Возврат на основной</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
+      <form id="tuning" class="box tuning" method="post" hidden>
+        <h2>Параметры туннелей</h2>
+        <p>MTU каждого TUN: 1280–1500. Изменённый клиент Xray перезапустится, соединения могут прерваться. Начинайте с резервного. Для ранее доступного канала проверим новый MTU и HTTPS; при неудаче вернём прежние параметры.</p>
+        <fieldset id="tuning-fields" class="tuning-grid">
+          <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
+          <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
+          <label>Возврат на основной, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
+        </fieldset>
+        <div class="row actions tuning-actions">
+          <span id="tuning-result" role="status"></span>
+          <button type="submit" id="tuning-apply" disabled>Сохранить параметры</button>
+        </div>
+      </form>
+      <section id="tools" class="box tuning" hidden>
+        <h2>Диагностика и скорость</h2>
+        <p>Проверки привязаны к выбранному TUN. Тест загрузки расходует два выбранных объёма данных и может занять всю полосу.</p>
+        <fieldset id="tool-fields" class="tuning-grid">
+          <label>Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+          <label>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
+          <label>Объём каждого замера<select id="tool-mib"><option value="4">4 МиБ</option><option value="8">8 МиБ</option><option value="16" selected>16 МиБ</option><option value="32">32 МиБ</option><option value="64">64 МиБ</option></select></label>
+        </fieldset>
+        <div class="row actions tuning-actions">
+          <button type="button" id="tool-diagnostics" disabled>HTTPS, IPv4, DoH</button>
+          <button type="button" id="tool-bench" disabled>Замерить скорость</button>
+        </div>
+        <pre id="tool-result" role="status" hidden></pre>
+      </section>
       <form id="config" class="box" method="post" autocomplete="off">
         <h2 id="form-title">Изменить серверы</h2>
         <p id="hint"></p>
@@ -118,6 +145,7 @@
       <div class="row"><h2></h2><span class="state"></span></div>
       <div class="address"></div>
       <div class="row details"><span class="transport"></span><span class="ms"></span></div>
+      <div class="mtu-details" aria-live="polite"></div>
     </article>
   </template>
 </body>

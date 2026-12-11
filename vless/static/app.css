@@ -121,3 +121,14 @@ details p {padding-left:16px}
   .connection .pair:first-child,.connection .pair {grid-template-columns:1fr}
   .switch button {font-size:12px}
 }
+
+/* Independent TUN settings and diagnostic jobs. */
+.tuning {margin-bottom:18px}
+.tuning-grid {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px}
+.tuning-actions {margin-top:16px}
+#tuning-result,.mtu-details {font-size:13px; overflow-wrap:anywhere; color:var(--dim)}
+#tuning-result[data-ok="false"],.mtu-details[data-ok="false"],#tool-result[data-ok="false"] {color:var(--alert)}
+#tuning-result[data-ok="true"] {color:var(--ok)}
+.mtu-details {margin-top:12px; font-variant-numeric:tabular-nums}
+#tool-result {white-space:pre-wrap; overflow-wrap:anywhere; padding:14px; background:var(--bg); border-radius:8px; margin:14px 0 0; font-size:13px; line-height:1.55}
+@media (max-width:720px) {.tuning-grid {grid-template-columns:1fr}}

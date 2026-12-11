@@ -4,6 +4,85 @@ const names = {main:"Основной", backup:"Резервный"};
 const channels = {}, sources = {};
 let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
+const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input"};
+const tuningDirty = new Set();
+let tuningSaved = null, toolRunning = false, toolTask = null, toolAvailable = false;
+
+function tuningResult(text, ok = null) {
+  const output = el("tuning-result");
+  output.textContent = text;
+  output.dataset.ok = ok;
+}
+
+function tuningButtons() {
+  const disabled = busy || running || toolRunning || !tuningSaved;
+  el("tuning-fields").disabled = disabled;
+  const changed = [...tuningDirty].some(key => el(tuningIds[key]).valueAsNumber !== tuningSaved?.[key]);
+  el("tuning-apply").disabled = disabled || !changed ||
+    [...tuningDirty].some(key => !el(tuningIds[key]).validity.valid);
+  el("tool-fields").disabled = busy || running || toolRunning || !toolAvailable;
+  el("tool-bench").disabled = el("tool-diagnostics").disabled = el("tool-fields").disabled;
+}
+
+function showTuning(data) {
+  el("tuning").hidden = !data.rail;
+  tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover} : null;
+  toolAvailable = Boolean(data.running && data.main.host && data.backup.host);
+  el("tools").hidden = !(data.main.host && data.backup.host);
+  if (!tuningSaved) return;
+  for (const [key, id] of Object.entries(tuningIds)) {
+    if (!tuningDirty.has(key)) el(id).value = tuningSaved[key];
+  }
+}
+
+function showTool(job) {
+  const finished = toolRunning && !job.running;
+  toolRunning = job.running;
+  toolTask = job.task;
+  if (!job.task) return;
+  const output = (job.lines || []).join("\n");
+  if (job.task === "tuning") {
+    if (finished || job.running) {
+      tuningDirty.clear();
+      if (tuningSaved) for (const [key, id] of Object.entries(tuningIds)) el(id).value = tuningSaved[key];
+    }
+    tuningResult(output, job.ok);
+  } else {
+    el("tool-result").hidden = false;
+    el("tool-result").textContent = output;
+    el("tool-result").dataset.ok = job.ok;
+  }
+}
+
+async function startTool(path, payload, task) {
+  sequence++;
+  clearTimeout(timer);
+  busy = el("logout").disabled = true;
+  buttons();
+  if (task === "tuning") tuningResult("Проверяю и сохраняю параметры…");
+  else {
+    el("tool-result").hidden = false;
+    el("tool-result").textContent = "Запускаю…";
+    el("tool-result").dataset.ok = "";
+  }
+  try {
+    const data = await api(path, payload);
+    if (!data) return;
+    toolRunning = true;
+    toolTask = task;
+    if (task === "tuning") tuningDirty.clear();
+  } catch (e) {
+    if (task === "tuning") tuningResult(e.message, false);
+    else {
+      el("tool-result").textContent = e.message;
+      el("tool-result").dataset.ok = false;
+    }
+  } finally {
+    busy = el("logout").disabled = false;
+    buttons();
+    if (token) refresh();
+  }
+}
 
 function message(text) {
   el("notice").textContent = text;
@@ -94,7 +173,7 @@ function editor(key, name) {
   get(".link-mode").onclick = () => {if (!ssh.hidden) select(false);};
   get(".vps-mode").onclick = () => {if (ssh.hidden) select(true);};
   scan.onclick = async () => {
-    if (busy || running || !canScan()) return;
+    if (busy || running || toolRunning || !canScan()) return;
     invalidate();
     const attempt = version, target = endpoint();
     scanning = true;
@@ -170,6 +249,15 @@ function signedOut() {
   clearTimeout(timer);
   running = false;
   previousJob = null;
+  toolRunning = false;
+  toolTask = null;
+  toolAvailable = false;
+  tuningSaved = null;
+  tuningDirty.clear();
+  el("tuning").reset();
+  tuningResult("");
+  el("tool-result").textContent = "";
+  el("tool-result").hidden = true;
   resetEditors();
   clearSecrets();
   result("");
@@ -182,15 +270,16 @@ function buttons() {
   const edits = Object.values(sources), servers = edits.filter(s => s.isVps());
   const install = servers.length > 0;
   const ready = edits.map(s => s.ready()).every(Boolean);
-  el("editors").disabled = busy || running;
+  el("editors").disabled = busy || running || toolRunning;
   el("install-info").hidden = !install;
   el("confirm").disabled = !servers.every(s => s.checked());
   el("confirm-label").querySelector("span").textContent = servers.length === 1
     ? "Я сверил отпечаток ключа SSH и разрешаю установить Xray на этот VPS."
     : "Я сверил оба отпечатка SSH и разрешаю установить Xray на оба VPS.";
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
-  el("apply").disabled = busy || running || !ready ||
+  el("apply").disabled = busy || running || toolRunning || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
+  tuningButtons();
 }
 
 function display(data) {
@@ -200,6 +289,7 @@ function display(data) {
   const current = data.running && {vlmain:"main", vlbackup:"backup"}[data.active];
   const setup = !data.main.host || !data.backup.host;
   el("channels").hidden = setup;
+  showTuning(data);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   el("hint").textContent = setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
@@ -220,6 +310,9 @@ function display(data) {
     card.querySelector(".address").textContent = item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
     card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
+    const mtu = card.querySelector(".mtu-details");
+    mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
+    mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;
   }
   el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString("ru-RU");
 }
@@ -246,15 +339,18 @@ async function refresh() {
     if (n !== sequence || !state) return;
     const job = await api("vps/job");
     if (n !== sequence || !job) return;
+    const tool = await api("tools/job");
+    if (n !== sequence || !tool) return;
     message("");
     display(state);
     displayJob(job);
+    showTool(tool);
     buttons();
   } catch (_) {
     if (n !== sequence) return;
     message("Нет связи с панелью. Данные могут быть устаревшими.");
   }
-  if (n === sequence) timer = setTimeout(refresh, running ? 2000 : 5000);
+  if (n === sequence) timer = setTimeout(refresh, (running || toolRunning) ? 2000 : 5000);
 }
 
 el("login").onsubmit = async event => {
@@ -322,4 +418,29 @@ el("config").onsubmit = async event => {
     if (token) refresh();
   }
 };
+el("tuning").oninput = event => {
+  const key = Object.keys(tuningIds).find(k => tuningIds[k] === event.target.id);
+  if (!key || !tuningSaved) return;
+  if (event.target.valueAsNumber === tuningSaved[key]) tuningDirty.delete(key);
+  else tuningDirty.add(key);
+  tuningResult("");
+  tuningButtons();
+};
+el("tuning").onsubmit = event => {
+  event.preventDefault();
+  tuningButtons();
+  if (el("tuning-apply").disabled) return;
+  const request = Object.fromEntries([...tuningDirty]
+    .filter(key => el(tuningIds[key]).valueAsNumber !== tuningSaved[key])
+    .map(key => [key, el(tuningIds[key]).valueAsNumber]));
+  startTool("tuning", request, "tuning");
+};
+function launchTest(tool) {
+  tuningButtons();
+  if (el("tool-bench").disabled) return;
+  startTool("tools/run", {tool, role:el("tool-role").value, streams:Number(el("tool-streams").value),
+    mib:Number(el("tool-mib").value)}, tool);
+}
+el("tool-bench").onclick = () => launchTest("bench");
+el("tool-diagnostics").onclick = () => launchTest("diagnostics");
 refresh();
