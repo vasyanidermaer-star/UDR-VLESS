@@ -186,6 +186,26 @@ def refresh(servers, ips):
     return result
 
 
+def transient_config(cfg, generation, active):
+    """Only the inactive TUN can receive a temporary, expiring MTU override."""
+    try:
+        job = read(RUN / "mtu-test.json", {})
+        role = job.get("role")
+        if (role not in ("main", "backup") or job.get("generation") != generation
+                or type(job.get("deadline")) not in (int, float)
+                or not 0 < job["deadline"] - time.monotonic() <= 240
+                or not isinstance(job.get("token"), str)):
+            return cfg, None
+        name, other = (MAIN, BACKUP) if role == "main" else (BACKUP, MAIN)
+        if active != other:
+            return cfg, None
+        candidate = dict(cfg, **{"mtu_" + role: job.get("mtu")})
+        mtu_for(candidate, role)
+        return candidate, job["token"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return cfg, None
+
+
 def run():
     os.umask(0o077)
     stop = threading.Event()
@@ -238,13 +258,15 @@ def run():
                         except RuntimeError as exc:
                             print("PBR ещё не готов.", exc, flush=True)
                 latency = dict.fromkeys(NAMES)
+                test_token = None
                 if cfg.get("main"):
                     if pending is not None and pending.done():
                         ips, pending = pending.result(), None
                     if start >= dns and pending is None:
                         pending = pool.submit(refresh, servers, ips)
                         dns = start + 300
-                    configs = render(cfg, ips)
+                    effective, test_token = transient_config(cfg, generation, last_active)
+                    configs = render(effective, ips)
                     jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in NAMES}
                     latency = {n: jobs[n].result() for n in NAMES}
                     for n in NAMES:
@@ -287,7 +309,7 @@ def run():
                 save(RUN / "state.json", {"active": active, "latency": latency,
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
-                                         "telemetry": sampler.sample(pids),
+                                         "telemetry": sampler.sample(pids), "mtu_test": test_token,
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:

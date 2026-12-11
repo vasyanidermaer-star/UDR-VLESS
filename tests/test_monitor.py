@@ -81,6 +81,21 @@ class PreferenceTest(unittest.TestCase):
         self.assertIsNone(policy.choose(False, False, 95, 60, BACKUP))
 
 
+class TransientMTUTest(unittest.TestCase):
+    def test_only_inactive_current_unexpired_override(self):
+        cfg = {"mtu": 1400}
+        job = {"role": "backup", "mtu": 1380, "generation": 1, "token": "test", "deadline": 200}
+        with patch("vless.monitor.read", return_value=job), patch("vless.monitor.time.monotonic", return_value=100):
+            effective, token = monitor.transient_config(cfg, 1, MAIN)
+            self.assertEqual(effective["mtu_backup"], 1380)
+            self.assertEqual(token, "test")
+            self.assertEqual(cfg, {"mtu": 1400})
+            self.assertEqual(monitor.transient_config(cfg, 1, BACKUP), (cfg, None))
+            self.assertEqual(monitor.transient_config(cfg, 2, MAIN), (cfg, None))
+            job["deadline"] = 99
+            self.assertEqual(monitor.transient_config(cfg, 1, MAIN), (cfg, None))
+
+
 class ProbeTest(unittest.TestCase):
     @patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:3128", "ALL_PROXY": "socks5://proxy.invalid:1080"})
     @patch("vless.monitor._tls")

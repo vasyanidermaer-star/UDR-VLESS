@@ -59,6 +59,7 @@ def run(role, streams=4, mib=16):
     print("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %
           (name, HOST, mib, 2 * mib), flush=True)
     results = []
+    samples = []
     total = mib * MIB
     with ThreadPoolExecutor(max_workers=streams) as pool:
         for count in (1, streams):
@@ -75,7 +76,10 @@ def run(role, streams=4, mib=16):
                 raise ValueError("Во время замера изменился туннель. Повторите тест.")
             mbps = total * 8 / elapsed / 1e6
             results.append(mbps)
+            samples.append(dict(streams=count, mbps=round(mbps, 2), seconds=round(elapsed, 2),
+                                cpu=round(100 * (used - cpu) / elapsed, 1)))
             print("Соединений %d   %8.2f Мбит/с   %.2f с   CPU Xray на UDR %.1f%%" %
                   (count, mbps, elapsed, 100 * (used - cpu) / elapsed), flush=True)
     print("Отношение скоростей %.2f×. Загрузка одного ядра соответствует 100%% CPU." %
           (results[1] / results[0]))
+    return dict(target=HOST, mib=mib, samples=samples, ratio=round(results[1] / results[0], 2))
