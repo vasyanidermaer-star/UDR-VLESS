@@ -161,3 +161,44 @@ class Configuration(unittest.TestCase):
         self.assertEqual((result["backup"]["mtu"], result["backup"]["mtu_actual"]), (1500, 1490))
         config.save(self.base / "state.json", dict(state, stamp=state["stamp"] - 30))
         self.assertIsNone(config.status(self.base, self.base)["backup"]["mtu_actual"])
+
+
+    def test_apply_tuning_restores_on_failed_probe(self):
+        self.update(MAIN, BACKUP)
+        before = config.read(self.path)
+        live = dict(running=True, main=dict(ok=True), backup=dict(ok=True))
+        with patch("vless.config.status", return_value=live):
+            with self.assertRaisesRegex(ValueError, "восстановлена"):
+                config.apply_tuning(directory=self.base, runtime=self.base, timeout=0, mtu_backup=1450)
+        self.assertEqual(config.read(self.path), before)
+        self.assertFalse((self.base / "previous.json").exists())
+
+    def test_apply_tuning_accepts_confirmed_runtime(self):
+        self.update(MAIN, BACKUP)
+        live = dict(running=True, main=dict(ok=True, mtu_actual=1400),
+                    backup=dict(ok=True, mtu_actual=1460))
+        with patch("vless.config.status", return_value=live):
+            result = config.apply_tuning(directory=self.base, runtime=self.base, mtu_backup=1460)
+        self.assertIn("HTTPS", result)
+        self.assertEqual(config.mtu_for(config.read(self.path), "backup"), 1460)
+
+    def test_apply_tuning_does_not_overwrite_concurrent_writer(self):
+        self.update(MAIN, BACKUP)
+        live = dict(running=True, main=dict(ok=True, mtu_actual=1400),
+                    backup=dict(ok=True, mtu_actual=1400))
+        def probe(*args):
+            if config.mtu_for(config.read(self.path), "backup") == 1450:
+                self.update(preferred="backup")
+            return live
+        with patch("vless.config.status", side_effect=probe):
+            with self.assertRaisesRegex(ValueError, "параллельно"):
+                config.apply_tuning(directory=self.base, runtime=self.base, mtu_backup=1450)
+        cfg = config.read(self.path)
+        self.assertEqual(config.preference(cfg), "backup")
+        self.assertEqual(config.mtu_for(cfg, "backup"), 1450)
+
+    def test_apply_tuning_unverified_when_offline(self):
+        self.update(MAIN, BACKUP)
+        result = config.apply_tuning(directory=self.base, runtime=self.base, mtu_backup=1480)
+        self.assertIn("не проверялись", result)
+        self.assertEqual(config.mtu_for(config.read(self.path), "backup"), 1480)

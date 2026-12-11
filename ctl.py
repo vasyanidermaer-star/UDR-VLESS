@@ -273,8 +273,8 @@ def main():
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
     elif args.cmd == "set":
-        config.update(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
-                      mtu_backup=args.mtu_backup, preferred=args.preferred)
+        print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
+                                  mtu_backup=args.mtu_backup, preferred=args.preferred))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "cleanup":
@@ -290,7 +290,8 @@ def main():
         service("disable", "--now", "udr-vless-web")
         (BASE / "web.json").unlink(missing_ok=True)
     elif args.cmd == "panel":
-        web.serve(directory=BASE, status=config.status, configure=config.update, **read(BASE / "web.json"))
+        web.serve(directory=BASE, status=config.status, configure=config.update,
+                  tune=config.apply_tuning, **read(BASE / "web.json"))
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@
       </section>
       <form id="tuning" class="box tuning" method="post" hidden>
         <h2>Параметры туннелей</h2>
-        <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch.</p>
+        <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch. Для ранее доступного изменённого канала проверим фактический MTU и HTTPS; если подтверждения нет, вернём прежние параметры.</p>
         <fieldset id="tuning-fields" class="tuning-grid">
           <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
           <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>

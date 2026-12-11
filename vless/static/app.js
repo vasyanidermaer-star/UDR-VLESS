@@ -420,9 +420,9 @@ el("tuning").onsubmit = async event => {
   event.preventDefault(); tuningButtons(); if (el("tuning-apply").disabled) return;
   const request = Object.fromEntries([...tuningDirty].filter(k => tuningValue(k) !== tuningSaved[k]).map(k => [k,tuningValue(k)]));
   sequence++; clearTimeout(timer); busy = el("logout").disabled = true; buttons();
-  tuningResult("Проверяю и сохраняю…");
-  try { if (await api("tuning", request)) {tuningDirty.clear(); tuningResult("Сохранено. Проверьте фактический MTU и доступность.",true);} }
-  catch(e) {tuningResult(e.message,false);}
+  tuningResult("Проверяю и сохраняю параметры. Проверка нового MTU может занять до 40 с…");
+  try { const data = await api("tuning", request); if (data) {tuningDirty.clear(); tuningResult(data.message || "Настройки сохранены.",true);} }
+  catch(e) {tuningDirty.clear(); tuningResult(e.message,false);}
   finally {busy = el("logout").disabled = false; buttons(); if(token) refresh();}
 };
 el("tools").oninput = toolButtons;

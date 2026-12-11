@@ -137,6 +137,20 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/tuning", data)[0], 200)
         self.configure.assert_called_once_with(**data)
 
+    def test_tuning_reports_verification_and_rollback(self):
+        self.headers["X-CSRF"] = self.login()
+        self.panel.tune = Mock(return_value="MTU проверен.")
+        code, body = self.call("/api/tuning", {"mtu_backup": 1380})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["message"], "MTU проверен.")
+        self.panel.tune.assert_called_once_with(mtu_backup=1380)
+        self.configure.assert_not_called()
+        self.panel.tune.side_effect = ValueError("Конфигурация восстановлена.")
+        code, body = self.call("/api/tuning", {"mtu_backup": 1500})
+        self.assertEqual(code, 400)
+        self.assertIn("восстановлена", json.loads(body)["error"])
+        self.assertFalse(self.panel.updating.locked())
+
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
         self.assertEqual(self.call("/api/tools/job")[0], 401)

@@ -223,12 +223,12 @@ class _Handler(BaseHTTPRequestHandler):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
                 try:
-                    server.configure(**data)
+                    message = server.tune(**data)
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
                     server.updating.release()
-                return self.reply(200, {})
+                return self.reply(200, {"message": message if isinstance(message, str) else "Настройки сохранены."})
             if post and self.path == "/api/tools/start":
                 kind, role = data.get("kind"), data.get("role")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
@@ -328,11 +328,12 @@ class _Panel(ThreadingHTTPServer):
             data.clear()
             self.updating.release()
 
-    def __init__(self, bind, port, directory, status, configure):
+    def __init__(self, bind, port, directory, status, configure, tune=None):
         if not _local(bind):
             raise ValueError("Укажите частный IPv4-адрес роутера в локальной сети.")
         self.auth = _Auth(directory)
         self.status, self.configure = status, configure
+        self.tune = tune if tune is not None else configure
         self.directory = Path(directory)
         self.job = dict(running=False, ok=None, message="")
         self.tool_job = dict(running=False, ok=None, message="")
@@ -363,6 +364,6 @@ class _Panel(ThreadingHTTPServer):
             self.workers.release()
 
 
-def serve(bind, port, directory, status, configure):
-    with _Panel(bind, port, directory, status, configure) as panel:
+def serve(bind, port, directory, status, configure, tune=None):
+    with _Panel(bind, port, directory, status, configure, tune=tune) as panel:
         panel.serve_forever()
