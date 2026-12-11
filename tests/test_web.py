@@ -232,7 +232,21 @@ class TestHTTPS(unittest.TestCase):
         self.headers["If-Match"] = self.received["ETag"]
         for url, length in (("/api/dns", 32768), ("/api/routing", 131072)):
             with self.subTest(url=url):
-                self.assertEqual(self.call(url, {"data": "x" * length})[0], 413)
+                # Exactly at the limit, the full body reaches field validation.
+                padding = length - len(json.dumps({"data": ""}))
+                self.assertEqual(self.call(url, {"data": "x" * padding})[0], 400)
+                # The server rejects the headers before reading oversized data.
+                # Wait for that reply instead of racing socket close on upload.
+                headers = dict(self.headers, Cookie=self.cookie, Expect="100-continue")
+                headers["Content-Length"] = str(length + 1)
+                conn = http.client.HTTPSConnection(self.panel.host, context=self.tls, timeout=5)
+                try:
+                    conn.request("POST", url, headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 413)
+                    self.assertIn("error", json.loads(response.read()))
+                finally:
+                    conn.close()
 
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
