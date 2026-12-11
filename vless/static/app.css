@@ -147,3 +147,14 @@ details p {padding-left:16px}
 .dns-note {font-size:13px; color:var(--dim); overflow-wrap:anywhere; margin:4px 0 8px}
 #dns-result[data-ok="false"],#dns-status[data-ok="false"] {color:var(--alert)}
 #dns-result[data-ok="true"] {color:var(--ok)}
+
+.routing-pair {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+#routing-fields textarea {display:block;width:100%;padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit;resize:vertical}
+#routing-fields details {margin:12px 0;padding:10px;border:1px solid var(--line);border-radius:8px}
+.country-picker {max-height:210px;overflow:auto;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:8px;border:1px solid var(--line);border-radius:8px}
+.country-picker label {display:flex;align-items:center;gap:8px;padding:3px;cursor:pointer}
+.country-picker input {flex:none;width:16px;height:16px;accent-color:var(--blue)}
+#rt-result[data-ok="false"],#rt-status[data-ok="false"] {color:var(--alert)}
+#rt-result[data-ok="true"] {color:var(--ok)}
+#rt-check-result {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+@media (max-width:720px) {.routing-pair,.country-picker {grid-template-columns:1fr}}

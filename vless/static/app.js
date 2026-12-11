@@ -12,6 +12,69 @@ const dnsBools = ["intercept","router","block_dot","cloud"];
 const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false;
+const rtKeys = ["mode","list_path","list_urls","direct_domains","tunnel_domains",
+  "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
+const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
+const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["ru"], {type:"region"}) : null;
+const countryName = code => countryNames ? countryNames.of(code.toUpperCase()) : code.toUpperCase();
+let rtSaved = null, rtDirty = false, rtBusy = false;
+const countryInputs = new Map();
+for (const code of rtCodes.sort((a,b)=>countryName(a).localeCompare(countryName(b),"ru"))) {
+  const label=document.createElement("label"), input=document.createElement("input"), span=document.createElement("span");
+  input.type="checkbox"; input.value=code;
+  span.textContent=countryName(code)+" ("+code.toUpperCase()+")";
+  label.append(input,span); el("rt-countries").append(label); countryInputs.set(code,input);
+}
+function rtCountries() {
+  return [...countryInputs].filter(([,v])=>v.checked).map(([k])=>k).sort().join(" ");
+}
+function rtValue() {
+  const values = {countries:rtCountries()};
+  for (const k of rtKeys) values[k]=el("rt-"+k).value.trim();
+  return values;
+}
+function rtResult(message, ok=null) {
+  el("rt-result").textContent=message; el("rt-result").dataset.ok=ok;
+}
+function rtButtons() {
+  const mode=el("rt-mode").value, geo=mode==="geoip"||mode==="only_countries";
+  el("rt-countries-wrap").hidden=!geo; el("rt-urls-wrap").hidden=mode!=="blocked";
+  el("rt-country-summary").textContent=rtCountries().split(" ").filter(Boolean).map(countryName).join(", ")||"Страны не выбраны";
+  const disabled=occupied()||rtBusy||!rtSaved;
+  el("routing-fields").disabled=disabled;
+  el("rt-apply").disabled=disabled||!rtDirty||(geo&&!rtCountries());
+  el("rt-refresh").disabled=disabled||rtDirty||rtSaved?.mode==="all"||Boolean(latest?.routing_status?.lists?.downloading);
+  el("rt-check").disabled=disabled;
+}
+function showRouting(data) {
+  const d=data.routing, s=data.routing_status, l=s?.lists;
+  const configured=Boolean(data.rail&&data.main?.host&&data.backup?.host&&d);
+  el("routing-config").hidden=!configured;
+  rtSaved=configured?d:null;
+  if (!configured) return;
+  if (!rtDirty) {
+    for(const k of rtKeys) el("rt-"+k).value=d[k]??"";
+    const selected=new Set((d.countries||"").split(" "));
+    for(const [code,input] of countryInputs) input.checked=selected.has(code);
+  }
+  const stat=el("rt-status");
+  stat.dataset.ok=s?.error?"false":"";
+  stat.textContent=!data.running||!s?"Ожидается применение…":
+    "Активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
+    " · "+(l?.downloading?"загрузка…":l?.updated?"обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"нет кэша")+
+    (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"");
+}
+function editRouting() {
+  if(!rtSaved)return;
+  const v=rtValue();
+  rtDirty=Object.keys(v).some(k=>v[k]!==rtSaved[k]);
+  rtResult("");rtButtons();
+}
+el("rt-country-search").oninput=()=>{
+  const q=el("rt-country-search").value.toLowerCase().trim();
+  for(const [code,input] of countryInputs) input.parentElement.hidden=!(code+" "+countryName(code)).toLowerCase().includes(q);
+};
+
 function dnsValue() {
   const values = {};
   for (const k of dnsBools) values[k] = el("dns-"+k).checked;
@@ -288,6 +351,7 @@ function signedOut() {
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
+  rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
   resetEditors();
   clearSecrets();
   result("");
@@ -309,7 +373,7 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons();
 }
 
 function display(data) {
@@ -321,6 +385,7 @@ function display(data) {
   el("channels").hidden = setup;
   latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
+  showRouting(data);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   el("hint").textContent = setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
@@ -463,6 +528,47 @@ el("tuning").onsubmit = async event => {
   try { const data = await api("tuning", request); if (data) {tuningDirty.clear(); tuningResult(data.message || "Настройки сохранены.",true);} }
   catch(e) {tuningDirty.clear(); tuningResult(e.message,false);}
   finally {busy = el("logout").disabled = false; buttons(); if(token) refresh();}
+};
+el("routing-fields").oninput = e => {
+  if (e.target.id==="rt-country-search"||e.target.id==="rt-device"||e.target.id==="rt-device-mode") return;
+  editRouting();
+};
+el("routing-config").onsubmit=async event=>{
+  event.preventDefault();rtButtons();if(el("rt-apply").disabled)return;
+  const request=rtValue();
+  if(!confirm("Сохранить политику? Явные исключения и GeoIP могут отправлять выбранный трафик напрямую. Не используйте для устройств, где прямой интернет запрещён."))return;
+  sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();rtResult("Сохраняю…");
+  try{const data=await api("routing",request);if(data){rtDirty=false;rtResult("Сохранено. Проверьте активный режим и загрузку списков.",true);}}
+  catch(e){rtResult(e.message,false);}
+  finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
+};
+el("rt-refresh").onclick=async()=>{
+  if(el("rt-refresh").disabled)return;
+  rtBusy=true;buttons();rtResult("Запрашиваю обновление…");
+  try{const d=await api("routing/refresh",{});if(d)rtResult(d.message,true);}
+  catch(e){rtResult(e.message,false);}
+  finally{rtBusy=false;buttons();if(token)refresh();}
+};
+el("rt-discover").onclick=async()=>{
+  if(occupied()||rtBusy)return;
+  rtBusy=true;buttons();
+  try{const d=await api("routing/devices");if(!d)return;const sel=el("rt-device");sel.replaceChildren(new Option("Выберите устройство",""));for(const row of d.devices)sel.add(new Option(row.ip+" · "+row.mac+" · "+row.interface,row.mac));}
+  catch(e){rtResult(e.message,false);}
+  finally{rtBusy=false;buttons();}
+};
+el("rt-add-device").onclick=()=>{
+  const mac=el("rt-device").value;if(!mac)return;
+  const lines=el("rt-devices").value.split("\n").filter(l=>l.trim().split(/[ ,]+/)[0]?.toLowerCase()!==mac);
+  lines.push(mac+" "+el("rt-device-mode").value);
+  el("rt-devices").value=lines.filter(Boolean).join("\n");editRouting();
+};
+el("rt-check").onclick=async()=>{
+  if(occupied()||rtBusy)return;
+  rtBusy=true;buttons();const out=el("rt-check-result");out.textContent="Проверяю DNS и таблицу маршрутов…";
+  try{const d=await api("routing/check",{domain:el("rt-check-domain").value.trim(),mac:el("rt-check-mac").value.trim(),source:el("rt-check-source").value.trim()});if(!d)return;
+    const rows=d.rows.map(r=>r.ip+" → "+({vpn:"VLESS",direct:"напрямую",blocked:"блок"}[r.effective]||r.effective)+" ("+(r.interface||"нет маршрута")+") · "+r.reason);
+    out.textContent=d.domain+" · "+(d.active||"нет активного канала")+"\n"+(rows.join("\n")||"DNS не вернул IPv4")+"\n"+d.note;
+  }catch(e){out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };
 el("dns-config").oninput = () => {
   if (!dnsSaved) return;

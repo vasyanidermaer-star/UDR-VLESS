@@ -66,6 +66,61 @@
         </fieldset>
         <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
       </form>
+      <form id="routing-config" class="box tuning" method="post" hidden>
+        <h2>Маршрутизация · списки, GeoIP и исключения</h2>
+        <p>Работает поверх выделенного PBR UniFi. Для режимов по странам/спискам задайте в UniFi правило на весь интернет для нужных клиентов. Пока выбранный набор не загружен или правила UniFi не распознаны, весь выбранный PBR идёт через VLESS.</p>
+        <fieldset id="routing-fields">
+          <div class="tuning-grid">
+            <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
+            <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+          </div>
+          <div id="rt-countries-wrap" hidden>
+            <label>Поиск страны<input id="rt-country-search" type="search" placeholder="Китай, Hong Kong, CN"></label>
+            <div id="rt-countries" class="country-picker" role="group" aria-label="Страны"></div>
+            <p id="rt-country-summary" class="dns-note"></p>
+          </div>
+          <label id="rt-urls-wrap" hidden>HTTPS URL списков (IPv4/CIDR по строке)<textarea id="rt-list_urls" rows="3" maxlength="8192"></textarea></label>
+          <div class="routing-pair">
+            <label>Белый список · домены напрямую<textarea id="rt-direct_domains" rows="5" maxlength="8192" placeholder="baidu.com&#10;qq.com&#10;taobao.com"></textarea></label>
+            <label>Чёрный список · домены через VLESS<textarea id="rt-tunnel_domains" rows="5" maxlength="8192" placeholder="google.com&#10;youtube.com&#10;github.com"></textarea></label>
+            <label>IP / CIDR напрямую<textarea id="rt-direct_subnets" rows="4" maxlength="8192"></textarea></label>
+            <label>IP / CIDR через VLESS<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
+          </div>
+          <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет; IPv6 через VLESS не поддерживается.</p>
+          <label>IPv4 / CIDR для принудительного VLESS по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
+          <details>
+            <summary>Маршруты устройств (MAC)</summary>
+            <p class="dns-note">Ручные правила выше списков и GeoIP, но не перезаписывают метки других VPN-профилей UniFi. LAN остаётся доступной.</p>
+            <div class="tuning-grid">
+              <label>Обнаруженное устройство<select id="rt-device"><option value="">Загрузить соседей LAN</option></select></label>
+              <label>Режим<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+              <div class="row"><button id="rt-discover" type="button" class="quiet">Найти устройства</button><button id="rt-add-device" type="button" class="quiet">Добавить</button></div>
+            </div>
+            <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
+          </details>
+          <details>
+            <summary>Клиенты VPN-сервера UDR</summary>
+            <div class="routing-pair">
+              <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="192.168.3.0/24"></textarea></label>
+              <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через VLESS</option><option value="policy">По спискам и исключениям</option></select></label>
+            </div>
+            <p class="dns-note">Интерфейс ищется по существующему маршруту в main. Не создаёт VPN-сервер и не изменяет его настройки. Нераспознанные подсети показываются в статусе.</p>
+          </details>
+        </fieldset>
+        <div class="row actions tuning-actions"><span id="rt-result" role="status"></span><button id="rt-refresh" class="quiet" type="button">Обновить списки</button><button id="rt-apply" type="submit" disabled>Сохранить</button></div>
+        <div id="rt-status" class="dns-note" role="status"></div>
+        <details>
+          <summary>Проверить маршрут домена</summary>
+          <div class="tuning-grid">
+            <label>Домен<input id="rt-check-domain" placeholder="youtube.com"></label>
+            <label>MAC (необязательно)<input id="rt-check-mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
+            <label>IPv4 клиента (необязательно)<input id="rt-check-source"></label>
+          </div>
+          <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
+          <pre id="rt-check-result" role="status"></pre>
+        </details>
+        <p class="dns-note">Прямые исключения могут работать при отказе обоих туннелей. Остальной трафик остаётся заблокированным; автоматического выхода через WAN нет. DNS через VLESS при отказе обоих серверов недоступен. Отключение модуля: <code>udr-vless routing --off</code>.</p>
+      </form>
       <form id="dns-config" class="box tuning" method="post" hidden>
         <h2>DNS · маршрутизация</h2>
         <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе обоих каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
