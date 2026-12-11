@@ -9,7 +9,7 @@ const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recove
 const tuningDirty = new Set();
 const occupied = () => busy || running || toolRunning;
 const dnsBools = ["intercept","router","block_dot","cloud"];
-const dnsStrings = ["mode","primary","primary_host","secondary","secondary_host","clients",
+const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false;
 function dnsValue() {
@@ -474,7 +474,7 @@ el("dns-config").onsubmit = async event => {
   event.preventDefault(); dnsButtons();
   if (el("dns-apply").disabled) return;
   const request = dnsValue();
-  if ((request.router || request.intercept || request.cloud) &&
+  if ((request.router || request.intercept || request.cloud || request.block_dot) &&
       !confirm("Изменить DNS? При отказе VLESS контролируемый DNS будет недоступен. DNS роутера влияет на все его внешние DNS-запросы.")) return;
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   dnsResult("Сохраняю DNS…");

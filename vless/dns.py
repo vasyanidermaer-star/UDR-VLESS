@@ -44,6 +44,7 @@ def _specs(cfg, d, bridges, active, protected):
     marks = rules[("iptables", "mangle", "OUTPUT")]
     nat = rules[("iptables", "nat", "PREROUTING")]
     local = rules[("iptables", "nat", "OUTPUT")]
+    proxy_clients = d["intercept"] and d["intercept_target"] == "proxy"
     if d["router"]:
         for proto in ("udp", "tcp"):
             inp.append("-i lo -p %s --dport %d -j ACCEPT" % (proto, PORT))
@@ -59,21 +60,22 @@ def _specs(cfg, d, bridges, active, protected):
                 src = "-i %s -s %s" % (iface, net)
                 for proto in ("udp", "tcp"):
                     if d["intercept"]:
-                        inp.append("%s -p %s --dport %d -m conntrack --ctstate DNAT "
-                                   "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT))
+                        if proxy_clients:
+                            inp.append("%s -p %s --dport %d -m conntrack --ctstate DNAT "
+                                       "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT))
                         nat.append("%s -p %s --dport 53 -m addrtype ! --dst-type LOCAL "
-                                   "-j REDIRECT --to-ports %d" % (src, proto, PORT))
+                                   "-j REDIRECT --to-ports %d" % (src, proto, PORT if proxy_clients else 53))
                         # NAT-ed DNS is local INPUT, never forwarded.
                         fwd.append("%s -p %s --dport 53 -j DROP" % (src, proto))
                     if d["block_dot"]:
-                        pre.append("%s -p %s --dport 853 -j DROP" % (src, proto))
+                        pre.append("%s -p %s --dport 853 -m addrtype ! --dst-type LOCAL -j DROP" % (src, proto))
             if d["block_dot"] and not d["clients"]:
                 for proto in ("udp", "tcp"):
                     rules[("ip6tables", "mangle", "PREROUTING")].extend([
-                        "-i %s -p %s --dport 853 -j DROP" % (iface, proto),
+                        "-i %s -p %s --dport 853 -m addrtype ! --dst-type LOCAL -j DROP" % (iface, proto),
                         "-i %s -p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % (iface, proto),
                     ])
-    if d["router"] or d["intercept"]:
+    if d["router"] or proxy_clients:
         for proto in ("udp", "tcp"):
             inp.append("-p %s --dport %d -j DROP" % (proto, PORT))
     # Route only explicitly selected encrypted resolvers, and the A records
@@ -128,7 +130,11 @@ class _BoundServer(socketserver.ThreadingMixIn):
     def __init__(self, iface, manager, handler, port=PORT):
         self.iface = iface
         self.manager = manager
-        super().__init__(("0.0.0.0", port), handler, bind_and_activate=False)
+        # OUTPUT REDIRECT changes the destination to 127.0.0.1, but the
+        # source can be the original WAN address. The UDP response must
+        # originate from 127.0.0.1 for conntrack reverse NAT to match.
+        address = "127.0.0.1" if iface == "lo" else "0.0.0.0"
+        super().__init__((address, port), handler, bind_and_activate=False)
         try:
             self.server_bind()
             self.server_activate()
@@ -222,7 +228,8 @@ class Manager:
                     # OUTPUT REDIRECT can retain the original local WAN source.
                     # The listener is bound to lo; external ingress cannot reach it.
                     return self.settings["router"]
-                return (self.settings["intercept"] and iface in self.bridges
+                return (self.settings["intercept"] and self.settings["intercept_target"] == "proxy"
+                        and iface in self.bridges
                         and any(ip in net for net in wire.scopes(self.settings)))
         except ValueError:
             return False
@@ -331,7 +338,7 @@ class Manager:
             rules = _specs(cfg, d, bridges, active, protected)
             for key in CHAINS:
                 _sync(key, rules[key])
-            wanted = {(name, proto) for name in (bridges if d["intercept"] else [])
+            wanted = {(name, proto) for name in (bridges if d["intercept"] and d["intercept_target"] == "proxy" else [])
                       for proto in ("udp", "tcp")}
             if d["router"]:
                 wanted.update({("lo", "udp"), ("lo", "tcp")})

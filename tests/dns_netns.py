@@ -92,6 +92,11 @@ def router(client_ns):
         prefix = ["ip", "netns", "exec", ns] if ns else []
         got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
                       str(port), name, capture=True, timeout=8).strip()
+        if got != expected:
+            print("DNS status at failure:", manager.status(), flush=True)
+            for table, chain in (("nat","OUTPUT"),("nat","PREROUTING"),("filter","INPUT"),("filter","OUTPUT")):
+                print(command("iptables","-t",table,"-nvL",chain,capture=True), flush=True)
+            print(command("ss","-lunpt",capture=True), flush=True)
         assert got == expected, (ns, source, protocol, port, name, got, expected)
     try:
         apply("vlmain")
@@ -122,6 +127,11 @@ def router(client_ns):
         assert dns.UISET in command("iptables", "-t", "mangle", "-S", "OUTPUT", capture=True)
         assert dns.UISET in command("iptables", "-t", "filter", "-S", "OUTPUT", capture=True)
         print("UniFi cloud DNS answer learned in kernel ipset; mark and guard installed", flush=True)
+        cfg["dns"].update(cloud=False, intercept_target="router")
+        apply("vlmain")
+        ask(client_ns, LOCAL_ANSWER, "10.77.0.10")
+        assert manager.status()["listeners"] == ["lo"]
+        print("Original dnsmasq interception target OK", flush=True)
         cfg["dns"] = {}
         apply(None)
         ask(client_ns, WAN_ANSWER, "10.77.0.10")

@@ -13,7 +13,7 @@ MAX_DNS = 65535
 PORT = 1053
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
 DEFAULT = {
-    "intercept": False, "clients": "", "router": False, "block_dot": False,
+    "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
     "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
     "secondary": "9.9.9.9", "secondary_host": "dns.quad9.net",
     "cloud": False, "cloud_domains": "ui.com", "cloud_ip": "9.9.9.9",
@@ -73,6 +73,8 @@ def normalize(value=None):
     for k in ("intercept", "router", "block_dot", "cloud"):
         if type(d[k]) is not bool:
             raise ValueError("DNS: переключатели должны быть логическими.")
+    if d["intercept_target"] not in ("proxy", "router"):
+        raise ValueError("DNS: цель перехвата proxy или router.")
     if d["mode"] not in ("udp", "doh", "dot"):
         raise ValueError("DNS: режим udp, doh или dot.")
     for key in ("primary", "secondary", "cloud_ip"):

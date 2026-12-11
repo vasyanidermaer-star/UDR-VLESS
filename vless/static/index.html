@@ -78,9 +78,10 @@
             <label>TLS-имя резервного<input id="dns-secondary_host" required maxlength="253"></label>
           </div>
           <div class="dns-switches">
-            <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53) через VLESS</span></label>
+            <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53)</span></label>
+            <label>Цель перехвата<select id="dns-intercept_target"><option value="proxy">DNS-прокси UDR-VLESS</option><option value="router">DNS роутера (dnsmasq, как в оригинале)</option></select></label>
             <label>IPv4 / CIDR клиентов, по одному на строку<textarea id="dns-clients" rows="3" maxlength="4096" placeholder="192.168.84.50&#10;192.168.85.0/24"></textarea></label>
-            <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Внешние запросы при перехвате обходят фильтр DNS UniFi.</p>
+            <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Режим DNS-прокси обходит фильтр DNS UniFi. Режим dnsmasq сохраняет его и использует DNS роутера: для VLESS включите следующий переключатель.</p>
             <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через VLESS (TCP/UDP 53)</span></label>
             <p class="dns-note">Влияет и на внешние запросы dnsmasq всех клиентов. IPv6 DNS к внешним серверам блокируется. Для DNS Shield отключите его в UniFi или укажите известные IPv4 его серверов ниже. Нельзя автоматически распознать весь DoH.</p>
             <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>

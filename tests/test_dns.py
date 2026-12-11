@@ -98,6 +98,13 @@ class Policy(unittest.TestCase):
         self.assertNotIn("! -o vlbackup", " ".join(off["iptables", "filter", "OUTPUT"]))
         self.assertTrue(all(not v for v in dns._specs(cfg, wire.normalize(), [], None, set()).values()))
 
+    def test_original_dnsmasq_target(self):
+        d = wire.normalize(dict(intercept=True, intercept_target="router", clients="192.168.84.50"))
+        rules = dns._specs({"mark": "0x1"}, d, ["br0"], "vlmain", set())
+        self.assertIn("--to-ports 53", " ".join(rules["iptables", "nat", "PREROUTING"]))
+        self.assertNotIn("--to-ports 1053", " ".join(rules["iptables", "nat", "PREROUTING"]))
+        self.assertFalse(rules["iptables", "filter", "INPUT"])
+
     def test_ipv6_scope(self):
         d = wire.normalize({"block_dot": True})
         rules = dns._specs({"mark": "0x1"}, d, ["br0"], None, set())
