@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import pbr
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -151,6 +151,14 @@ class Tunnel:
             self.close()
             raise
 
+    def actual_mtu(self):
+        if not self.child or self.child.poll() is not None:
+            return None
+        try:
+            return int((self.dev / "mtu").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
     def measure(self, config):
         try:
             self.ensure(config)
@@ -200,10 +208,12 @@ def run():
                         continue
                     if cfg and cfg.get("main") and candidate.get("main"):
                         edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
-                        if "main" in edits:
+                        changed = [k for k in ("main", "backup")
+                                   if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
+                        if "main" in changed:
                             policy.healthy_since = None
-                        if ((policy.active == MAIN and "main" in edits)
-                                or (policy.active == BACKUP and "backup" in edits)):
+                        if ((policy.active == MAIN and "main" in changed)
+                                or (policy.active == BACKUP and "backup" in changed)):
                             policy = Failover()
                         kept = [candidate["ips"][i] if role in edits else ips[i]
                                 for i, role in enumerate(("main", "backup"))]
@@ -263,6 +273,7 @@ def run():
                     print("Активный канал", active or "отсутствует", flush=True)
                     last_active = active
                 save(RUN / "state.json", {"active": active, "latency": latency,
+                                         "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "pids": {n: t.child.pid for n, t in tunnels.items()
                                                   if t.child and t.child.poll() is None},
                                          "stamp": time.monotonic(), "generation": generation})

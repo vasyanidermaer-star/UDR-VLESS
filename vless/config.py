@@ -54,11 +54,24 @@ def settings(cfg):
     return parse_pair(cfg["main"], cfg["backup"])
 
 
+def _integer(value, low, high, label):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("%s: целое число от %d до %d." % (label, low, high))
+    return value
+
+
+def mtu_for(cfg, role):
+    """Legacy configs have one shared MTU; overrides belong to a tunnel."""
+    if role not in ROLES:
+        raise ValueError("Неизвестный канал.")
+    return _integer(cfg.get("mtu_" + role, cfg.get("mtu", 1400)), 1280, 1500, "MTU")
+
+
 def render(cfg, ips):
     if len(ips) != 2 or ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
-    return {n: xray_conf(n, srv, ip, cfg["mtu"], cfg["wan"])
-            for n, srv, ip in zip(NAMES, settings(cfg), ips)}
+    return {n: xray_conf(n, srv, ip, mtu_for(cfg, role), cfg["wan"])
+            for role, n, srv, ip in zip(ROLES, NAMES, settings(cfg), ips)}
 
 
 def check(directory, configs):
@@ -78,8 +91,8 @@ def check(directory, configs):
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
-def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=False,
-           directory=BASE, expected=None):
+def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
+           mtu_backup=None, rollback=False, directory=BASE, expected=None):
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
@@ -92,35 +105,47 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=F
             cfg.update(route)
         if not cfg.get("rail"):
             raise ValueError("Сначала выберите отдельный профиль PBR в мастере установки.")
-        cfg["recover"] = recover if recover is not None else cfg.get("recover", 60)
-        cfg["mtu"] = mtu if mtu is not None else cfg.get("mtu", 1400)
-        if not 0 <= cfg["recover"] <= 86400 or not 1280 <= cfg["mtu"] <= 1500:
-            raise ValueError("Время возврата от 0 до 86400 секунд, MTU от 1280 до 1500.")
+        cfg["recover"] = _integer(recover if recover is not None else cfg.get("recover", 60),
+                                  0, 86400, "Время возврата")
+        if mtu is not None and (mtu_main is not None or mtu_backup is not None):
+            raise ValueError("Выберите общий MTU или индивидуальные значения, не оба варианта.")
+        cfg["mtu"] = _integer(mtu if mtu is not None else cfg.get("mtu", 1400), 1280, 1500, "MTU")
+        if mtu is not None:
+            for role in ROLES:
+                cfg.pop("mtu_" + role, None)
+        for role, value in zip(ROLES, (mtu_main, mtu_backup)):
+            if value is not None:
+                cfg["mtu_" + role] = _integer(value, 1280, 1500, "MTU " + role)
+            mtu_for(cfg, role)
+        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup))
         if rollback:
             before = read(previous, {})
             if not before.get("main"):
                 raise ValueError("Нет предыдущей пары серверов.")
             main, backup = before["main"], before["backup"]
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
-        if cfg["main"] or cfg["backup"] or route is None:
+        if cfg["main"] or cfg["backup"] or (route is None and not tuning):
             servers = settings(cfg)
-            ips = []
-            for i, (key, server) in enumerate(zip(ROLES, servers)):
-                # A DNS failure on an unchanged channel must not prevent
-                # saving a new URL for the other one.
-                try:
-                    ip = resolve(server["host"])
-                except ValueError:
-                    if cfg[key] != old.get(key) or not old.get("ips"):
-                        raise
-                    ip = old["ips"][i]
-                ips.append(ip)
+            # Do not rotate endpoint IPs as a side effect of changing MTU.
+            if tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
+                ips = list(old["ips"])
+            else:
+                ips = []
+                for i, (key, server) in enumerate(zip(ROLES, servers)):
+                    try:
+                        ip = resolve(server["host"])
+                    except ValueError:
+                        if cfg[key] != old.get(key) or not old.get("ips"):
+                            raise
+                        ip = old["ips"][i]
+                    ips.append(ip)
             cfg["ips"] = ips
             check(directory, render(cfg, ips))
         if cfg != old:
             if old.get("main") and any(cfg[k] != old[k] for k in ROLES):
                 save(previous, old)
             save(target, cfg)
+        return cfg
 
 
 def status(directory=BASE, runtime=RUN):
@@ -134,6 +159,8 @@ def status(directory=BASE, runtime=RUN):
     for role, name, server in zip(ROLES, NAMES, servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
         ms = state.get("latency", {}).get(name) if fresh else None
-        view.update(ok=(ms is not None) if fresh and server else None, ms=ms)
+        view.update(ok=(ms is not None) if fresh and server else None, ms=ms,
+                    mtu=mtu_for(cfg, role),
+                    mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view
     return out

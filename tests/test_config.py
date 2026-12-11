@@ -114,3 +114,55 @@ class Configuration(unittest.TestCase):
             self.assertEqual(out["inbounds"][0]["settings"]["name"], name)
             self.assertEqual(out["outbounds"][0]["settings"]["address"], cfg["ips"][i])
             self.assertEqual(out["outbounds"][0]["streamSettings"]["sockopt"]["interface"], "eth3")
+
+    def test_independent_mtu_legacy_migration_and_shared_cli(self):
+        self.update(MAIN, BACKUP, mtu=1380)
+        before = config.read(self.path)
+        with patch("vless.config.resolve", side_effect=AssertionError("unexpected DNS")):
+            self.update(mtu_backup=1460)
+        cfg = config.read(self.path)
+        self.assertEqual((cfg["main"], cfg["backup"], cfg["ips"]),
+                         (before["main"], before["backup"], before["ips"]))
+        out = config.render(cfg, cfg["ips"])
+        self.assertEqual(out["vlmain"]["inbounds"][0]["settings"]["mtu"], 1380)
+        self.assertEqual(out["vlbackup"]["inbounds"][0]["settings"]["mtu"], 1460)
+        self.update(mtu_main=1420, recover=120)
+        cfg = config.read(self.path)
+        self.assertEqual((config.mtu_for(cfg, "main"), config.mtu_for(cfg, "backup"), cfg["recover"]),
+                         (1420, 1460, 120))
+        self.update(mtu=1400)
+        cfg = config.read(self.path)
+        self.assertEqual((config.mtu_for(cfg, "main"), config.mtu_for(cfg, "backup")), (1400, 1400))
+        self.assertNotIn("mtu_backup", cfg)
+
+    def test_invalid_mtu_preserves_configuration(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        for change in (dict(mtu_main=1279), dict(mtu_backup=1501), dict(mtu_main=True),
+                       dict(mtu_backup="1400"), dict(mtu_main=1400.5), dict(recover=False),
+                       dict(mtu=1400, mtu_backup=1450)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.update(**change)
+            self.assertEqual(before, self.path.read_bytes())
+        with patch("vless.config.check", side_effect=ValueError("Xray")):
+            with self.assertRaises(ValueError):
+                self.update(mtu_main=1500)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_mtu_status_live_and_stale(self):
+        self.update(MAIN, BACKUP, mtu_main=1280, mtu_backup=1500)
+        state = dict(generation=self.path.stat().st_mtime_ns, stamp=time.monotonic(),
+                     latency={"vlmain": 42, "vlbackup": 43},
+                     mtu_actual={"vlmain": 1280, "vlbackup": 1490})
+        config.save(self.base / "state.json", state)
+        result = config.status(self.base, self.base)
+        self.assertEqual((result["main"]["mtu"], result["main"]["mtu_actual"]), (1280, 1280))
+        self.assertEqual((result["backup"]["mtu"], result["backup"]["mtu_actual"]), (1500, 1490))
+        config.save(self.base / "state.json", dict(state, stamp=state["stamp"] - 30))
+        self.assertIsNone(config.status(self.base, self.base)["backup"]["mtu_actual"])
+
+    def test_tuning_before_first_pair(self):
+        self.update(mtu_main=1380, mtu_backup=1420)
+        self.update(MAIN, BACKUP)
+        cfg = config.read(self.path)
+        self.assertEqual((config.mtu_for(cfg, "main"), config.mtu_for(cfg, "backup")), (1380, 1420))
