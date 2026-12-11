@@ -1,4 +1,5 @@
-"""Installer proxy regression tests; never modify /data or systemd."""
+"""Installer regression tests; never modify /data or systemd."""
+import errno
 import http.server
 import os
 from pathlib import Path
@@ -12,6 +13,13 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from argparse import Namespace
+from functools import partial
+from unittest.mock import patch
+
+import ctl
+from test_config import CFG
+from vless import config
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
 PREFIX = SCRIPT.read_text().split('\nparse_proxy "$@"\n', 1)[0]
@@ -28,6 +36,156 @@ def clean_env(**extra):
 def run_prefix(script, *args, env=None, timeout=30):
     return subprocess.run(["bash", "-c", PREFIX + "\n" + script, "installer-test", *args],
                           env=env or clean_env(), capture_output=True, timeout=timeout)
+
+
+class FirstInstall(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.path = self.base / "config.json"
+        self.args = Namespace(cmd="setup", rail=CFG["rail"], web="192.168.10.1", port=4443, vps=True)
+        self.update = partial(config.update, directory=self.base)
+
+        def mock_attr(obj, name, **kwargs):
+            change = patch.object(obj, name, **kwargs)
+            self.addCleanup(change.stop)
+            return change.start()
+
+        mock_attr(ctl, "BASE", new=self.base)
+        mock_attr(config, "update", new=self.update)
+        mock_attr(ctl, "choose_rail", return_value=CFG.copy())
+        check_output = subprocess.check_output
+        mock_attr(ctl.subprocess, "check_output", side_effect=lambda command, **kw:
+                  "" if command[0] == "ip" else check_output(command, **kw))
+        mock_attr(ctl, "service", side_effect=AssertionError("unexpected service operation"))
+        self.vps = mock_attr(ctl, "setup_vps")
+        self.bind = mock_attr(ctl.socket, "socket").return_value.__enter__.return_value.bind
+
+    def test_busy_port_precedes_config_and_vps(self):
+        self.bind.side_effect = OSError(errno.EADDRINUSE, "Address already in use")
+        with self.assertRaises(OSError):
+            ctl.setup(self.args)
+        self.vps.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.base / "web.json").exists())
+
+    def test_password_mismatch_does_not_block_retry(self):
+        with patch.object(ctl, "secret", side_effect=["first", "second"]):
+            with self.assertRaisesRegex(ValueError, "не совпадают"):
+                ctl.setup(self.args)
+        self.vps.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.base / "web.auth").exists())
+
+    def test_web_failure_keeps_existing_files(self):
+        for name in ("web.auth", "web.key", "web.crt"):
+            (self.base / name).write_bytes(b"existing" * 6)
+        with patch.object(ctl.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "openssl")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                ctl.setup(self.args)
+        self.vps.assert_not_called()
+        self.assertFalse(self.path.exists())
+        for name in ("web.auth", "web.key", "web.crt"):
+            self.assertEqual((self.base / name).read_bytes(), b"existing" * 6)
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+    def test_retry_on_free_port_creates_usable_panel(self):
+        self.args.vps = False
+        self.bind.side_effect = [OSError(errno.EADDRINUSE, "Address already in use"), None]
+        with self.assertRaises(OSError):
+            ctl.setup(self.args)
+        self.args.port += 1
+        with patch.object(ctl, "secret", return_value="example-password"):
+            ctl.setup(self.args)
+        self.assertEqual(config.read(self.path)["rail"], CFG["rail"])
+        self.assertEqual(config.read(self.base / "web.json"),
+                         dict(bind=self.args.web, port=self.args.port))
+        self.assertTrue(ctl.web.verify_password(self.base, "example-password"))
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            str(self.base / "web.crt"), str(self.base / "web.key"))
+
+    def test_interrupted_vps_removes_only_new_unchanged_draft(self):
+        self.args.web = None
+        self.vps.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.setup(self.args)
+        self.assertFalse(self.path.exists())
+        self.update(route=CFG.copy())
+        original = self.path.read_bytes()
+        with self.assertRaises(KeyboardInterrupt):
+            ctl.setup(self.args)
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def panel_files(self):
+        return {p.name: p.read_bytes() for p in self.base.glob("web.*")}
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+    def test_interrupted_web_vps_discards_password_and_tls(self):
+        def cancel():
+            self.assertEqual(self.panel_files(), {})
+            stage, = self.base.glob(".web-*")
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o700)
+            self.assertEqual({p.name for p in stage.iterdir()},
+                             {"web.auth", "web.key", "web.crt", "web.json"})
+            raise KeyboardInterrupt
+
+        self.vps.side_effect = cancel
+        with patch.object(ctl, "secret", return_value="example-password"):
+            with self.assertRaises(KeyboardInterrupt):
+                ctl.setup(self.args)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.panel_files(), {})
+        self.assertFalse(list(self.base.glob(".web-*")))
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+    def test_new_address_keeps_old_panel_on_setup_and_publish_failures(self):
+        self.args.vps = False
+        with patch.object(ctl, "secret", return_value="example-password"):
+            ctl.setup(self.args)
+        original = self.panel_files()
+        self.args.web = "192.168.10.2"
+        self.args.vps = True
+        self.vps.side_effect = ValueError("cancelled")
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            ctl.setup(self.args)
+        self.assertEqual(self.panel_files(), original)
+        self.assertFalse(list(self.base.glob(".web-*")))
+
+        # A late write failure must roll back both published TLS files.
+        replace = os.replace
+        def fail_settings(src, dst):
+            if dst == self.base / "web.json" and Path(src).name == "web.json":
+                raise OSError("failed to publish web.json")
+            return replace(src, dst)
+
+        with patch.object(ctl.os, "replace", side_effect=fail_settings):
+            with self.assertRaisesRegex(OSError, "failed to publish web.json"):
+                ctl.web_setup(self.args.web, self.args.port)
+        self.assertEqual(self.panel_files(), original)
+        self.assertFalse(list(self.base.glob(".web-*")))
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+    def test_password_created_during_provisioning_is_preserved(self):
+        self.vps.side_effect = lambda: (self.base / "web.auth").write_bytes(b"x" * 48)
+        with patch.object(ctl, "secret", return_value="example-password"):
+            with self.assertRaisesRegex(ValueError, "web.auth"):
+                ctl.setup(self.args)
+        self.assertEqual(self.panel_files(), {"web.auth": b"x" * 48})
+        self.assertFalse(self.path.exists())
+        self.assertFalse(list(self.base.glob(".web-*")))
+
+    def test_vps_failure_does_not_delete_changed_config(self):
+        self.args.web = None
+
+        def concurrent_edit():
+            self.update(recover=321)
+            raise ValueError("cancelled")
+
+        self.vps.side_effect = concurrent_edit
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            ctl.setup(self.args)
+        self.assertEqual(config.read(self.path)["recover"], 321)
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("curl"), "bash and curl needed")

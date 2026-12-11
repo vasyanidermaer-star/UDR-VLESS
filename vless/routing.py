@@ -80,48 +80,49 @@ def _dest_terms(args, sets):
     return terms, None
 
 
-def _native_local_dns_companion(chain, args, previous):
-    """Recognize the exact UniFi local DNS companion to an Internet PBR.
+def _native_local_dns_companions(chain, rules):
+    """Return MARK indices for complete UniFi 6.1.7 TCP + UDP DNS pairs.
 
-    UniFi OS 6.1.7 emits a non-local source-set MARK + RETURN and two
-    local-network-only TCP/UDP 53 MARK + RETURN rules for that same source
-    set and mark. Local destinations are already handled by our policy.
-    Do not ignore arbitrary port/protocol-specific routes, external DNS,
-    different source sets, or unfamiliar rule shapes.
+    Each MARK needs its own adjacent RETURN, and both local DNS rules must
+    refer to the same preceding non-local assignment, including its mask.
+    NFLOG lines preceding a MARK are immaterial. Unknown shapes are left
+    for the normal conservative selector checks.
     """
     if chain != "UBIOS_PREROUTING_PBR":
-        return False
+        return set()
 
     def without_comment(rule):
-        result = list(rule)
-        for i in range(len(result)-3):
-            if result[i:i+3] == ["-m", "comment", "--comment"]:
-                del result[i:i+4]
-                break
-        return result
+        for i in range(len(rule) - 3):
+            if rule[i:i+3] == ["-m", "comment", "--comment"]:
+                return rule[:i] + rule[i+4:]
+        return rule
 
-    a = without_comment(args)
-    if len(a) != 20 or a[0] != "-p" or a[1] not in ("tcp", "udp"):
-        return False
-    proto = a[1]
-    if (a[2:5] != ["-m", "set", "--match-set"]
-            or not re.fullmatch(r"UBIOS(?:4)?_?trafficroute_net4_[0-9]+", a[5], re.I)
-            or a[6:10] != ["src", "-m", "set", "--match-set"]
-            or not _local_set(a[10])
-            or a[11:16] != ["dst", "-m", proto, "--dport", "53"]
-            or a[16:19] != ["-j", "MARK", "--set-xmark"]):
-        return False
-    source, local, assignment = a[5], a[10], a[19]
-    broad = ["-m", "set", "--match-set", source, "src",
-             "-m", "set", "!", "--match-set", local, "dst"]
-    mark_rule = broad + ["-j", "MARK", "--set-xmark", assignment]
-    return_rule = broad + ["-j", "RETURN"]
-    # Require the preceding MARK and adjacent RETURN, not just another
-    # rule sharing the same masked PBR value. The raw assignment (including
-    # kill-switch bit and mask) must match exactly.
-    earlier = [without_comment(rule) for rule in previous]
-    return any(x == mark_rule and y == return_rule
-               for x, y in zip(earlier, earlier[1:]))
+    plain = [without_comment(rule) for rule in rules]
+    assignments, pairs = {}, {}
+    for index, args in enumerate(plain[:-1]):
+        if (args[-4:-1] != ["-j", "MARK", "--set-xmark"] or
+                plain[index+1] != args[:-4] + ["-j", "RETURN"]):
+            continue
+        if len(args) == 15:
+            assignments[tuple(args)] = index
+            continue
+        if len(args) != 20 or args[0] != "-p" or args[1] not in ("tcp", "udp"):
+            continue
+        proto, source, local = args[1], args[5], args[10]
+        if (args[2:5] != ["-m", "set", "--match-set"]
+                or not re.fullmatch(r"UBIOS(?:4)?_?trafficroute_net4_[0-9]+", source, re.I)
+                or args[6:10] != ["src", "-m", "set", "--match-set"]
+                or not _local_set(local)
+                or args[11:16] != ["dst", "-m", proto, "--dport", "53"]):
+            continue
+        broad = ("-m", "set", "--match-set", source, "src",
+                 "-m", "set", "!", "--match-set", local, "dst", *args[-4:])
+        parent = assignments.get(broad)
+        if parent is not None:
+            pairs.setdefault(parent, []).append((proto, index))
+    return {index for group in pairs.values()
+            if len(group) == 2 and {p for p, _ in group} == {"tcp", "udp"}
+            for _, index in group}
 
 
 def native_keep_detail(mark, lines, sets):
@@ -171,6 +172,7 @@ def native_keep_detail(mark, lines, sets):
         if chain in trail or len(trail) >= 16:
             raise ValueError("Цикл или слишком глубокая цепочка PBR.")
         rules = chains.get(chain, ())
+        companions = _native_local_dns_companions(chain, rules) if not (inherited_error or inherited) else set()
         for index, args in enumerate(rules):
             visits += 1
             if visits > 20000:
@@ -192,8 +194,7 @@ def native_keep_detail(mark, lines, sets):
                 if changed & mask != mask:
                     raise ValueError("Метка PBR найдена, но маска неполная: " + raw)
                 found += 1
-                if (not inherited_error and not inherited and
-                        _native_local_dns_companion(chain, args, rules[:index])):
+                if index in companions:
                     local_dns += 1
                     continue
                 terms, error = _dest_terms(args, sets)
@@ -515,20 +516,26 @@ class Manager:
         self.protected = set()
         self.missing = []
         self.last_active = None
-        self.next_keep = 0
+        self.prune_pending = False
 
     def reconcile(self, cfg, active, ips, pbr_ok=True):
         d = policy.normalize(cfg.get("routing"))
         with self.lock:
-            if not policy.enabled(d) and self.initialized and not policy.enabled(self.d) and not self.error:
-                self.d = d
-                return
             try:
                 if not policy.enabled(d):
+                    if self.initialized and not policy.enabled(self.d) and not self.error:
+                        # A worker may have been inside ipset swap during
+                        # cleanup. Wait for a later tick, never block failover.
+                        if self.prune_pending and not self.lists.busy():
+                            self.lists.prune()
+                            self.prune_pending = False
+                        self.d = d
+                        return
                     self.cleanup()
                     self.d, self.error, self.warning = d, None, None
                     self.listset, self.keep, self.last_active = None, None, active
                     self.keep_reason = None
+                    self.missing = []
                     self.initialized, self.ready = True, False
                     return
                 if not shutil.which("ipset"):
@@ -586,11 +593,12 @@ class Manager:
                 if (d["direct_domains"] or d["tunnel_domains"]) and not (dns["router"] or
                         (dns["intercept"] and dns["intercept_target"] == "proxy")):
                     self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
-                if not (self.lists.thread and self.lists.thread.is_alive()):
+                if not self.lists.busy():
                     key = routelists.key_for(d)
                     # A worker may have finished AFTER prepare() took its
                     # readiness snapshot. Never prune the current key.
                     self.lists.prune(self.listset or (routelists.PREFIX + key if key else None))
+                    self.prune_pending = False
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.error = str(exc)[:220]
                 self.ready = False
@@ -624,6 +632,7 @@ class Manager:
                 routelists.restore("\n".join(lines) + "\n", timeout=3)
 
     def cleanup(self):
+        self.lists.reset()
         for definition in reversed(TABLES):
             self.chains.sync(definition)
         if shutil.which("ipset"):
@@ -631,7 +640,8 @@ class Manager:
             for name in DOMSETS:
                 if name in names:
                     pbr._run("ipset", "destroy", name)
-            if not (self.lists.thread and self.lists.thread.is_alive()):
+            self.prune_pending = self.lists.busy()
+            if not self.prune_pending:
                 self.lists.prune()
 
     def status(self):

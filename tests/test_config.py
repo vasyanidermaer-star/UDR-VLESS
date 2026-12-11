@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import socket
 import tempfile
 import time
 import unittest
@@ -65,10 +66,55 @@ class Configuration(unittest.TestCase):
         self.assertFalse((self.base / "previous.json").exists())
 
     def test_unavailable_dns_on_unchanged_server(self):
-        self.update(MAIN, BACKUP)
-        with patch("vless.config.resolve", side_effect=[ValueError(), "192.0.2.25"]):
+        domain = MAIN.replace("192.0.2.10", "one.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
             self.update("", BACKUP.replace(".20:", ".25:"))
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                self.update(domain.replace("one.example.test", "other.example.test"))
         self.assertEqual(config.read(self.path)["ips"], ["192.0.2.10", "192.0.2.25"])
+
+    def test_rollback_uses_only_valid_addresses_from_previous_snapshot(self):
+        domain = BACKUP.replace("192.0.2.20", "backup.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.20"):
+            self.update(MAIN, domain)
+        self.update("", BACKUP.replace(".20:", ".25:"))
+        original = self.path.read_bytes()
+        previous = self.base / "previous.json"
+        snapshot = config.read(previous)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
+            for ips in (None, [], ["192.0.2.10"], ["192.0.2.10", "127.0.0.1"],
+                        ["192.0.2.10", "198.18.253.2"], ["192.0.2.10", "192.0.2.10"],
+                        ["192.0.2.10", 123], ["192.0.2.10", "bad"]):
+                with self.subTest(ips=ips):
+                    config.save(previous, dict(snapshot, ips=ips))
+                    with self.assertRaises(ValueError):
+                        self.update(rollback=True)
+                    self.assertEqual(self.path.read_bytes(), original)
+            config.save(previous, snapshot)
+            with patch("vless.config.check", side_effect=ValueError("Xray")):
+                with self.assertRaisesRegex(ValueError, "Xray"):
+                    self.update(rollback=True)
+            self.assertEqual(self.path.read_bytes(), original)
+            self.update(rollback=True)
+        restored = config.read(self.path)
+        self.assertEqual((restored["backup"], restored["ips"]), (domain, snapshot["ips"]))
+
+    def test_rollback_does_not_mask_invalid_or_negative_dns_responses(self):
+        domain = MAIN.replace("192.0.2.10", "old.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        self.update(MAIN, BACKUP)
+        original = self.path.read_bytes()
+        for answer in ("invalid", "127.0.0.1", "192.0.2.20", socket.gaierror(socket.EAI_NONAME, "")):
+            with self.subTest(answer=answer), patch("vless.config.socket.gethostbyname", side_effect=[answer]):
+                with self.assertRaises(ValueError):
+                    self.update(rollback=True)
+                self.assertEqual(self.path.read_bytes(), original)
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.30"):
+            self.update(rollback=True)
+        self.assertEqual(config.read(self.path)["ips"], ["192.0.2.30", "192.0.2.20"])
 
     def test_sanitized_status_and_stale_state(self):
         self.update(MAIN, BACKUP)

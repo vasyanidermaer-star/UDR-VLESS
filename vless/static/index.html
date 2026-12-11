@@ -109,7 +109,12 @@
             <p class="dns-note">Интерфейс ищется по существующему маршруту в main. Не создаёт VPN-сервер и не изменяет его настройки. Нераспознанные подсети показываются в статусе.</p>
           </details>
         </fieldset>
-        <div class="row actions tuning-actions"><span id="rt-result" role="status"></span><button id="rt-refresh" class="quiet" type="button">Обновить списки</button><button id="rt-apply" type="submit" disabled>Сохранить</button></div>
+        <div class="row actions tuning-actions">
+          <span id="rt-result" role="status"></span>
+          <button id="rt-reload" class="quiet" type="button" hidden>Перечитать</button>
+          <button id="rt-refresh" class="quiet" type="button">Обновить списки</button>
+          <button id="rt-apply" type="submit" disabled>Сохранить</button>
+        </div>
         <div id="rt-status" class="dns-note" role="status"></div>
         <details>
           <summary>Проверить маршрут домена</summary>
@@ -155,6 +160,7 @@
         </fieldset>
         <div class="row actions tuning-actions">
           <span id="dns-result" role="status"></span>
+          <button id="dns-reload" class="quiet" type="button" hidden>Перечитать</button>
           <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
         </div>
         <div id="dns-status" class="dns-note" role="status"></div>

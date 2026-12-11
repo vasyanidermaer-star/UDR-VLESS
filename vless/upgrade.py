@@ -131,7 +131,23 @@ def service(*args, check=True):
         raise RuntimeError("systemctl: не удалось выполнить " + args[0]) from None
     if check and p.returncode:
         raise RuntimeError("systemctl: ошибка " + " ".join(args))
-    return p.returncode == 0
+    return p
+
+
+def service_state(name):
+    """Distinguish a missing unit from a stopped one and a failed D-Bus query."""
+    result = service("show", "--property=LoadState,ActiveState", name + ".service", check=False)
+    fields = sorted(result.stdout.splitlines())
+    if result.returncode in (0, 4) and fields == [b"ActiveState=inactive", b"LoadState=not-found"]:
+        return "missing"
+    if result.returncode == 0:
+        for state in ("active", "inactive", "failed"):
+            if fields == [b"ActiveState=" + state.encode(), b"LoadState=loaded"]:
+                return state
+    # In particular, "activating" can mean that Restart=always is about to
+    # relaunch a service. Stopping it as "inactive" would cancel the restart.
+    raise RuntimeError("Не удалось определить стабильное состояние службы " + name +
+                       ". Проверьте systemctl status и повторите обновление.")
 
 
 def _copy_unit(src, dst):
@@ -165,7 +181,8 @@ def install_update(base, stage, units):
         old, new = base / name, stage / name
         if not old.exists() or old.is_symlink() or not new.exists() or new.is_symlink():
             raise ValueError("Неполная установка: " + name + ". Используйте восстановление.")
-    active = {name: service("is-active", "--quiet", name, check=False) for name in SERVICES}
+    states = {name: service_state(name) for name in SERVICES}
+    active = [name for name in SERVICES if states[name] == "active"]
     backup = backup_dir(base)
     print("Резервная копия перед обновлением: " + str(backup), flush=True)
     release = backup / "release"
@@ -182,7 +199,7 @@ def install_update(base, stage, units):
             # Downloads/verification are completed before entering this step.
             # Quiesce both services so the snapshot includes the last saved state.
             for name in reversed(SERVICES):
-                if active[name] or (units / (name + ".service")).exists():
+                if states[name] != "missing":
                     stopped.append(name)
                     service("stop", name)
             expected = snapshot(base, backup)
@@ -213,13 +230,12 @@ def install_update(base, stage, units):
             if signature(base) != expected:
                 raise RuntimeError("Настройки изменились во время обновления.")
             service("daemon-reload")
-            for name in SERVICES:
-                if active[name]:
-                    service("start", name)
-            if any(active.values()):
+            for name in active:
+                service("start", name)
+            if active:
                 time.sleep(2)
-                for name in SERVICES:
-                    if active[name] and not service("is-active", "--quiet", name, check=False):
+                for name in active:
+                    if service_state(name) != "active":
                         raise RuntimeError("Не запустилась прежняя активная служба " + name)
             # List cache can legitimately be refreshed by the new monitor.
             if signature(base, CRITICAL) != critical:
@@ -230,7 +246,7 @@ def install_update(base, stage, units):
             try:
                 if moved or unit_changes:
                     for name in reversed(SERVICES):
-                        if active[name] or name in stopped:
+                        if name in active or name in stopped:
                             service("stop", name, check=False)
                     for name in reversed(moved):
                         target = base / name
@@ -246,11 +262,11 @@ def install_update(base, stage, units):
                         else:
                             target.unlink(missing_ok=True)
                     service("daemon-reload")
-                for name in SERVICES:
-                    if active[name] and name in stopped:
+                for name in active:
+                    if name in stopped:
                         service("start", name)
-                for name in SERVICES:
-                    if active[name] and not service("is-active", "--quiet", name, check=False):
+                for name in active:
+                    if service_state(name) != "active":
                         raise RuntimeError("Прежняя служба не запустилась: " + name)
                 print("Обновление отменено; прежние файлы программы и службы восстановлены.", flush=True)
             except BaseException:

@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from vless import pbr
+from vless import dns, pbr
 
 
 RULE = "32504:\tfrom all fwmark 0x21540000/0x3ffe0000 lookup 178.wgclt1\n"
@@ -57,8 +57,11 @@ class Router:
                              [shlex.join(("-A", chain) + r) for r in entries])
         self.changes.append(args)
         if action == "-I":
-            assert args[7] == "1"
-            entries.insert(0, args[8:])
+            if (cmd, table, chain) != ("iptables", "mangle", "FORWARD"):
+                assert args[7] == "1"
+            index = int(args[7]) - 1
+            assert 0 <= index <= len(entries)
+            entries.insert(index, args[8:])
         else:
             assert action == "-D"
             entries.remove(args[7:])
@@ -146,6 +149,31 @@ class PBRTest(unittest.TestCase):
         self.assertTrue(self.r.has_route("vlmain"))
         self.assertEqual(self.r.chains[FILTER][3:], [("-j", "OTHER"), ("-j", "UBIOS_FORWARD")])
         self.assertIn("DROP", self.r.chains[V6][0])
+
+    def test_dns_forward_precedes_mss_across_unifi_rebuilds(self):
+        chain = ("iptables", "mangle", "FORWARD")
+        specs = ["-i br0 -p %s --dport 53 -j DROP" % proto for proto in ("udp", "tcp")]
+        dns._sync(chain, specs)
+        entries = self.r.chains[chain]
+        for pos in (0, 1, 2, 4):
+            with self.subTest(pos=pos):
+                other = ("-j", "UBIOS_%d" % pos)
+                entries.insert(pos, other)
+                pbr.reconcile(CFG, "vlmain")
+                dns._sync(chain, specs)
+                self.assertEqual([r[-1] for r in entries[:2]], ["DROP", "DROP"])
+                self.assertTrue(all("TCPMSS" in r for r in entries[2:6]))
+                self.assertIn(other, entries[6:])
+                self.assertTrue(self.r.guarded())
+                self.r.changes.clear()
+                pbr.reconcile(CFG, "vlmain")
+                dns._sync(chain, specs)
+                self.assertFalse(self.r.changes)
+        dns._sync(chain, [])
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        self.assertFalse(self.r.changes)
+        self.assertTrue(all("TCPMSS" in r for r in entries[:4]))
 
     def test_profile_drift(self):
         pbr.reconcile(CFG, "vlmain")

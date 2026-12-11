@@ -11,19 +11,36 @@ const occupied = () => busy || running || toolRunning;
 const dnsBools = ["intercept","router","block_dot","cloud"];
 const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
-let dnsSaved = null, dnsDirty = false;
+let dnsSaved = null, dnsDirty = false, dnsTag = null;
 const rtKeys = ["mode","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
   "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
 const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
 const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["ru"], {type:"region"}) : null;
+const englishNames = countryNames && new Intl.DisplayNames(["en"], {type:"region"});
 const countryName = code => countryNames ? countryNames.of(code.toUpperCase()) : code.toUpperCase();
-let rtSaved = null, rtDirty = false, rtBusy = false;
+let rtSaved = null, rtDirty = false, rtBusy = false, rtTag = null;
 const countryInputs = new Map();
 for (const code of rtCodes.sort((a,b)=>countryName(a).localeCompare(countryName(b),"ru"))) {
   const label=document.createElement("label"), input=document.createElement("input"), span=document.createElement("span");
   input.type="checkbox"; input.value=code;
   span.textContent=countryName(code)+" ("+code.toUpperCase()+")";
+  label.dataset.search = [code, countryName(code), englishNames?.of(code.toUpperCase())].join(" ").toLowerCase();
   label.append(input,span); el("rt-countries").append(label); countryInputs.set(code,input);
+}
+function filterCountries() {
+  const query = el("rt-country-search").value.toLowerCase().trim();
+  for (const input of countryInputs.values()) {
+    const label = input.parentElement;
+    label.hidden = !label.dataset.search.includes(query);
+  }
+}
+el("rt-country-search").oninput = filterCountries;
+
+// DNS and routing share an ETag. While the form is dirty a new ETag is
+// safe only if this entire section is unchanged from the draft's base.
+function sameSection(saved, current) {
+  return saved && Object.keys(saved).length === Object.keys(current).length &&
+    Object.keys(saved).every(key => saved[key] === current[key]);
 }
 function rtCountries() {
   return [...countryInputs].filter(([,v])=>v.checked).map(([k])=>k).sort().join(" ");
@@ -43,6 +60,8 @@ function rtButtons() {
   const disabled=occupied()||rtBusy||!rtSaved;
   el("routing-fields").disabled=disabled;
   el("rt-apply").disabled=disabled||!rtDirty||(geo&&!rtCountries());
+  el("rt-reload").disabled=disabled;
+  if (!rtDirty) el("rt-reload").hidden=true;
   el("rt-refresh").disabled=disabled||rtDirty||rtSaved?.mode==="all"||Boolean(latest?.routing_status?.lists?.downloading);
   el("rt-check").disabled=disabled;
 }
@@ -50,9 +69,10 @@ function showRouting(data) {
   const d=data.routing, s=data.routing_status, l=s?.lists;
   const configured=Boolean(data.rail&&data.main?.host&&data.backup?.host&&d);
   el("routing-config").hidden=!configured;
-  rtSaved=configured?d:null;
   if (!configured) return;
+  if (!rtDirty || sameSection(rtSaved, d)) rtTag=data.etag;
   if (!rtDirty) {
+    rtSaved=d;
     for(const k of rtKeys) el("rt-"+k).value=d[k]??"";
     const selected=new Set((d.countries||"").split(" "));
     for(const [code,input] of countryInputs) input.checked=selected.has(code);
@@ -71,10 +91,6 @@ function editRouting() {
   rtDirty=Object.keys(v).some(k=>v[k]!==rtSaved[k]);
   rtResult("");rtButtons();
 }
-el("rt-country-search").oninput=()=>{
-  const q=el("rt-country-search").value.toLowerCase().trim();
-  for(const [code,input] of countryInputs) input.parentElement.hidden=!(code+" "+countryName(code)).toLowerCase().includes(q);
-};
 
 function dnsValue() {
   const values = {};
@@ -84,6 +100,8 @@ function dnsValue() {
 }
 function dnsButtons() {
   el("dns-fields").disabled = occupied() || !dnsSaved;
+  el("dns-reload").disabled = el("dns-fields").disabled;
+  if (!dnsDirty) el("dns-reload").hidden = true;
   el("dns-apply").disabled = el("dns-fields").disabled || !dnsDirty || !el("dns-config").checkValidity();
 }
 function dnsResult(value, ok=null) {
@@ -93,9 +111,10 @@ function showDNS(data) {
   const d = data.dns, state = data.dns_status;
   const configured = Boolean(data.rail && data.main?.host && data.backup?.host && d);
   el("dns-config").hidden = !configured;
-  dnsSaved = configured ? d : null;
   if (!configured) return;
+  if (!dnsDirty || sameSection(dnsSaved, d)) dnsTag = data.etag;
   if (!dnsDirty) {
+    dnsSaved = d;
     for (const k of dnsBools) el("dns-"+k).checked=Boolean(d[k]);
     for (const k of dnsStrings) el("dns-"+k).value=d[k] ?? "";
   }
@@ -196,22 +215,29 @@ function result(text, ok = null, waiting = false) {
   output.toggleAttribute("data-running", waiting);
 }
 
-async function api(path, body) {
+async function api(path, body, etag) {
+  const session = token;
   const signal = new AbortController();
   const timeout = setTimeout(() => signal.abort(), body ? 90000 : 12000);
   try {
     const options = {cache:"no-store", mode:"same-origin", signal:signal.signal};
     if (body) Object.assign(options, {method:"POST", body:JSON.stringify(body),
       headers:{"Content-Type":"application/json", "X-CSRF":token}});
+    if (path === "dns" || path === "routing") {
+      if (!etag) throw Object.assign(new Error("Не получена версия настроек."), {status:428});
+      options.headers["If-Match"] = etag;
+    }
     const res = await fetch("/api/" + path, options);
     const data = await res.json();
+    if (session !== token) return null;
     if (res.status === 401 && path !== "login") {
       const expired = Boolean(token);
       signedOut();
       message(expired ? "Сеанс истёк. Войдите заново." : "");
       return null;
     }
-    if (!res.ok) throw new Error(data.error || "Ошибка запроса.");
+    if (!res.ok) throw Object.assign(new Error(data.error || "Ошибка запроса."), {status:res.status});
+    if (path === "status") data.etag = res.headers.get("ETag");
     return data;
   } finally {
     clearTimeout(timeout);
@@ -353,6 +379,8 @@ function signedOut() {
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
+  rtTag = dnsTag = null;
+  filterCountries();
   resetEditors();
   clearSecrets();
   result("");
@@ -530,6 +558,38 @@ el("tuning").onsubmit = async event => {
   catch(e) {tuningDirty.clear(); tuningResult(e.message,false);}
   finally {busy = el("logout").disabled = false; buttons(); if(token) refresh();}
 };
+function saveError(error, prefix, report) {
+  const reason = {
+    409: "Выполняется другая операция. Повторите сохранение позже.",
+    412: "Настройки изменились на роутере. Нажмите «Перечитать», чтобы загрузить их.",
+    428: "Не получена версия настроек. Нажмите «Перечитать»."
+  }[error.status];
+  if (!reason) return report(error.message, false);
+  el(prefix+"-reload").hidden = false;
+  report(reason + " Ваши правки остались в форме.", false);
+}
+
+async function reloadSection(section) {
+  const dns = section === "dns", report = dns ? dnsResult : rtResult;
+  const label = dns ? "DNS" : "маршрутизации";
+  if (!confirm("Перечитать настройки " + label + " с роутера? Несохранённые изменения в этой форме будут удалены.")) return;
+  sequence++; clearTimeout(timer); busy = el("logout").disabled = true; buttons();
+  try {
+    const data = await api("status");
+    if (!data) return;
+    if (!data.etag || !data[section] || !data.rail || !data.main?.host || !data.backup?.host)
+      throw new Error("Не удалось получить актуальные настройки.");
+    if (dns) dnsDirty = false; else rtDirty = false;
+    display(data);
+    report("Загружены текущие настройки роутера.", true);
+  } catch (e) {
+    report(e.message + " Ваши правки остались в форме.", false);
+  } finally {
+    busy = el("logout").disabled = false; buttons(); if (token) refresh();
+  }
+}
+el("rt-reload").onclick = () => reloadSection("routing");
+el("dns-reload").onclick = () => reloadSection("dns");
 el("routing-fields").oninput = e => {
   if (e.target.id==="rt-country-search"||e.target.id==="rt-device"||e.target.id==="rt-device-mode") return;
   editRouting();
@@ -540,8 +600,8 @@ el("routing-config").onsubmit=async event=>{
   if(request.native_scope==="full"&&rtSaved?.native_scope!=="full"&&!confirm("Подтверждаете, что выделенный PBR UniFi направляет весь интернет? Явные назначения отдельных доменов/IP из UniFi не будут защищены от сужения GeoIP."))return;
   if(!confirm("Сохранить политику? Явные исключения и GeoIP могут отправлять выбранный трафик напрямую. Не используйте для устройств, где прямой интернет запрещён."))return;
   sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();rtResult("Сохраняю…");
-  try{const data=await api("routing",request);if(data){rtDirty=false;rtResult("Сохранено. Проверьте активный режим и загрузку списков.",true);}}
-  catch(e){rtResult(e.message,false);}
+  try{const data=await api("routing",request,rtTag);if(data){rtDirty=false;rtResult("Сохранено. Проверьте активный режим и загрузку списков.",true);}}
+  catch(e){saveError(e,"rt",rtResult);}
   finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
 };
 el("rt-refresh").onclick=async()=>{
@@ -587,9 +647,9 @@ el("dns-config").onsubmit = async event => {
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   dnsResult("Сохраняю DNS…");
   try {
-    const data=await api("dns", request);
+    const data=await api("dns", request, dnsTag);
     if (data) {dnsDirty=false; dnsResult("Сохранено. Проверьте состояние DNS после применения.",true);}
-  } catch(e) {dnsResult(e.message,false);}
+  } catch(e) {saveError(e,"dns",dnsResult);}
   finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
 };
 el("tools").oninput = toolButtons;

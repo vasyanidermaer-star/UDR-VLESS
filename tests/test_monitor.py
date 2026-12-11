@@ -81,17 +81,43 @@ class PreferenceTest(unittest.TestCase):
         self.assertIsNone(policy.choose(False, False, 95, 60, BACKUP))
 
 
+class UpdatedIPsTest(unittest.TestCase):
+    def test_preflight_with_unchanged_url_and_live_dns(self):
+        old = dict(main="a", backup="b", ips=["1.1.1.1", "2.2.2.2"])
+        live = ["3.3.3.3", "4.4.4.4"]
+        self.assertEqual(monitor.updated_ips(old, dict(old, recover=30), live), live)
+        new = dict(old, ips=["1.1.1.1", "5.5.5.5"])
+        self.assertEqual(monitor.updated_ips(old, new, live), ["3.3.3.3", "5.5.5.5"])
+        self.assertEqual(monitor.updated_ips(old, dict(new, main="c"), live), new["ips"])
+        conflict = dict(old, ips=["1.1.1.1", "3.3.3.3"])
+        self.assertEqual(monitor.updated_ips(old, conflict, live), conflict["ips"])
+
+
 class TransientMTUTest(unittest.TestCase):
+    def test_invalid_persistent_request_cannot_stop_monitor(self):
+        cfg = {"mtu": 1400}
+        with patch("vless.monitor.read", side_effect=RecursionError):
+            self.assertEqual(monitor.transient_config(cfg, 1, MAIN), (cfg, None))
+        job = dict(role="backup", mtu=1380, generation=1, token="a" * 32,
+                   boot_id="current", deadline=10**400)
+        with patch("vless.monitor.read", return_value=job), patch("vless.monitor.boot_id", return_value="current"):
+            self.assertEqual(monitor.transient_config(cfg, 1, MAIN), (cfg, None))
+
     def test_only_inactive_current_unexpired_override(self):
         cfg = {"mtu": 1400}
-        job = {"role": "backup", "mtu": 1380, "generation": 1, "token": "test", "deadline": 200}
-        with patch("vless.monitor.read", return_value=job), patch("vless.monitor.time.monotonic", return_value=100):
+        job = {"role": "backup", "mtu": 1380, "generation": 1, "token": "a" * 32,
+               "deadline": 200, "boot_id": "current"}
+        with patch("vless.monitor.read", return_value=job), patch("vless.monitor.boot_id", return_value="current"), \
+             patch("vless.monitor.time.monotonic", return_value=100):
             effective, token = monitor.transient_config(cfg, 1, MAIN)
             self.assertEqual(effective["mtu_backup"], 1380)
-            self.assertEqual(token, "test")
+            self.assertEqual(token, job["token"])
             self.assertEqual(cfg, {"mtu": 1400})
             self.assertEqual(monitor.transient_config(cfg, 1, BACKUP), (cfg, None))
             self.assertEqual(monitor.transient_config(cfg, 2, MAIN), (cfg, None))
+            job["boot_id"] = "previous"
+            self.assertEqual(monitor.transient_config(cfg, 1, MAIN), (cfg, None))
+            job["boot_id"] = "current"
             job["deadline"] = 99
             self.assertEqual(monitor.transient_config(cfg, 1, MAIN), (cfg, None))
 

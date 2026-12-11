@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from vless import web
+from vless import config, web
 
 
 class WebPolicy(unittest.TestCase):
@@ -160,11 +160,14 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/dns", data, Origin="null")[0], 403)
         with self.panel.updating:
             self.assertEqual(self.call("/api/dns", data)[0], 409)
+        self.assertEqual(self.call("/api/dns", data)[0], 428)
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.headers["If-Match"] = self.received["ETag"]
         with patch("vless.web.config.update_dns", return_value=data) as edit:
             code, body = self.call("/api/dns", data)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(body)["dns"], data)
-            edit.assert_called_once_with(data, directory=self.dir)
+            edit.assert_called_once_with(data, directory=self.dir, expected=self.headers["If-Match"])
             edit.side_effect = ValueError("Invalid DNS")
             self.assertEqual(self.call("/api/dns", data)[0], 400)
             self.assertFalse(self.panel.updating.locked())
@@ -179,11 +182,14 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/routing", data, Origin="null")[0], 403)
         with self.panel.updating:
             self.assertEqual(self.call("/api/routing", data)[0], 409)
+        self.assertEqual(self.call("/api/routing", data)[0], 428)
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.headers["If-Match"] = self.received["ETag"]
         with patch("vless.web.config.update_routing", return_value=data) as edit:
             code, body = self.call("/api/routing", data)
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(body)["routing"], data)
-            edit.assert_called_once_with(data, directory=self.dir)
+            edit.assert_called_once_with(data, directory=self.dir, expected=self.headers["If-Match"])
             edit.side_effect = ValueError("Invalid routing")
             self.assertEqual(self.call("/api/routing", data)[0], 400)
         with patch("vless.web.config.refresh_lists") as update:
@@ -196,6 +202,37 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/routing/check", {"domain": "example.com"})[0], 200)
             check.assert_called_once_with(directory=self.dir, domain="example.com")
             self.assertEqual(self.call("/api/routing/check", {"domain":"example.com","exec":"x"})[0], 400)
+
+    def test_policy_etag_ignores_metrics_and_rejects_stale_writes(self):
+        self.headers["X-CSRF"] = self.login()
+        path = self.dir / "config.json"
+        config.save(path, {"rail": "wgclt1"})
+        self.status.side_effect = lambda: config.status(self.dir, self.dir)
+        self.assertEqual(self.call("/api/status")[0], 200)
+        old = self.received["ETag"]
+        self.assertRegex(old, r'^"[0-9a-f]{64}"$')
+        config.save(path, {"rail": "wgclt1", "recover": 90})
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.assertEqual(self.received["ETag"], old)
+        self.headers["If-Match"] = old
+        self.assertEqual(self.call("/api/dns", {"mode": "dot"})[0], 200)
+        before = path.read_bytes()
+        for endpoint in ("dns", "routing"):
+            self.assertEqual(self.call("/api/" + endpoint, {})[0], 412)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.assertNotEqual(self.received["ETag"], old)
+        self.headers["If-Match"] = self.received["ETag"]
+        self.assertEqual(self.call("/api/routing", {"countries": "cn"})[0], 200)
+        self.assertEqual(config.read(path)["dns"]["mode"], "dot")
+        self.assertEqual(config.read(path)["recover"], 90)
+
+    def test_request_limit_is_scoped_to_routing(self):
+        self.headers["X-CSRF"] = self.login()
+        self.headers["If-Match"] = self.received["ETag"]
+        for url, length in (("/api/dns", 32768), ("/api/routing", 131072)):
+            with self.subTest(url=url):
+                self.assertEqual(self.call(url, {"data": "x" * length})[0], 413)
 
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}

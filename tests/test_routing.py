@@ -101,6 +101,15 @@ class Policy(unittest.TestCase):
         kept, reason = routing.native_keep_detail(mark, rules, {"UBIOS_local_network"})
         self.assertEqual(kept, [])
         self.assertIn("DNS-правил: 2", reason)
+        # Both protocols and both adjacent RETURNs are required, even if
+        # the non-local MARK was recognized. The protocol order may vary.
+        swapped = "\n".join(base + companions[3:] + companions[:3])
+        self.assertEqual(routing.native_keep(mark, swapped, {"UBIOS_local_network"}), [])
+        for partial in (companions[:3], companions[3:], companions[:-1],
+                        companions[:3] * 2, companions + companions[:3]):
+            with self.subTest(partial=partial):
+                self.assertIsNone(routing.native_keep(mark, "\n".join(base + partial),
+                                                      {"UBIOS_local_network"}))
         # Native explicit destinations are still preserved.
         explicit = prefix + "-d 8.8.8.8/32" + assignment
         self.assertEqual(routing.native_keep(mark, rules + "\n" + explicit,

@@ -13,7 +13,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import dns, dnswire as wire
+from vless import dns, dnswire as wire, pbr
 
 SCRIPT = str(Path(__file__).resolve())
 PYTHON = sys.executable
@@ -101,6 +101,20 @@ def router(client_ns):
     try:
         apply("vlmain")
         assert manager.status()["listeners"] == ["br7", "lo"]
+        # Inspect actual iptables -S output with both rule owners active.
+        # Neither should replace already correct rules on the next tick.
+        pbr._firewall(cfg, "vlmain")
+        apply("vlmain")
+        def forward():
+            return command("iptables", "-t", "mangle", "-S", "FORWARD", capture=True)
+        before = forward()
+        assert before.index(dns.TAG) < before.index("TCPMSS"), before
+        pbr._firewall(cfg, "vlmain")
+        assert forward() == before
+        apply("vlmain")
+        assert forward() == before
+        pbr._firewall(cfg, None, remove=True)
+        print("DNS and PBR share mangle/FORWARD without replacing rules", flush=True)
         ask(client_ns, MAIN_ANSWER, "10.77.0.10")
         ask(client_ns, MAIN_ANSWER, "10.77.0.10", "tcp")
         ask(client_ns, WAN_ANSWER, "10.77.0.11")
@@ -127,6 +141,15 @@ def router(client_ns):
         assert dns.UISET in command("iptables", "-t", "mangle", "-S", "OUTPUT", capture=True)
         assert dns.UISET in command("iptables", "-t", "filter", "-S", "OUTPUT", capture=True)
         print("UniFi cloud DNS answer learned in kernel ipset; mark and guard installed", flush=True)
+        cfg["dns"]["cloud_domains"] = "other.example"
+        apply("vlmain")
+        current = dns._cloud_set(dns.normalized(cfg["dns"]))
+        assert current != dns.UISET
+        assert dns.UISET not in command("ipset", "list", "-n", capture=True).splitlines()
+        assert MAIN_ANSWER not in command("ipset", "list", current, capture=True)
+        ask(None, MAIN_ANSWER, name="www.other.example")
+        command("ipset", "test", current, MAIN_ANSWER)
+        print("Changing cloud domains retires old addresses and learns fresh answers", flush=True)
         cfg["dns"].update(cloud=False, intercept_target="router")
         apply("vlmain")
         ask(client_ns, LOCAL_ANSWER, "10.77.0.10")
@@ -139,7 +162,7 @@ def router(client_ns):
         for key in dns.CHAINS:
             tool, table, chain = key
             assert dns.TAG not in command(tool, "-t", table, "-S", chain, capture=True)
-        assert dns.UISET not in command("ipset", "list", "-n", capture=True)
+        assert not dns._cloud_sets()
         print("Disable restores original DNS path and removes only project rules", flush=True)
     finally:
         manager.close()

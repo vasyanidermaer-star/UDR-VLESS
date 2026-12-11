@@ -139,6 +139,107 @@ class Policy(unittest.TestCase):
         self.assertIsNone(mgr.active)
         self.assertIn("firewall", mgr.status()["error"])
 
+    def test_dot_only_warns_until_bridge_is_available(self):
+        mgr = dns.Manager()
+        cfg = dict(wan="eth3", mark="0x1", dns={"block_dot": True})
+        with patch.object(dns, "bridge_names", side_effect=[[], ["br7"]]), \
+             patch.object(dns, "_sync") as sync, patch.object(dns, "_destroy_set"):
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIn("bridge", mgr.status()["error"])
+            self.assertFalse(any(c.args[1] for c in sync.call_args_list))
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIsNone(mgr.status()["error"])
+            self.assertTrue(any("-i br7" in s and "--dport 853" in s
+                                for c in sync.call_args_list for s in c.args[1]))
+
+
+class CloudRouting(unittest.TestCase):
+    """Keep simulated ipsets and rules alive through controller restarts."""
+    mark = ("iptables", "mangle", "OUTPUT")
+    guard = ("iptables", "filter", "OUTPUT")
+
+    def setUp(self):
+        self.cfg = dict(wan="eth3", mark="0x1", dns=dict(router=True, cloud=True))
+        self.sets = {"UDRVLESS_UI4_custom": {"8.8.8.8"}}
+        self.rules = {}
+        self.fail_mark = False
+        for item in (patch.object(dns.shutil, "which", return_value="/sbin/ipset"),
+                     patch.object(dns.pbr, "_run", side_effect=self.ipset),
+                     patch.object(dns, "_sync", side_effect=self.sync),
+                     patch.object(dns.Manager, "listeners")):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def ipset(self, cmd, op, name, *args):
+        self.assertEqual(cmd, "ipset")
+        if op == "list":
+            return "\n".join(self.sets)
+        if op == "create":
+            self.sets.setdefault(name, set())
+        elif op == "del":
+            self.sets[name].discard(args[0])
+        elif op == "destroy":
+            self.assertFalse(any(name in names for names in self.rules.values()))
+            del self.sets[name]
+        else:
+            self.fail(op)
+
+    def sync(self, key, specs):
+        if self.fail_mark and key == self.mark:
+            raise RuntimeError("MARK failed")
+        self.rules[key] = {s.split("--match-set ")[1].split()[0]
+                           for s in specs if "--match-set " in s}
+        self.assertTrue(self.rules[key] <= self.sets.keys())
+
+    def test_legacy_migration_and_restart_use_only_matching_domains(self):
+        self.sets["UDRVLESS_UI4"] = {"8.8.4.4"}
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIsNone(mgr.error)
+        self.assertNotIn("UDRVLESS_UI4", self.sets)
+        self.assertEqual(self.sets[dns.UISET], set())
+        self.cfg["dns"]["cloud_domains"] = "ui.com ubnt.com"
+        mgr.reconcile(self.cfg, "vlmain", [])
+        target, = self.rules[self.mark]
+        self.assertNotIn(dns.UISET, self.sets)
+        msg = query("www.ui.com")
+        with patch.object(wire, "query_upstream", return_value=response(msg)), \
+             patch.object(dns.subprocess, "run") as restore:
+            restore.return_value.returncode = 0
+            self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), response(msg))
+            self.assertEqual(restore.call_args.kwargs["input"], "add %s 8.8.4.4 timeout 120 -exist\n" % target)
+        self.sets[target].add("8.8.4.4")
+        self.cfg["dns"]["cloud_domains"] = "UBNT.COM ui.com"
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlbackup", [])
+        self.assertEqual(self.sets[target], {"8.8.4.4"})
+        self.assertEqual(self.rules[self.guard], {target})
+        mgr.protect_endpoints(["8.8.4.4"])
+        self.assertEqual(self.sets[target], set())
+        self.cfg["dns"] = {}
+        mgr.reconcile(self.cfg, None, [])
+        self.assertEqual(self.sets, {"UDRVLESS_UI4_custom": {"8.8.8.8"}})
+
+    def test_failed_mark_retains_previous_guard_until_retry(self):
+        dns.Manager().reconcile(self.cfg, "vlmain", [])
+        self.sets[dns.UISET].add("8.8.4.4")
+        self.cfg["dns"]["cloud_domains"] = "example.com"
+        self.fail_mark = True
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIn("MARK failed", mgr.error)
+        self.assertIsNone(mgr.active)
+        self.assertEqual(self.rules[self.mark], {dns.UISET})
+        self.assertIn(dns.UISET, self.rules[self.guard])
+        self.assertEqual(self.sets[dns.UISET], {"8.8.4.4"})
+        self.fail_mark = False
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIsNone(mgr.error)
+        target, = self.rules[self.mark]
+        self.assertEqual(self.rules[self.guard], {target})
+        self.assertNotIn(dns.UISET, self.sets)
+        self.assertEqual(self.sets[target], set())
+
 
 class Transport(unittest.TestCase):
     def test_udp_truncation_uses_tcp_same_tun(self):

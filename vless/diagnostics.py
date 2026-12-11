@@ -156,7 +156,10 @@ def tune(role, progress=lambda message: None):
     state_for(role, generation)
     candidates = [original] + [n for n in CANDIDATES if n != original]
     ip = config.resolve(bench.HOST)
-    override = config.RUN / "mtu-test.json"
+    # The panel cannot write the controller's /run directory. Like the route
+    # check, submit a short-lived request through its private data directory.
+    override = config.BASE / "mtu-test.json"
+    boot = monitor.boot_id()
     rows = []
     owned = set()
     try:
@@ -165,8 +168,11 @@ def tune(role, progress=lambda message: None):
             progress("Проверяю MTU %d через %s…" % (mtu, name))
             token = secrets.token_hex(16)
             owned.add(token)
-            config.save(override, dict(role=role, mtu=mtu, generation=generation, token=token,
-                                       deadline=time.monotonic() + 235))
+            try:
+                config.save(override, dict(role=role, mtu=mtu, generation=generation, token=token,
+                                           boot_id=boot, deadline=time.monotonic() + 235))
+            except OSError:
+                raise ValueError("Не удалось записать запрос подбора MTU. Проверьте права и место в /data.") from None
             try:
                 state = wait_candidate(role, generation, token, mtu)
                 dns_ok = sum(safe(dns_probe, name) is True for _ in range(3))

@@ -1,5 +1,6 @@
 """Local configuration. Write both URLs atomically after testing both clients."""
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -40,15 +41,45 @@ def save(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def resolve(host):
+class _DNSUnavailable(ValueError):
+    """Only a resolver outage permits reuse of a previously checked address."""
+
+
+def _validate_ip(value):
     try:
-        ip = ipaddress.IPv4Address(socket.gethostbyname(host))
-    except (OSError, ValueError, UnicodeError):
-        raise ValueError("Не удалось получить IPv4 одного из серверов. Проверьте адрес и DNS.") from None
-    if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+        ip = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ValueError("Недопустимый IPv4 сервера.") from None
+    if (str(ip) != value or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
             or ip.is_reserved or str(ip) in TUN_IP.values()):
         raise ValueError("Недопустимый IPv4 сервера.")
     return str(ip)
+
+
+def resolve(host):
+    if host.replace(".", "").isdigit():
+        return _validate_ip(host)
+    try:
+        value = socket.gethostbyname(host)
+    except OSError as exc:
+        # A negative DNS response (e.g. NXDOMAIN) is not a temporary outage.
+        if isinstance(exc, socket.gaierror) and exc.errno not in (socket.EAI_AGAIN, socket.EAI_SYSTEM):
+            raise ValueError("Не удалось получить IPv4 сервера. Проверьте адрес и DNS.") from None
+        raise _DNSUnavailable("DNS недоступен. Не удалось получить IPv4 сервера.") from None
+    except ValueError:
+        raise ValueError("Недопустимое имя сервера.") from None
+    return _validate_ip(value)
+
+
+def link_ip(role, link, host, snapshot):
+    """Resolve first. Only the matching URL and role may reuse a snapshot address."""
+    try:
+        return resolve(host)
+    except _DNSUnavailable:
+        ips = snapshot.get("ips")
+        if snapshot.get(role) != link or not isinstance(ips, list) or len(ips) != len(ROLES):
+            raise
+        return _validate_ip(ips[ROLES.index(role)])
 
 
 def settings(cfg):
@@ -75,17 +106,27 @@ def preference(cfg):
 
 
 def render(cfg, ips):
-    if len(ips) != 2 or ips[0] == ips[1]:
+    if not isinstance(ips, (list, tuple)) or len(ips) != len(ROLES):
+        raise ValueError("Нужны два IPv4-адреса серверов.")
+    if ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
-    return {n: xray_conf(n, srv, ip, mtu_for(cfg, role), cfg["wan"])
-            for role, n, srv, ip in zip(ROLES, NAMES, settings(cfg), ips)}
+    configs = {}
+    for role, name, server, ip in zip(ROLES, NAMES, settings(cfg), ips):
+        # The link parser accepts only canonical IPv4 or a non-numeric DNS name.
+        if server["host"].replace(".", "").isdigit() and server["host"] != ip:
+            raise ValueError("IPv4 сервера не соответствует ссылке.")
+        configs[name] = xray_conf(name, server, _validate_ip(ip), mtu_for(cfg, role), cfg["wan"])
+    return configs
 
 
 def check(directory, configs):
+    # A mixed VPS plan preflights only the manually supplied or retained channel.
+    if not configs or set(configs) - set(NAMES):
+        raise ValueError("Некорректный набор конфигураций Xray.")
     # The files are never passed as strings on the command line. Suppress
     # Xray diagnostics, which can quote invalid tokens or parts of the URI.
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        for name in NAMES:
+        for name in configs:
             path = Path(tmp) / (name + ".json")
             save(path, configs[name])
             try:
@@ -99,7 +140,8 @@ def check(directory, configs):
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
-           mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None):
+           mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None,
+           planned_ips=None):
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
@@ -128,26 +170,27 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
             cfg["preferred"] = preferred
         preference(cfg)
         tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred))
+        snapshot = old
         if rollback:
-            before = read(previous, {})
-            if not before.get("main"):
+            snapshot = read(previous, {})
+            if not isinstance(snapshot, dict) or not all(
+                    isinstance(snapshot.get(k), str) and snapshot[k].strip() for k in ROLES):
                 raise ValueError("Нет предыдущей пары серверов.")
-            main, backup = before["main"], before["backup"]
+            main, backup = snapshot["main"], snapshot["backup"]
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
         if cfg["main"] or cfg["backup"] or (route is None and (not tuning or main or backup or rollback)):
             servers = settings(cfg)
-            if tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
-                ips = list(old["ips"])
+            if planned_ips is not None:
+                # Commit exactly the addresses preflighted before SSH, under the
+                # same optimistic lock. DNS may have changed during deployment.
+                if expected is None or rollback:
+                    raise ValueError("Не удалось подтвердить план установки VPS.")
+                ips = list(planned_ips)
+            elif tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
+                ips = old["ips"]
             else:
-                ips = []
-                for i, (key, server) in enumerate(zip(ROLES, servers)):
-                    try:
-                        ip = resolve(server["host"])
-                    except ValueError:
-                        if cfg[key] != old.get(key) or not old.get("ips"):
-                            raise
-                        ip = old["ips"][i]
-                    ips.append(ip)
+                ips = [link_ip(key, cfg[key], server["host"], snapshot)
+                       for key, server in zip(ROLES, servers)]
             cfg["ips"] = ips
             check(directory, render(cfg, ips))
         if cfg != old:
@@ -157,13 +200,31 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         return cfg
 
 
-def update_dns(value, directory=BASE):
+class PolicyChanged(ValueError):
+    """The settings underlying the submitted form have changed."""
+
+
+def policy_etag(cfg):
+    """Use only editable policy data, never credentials or changing telemetry."""
+    policy = [dnswire.normalize(cfg.get("dns")), routeconfig.normalize(cfg.get("routing"))]
+    raw = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+
+def _check_policy(cfg, expected):
+    # Must run after re-reading the file under the exclusive configuration lock.
+    if expected is not None and policy_etag(cfg) != expected:
+        raise PolicyChanged("Настройки изменились в другом окне или через CLI. Перечитайте их и повторите правку.")
+
+
+def update_dns(value, directory=BASE, *, expected=None):
     """Atomic independent DNS edit: no URL, route or endpoint re-resolution."""
     d = dnswire.normalize(value)
     target = directory / "config.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = read(target, {})
+        _check_policy(cfg, expected)
         if not cfg.get("rail"):
             raise ValueError("Сначала настройте профиль PBR.")
         if (d["router"] or d["intercept"] or d["block_dot"]) and not (cfg.get("main") and cfg.get("backup")):
@@ -178,13 +239,14 @@ def update_dns(value, directory=BASE):
     return d
 
 
-def update_routing(value, directory=BASE):
+def update_routing(value, directory=BASE, *, expected=None):
     """Atomic independent policy edit. Do not resolve VPS or restart Xray."""
     d = routeconfig.normalize(value)
     target = directory / "config.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = read(target, {})
+        _check_policy(cfg, expected)
         if not cfg.get("rail"):
             raise ValueError("Сначала настройте профиль PBR.")
         if routeconfig.enabled(d):

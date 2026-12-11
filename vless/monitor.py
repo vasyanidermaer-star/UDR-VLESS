@@ -186,15 +186,33 @@ def refresh(servers, ips):
     return result
 
 
+def updated_ips(cfg, candidate, ips):
+    """Adopt changed URLs and preflight IPs, keeping other live DNS results."""
+    kept = [candidate["ips"][i] if cfg[role] != candidate[role] or
+            cfg["ips"][i] != candidate["ips"][i] else ips[i]
+            for i, role in enumerate(("main", "backup"))]
+    return kept if kept[0] != kept[1] else candidate["ips"]
+
+
+def boot_id():
+    """A monotonic deadline from a previous boot must never become valid again."""
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+        raise ValueError("Не удалось определить текущую загрузку UDR.")
+    return value
+
+
 def transient_config(cfg, generation, active):
     """Only the inactive TUN can receive a temporary, expiring MTU override."""
     try:
-        job = read(RUN / "mtu-test.json", {})
+        job = read(BASE / "mtu-test.json", {})
         role = job.get("role")
         if (role not in ("main", "backup") or job.get("generation") != generation
                 or type(job.get("deadline")) not in (int, float)
                 or not 0 < job["deadline"] - time.monotonic() <= 240
-                or not isinstance(job.get("token"), str)):
+                or not isinstance(job.get("token"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", job["token"])
+                or job.get("boot_id") != boot_id()):
             return cfg, None
         name, other = (MAIN, BACKUP) if role == "main" else (BACKUP, MAIN)
         if active != other:
@@ -202,7 +220,7 @@ def transient_config(cfg, generation, active):
         candidate = dict(cfg, **{"mtu_" + role: job.get("mtu")})
         mtu_for(candidate, role)
         return candidate, job["token"]
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return cfg, None
 
 
@@ -246,9 +264,7 @@ def run():
                             policy.healthy_since = None
                             if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), NAMES)):
                                 policy = Failover()
-                        kept = [candidate["ips"][i] if role in edits else ips[i]
-                                for i, role in enumerate(("main", "backup"))]
-                        ips = kept if kept[0] != kept[1] else candidate["ips"]
+                        ips = updated_ips(cfg, candidate, ips)
                     else:
                         ips = candidate.get("ips", [])
                     cfg, generation = candidate, version

@@ -95,7 +95,11 @@ p=Path(os.environ["MOCK_SYSTEMD"])
 s=json.loads(p.read_text())
 a=sys.argv[1:]; action,name=a[0],a[-1]
 with p.with_suffix(".log").open("a") as f:f.write(" ".join(a)+"\n")
-if action=="is-active":sys.exit(0 if s.get(name,False) else 3)
+if action=="show":
+    unit=name.removesuffix(".service")
+    print("LoadState="+("loaded" if unit in s else "not-found"))
+    print("ActiveState="+("active" if s.get(unit,False) else "inactive"))
+    sys.exit(0)
 if action=="stop":s[name]=False
 elif action=="start":
     if os.environ.get("FAIL_NEW") and name=="udr-vless-web" and (Path(os.environ["MOCK_BASE"])/"app"/"VERSION").read_text().strip()==os.environ["MOCK_NEW_VERSION"]:

@@ -244,7 +244,9 @@ def run():
                 ip(space,"addr","add",dest+"/32","dev","eth0")
             start(space,marker)
         with tempfile.TemporaryDirectory() as tmp:
-            ns(r,PY,SCRIPT,"router",c,x,tmp)
+            # The router runs the entire scenario, including many fresh
+            # Python processes and expected packet timeouts under emulation.
+            cmd("ip","netns","exec",r,PY,SCRIPT,"router",c,x,tmp,timeout=160)
     finally:
         for proc in processes:
             proc.terminate()

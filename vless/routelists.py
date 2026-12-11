@@ -28,6 +28,11 @@ def key_for(d):
     return hashlib.sha256(json.dumps(sources, separators=(",", ":")).encode()).hexdigest()[:20]
 
 
+def _public_network(net):
+    return (policy.public4(net.network_address) and policy.public4(net.broadcast_address)
+            and not any(net.overlaps(local) for local in policy.LOCAL4))
+
+
 def clean(raw):
     if len(raw) > MAX_BYTES:
         raise ValueError("Список слишком велик.")
@@ -46,9 +51,7 @@ def clean(raw):
             # Do not silently interpret HTML, arbitrary JSON, scripts or
             # partially corrupt files as a complete list.
             raise ValueError("Список содержит строку, не являющуюся IPv4/CIDR.") from None
-        if (net.prefixlen < 8 or not policy.public4(net.network_address)
-                or not policy.public4(net.broadcast_address)
-                or any(net.overlaps(local) for local in policy.LOCAL4)):
+        if net.prefixlen < 8 or not _public_network(net):
             continue
         out.add(net)
         if len(out) > MAX_NETS:
@@ -135,7 +138,16 @@ def swap(name, nets):
         raise ValueError("Пустой или слишком большой список.")
     # All lines were validated before saving. Validate cached values again
     # before building ipset commands.
-    parsed = [str(ipaddress.IPv4Network(x)) for x in nets]
+    parsed = []
+    for value in nets:
+        if not isinstance(value, str):
+            raise ValueError("Недопустимый IPv4/CIDR в списке.")
+        net = ipaddress.IPv4Network(value)
+        if not _public_network(net):
+            raise ValueError("В списке есть непубличная сеть.")
+        parsed.append(str(net))
+    if len(set(parsed)) != len(parsed):
+        raise ValueError("Повторяющиеся сети в списке.")
     names = pbr._run("ipset", "list", "-n").splitlines()
     if TEMP in names:
         pbr._run("ipset", "destroy", TEMP)
@@ -157,63 +169,95 @@ class Lists:
         self.lock = threading.Lock()
         self.thread = None
         self.key = None
-        self.loaded = None
         self.error = None
         self.next_try = 0
         self.last_request = None
         self.cache = None
-        self.cache_mtime = None
+        self.cache_revision = None
         self.count = 0
         self.updated = None
         self.worker_ready = None
 
-    def _work(self, d, active, key, cached=None):
+    def reset(self, key=None):
+        # A previous download can still be in flight. Never wait for it in
+        # the monitor, and never publish its result for a different policy.
+        with self.lock:
+            self.key, self.next_try, self.error = key, 0, None
+            self.count, self.updated, self.worker_ready = 0, None, None
+
+    def busy(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def _work(self, d, active, key, cached=None, token=None):
+        invalid_cache = False
         try:
             # All expensive download/parse and bulk ipset loading happens
             # here, not in the health-check loop.
             if cached is None:
                 nets = download(d, active)
                 record = dict(key=key, timestamp=int(time.time()), nets=nets)
+                if token:
+                    # Atomically acknowledge the request with its completed
+                    # cache. Never consume a newer request made during I/O.
+                    record["refresh_token"] = token
             else:
                 record = cached
                 nets = record["nets"]
+            with self.lock:
+                if self.key != key:
+                    return
             swap(PREFIX + key, nets)
             if cached is None:
+                with self.lock:
+                    if self.key != key:
+                        return
                 config.save(self.base / "route-lists.json", record)
-            with self.lock:
-                self.worker_ready = (key, len(nets), record["timestamp"])
             error = None
         except (OSError, ValueError, RuntimeError) as exc:
-            error = str(exc)[:180]
+            error = str(exc)[:180] or type(exc).__name__
+            invalid_cache = cached is not None and isinstance(exc, ValueError)
         with self.lock:
             if self.key == key:
                 self.error = error
+                if cached is None:
+                    self.last_request = token
+                if invalid_cache:
+                    # Keep the file revision so prepare() skips this broken
+                    # snapshot until it changes. Retry via download next tick.
+                    if self.cache is cached:
+                        self.cache = None
+                    self.next_try = 0
+                    return
+                if error is None:
+                    self.worker_ready = (key, len(nets), record["timestamp"])
                 self.next_try = time.monotonic() + (RETRY if error else
                     max(0, min(AGE, record["timestamp"] + AGE - time.time())))
 
     def prepare(self, d, active):
         key = key_for(d)
         if key != self.key:
-            with self.lock:
-                self.key, self.next_try, self.error = key, 0, None
-            self.count, self.updated, self.loaded = 0, None, None
+            self.reset(key)
         if key is None:
             return None
         path = self.base / "route-lists.json"
         try:
-            stamp = path.stat().st_mtime_ns
-            if stamp != self.cache_mtime:
-                self.cache = config.read(path)
-                self.cache_mtime = stamp
-        except (OSError, ValueError):
-            self.cache, self.cache_mtime = None, None
-        cache = self.cache if isinstance(self.cache, dict) and self.cache.get("key") == key else None
+            info = path.stat()
+            revision = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if revision != self.cache_revision:
+                try:
+                    self.cache = config.read(path)
+                except (ValueError, RecursionError):
+                    self.cache = None
+                self.cache_revision = revision
+        except OSError:
+            self.cache, self.cache_revision = None, None
+        with self.lock:
+            cache = self.cache if isinstance(self.cache, dict) and self.cache.get("key") == key else None
+            completed = self.worker_ready
         name = PREFIX + key
         ready = None
         cache_valid = bool(cache and isinstance(cache.get("nets"), list) and cache["nets"]
-                           and isinstance(cache.get("timestamp"), int))
-        with self.lock:
-            completed = self.worker_ready
+                           and type(cache.get("timestamp")) is int and 0 < cache["timestamp"] < 2**63)
         if completed and completed[0] == key and name in pbr._run("ipset", "list", "-n").splitlines():
             _, self.count, self.updated = completed
             ready = name
@@ -221,28 +265,31 @@ class Lists:
             self.count, self.updated = 0, None
             if completed and completed[0] == key:
                 self.next_try = min(self.next_try, time.monotonic())
-        req = config.read(self.base / "routes-refresh.json", {})
-        token = req.get("token")
-        forced = bool(token and token != self.last_request)
+        try:
+            req = config.read(self.base / "routes-refresh.json", {})
+        except (ValueError, RecursionError):
+            req = {}
+        token = req.get("token") if isinstance(req, dict) else None
+        if not isinstance(token, str) or len(token) != 32:
+            token = None
         stale = not self.updated or time.time() - self.updated >= AGE or time.time() < self.updated
         with self.lock:
-            if (forced or (stale and time.monotonic() >= self.next_try)) and not (self.thread and self.thread.is_alive()):
+            forced = bool(token and token != self.last_request and token != (cache or {}).get("refresh_token"))
+            if (forced or (stale and time.monotonic() >= self.next_try)) and not self.busy():
                 # Restore the last complete cache first, even offline. Fetch
                 # afterwards if it is stale or a refresh was requested.
-                restore_cache = cache if cache_valid and ready is None else None
+                restore_cache = cache if cache_valid and ready is None and cache is self.cache else None
                 if restore_cache is not None or d["list_path"] != "tunnel" or active in config.NAMES:
-                    if restore_cache is None:
-                        self.last_request = token
                     self.next_try = time.monotonic() + RETRY
                     self.thread = threading.Thread(target=self._work,
-                        args=(dict(d), active, key, restore_cache), daemon=True)
+                        args=(dict(d), active, key, restore_cache, token), daemon=True)
                     self.thread.start()
         return ready
 
     def status(self):
         with self.lock:
             return dict(count=self.count, updated=self.updated,
-                        downloading=bool(self.thread and self.thread.is_alive()), error=self.error)
+                        downloading=self.busy(), error=self.error)
 
     def prune(self, keep=None):
         for name in pbr._run("ipset", "list", "-n").splitlines():

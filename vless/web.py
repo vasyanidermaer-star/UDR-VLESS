@@ -123,17 +123,21 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "UDR-VLESS"
     sys_version = ""
     timeout = 12
+    # One controller mailbox per router. Do not share the two SSH scan slots.
+    route_slot = threading.Lock()
 
     def log_message(self, *args):
         pass  # URL или текст ошибки не должны передаваться в журналы.
 
-    def reply(self, code, data, ctype="application/json", cookie=None):
+    def reply(self, code, data, ctype="application/json", cookie=None, etag=None):
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if etag is not None:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
@@ -154,8 +158,11 @@ class _Handler(BaseHTTPRequestHandler):
     def body(self):
         length = int(self.headers.get("Content-Length", "0"))
         if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
-                or not 0 < length <= 32768):
+                or length <= 0):
             raise ValueError
+        # A full normalized routing form may exceed 32 KiB, including JSON escaping.
+        if length > (131072 if self.path == "/api/routing" else 32768):
+            raise OverflowError
         obj = json.loads(self.rfile.read(length).decode("utf-8"))
         if not isinstance(obj, dict):
             raise ValueError
@@ -166,6 +173,8 @@ class _Handler(BaseHTTPRequestHandler):
         post = self.command == "POST"
         try:
             data = self.body() if post else {}
+        except OverflowError:
+            return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
         except (ValueError, RecursionError):
             return self.reply(400, {"error": "Неверный запрос."})
         if self.headers.get_all("Host") != [server.host]:
@@ -189,7 +198,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not csrf:
                 return self.reply(401, {"error": "Войдите в панель."})
             if not post and self.path == "/api/status":
-                return self.reply(200, dict(_public(server.status()), csrf=csrf))
+                status = _public(server.status())
+                return self.reply(200, dict(status, csrf=csrf), etag=config.policy_etag(status))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
             if not post and self.path == "/api/routing/devices":
@@ -224,7 +234,7 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
-            if post and self.path in ("/api/routing", "/api/routing/refresh"):
+            if post and self.path in ("/api/routing", "/api/dns", "/api/routing/refresh"):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
                 try:
@@ -234,7 +244,14 @@ class _Handler(BaseHTTPRequestHandler):
                         config.refresh_lists(directory=server.directory)
                         result = {"message": "Обновление запрошено."}
                     else:
-                        result = {"routing": config.update_routing(data, directory=server.directory)}
+                        versions = self.headers.get_all("If-Match", [])
+                        if len(versions) != 1 or not versions[0]:
+                            return self.reply(428, {"error": "Нужна актуальная версия настроек. Обновите страницу."})
+                        section = self.path.rsplit("/", 1)[1]
+                        update = config.update_dns if section == "dns" else config.update_routing
+                        result = {section: update(data, directory=server.directory, expected=versions[0])}
+                except config.PolicyChanged as exc:
+                    return self.reply(412, {"error": str(exc)})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
@@ -243,24 +260,14 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/routing/check":
                 if set(data) - {"domain", "mac", "source"} or not isinstance(data.get("domain"), str):
                     return self.reply(400, {"error": "Укажите домен, необязательно MAC и IPv4."})
-                if not server.scanning.acquire(blocking=False):
+                if not self.route_slot.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения диагностики."})
                 try:
                     return self.reply(200, routecheck.request_check(directory=server.directory, **data))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
-                    server.scanning.release()
-            if post and self.path == "/api/dns":
-                if not server.updating.acquire(blocking=False):
-                    return self.reply(409, {"error": "Дождитесь завершения операции."})
-                try:
-                    settings = config.update_dns(data, directory=server.directory)
-                except ValueError as exc:
-                    return self.reply(400, {"error": str(exc)})
-                finally:
-                    server.updating.release()
-                return self.reply(200, {"dns": settings})
+                    self.route_slot.release()
             if post and self.path == "/api/tuning":
                 bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400)}
                 if not data:

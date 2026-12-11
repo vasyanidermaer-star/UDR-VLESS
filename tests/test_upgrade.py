@@ -26,8 +26,12 @@ class FakeServices:
     def __call__(self, *args, check=True):
         self.calls.append(args)
         action, name = args[0], args[-1]
-        if action == "is-active":
-            return self.active[name]
+        if action == "show":
+            unit = name.removesuffix(".service")
+            loaded = "loaded" if unit in self.active else "not-found"
+            active = "active" if self.active.get(unit) else "inactive"
+            return subprocess.CompletedProcess(args, 0,
+                stdout=f"LoadState={loaded}\nActiveState={active}\n".encode())
         if action == "stop":
             self.active[name] = False
         if action == "start":
@@ -134,6 +138,29 @@ class Upgrade(unittest.TestCase):
         self.perform()
         self.assertFalse(self.services.active["udr-vless-web"])
         self.assert_state()
+
+    def test_missing_panel_is_installed_without_stopping_or_starting_it(self):
+        del self.services.active["udr-vless-web"]
+        (self.units/"udr-vless-web.service").unlink()
+        self.perform()
+        self.assertTrue((self.units/"udr-vless-web.service").is_file())
+        self.assertNotIn(("stop", "udr-vless-web"), self.services.calls)
+        self.assertNotIn(("start", "udr-vless-web"), self.services.calls)
+        self.assertTrue(self.services.active["udr-vless"])
+
+    def test_uncertain_state_aborts_before_any_stop(self):
+        loaded = b"LoadState=loaded\nActiveState=active\n"
+        for code, output in ((1, b""), (1, loaded), (3, b""), (4, b""),
+                             (0, b"ActiveState=inactive\n"),
+                             (0, b"LoadState=loaded\nActiveState=activating\n")):
+            with self.subTest(code=code, output=output):
+                responses = [subprocess.CompletedProcess([], 0, stdout=loaded),
+                             subprocess.CompletedProcess([], code, stdout=output)]
+                with patch("vless.upgrade.subprocess.run", side_effect=responses) as run:
+                    with self.assertRaisesRegex(RuntimeError, "udr-vless-web"):
+                        upgrade.install_update(self.base, self.stage, self.units)
+                    self.assertEqual([c.args[0][1] for c in run.call_args_list], ["show", "show"])
+                self.assertFalse((self.base / "backups").exists())
 
     def test_refuses_concurrent_config_edit(self):
         with (self.base/".config.lock").open("a") as lock:

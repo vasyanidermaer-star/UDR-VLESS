@@ -154,24 +154,22 @@ def verify_link(directory, link, wan):
                      "файрвол хостинга, доступность SNI и выход в интернет с VPS.")
 
 
-def plan(data, old):
+def plan(data, old, directory=None):
     """Check the full pair before sending any credentials or modifying a VPS."""
     if not old.get("rail") or not old.get("wan"):
         raise ValueError("Сначала выберите профиль PBR в установщике.")
-    prepared, ips = {}, []
-    for i, role in enumerate(config.ROLES):
+    prepared, ips, manual = {}, [], {}
+    for role, name in zip(config.ROLES, config.NAMES):
         item = data.get(role, "")
         try:
             if isinstance(item, dict):
                 item = normalize(item)
                 ip = item["ip"]
             elif isinstance(item, str):
-                item = item.strip()
-                server = links.parse_vless(item or old.get(role, ""))
-                if not item and old.get("ips"):
-                    ip = old["ips"][i]
-                else:
-                    ip = config.resolve(server["host"])
+                item = item.strip() or old.get(role, "")
+                server = links.parse_vless(item)
+                ip = config.link_ip(role, item, server["host"], old)
+                manual[name] = links.xray_conf(name, server, ip, config.mtu_for(old, role), old["wan"])
             else:
                 raise ValueError("Нужны данные SSH или ссылка vless://.")
         except ValueError as exc:
@@ -182,7 +180,11 @@ def plan(data, old):
         raise ValueError("Укажите два разных IPv4 для основного и резервного серверов.")
     if not any(isinstance(x, dict) for x in prepared.values()):
         raise ValueError("Выберите хотя бы один VPS.")
-    return prepared
+    # The CLI also calls plan before asking for confirmation. Always run the
+    # local Xray preflight on the final plan inside the provisioning lock.
+    if directory is not None and manual:
+        config.check(directory, manual)
+    return prepared, ips
 
 
 def provision(data, directory=config.BASE, progress=lambda message: None):
@@ -192,7 +194,7 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
         except BlockingIOError:
             raise ValueError("Уже запущена настройка VPS.") from None
         old = config.read(directory / "config.json", {})
-        items = plan(data, old)
+        items, ips = plan(data, old, directory)
         script = Path(__file__).with_name("remote.py").read_bytes()
         done = []
         for role, spec in items.items():
@@ -213,4 +215,5 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
             finally:
                 spec["password"] = ""
         progress("Сохраняю проверенную пару на роутере…")
-        config.update(items["main"], items["backup"], directory=directory, expected=old)
+        config.update(items["main"], items["backup"], directory=directory,
+                      expected=old, planned_ips=ips)

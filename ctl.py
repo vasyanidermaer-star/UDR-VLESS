@@ -2,13 +2,16 @@
 """Entry point for the installer, controller, and optional LAN panel."""
 import argparse
 import base64
+import fcntl
 import getpass
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -184,47 +187,99 @@ def setup_vps(only=None):
     print("Проверка VLESS прошла. Настройки сохранены.")
 
 
-def password():
+def password(directory=None):
     first = secret("Новый пароль admin (12–256 символов)   ")
     if first != secret("Повторите пароль   "):
         raise ValueError("Пароли не совпадают.")
-    web.set_password(BASE, first)
+    web.set_password(BASE if directory is None else directory, first)
 
 
-def web_setup(bind, port):
+def _web_fingerprint(directory):
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+        str(directory / "web.crt"), str(directory / "web.key"), password=b"")
+    return subprocess.check_output(["openssl", "x509", "-noout", "-fingerprint", "-sha256",
+                                    "-in", str(directory / "web.crt")], text=True)
+
+
+def _prepare_web(stage, bind, port, wan, *, fresh=False):
     if not web._local(bind) or not 1024 <= port <= 65535:
         raise ValueError("Нужен частный IPv4-адрес на роутере и порт от 1024 до 65535.")
-    wan = read(BASE / "config.json")["wan"]
     wan_ips = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "dev", wan], text=True)
     if any(line.split()[3].split("/")[0] == bind for line in wan_ips.splitlines() if len(line.split()) >= 4):
         raise ValueError("Для панели укажите адрес LAN. IP внешнего интерфейса WAN запрещён.")
     selected = {"bind": bind, "port": port}
     old = read(BASE / "web.json", {})
-    if old != selected or not (BASE / "web.auth").exists():
+    if fresh or old != selected or not (BASE / "web.auth").exists():
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((bind, port))
     if not (BASE / "web.auth").exists():
-        password()
+        password(stage)
+    else:
+        web._Auth(BASE)  # Reject an unreadable password record before installation.
     if (old.get("bind") != bind or not (BASE / "web.crt").exists() or not (BASE / "web.key").exists()
             or subprocess.call(["openssl", "x509", "-noout", "-in", str(BASE / "web.crt"),
                                 "-checkend", "86400"], stdout=subprocess.DEVNULL) != 0):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
                         "-subj", "/CN=UDR-VLESS", "-addext", "subjectAltName=IP:" + bind,
-                        "-keyout", str(BASE / "web.key"), "-out", str(BASE / "web.crt")],
+                        "-keyout", str(stage / "web.key"), "-out", str(stage / "web.crt")],
                        check=True, stderr=subprocess.DEVNULL)
-    save(BASE / "web.json", selected)
-    print("Вход admin по https://%s:%d/  Сверьте отпечаток самоподписанного сертификата." % (bind, port))
-    subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256",
-                    "-in", str(BASE / "web.crt")], check=True)
+        fingerprint = _web_fingerprint(stage)
+    else:
+        fingerprint = _web_fingerprint(BASE)
+    save(stage / "web.json", selected)
+    return selected, fingerprint
 
 
-def setup(args):
-    old = read(BASE / "config.json", {})
-    route = choose_rail(args.rail or old.get("rail"))
-    changing = bool(old and any(old.get(k) != v for k, v in route.items()))
-    if changing and args.cmd != "rebind":
-        raise ValueError("Профиль PBR или WAN изменился. Используйте команду rebind --rail wgcltN.")
+def _publish_web(stage):
+    """Keep the original files until the listener settings are in place."""
+    changes = []
+    try:
+        for name in ("web.auth", "web.key", "web.crt", "web.json"):
+            src, dst, previous = stage / name, BASE / name, stage / ("old-" + name)
+            if not src.exists():
+                continue
+            changes.append((dst, previous, src.stat()))
+            if name != "web.auth" and dst.exists():
+                os.link(dst, previous, follow_symlinks=False)
+                os.replace(src, dst)
+            else:
+                # Create without replacing a password set while the VPS wizard ran.
+                try:
+                    os.link(src, dst)
+                except FileExistsError:
+                    raise ValueError(f"{name} появился во время настройки. Повторите настройку панели.") from None
+    except BaseException:
+        for dst, previous, installed in reversed(changes):
+            try:
+                # Do not revert a subsequent password change by another writer.
+                if dst.exists() and os.path.samestat(dst.lstat(), installed):
+                    if previous.exists():
+                        os.replace(previous, dst)
+                    else:
+                        dst.unlink()
+            except OSError:
+                print("Не удалось восстановить " + dst.name + ". Проверьте настройки панели.", file=sys.stderr)
+        raise
+
+
+@contextmanager
+def _web_transaction(bind, port, wan, *, fresh=False):
+    with tempfile.TemporaryDirectory(prefix=".web-", dir=BASE) as tmp:
+        stage = Path(tmp)
+        selected, fingerprint = _prepare_web(stage, bind, port, wan, fresh=fresh)
+        yield
+        _publish_web(stage)
+    print("Вход admin по https://{bind}:{port}/  Сверьте отпечаток самоподписанного сертификата.".format(**selected))
+    print(fingerprint.strip())
+
+
+def web_setup(bind, port):
+    with _web_transaction(bind, port, read(BASE / "config.json")["wan"]):
+        pass
+
+
+def _install_route(route, old, changing):
     if changing:
         service("stop", "udr-vless")
     try:
@@ -232,15 +287,50 @@ def setup(args):
             routing.cleanup()
             dns.cleanup()
             pbr.cleanup(old)
-        config.update(route=route)
-    except Exception:
+        return config.update(route=route, expected=old)
+    except (Exception, KeyboardInterrupt):
         if changing:
             service("start", "udr-vless")
         raise
-    print("Профиль {rail}, таблица {table}, метка {mark}, WAN {wan}.".format(**route))
-    if args.cmd == "rebind":
-        service("restart", "udr-vless")
-        return
+
+
+def setup(args):
+    target = BASE / "config.json"
+    try:
+        old = read(target)
+        fresh = False
+    except FileNotFoundError:
+        old, fresh = {}, True
+    route = choose_rail(args.rail or old.get("rail"))
+    changing = bool(old and any(old.get(k) != v for k, v in route.items()))
+    if changing and args.cmd != "rebind":
+        raise ValueError("Профиль PBR или WAN изменился. Используйте команду rebind --rail wgcltN.")
+    # Validate the listener, password and TLS before creating the first
+    # config.json (the installer's reinstall guard) or provisioning a VPS.
+    panel = nullcontext()
+    if args.cmd == "setup" and args.web:
+        panel = _web_transaction(args.web, args.port, route["wan"], fresh=fresh)
+    initial = None
+    try:
+        with panel:
+            initial = _install_route(route, old, changing)
+            print("Профиль {rail}, таблица {table}, метка {mark}, WAN {wan}.".format(**route))
+            if args.cmd == "rebind":
+                service("restart", "udr-vless")
+                return
+            _setup_channels(args, old)
+    except (Exception, KeyboardInterrupt):
+        # Both provisioning paths need an initial PBR config. Remove only
+        # our unchanged draft, never a saved pair or a concurrent edit.
+        if fresh and initial and not initial.get("main") and not initial.get("backup"):
+            with (BASE / ".config.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not target.is_symlink() and read(target, {}) == initial:
+                    target.unlink()
+        raise
+
+
+def _setup_channels(args, old):
     if args.vps:
         setup_vps()
     elif not old.get("main") and not args.web:
@@ -255,8 +345,6 @@ def setup(args):
                 print(exc)
                 if not sys.stdin.isatty() or input("Повторить ввод? [Y/n] ").lower() == "n":
                     raise
-    if args.web:
-        web_setup(args.web, args.port)
 
 
 def main():

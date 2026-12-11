@@ -86,14 +86,22 @@ def _sync_chain(cmd, table, chain, tag, rules):
     """
     base = (cmd, "-w", "3", "-t", table)
     lines = [line for line in _run(*base, "-S", chain).splitlines() if line.startswith("-A ")]
+    # Только в mangle/FORWARD делим начало цепочки с DNS. Его блок
+    # DROP идёт первым, затем TCPMSS. Не пропускаем чужие правила
+    # или разрывы между этими блоками после перенастройки UniFi.
+    after_dns = (cmd, table, chain) == ("iptables", "mangle", "FORWARD") and tag.startswith("udr-vless.")
+    offset = 0
     old = []
     for pos, line in enumerate(lines):
-        if tag not in line:
+        if tag not in line and not (after_dns and pos == offset and "udr-vless-dns." in line):
             continue
         args = shlex.split(line)
         if "--comment" not in args:
             continue
         label = args[args.index("--comment") + 1]
+        if (after_dns and pos == offset and args[-2:] == ["-j", "DROP"]
+                and re.fullmatch(r"udr-vless-dns\.\d+\.[0-9a-f]{16}", label)):
+            offset += 1
         if label.startswith(tag):
             old.append((pos, label, args[2:]))
 
@@ -101,14 +109,14 @@ def _sync_chain(cmd, table, chain, tag, rules):
     # вывод -S целиком: legacy и nft по-разному печатают маски и флаги.
     labels = [rule[0] for rule in rules]
     if len(old) == len(rules) and all(
-            pos == i and label.split(".")[-1] == labels[i]
+            pos == offset + i and label.split(".")[-1] == labels[i]
             for i, (pos, label, _) in enumerate(old)):
         return
     used = {label[len(tag):].split(".")[0] for _, label, _ in old}
     generation = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
     for key, spec in reversed(rules):
         label = tag + generation + "." + key
-        _run(*base, "-I", chain, "1", "-m", "comment", "--comment", label, *spec.split())
+        _run(*base, "-I", chain, str(offset + 1), "-m", "comment", "--comment", label, *spec.split())
     for _, _, args in old:
         _run(*base, "-D", chain, *args)
 
