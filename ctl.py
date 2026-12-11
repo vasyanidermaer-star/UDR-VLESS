@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import config, monitor, pbr, web
+from vless import config, monitor, pbr, vps, web
 from vless.config import BASE, read, save
 
 
@@ -92,6 +92,61 @@ def change_links():
     print("Обе конфигурации проверены Xray и сохранены.")
 
 
+def server_questions():
+    host = input("IPv4 или домен VPS > ").strip()
+    ssh_port = vps.port_number(input("Порт SSH [22] > ").strip() or 22)
+    result = vps.scan(host, ssh_port)
+    print("Ключ SSH для %s  %s" % (result["ip"], result["fingerprint"]))
+    if result["known"]:
+        print("Совпадает с сохранённым ключом VPS.")
+    else:
+        print("Сверьте отпечаток в консоли хостинга перед вводом пароля.")
+    if input("Отпечаток верен? [y/N] ").strip().lower() not in ("y", "yes", "д", "да"):
+        raise ValueError("Ключ SSH не подтверждён. Установка отменена.")
+    user = input("Пользователь с правами root или sudo без пароля [root] > ").strip() or "root"
+    port = vps.port_number(input("Порт VLESS TCP [443] > ").strip() or 443)
+    domain = input("Домен REALITY [%s] > " % vps.DEFAULT_SNI).strip() or vps.DEFAULT_SNI
+    pwd = secret("Пароль SSH (Enter для ключа ssh/id_ed25519)   ")
+    return vps.normalize(dict(host=host, ssh_port=ssh_port, user=user, password=pwd, port=port,
+                              sni=domain, ip=result["ip"], fingerprint=result["fingerprint"]))
+
+
+def setup_vps(only=None):
+    current = read(BASE / "config.json", {})
+    data = {}
+    if not current.get("rail"):
+        raise ValueError("Сначала выберите профиль PBR в установщике.")
+    for role in config.ROLES:
+        if only and role != only and current.get(role):
+            continue
+        print("\n%s канал" % vps.LABEL[role])
+        if only == role:
+            method = "1"
+        else:
+            keep = " / 3 сохранить текущий [3]" if current.get(role) else " [1]"
+            method = input("1 настроить VPS / 2 вставить vless://" + keep + " > ").strip()
+            method = method or ("3" if current.get(role) else "1")
+        if method == "1":
+            data[role] = server_questions()
+        elif method == "2":
+            data[role] = secret("Ссылка vless://   ")
+        elif method != "3" or not current.get(role):
+            raise ValueError("Проверьте выбор канала.")
+    if not any(isinstance(item, dict) for item in data.values()):
+        if data:
+            config.update(**data)
+        return
+    vps.plan(data, current)
+    for role, item in data.items():
+        if isinstance(item, dict):
+            print("%s VPS  %s  TCP %d  REALITY %s" % (vps.LABEL[role], item["ip"], item["port"], item["sni"]))
+    print("Мастер установит службу Xray и при активном UFW разрешит выбранный TCP-порт.")
+    if input("Установить и подключить? [y/N] ").strip().lower() not in ("y", "yes", "д", "да"):
+        raise ValueError("Установка отменена.")
+    vps.provision(data, progress=lambda msg: print(msg, flush=True))
+    print("Проверка VLESS прошла. Настройки сохранены.")
+
+
 def password():
     first = secret("Новый пароль admin (12–256 символов)   ")
     if first != secret("Повторите пароль   "):
@@ -147,10 +202,15 @@ def setup(args):
     if args.cmd == "rebind":
         service("restart", "udr-vless")
         return
-    if not old.get("main") and not args.web:
+    if args.vps:
+        setup_vps()
+    elif not old.get("main") and not args.web:
         while True:
             try:
-                change_links()
+                if input("1 вставить две ссылки / 2 настроить VPS по SSH [1] > ").strip() == "2":
+                    setup_vps()
+                else:
+                    change_links()
                 break
             except ValueError as exc:
                 print(exc)
@@ -166,10 +226,13 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "panel", "configure", "rollback", "status", "rail", "cleanup", "passwd", "web-off"):
         sub.add_parser(name)
+    p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
+    p.add_argument("role", nargs="?", choices=("main", "backup"))
     for name in ("setup", "rebind"):
         p = sub.add_parser(name)
         p.add_argument("--rail")
         if name == "setup":
+            p.add_argument("--vps", action="store_true")
             p.add_argument("--web", metavar="LAN_IP")
             p.add_argument("--port", type=int, default=4443)
     p = sub.add_parser("web")
@@ -189,6 +252,8 @@ def main():
         monitor.run()
     elif args.cmd == "configure":
         change_links()
+    elif args.cmd == "vps":
+        setup_vps(args.role)
     elif args.cmd == "rollback":
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")

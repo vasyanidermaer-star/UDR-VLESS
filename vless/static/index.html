@@ -38,17 +38,69 @@
       <form id="config" class="box" method="post" autocomplete="off">
         <h2 id="form-title">Изменить серверы</h2>
         <p id="hint"></p>
-        <div class="grid">
-          <label>Основной<input id="main" type="password" placeholder="vless://" autocomplete="off" spellcheck="false"></label>
-          <label>Резервный<input id="backup" type="password" placeholder="vless://" autocomplete="off" spellcheck="false"></label>
-        </div>
+        <fieldset id="editors">
+          <div id="sources" class="grid"></div>
+          <div id="install-info" hidden>
+            <strong>Установка Xray · VLESS с REALITY</strong>
+            <p>Для установки нужен root или пользователь с sudo без запроса пароля. Проверьте, открыт ли входящий TCP-порт VLESS в панели хостинга.</p>
+            <p>При ошибке роутер сохранит прежние настройки. Уже установленный Xray останется на VPS.</p>
+            <details>
+              <summary>Как проверить ключ SSH и войти без пароля</summary>
+              <p>Сверьте отпечаток с данными хостинга или получите его через консоль VPS. Для ключа Ed25519 выполните <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>.</p>
+              <p>Для входа по ключу оставьте пароль SSH пустым. Закрытый ключ должен лежать на UDR в <code>/data/udr-vless/ssh/id_ed25519</code>, открытый — в <code>authorized_keys</code> пользователя VPS.</p>
+            </details>
+            <label id="confirm-label"><input type="checkbox" id="confirm"><span>Я сверил отпечатки ключей SSH и разрешаю установку на выбранные VPS.</span></label>
+          </div>
+        </fieldset>
         <div class="row actions">
           <span id="result" role="status"></span>
-          <button type="submit" disabled>Применить</button>
+          <button id="apply" type="submit" disabled>Применить</button>
         </div>
       </form>
     </section>
   </main>
+  <template id="source">
+    <fieldset class="source">
+      <legend></legend>
+      <div class="switch" role="group">
+        <button type="button" class="link-mode" aria-pressed="true">Ссылка vless://</button>
+        <button type="button" class="vps-mode" aria-pressed="false">Настроить VPS</button>
+      </div>
+      <label class="link-block">Ссылка VLESS
+        <input type="password" placeholder="vless://" autocomplete="off" spellcheck="false">
+      </label>
+      <fieldset class="ssh" disabled hidden>
+        <div class="pair">
+          <label>IP-адрес или домен
+            <input data-name="host" type="text" autocapitalize="none" autocomplete="off" placeholder="vps.example.org" spellcheck="false" required maxlength="253">
+          </label>
+          <label>Порт SSH
+            <input data-name="ssh_port" type="number" inputmode="numeric" min="1" max="65535" value="22" required>
+          </label>
+        </div>
+        <button type="button" class="scan">Проверить SSH</button>
+        <div class="scan-result" role="status" hidden></div>
+        <fieldset class="connection" hidden disabled>
+          <div class="pair">
+            <label>Пользователь
+              <input data-name="user" type="text" autocapitalize="none" autocomplete="off" spellcheck="false" value="root" maxlength="32" required>
+            </label>
+            <label>Пароль SSH
+              <input data-name="password" type="password" autocomplete="new-password" placeholder="Не сохранится" maxlength="1024">
+            </label>
+          </div>
+          <div class="pair">
+            <label>Домен REALITY (SNI)
+              <input data-name="sni" type="text" autocapitalize="none" spellcheck="false" autocomplete="off" value="www.microsoft.com" required maxlength="253">
+            </label>
+            <label>Порт VLESS
+              <input data-name="port" type="number" inputmode="numeric" value="443" min="1" max="65535" required>
+            </label>
+          </div>
+        </fieldset>
+      </fieldset>
+    </fieldset>
+  </template>
   <template id="channel">
     <article class="box">
       <div class="row"><h2></h2><span class="state"></span></div>

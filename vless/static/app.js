@@ -1,30 +1,20 @@
 "use strict";
 const el = id => document.getElementById(id);
-const names = { main: "Основной", backup: "Резервный" };
-const channels = {};
-let token = "", timer, busy = false, sequence = 0;
-
-for (const [key, name] of Object.entries(names)) {
-  const card = el("channel").content.firstElementChild.cloneNode(true);
-  card.querySelector("h2").textContent = name;
-  channels[key] = card;
-  el("channels").append(card);
-}
+const names = {main:"Основной", backup:"Резервный"};
+const channels = {}, sources = {};
+let token = "", timer, busy = false, running = false, sequence = 0;
+let previousJob = null;
 
 function message(text) {
   el("notice").textContent = text;
   el("notice").hidden = !text;
 }
 
-function signedOut() {
-  token = "";
-  sequence++;
-  clearTimeout(timer);
-  el("config").reset();
-  el("result").textContent = "";
-  el("dashboard").hidden = el("logout").hidden = true;
-  el("login").hidden = false;
-  el("password").focus();
+function result(text, ok = null, waiting = false) {
+  const output = el("result");
+  output.textContent = text;
+  output.dataset.ok = ok;
+  output.toggleAttribute("data-running", waiting);
 }
 
 async function api(path, body) {
@@ -49,6 +39,148 @@ async function api(path, body) {
   }
 }
 
+function editor(key, name) {
+  const block = el("source").content.firstElementChild.cloneNode(true);
+  const get = css => block.querySelector(css);
+  const link = get(".link-block input"), ssh = get(".ssh");
+  link.id = key;
+  block.id = key + "-editor";
+  get("legend").textContent = name;
+  get(".switch").setAttribute("aria-label", "Способ подключения · " + name);
+  const fields = {};
+  for (const input of block.querySelectorAll("[data-name]")) {
+    fields[input.dataset.name] = input;
+    input.id = key + "-" + input.dataset.name;
+  }
+  const scan = get(".scan"), info = get(".scan-result"), connection = get(".connection");
+  // Only trust a scan for this exact SSH host and port. An outstanding scan
+  // may return after a role was edited, switched to a URL, or signed out.
+  let verified = null, version = 0, scanning = false;
+  function invalidate() {
+    verified = null;
+    version++;
+    scanning = false;
+    el("confirm").checked = false;
+    fields.password.value = "";
+    connection.hidden = connection.disabled = info.hidden = true;
+    info.replaceChildren();
+  }
+  function select(vps) {
+    invalidate();
+    link.value = "";
+    ssh.disabled = ssh.hidden = !vps;
+    link.disabled = get(".link-block").hidden = vps;
+    get(".link-mode").setAttribute("aria-pressed", !vps);
+    get(".vps-mode").setAttribute("aria-pressed", vps);
+    if (!running && !busy) result("");
+    buttons();
+  }
+  const endpoint = () => ({host:fields.host.value.trim(), ssh_port:fields.ssh_port.valueAsNumber});
+  const matches = target => target && target.host === endpoint().host && target.ssh_port === endpoint().ssh_port;
+  const valid = field => Boolean(field.value.trim()) && field.validity.valid;
+  const canScan = () => !scanning && valid(fields.host) && valid(fields.ssh_port);
+  fields.host.oninput = fields.ssh_port.oninput = invalidate;
+  get(".link-mode").onclick = () => {if (!ssh.hidden) select(false);};
+  get(".vps-mode").onclick = () => {if (ssh.hidden) select(true);};
+  scan.onclick = async () => {
+    if (busy || running || !canScan()) return;
+    invalidate();
+    const attempt = version, target = endpoint();
+    scanning = true;
+    result("");
+    buttons();
+    try {
+      const data = await api("vps/scan", target);
+      if (!data || attempt !== version || !matches(target)) return;
+      if (!data.ip || !data.fingerprint) throw new Error("Не удалось получить ключ SSH.");
+      verified = {...target, ip:data.ip, fingerprint:data.fingerprint};
+      const title = document.createElement("strong"), code = document.createElement("code");
+      title.textContent = data.ip + (data.known ? " · Ключ SSH совпадает" : " · Сверьте ключ SSH");
+      code.textContent = data.fingerprint;
+      info.dataset.ok = data.known ? "true" : "";
+      info.replaceChildren(title, code);
+      info.hidden = connection.hidden = connection.disabled = false;
+    } catch (e) {
+      if (attempt !== version) return;
+      info.textContent = e.message;
+      info.dataset.ok = false;
+      info.hidden = false;
+    } finally {
+      if (attempt === version) {
+        scanning = false;
+        buttons();
+      }
+    }
+  };
+  el("sources").append(block);
+  return {
+    link, fields,
+    reset:() => select(false),
+    isVps:() => !ssh.hidden,
+    checked:() => Boolean(matches(verified)),
+    ready() {
+      scan.textContent = scanning ? "Проверяем SSH…" : verified ? "Проверить SSH ещё раз" : "Проверить SSH";
+      scan.disabled = !canScan();
+      if (ssh.hidden) return !link.required || valid(link);
+      return this.checked() && valid(fields.user) && valid(fields.port) && valid(fields.sni);
+    },
+    payload() {
+      if (ssh.hidden) return link.value.trim();
+      return {...verified, user:fields.user.value.trim(), password:fields.password.value,
+              port:fields.port.valueAsNumber, sni:fields.sni.value.trim()};
+    }
+  };
+}
+
+for (const [key, name] of Object.entries(names)) {
+  const card = el("channel").content.firstElementChild.cloneNode(true);
+  card.querySelector("h2").textContent = name;
+  channels[key] = card;
+  el("channels").append(card);
+  sources[key] = editor(key, name);
+}
+
+function clearSecrets() {
+  for (const source of Object.values(sources)) {
+    source.fields.password.value = source.link.value = "";
+  }
+  el("confirm").checked = false;
+}
+
+function resetEditors() {
+  el("config").reset();
+  for (const source of Object.values(sources)) source.reset();
+}
+
+function signedOut() {
+  token = "";
+  sequence++;
+  clearTimeout(timer);
+  running = false;
+  previousJob = null;
+  resetEditors();
+  clearSecrets();
+  result("");
+  el("dashboard").hidden = el("logout").hidden = true;
+  el("login").hidden = false;
+  el("password").focus();
+}
+
+function buttons() {
+  const edits = Object.values(sources), servers = edits.filter(s => s.isVps());
+  const install = servers.length > 0;
+  const ready = edits.map(s => s.ready()).every(Boolean);
+  el("editors").disabled = busy || running;
+  el("install-info").hidden = !install;
+  el("confirm").disabled = !servers.every(s => s.checked());
+  el("confirm-label").querySelector("span").textContent = servers.length === 1
+    ? "Я сверил отпечаток ключа SSH и разрешаю установить Xray на этот VPS."
+    : "Я сверил оба отпечатка SSH и разрешаю установить Xray на оба VPS.";
+  el("apply").textContent = install ? "Установить и подключить" : "Применить";
+  el("apply").disabled = busy || running || !ready ||
+    (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
+}
+
 function display(data) {
   token = data.csrf;
   el("dashboard").hidden = el("logout").hidden = false;
@@ -58,8 +190,8 @@ function display(data) {
   el("channels").hidden = setup;
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   el("hint").textContent = setup
-    ? "Вставьте две ссылки vless:// на серверы с разными IP-адресами. Резервный канал включится при сбое основного."
-    : "Чтобы заменить один сервер, вставьте его новую ссылку. Второе поле оставьте пустым.";
+    ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
+    : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
   el("active").textContent = setup ? "Нужна настройка" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
   el("active").dataset.ok = setup ? "" : Boolean(current);
   el("rail").textContent = data.rail || "—";
@@ -67,7 +199,7 @@ function display(data) {
   el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
   for (const [key, card] of Object.entries(channels)) {
     const item = data[key];
-    el(key).required = !item.host;
+    sources[key].link.required = !item.host;
     const ok = data.running ? item.ok : null;
     card.classList.toggle("active", current === key);
     const state = card.querySelector(".state");
@@ -78,7 +210,20 @@ function display(data) {
     card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
   }
   el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString("ru-RU");
-  canSubmit();
+}
+
+function displayJob(job) {
+  const started = job.running && !running;
+  const finished = running && !job.running;
+  const changed = !previousJob || previousJob.ok !== job.ok || previousJob.message !== job.message;
+  previousJob = job;
+  running = job.running;
+  if (started) clearSecrets();
+  if (finished && job.ok) resetEditors();
+  if (running) result(job.message || "Устанавливаем Xray…", null, true);
+  else if (finished || (changed && job.ok != null)) {
+    result(job.message || (job.ok ? "Настройки сохранены." : "Проверьте состояние серверов."), job.ok);
+  }
 }
 
 async function refresh() {
@@ -87,13 +232,17 @@ async function refresh() {
   try {
     const state = await api("status");
     if (n !== sequence || !state) return;
+    const job = await api("vps/job");
+    if (n !== sequence || !job) return;
     message("");
     display(state);
+    displayJob(job);
+    buttons();
   } catch (_) {
     if (n !== sequence) return;
     message("Нет связи с панелью. Данные могут быть устаревшими.");
   }
-  if (n === sequence) timer = setTimeout(refresh, 5000);
+  if (n === sequence) timer = setTimeout(refresh, running ? 2000 : 5000);
 }
 
 el("login").onsubmit = async event => {
@@ -114,47 +263,50 @@ el("login").onsubmit = async event => {
 el("logout").onclick = async () => {
   sequence++;
   clearTimeout(timer);
+  clearSecrets();
+  buttons();
   try {
     await api("logout", {});
     message("");
     signedOut();
   } catch (_) {
     message("Не удалось завершить сеанс. Повторите попытку.");
+    if (token) timer = setTimeout(refresh, 5000);
   }
 };
 
-function canSubmit() {
-  const inputs = [el("main"), el("backup")];
-  el("config").querySelector("button").disabled = busy || !inputs.some(x => x.value.trim())
-    || inputs.some(x => x.required && !x.value.trim());
-}
-el("config").oninput = () => {
-  el("result").textContent = "";
-  canSubmit();
+el("config").oninput = event => {
+  if (event.target !== el("confirm")) el("confirm").checked = false;
+  result("");
+  buttons();
 };
 el("config").onsubmit = async event => {
   event.preventDefault();
-  if (busy) return;
-  const result = el("result");
-  const request = {main:el("main").value.trim(), backup:el("backup").value.trim()};
-  if (!request.main && !request.backup) return;
+  buttons();
+  if (el("apply").disabled) return;
+  const install = Object.values(sources).some(s => s.isVps());
+  const request = {main:sources.main.payload(), backup:sources.backup.payload()};
   sequence++;
   clearTimeout(timer);
-  busy = el("logout").disabled = el("main").disabled = el("backup").disabled = true;
-  canSubmit();
-  result.textContent = "Применяем настройки…";
-  delete result.dataset.ok;
+  clearSecrets();
+  busy = el("logout").disabled = true;
+  buttons();
+  result(install ? "Запускаем установку…" : "Применяем настройки…", null, true);
   try {
-    if (!await api("configure", request)) return;
-    el("config").reset();
-    result.dataset.ok = true;
-    result.textContent = "Настройки сохранены. Проверьте доступность каналов.";
+    const data = await api(install ? "vps/setup" : "configure", request);
+    if (!data) return;
+    if (install) {
+      running = true;
+      result("Устанавливаем Xray…", null, true);
+    } else {
+      resetEditors();
+      result("Настройки сохранены. Проверьте доступность каналов.", true);
+    }
   } catch (e) {
-    result.dataset.ok = false;
-    result.textContent = e.message;
+    result(e.message, false);
   } finally {
-    busy = el("logout").disabled = el("main").disabled = el("backup").disabled = false;
-    canSubmit();
+    busy = el("logout").disabled = false;
+    buttons();
     if (token) refresh();
   }
 };

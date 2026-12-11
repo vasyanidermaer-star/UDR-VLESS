@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.0.0
-MANIFEST=8f7b7a1b2523b374c3d6aa3e3c04e3523adabf561106cbc12cdd8d4bfefd067f
+VERSION=1.1.0
+MANIFEST=a913aed6b3acc04f5e4be6f71411233cc645887dae98d6bab221a7b0de6d8827
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -76,8 +76,8 @@ uninstall() {
 
 case "${1:-}" in
     --help|-h)
-        echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443]'
-        echo 'bash install.sh --rail-file | --restore | --uninstall | --verify'
+        echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps]'
+        echo 'bash install.sh --update | --rail-file | --restore | --uninstall | --verify'
         exit 0 ;;
     --verify)
         verify_kit "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -91,6 +91,8 @@ install -d -m 700 "$BASE"
 exec 9>"$BASE/install.lock"
 flock -n 9 || die "Установщик уже работает."
 case "${1:-}" in
+    --update)
+        [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку." ;;
     --uninstall) uninstall; exit 0 ;;
     --restore)
         [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку."
@@ -104,7 +106,7 @@ TMP=$(mktemp -d "$BASE/.stage.XXXXXX")
 KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ! -e "$KIT/SHA256SUMS" ]]; then
     echo "Загрузка UDR-VLESS $VERSION"
-    download "https://codeload.github.com/$REPO/tar.gz/refs/tags/v$VERSION" "$TMP/kit.tar.gz"
+    download "https://codeload.github.com/$REPO/tar.gz/refs/heads/release-$VERSION" "$TMP/kit.tar.gz"
     mkdir "$TMP/src"
     tar -xzf "$TMP/kit.tar.gz" --no-same-owner -C "$TMP/src" --strip-components=1
     KIT="$TMP/src"
@@ -138,5 +140,6 @@ if [[ -e "$BASE/app" ]]; then mv "$BASE/app" "$TMP/old-app"; fi
 mv "$TMP/app" "$BASE/app"
 mv -f "$TMP/xray" "$BASE/xray"
 mv -f "$TMP/udr-vless" "$BASE/udr-vless"
-"$BASE/udr-vless" setup "$@"
+if [[ "${1:-}" != --update ]]; then "$BASE/udr-vless" setup "$@"; fi
 register_services
+if ! command -v ssh >/dev/null; then echo 'Для автоматической установки на VPS нужен клиент OpenSSH. Ссылки vless:// можно вводить без него.'; fi

@@ -78,12 +78,15 @@ def check(directory, configs):
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
-def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=False, directory=BASE):
+def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=False,
+           directory=BASE, expected=None):
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = read(target, {})
+        if expected is not None and old != expected:
+            raise ValueError("Конфигурация UDR изменилась во время установки. Проверьте её и повторите настройку VPS.")
         cfg = old.copy()
         if route is not None:
             cfg.update(route)

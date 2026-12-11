@@ -13,6 +13,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import vps
+
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
@@ -175,11 +177,36 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {"error": "Войдите в панель."})
             if not post and self.path == "/api/status":
                 return self.reply(200, dict(_public(server.status()), csrf=csrf))
+            if not post and self.path == "/api/vps/job":
+                return self.reply(200, server.job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post and self.path == "/api/logout":
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")
+            if post and self.path == "/api/vps/scan":
+                if not server.scanning.acquire(blocking=False):
+                    return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
+                try:
+                    return self.reply(200, vps.scan(data.get("host"), data.get("ssh_port", 22),
+                                                    server.directory))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.scanning.release()
+            if post and self.path == "/api/vps/setup":
+                if not any(isinstance(data.get(key), dict) for key in ("main", "backup")):
+                    return self.reply(400, {"error": "Выберите хотя бы один VPS."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Настройки уже применяются."})
+                server.job = dict(running=True, ok=None, message="Проверяю параметры серверов…")
+                try:
+                    threading.Thread(target=server.setup, args=(data,), daemon=True).start()
+                except RuntimeError:
+                    server.updating.release()
+                    server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
+                    return self.reply(503, {"error": server.job["message"]})
+                return self.reply(202, {"running": True})
             if post and self.path == "/api/configure":
                 links = [data.get(role, "") for role in ("main", "backup")]
                 if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
@@ -199,11 +226,31 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
+    def setup(self, data):
+        # Only sanitized progress is visible to the browser. A refresh never
+        # replays the SSH credentials or starts the installation twice.
+        def progress(message):
+            self.job = dict(running=True, ok=None, message=message)
+        try:
+            vps.provision(data, self.directory, progress)
+        except ValueError as exc:
+            self.job = dict(running=False, ok=False, message=str(exc))
+        except Exception:
+            self.job = dict(running=False, ok=False, message="Ошибка установки. Проверьте SSH, Xray и место на UDR.")
+        else:
+            self.job = dict(running=False, ok=True, message="VPS настроен, проверка VLESS прошла. Настройки сохранены.")
+        finally:
+            data.clear()
+            self.updating.release()
+
     def __init__(self, bind, port, directory, status, configure):
         if not _local(bind):
             raise ValueError("Укажите частный IPv4-адрес роутера в локальной сети.")
         self.auth = _Auth(directory)
         self.status, self.configure = status, configure
+        self.directory = Path(directory)
+        self.job = dict(running=False, ok=None, message="")
+        self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
         self.workers = threading.BoundedSemaphore(12)
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

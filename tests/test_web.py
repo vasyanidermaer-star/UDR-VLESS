@@ -10,7 +10,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from vless import web
 
@@ -121,6 +121,54 @@ class TestHTTPS(unittest.TestCase):
         self.assertNotIn(b"secret", body)
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/status")[0], 401)
+
+    def test_vps_access_control_and_scan(self):
+        host = {"host": "192.0.2.20", "ssh_port": 2222}
+        job = {"main": host}
+        with patch("vless.web.vps.scan", return_value={"ip": host["host"]}) as scan:
+            self.assertEqual(self.call("/api/vps/job")[0], 401)
+            self.assertEqual(self.call("/api/vps/scan", host)[0], 401)
+            self.assertEqual(self.call("/api/vps/setup", job)[0], 401)
+            csrf = self.login()
+            self.assertEqual(self.call("/api/vps/scan", host)[0], 403)
+            self.assertEqual(self.call("/api/vps/setup", job)[0], 403)
+            self.headers["X-CSRF"] = csrf
+            self.assertEqual(self.call("/api/vps/scan", host, Origin="null")[0], 403)
+            scan.assert_not_called()
+            self.assertEqual(self.call("/api/vps/scan", host)[0], 200)
+            scan.assert_called_once_with(host["host"], 2222, self.dir)
+            self.assertEqual(self.call("/api/vps/setup", {"main": ""})[0], 400)
+
+    def test_vps_lock_and_redacted_job(self):
+        self.headers["X-CSRF"] = self.login()
+        entered, finish = threading.Event(), threading.Event()
+
+        def delayed(data, directory, progress):
+            progress("Подключение")
+            entered.set()
+            finish.wait(5)
+            raise RuntimeError(data["main"]["password"])
+
+        job = {"main": {"password": "secret-test-only"}}
+        with patch("vless.web.vps.provision", side_effect=delayed):
+            self.assertEqual(self.call("/api/vps/setup", job)[0], 202)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.call("/api/vps/setup", job)[0], 409)
+                self.assertEqual(self.call("/api/configure", {"main": "vless://example"})[0], 409)
+                code, body = self.call("/api/vps/job")
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(body)["running"])
+                self.assertNotIn(b"secret-test-only", body)
+            finally:
+                finish.set()
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            _, body = self.call("/api/vps/job")
+            self.assertNotIn(b"secret-test-only", body)
+            self.assertFalse(json.loads(body)["ok"])
+            self.assertFalse(json.loads(body)["running"])
+            self.configure.assert_not_called()
 
     def test_password_revokes_session(self):
         self.login()

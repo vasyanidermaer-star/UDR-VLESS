@@ -1,0 +1,213 @@
+"""Provision one or both endpoints over SSH and commit a verified VLESS pair."""
+import fcntl
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode
+
+from . import config, links, monitor, ssh
+
+LABEL = {"main": "Основной", "backup": "Резервный"}
+DEFAULT_SNI = "www.microsoft.com"
+ERRORS = {
+    "ROOT": "Требуются root или sudo без запроса пароля.",
+    "SYSTEM": "Нужны Debian или Ubuntu с Python 3.9+ и systemd 247+.",
+    "ARCH": "Для сервера поддерживаются amd64 и arm64.",
+    "ARGUMENTS": "Проверьте TCP-порт и домен REALITY.",
+    "BUSY": "На этом VPS уже выполняется установка.",
+    "CONFLICT": "Найдена другая конфигурация. Для повторного подключения введите прежние TCP-порт и SNI.",
+    "PORT": "TCP-порт занят. Выберите свободный порт VLESS.",
+    "DOWNLOAD": "VPS не смог скачать Xray. Проверьте доступ VPS к GitHub и сертификаты CA.",
+    "CHECKSUM": "Хеш Xray не совпал с ожидаемым.",
+    "XRAY": "Xray не принял конфигурацию на VPS.",
+    "SERVICE": "Служба VPS не запустилась. Проверьте журнал udr-vless-server.",
+    "FIREWALL": "Не удалось проверить или настроить UFW.",
+    "INSTALL": "Не удалось установить сервер. Проверьте систему и свободное место на VPS.",
+}
+
+
+def port_number(value):
+    if not isinstance(value, (str, int)) or not re.fullmatch("[0-9]{1,5}", str(value)):
+        raise ValueError("Порт должен быть целым числом от 1 до 65535.")
+    if not 1 <= int(value) <= 65535:
+        raise ValueError("Недопустимый номер порта.")
+    return int(value)
+
+
+def endpoint(host):
+    if not isinstance(host, str) or not host.strip() or len(host) > 254:
+        raise ValueError("Укажите IPv4 или домен VPS.")
+    host = links._host(host.strip())
+    return host, config.resolve(host)
+
+
+def scan(host, ssh_port, directory=config.BASE):
+    _, ip = endpoint(host)
+    result = ssh.scan(ip, port_number(ssh_port), directory)
+    return {"ip": ip, "fingerprint": result["fingerprint"], "known": result["known"]}
+
+
+def normalize(data):
+    host, ip = endpoint(data.get("host"))
+    if data.get("ip") != ip:
+        raise ValueError("Адрес VPS изменился. Проверьте SSH ещё раз.")
+    ssh_port = port_number(data.get("ssh_port", 22))
+    port = port_number(data.get("port", 443))
+    if port == ssh_port:
+        raise ValueError("Порты SSH и VLESS должны отличаться.")
+    user = data.get("user", "root")
+    if not isinstance(user, str) or not re.fullmatch("[a-z_][a-z0-9_-]{0,31}", user):
+        raise ValueError("Укажите корректного пользователя SSH.")
+    password = data.get("password", "")
+    if (not isinstance(password, str) or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", password)
+            or len(password.encode("utf-8")) > 1024):
+        raise ValueError("Проверьте формат пароля SSH.")
+    fp = data.get("fingerprint")
+    if not isinstance(fp, str) or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fp):
+        raise ValueError("Проверьте отпечаток SSH-сервера.")
+    sni = data.get("sni", DEFAULT_SNI)
+    if not isinstance(sni, str) or len(sni) > 254:
+        raise ValueError("Укажите домен REALITY.")
+    sni = links._host(sni.strip())
+    if "." not in sni or sni.rsplit(".", 1)[1].isdigit() or sni == host:
+        raise ValueError("SNI должен указывать на отдельный сайт с TLS 1.3.")
+    return dict(host=host, ip=ip, ssh_port=ssh_port, user=user, password=password,
+                fingerprint=fp, port=port, sni=sni)
+
+
+def make_link(spec, reply):
+    """The remote endpoint may return credentials, never a URL or routing instructions."""
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise ValueError(ERRORS.get(reply["error"], ERRORS["INSTALL"]))
+    try:
+        uid = str(uuid.UUID(reply["uuid"]))
+        key, sid = reply["public_key"], reply["short_id"]
+        if not re.fullmatch("[A-Za-z0-9_-]{43}", key) or not re.fullmatch("[a-f0-9]{16}", sid):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("VPS вернул некорректные параметры VLESS.") from None
+    params = dict(type="tcp", security="reality", encryption="none", flow="xtls-rprx-vision",
+                  fp="chrome", sni=spec["sni"], pbk=key, sid=sid, spx="/")
+    # Pin the data-plane endpoint to the exact address verified by SSH.
+    return "vless://%s@%s:%d?%s" % (uid, spec["ip"], spec["port"], urlencode(params))
+
+
+def verify_link(directory, link, wan):
+    """Test REALITY from the router with a short-lived private SOCKS listener.
+
+    No TUN or routing changes. A successful TCP connect to the VPS or a working
+    REALITY target alone does not prove the UUID and the keys are correct.
+    """
+    srv = links.parse_vless(link)
+    cfg = links.xray_conf("probe", srv, srv["host"], 1400, wan)
+    token = secrets.token_hex(24)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    cfg["inbounds"] = [{"tag": "probe", "listen": "127.0.0.1", "port": port,
+                        "protocol": "socks", "settings": {"auth": "password", "udp": False,
+                        "accounts": [{"user": "check", "pass": token}]}}]
+    cfg.pop("routing")
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        path = Path(tmp) / "probe.json"
+        config.save(path, cfg)
+        with subprocess.Popen([str(directory / "xray"), "run", "-c", str(path)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as child:
+            try:
+                for _ in range(60):
+                    if child.poll() is not None:
+                        raise ValueError("Не удалось запустить проверку Xray на UDR.")
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=.25):
+                            break
+                    except OSError:
+                        time.sleep(.1)
+                else:
+                    raise ValueError("Проверка Xray на UDR не запустилась вовремя.")
+                for url in monitor.TARGETS:
+                    try:
+                        result = subprocess.run(
+                            ["curl", "-q", "--noproxy", "", "--proxy", "socks5h://127.0.0.1:%d" % port,
+                             "--config", "-", "-4", "-s", "--max-time", "8", "--output", "/dev/null",
+                             "-w", "%{http_code}", url],
+                            input=('proxy-user = "check:%s"\n' % token).encode(), capture_output=True, timeout=10)
+                        if not result.returncode and result.stdout[:1] in (b"2", b"3", b"4"):
+                            return
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                child.terminate()
+                try:
+                    child.wait(3)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+    raise ValueError("VPS настроен, но HTTPS через VLESS не прошёл. Проверьте внешний TCP-порт, "
+                     "файрвол хостинга, доступность SNI и выход в интернет с VPS.")
+
+
+def plan(data, old):
+    """Check the full pair before sending any credentials or modifying a VPS."""
+    if not old.get("rail") or not old.get("wan"):
+        raise ValueError("Сначала выберите профиль PBR в установщике.")
+    prepared, ips = {}, []
+    for i, role in enumerate(config.ROLES):
+        item = data.get(role, "")
+        try:
+            if isinstance(item, dict):
+                item = normalize(item)
+                ip = item["ip"]
+            elif isinstance(item, str):
+                item = item.strip()
+                server = links.parse_vless(item or old.get(role, ""))
+                if not item and old.get("ips"):
+                    ip = old["ips"][i]
+                else:
+                    ip = config.resolve(server["host"])
+            else:
+                raise ValueError("Нужны данные SSH или ссылка vless://.")
+        except ValueError as exc:
+            raise ValueError("%s сервер. %s" % (LABEL[role], exc)) from None
+        prepared[role] = item
+        ips.append(ip)
+    if ips[0] == ips[1]:
+        raise ValueError("Укажите два разных IPv4 для основного и резервного серверов.")
+    if not any(isinstance(x, dict) for x in prepared.values()):
+        raise ValueError("Выберите хотя бы один VPS.")
+    return prepared
+
+
+def provision(data, directory=config.BASE, progress=lambda message: None):
+    with (directory / ".vps.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Уже запущена настройка VPS.") from None
+        old = config.read(directory / "config.json", {})
+        items = plan(data, old)
+        script = Path(__file__).with_name("remote.py").read_bytes()
+        done = []
+        for role, spec in items.items():
+            if isinstance(spec, str):
+                continue
+            label = LABEL[role]
+            try:
+                progress(label + " сервер. Подключение по SSH и запуск Xray на VPS…")
+                reply = ssh.deploy(spec, directory, script)
+                link = make_link(spec, reply)
+                progress(label + " сервер. Проверяю HTTPS через новый туннель…")
+                verify_link(directory, link, old["wan"])
+                items[role] = link
+                done.append(label)
+            except ValueError as exc:
+                note = (done[0] + " VPS уже настроен. ") if done else ""
+                raise ValueError("%s%s сервер. %s Конфигурация UDR не изменена." % (note, label, exc)) from None
+            finally:
+                spec["password"] = ""
+        progress("Сохраняю проверенную пару на роутере…")
+        config.update(items["main"], items["backup"], directory=directory, expected=old)
