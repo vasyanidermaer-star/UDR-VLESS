@@ -1,0 +1,234 @@
+"""Download IPv4 lists away from the failover loop; activate via atomic ipset swap."""
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+
+from . import config, pbr, routeconfig as policy
+
+MAX_NETS = 262144
+MAX_BYTES = 20_000_000
+AGE = 86400
+RETRY = 300
+PREFIX = "UVR_L_"
+TEMP = "UVR_L_stage"
+
+
+def key_for(d):
+    sources = policy.list_sources(d)
+    if not sources:
+        return None
+    # GeoIP inclusion/exclusion uses the same country data.
+    return hashlib.sha256(json.dumps(sources, separators=(",", ":")).encode()).hexdigest()[:20]
+
+
+def clean(raw):
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Список слишком велик.")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        raise ValueError("Список не является текстом.") from None
+    out = set()
+    for line in text.splitlines():
+        value = line.split("#", 1)[0].strip()
+        if not value:
+            continue
+        try:
+            net = ipaddress.IPv4Network(value, strict=False)
+        except ValueError:
+            # Do not silently interpret HTML, arbitrary JSON, scripts or
+            # partially corrupt files as a complete list.
+            raise ValueError("Список содержит строку, не являющуюся IPv4/CIDR.") from None
+        if (net.prefixlen < 8 or not policy.public4(net.network_address)
+                or not policy.public4(net.broadcast_address)
+                or any(net.overlaps(local) for local in policy.LOCAL4)):
+            continue
+        out.add(net)
+        if len(out) > MAX_NETS:
+            raise ValueError("Превышен лимит сетей.")
+    if not out:
+        raise ValueError("Список не содержит публичных IPv4-сетей.")
+    return out
+
+
+def resolve_public(host):
+    try:
+        return str(ipaddress.IPv4Address(host)) if policy.public4(host) else None
+    except ValueError:
+        pass
+    try:
+        proc = subprocess.run(["getent", "ahostsv4", host], text=True, capture_output=True,
+                              timeout=8, check=True)
+        for line in proc.stdout.splitlines():
+            ip = line.split()[0]
+            if policy.public4(ip):
+                return str(ipaddress.IPv4Address(ip))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    raise ValueError("Не удалось получить публичный IPv4 источника.")
+
+
+def fetch(url, active, path):
+    policy.source_url(url)
+    host = urlsplit(url).hostname
+    ip = resolve_public(host)
+    if not ip:
+        raise ValueError("Источник не имеет публичного IPv4.")
+    if path == "tunnel":
+        candidates = [active] if active in config.NAMES else []
+    elif path == "direct":
+        candidates = [None]
+    else:
+        candidates = ([active] if active in config.NAMES else []) + [None]
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "list"
+        for iface in candidates:
+            # No redirects to unvalidated destinations. TLS verification,
+            # pinned DNS, no inherited proxies or curlrc.
+            args = ["curl", "-q", "-4", "-fsS", "--proto", "=https",
+                    "--noproxy", "*", "--connect-timeout", "10", "--max-time", "50",
+                    "--max-filesize", str(MAX_BYTES), "--resolve", "%s:443:%s" % (host, ip),
+                    "--write-out", "%{http_code}", "-o", str(target)]
+            if iface:
+                args += ["--interface", "if!" + iface]
+            try:
+                result = subprocess.run(args + [url], capture_output=True, timeout=55)
+                if result.returncode == 0 and result.stdout == b"200":
+                    return target.read_bytes()
+            except (OSError, subprocess.SubprocessError):
+                continue
+    raise ValueError("Не удалось скачать HTTPS-список по выбранному маршруту.")
+
+
+def download(d, active, fetcher=fetch):
+    networks = set()
+    for url in policy.list_sources(d):
+        networks.update(clean(fetcher(url, active, d["list_path"])))
+        if len(networks) > MAX_NETS:
+            raise ValueError("Превышен общий лимит IPv4-сетей.")
+    if not networks:
+        raise ValueError("Нет готовых списков.")
+    if d["mode"] == "blocked" and d["list_urls"] == policy.BLOCKED_URL and len(networks) < 100:
+        raise ValueError("Стандартный список подозрительно мал.")
+    return [str(n) for n in ipaddress.collapse_addresses(sorted(networks))]
+
+
+def restore(text, timeout=45):
+    try:
+        result = subprocess.run(["ipset", "restore"], input=text, text=True,
+                                capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Не удалось запустить ipset restore.") from None
+    if result.returncode:
+        raise RuntimeError("ipset restore: " + result.stderr.strip()[:160])
+
+
+def swap(name, nets):
+    if not nets or len(nets) > MAX_NETS:
+        raise ValueError("Пустой или слишком большой список.")
+    # All lines were validated before saving. Validate cached values again
+    # before building ipset commands.
+    parsed = [str(ipaddress.IPv4Network(x)) for x in nets]
+    names = pbr._run("ipset", "list", "-n").splitlines()
+    if TEMP in names:
+        pbr._run("ipset", "destroy", TEMP)
+    pbr._run("ipset", "create", name, "hash:net", "family", "inet",
+             "hashsize", "16384", "maxelem", str(MAX_NETS), "-exist")
+    try:
+        lines = ["create %s hash:net family inet hashsize 16384 maxelem %d" % (TEMP, MAX_NETS)]
+        lines.extend("add %s %s" % (TEMP, x) for x in parsed)
+        restore("\n".join(lines) + "\n")
+        pbr._run("ipset", "swap", TEMP, name)
+    finally:
+        if TEMP in pbr._run("ipset", "list", "-n").splitlines():
+            pbr._run("ipset", "destroy", TEMP)
+
+
+class Lists:
+    def __init__(self, base=config.BASE, runtime=config.RUN):
+        self.base, self.runtime = Path(base), Path(runtime)
+        self.lock = threading.Lock()
+        self.thread = None
+        self.key = None
+        self.loaded = None
+        self.error = None
+        self.next_try = 0
+        self.last_request = None
+        self.cache = None
+        self.cache_mtime = None
+        self.count = 0
+        self.updated = None
+
+    def _work(self, d, active, key):
+        try:
+            nets = download(d, active)
+            config.save(self.base / "route-lists.json", dict(key=key, timestamp=int(time.time()), nets=nets))
+            error = None
+        except (OSError, ValueError, RuntimeError) as exc:
+            error = str(exc)[:180]
+        with self.lock:
+            if self.key == key:
+                self.error = error
+                self.next_try = time.monotonic() + (RETRY if error else AGE)
+
+    def prepare(self, d, active):
+        key = key_for(d)
+        if key != self.key:
+            with self.lock:
+                self.key, self.next_try, self.error = key, 0, None
+            self.count, self.updated, self.loaded = 0, None, None
+        if key is None:
+            return None
+        path = self.base / "route-lists.json"
+        try:
+            stamp = path.stat().st_mtime_ns
+            if stamp != self.cache_mtime:
+                self.cache = config.read(path)
+                self.cache_mtime = stamp
+        except (OSError, ValueError):
+            self.cache, self.cache_mtime = None, None
+        cache = self.cache if isinstance(self.cache, dict) and self.cache.get("key") == key else None
+        name = PREFIX + key
+        ready = None
+        if cache and isinstance(cache.get("nets"), list) and cache["nets"]:
+            if (self.loaded != (key, self.cache_mtime)
+                    or name not in pbr._run("ipset", "list", "-n").splitlines()):
+                swap(name, cache["nets"])
+                self.loaded = (key, self.cache_mtime)
+            self.count, self.updated = len(cache["nets"]), cache.get("timestamp")
+            ready = name
+        else:
+            self.count, self.updated = 0, None
+        req = config.read(self.runtime / "routes-refresh.json", {})
+        token = req.get("token")
+        forced = bool(token and token != self.last_request)
+        stale = not self.updated or time.time() - self.updated >= AGE or time.time() < self.updated
+        with self.lock:
+            if (forced or (stale and time.monotonic() >= self.next_try)) and not (self.thread and self.thread.is_alive()):
+                # If only TUN download was requested, wait for a healthy TUN
+                # rather than spin or fall back to WAN.
+                if d["list_path"] != "tunnel" or active in config.NAMES:
+                    self.last_request = token
+                    self.next_try = time.monotonic() + RETRY
+                    self.thread = threading.Thread(target=self._work, args=(dict(d), active, key), daemon=True)
+                    self.thread.start()
+        return ready
+
+    def status(self):
+        with self.lock:
+            return dict(count=self.count, updated=self.updated,
+                        downloading=bool(self.thread and self.thread.is_alive()), error=self.error)
+
+    def prune(self, keep=None):
+        for name in pbr._run("ipset", "list", "-n").splitlines():
+            if name != keep and (name == TEMP or
+                                 (name.startswith(PREFIX) and len(name) == len(PREFIX) + 20
+                                  and all(c in "0123456789abcdef" for c in name[len(PREFIX):]))):
+                pbr._run("ipset", "destroy", name)
