@@ -1,0 +1,76 @@
+"""Bounded RAM-only operational telemetry, no addresses or connection logs."""
+import os
+import time
+from pathlib import Path
+from .config import NAMES
+
+
+def cpu_total():
+    fields = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+    return sum(fields), fields[3] + fields[4]
+
+
+def memory():
+    values = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in ("MemTotal", "MemAvailable"):
+            values[key] = int(value.split()[0]) * 1024
+    return {"total": values["MemTotal"], "used": values["MemTotal"] - values["MemAvailable"]}
+
+
+def interface(name):
+    root = Path("/sys/class/net") / name
+    stats = root / "statistics"
+    return (int((root / "ifindex").read_text()), int((stats / "rx_bytes").read_text()),
+            int((stats / "tx_bytes").read_text()))
+
+
+def process(pid):
+    fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    return (pid, fields[19]), (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def safe(fn, *args):
+    try:
+        return fn(*args)
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+
+
+class Sampler:
+    def __init__(self):
+        self.last = None
+        self.series = []
+
+    def sample(self, pids):
+        now = time.monotonic()
+        host = safe(cpu_total)
+        nets = {n: safe(interface, n) for n in NAMES}
+        procs = {n: safe(process, pids[n]) if n in pids else None for n in NAMES}
+        output = {"time": int(time.time()), "cpu": None, "memory": safe(memory), "channels": {}}
+        old = self.last
+        elapsed = now - old[0] if old else 0
+        if old and host and old[1] and host[0] > old[1][0]:
+            total, idle = host[0] - old[1][0], host[1] - old[1][1]
+            output["cpu"] = round(100 * max(0, min(1, (total - idle) / total)), 1)
+        for n in NAMES:
+            net, proc = nets[n], procs[n]
+            row = dict(rx_bps=None, tx_bps=None, rx_bytes=None, tx_bytes=None, cpu=None, rss=None)
+            if net:
+                row.update(rx_bytes=net[1], tx_bytes=net[2])
+                before = old[2].get(n) if old else None
+                if before and elapsed > 0 and net[0] == before[0] and net[1] >= before[1] and net[2] >= before[2]:
+                    row.update(rx_bps=round(8 * (net[1] - before[1]) / elapsed),
+                               tx_bps=round(8 * (net[2] - before[2]) / elapsed))
+            if proc:
+                row["rss"] = proc[2]
+                before = old[3].get(n) if old else None
+                if before and elapsed > 0 and proc[0] == before[0] and proc[1] >= before[1]:
+                    row["cpu"] = round(100 * (proc[1] - before[1]) / elapsed, 1)
+            output["channels"][n] = row
+        self.last = (now, host, nets, procs)
+        self.series.append({"time": output["time"], "channels": {n: {k: output["channels"][n][k]
+                            for k in ("rx_bps", "tx_bps")} for n in NAMES}})
+        self.series = self.series[-120:]
+        return dict(output, series=self.series[:])

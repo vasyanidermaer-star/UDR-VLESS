@@ -54,11 +54,30 @@ def settings(cfg):
     return parse_pair(cfg["main"], cfg["backup"])
 
 
+def integer(value, low, high, label):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("%s: целое число от %d до %d." % (label, low, high))
+    return value
+
+
+def mtu_for(cfg, role):
+    if role not in ROLES:
+        raise ValueError("Неизвестный канал.")
+    return integer(cfg.get("mtu_" + role, cfg.get("mtu", 1400)), 1280, 1500, "MTU")
+
+
+def preference(cfg):
+    value = cfg.get("preferred", "auto")
+    if value not in ("auto", "main", "backup"):
+        raise ValueError("Режим: auto, main или backup.")
+    return value
+
+
 def render(cfg, ips):
     if len(ips) != 2 or ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
-    return {n: xray_conf(n, srv, ip, cfg["mtu"], cfg["wan"])
-            for n, srv, ip in zip(NAMES, settings(cfg), ips)}
+    return {n: xray_conf(n, srv, ip, mtu_for(cfg, role), cfg["wan"])
+            for role, n, srv, ip in zip(ROLES, NAMES, settings(cfg), ips)}
 
 
 def check(directory, configs):
@@ -78,8 +97,8 @@ def check(directory, configs):
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
-def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=False,
-           directory=BASE, expected=None):
+def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
+           mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None):
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
@@ -92,29 +111,42 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, rollback=F
             cfg.update(route)
         if not cfg.get("rail"):
             raise ValueError("Сначала выберите отдельный профиль PBR в мастере установки.")
-        cfg["recover"] = recover if recover is not None else cfg.get("recover", 60)
-        cfg["mtu"] = mtu if mtu is not None else cfg.get("mtu", 1400)
-        if not 0 <= cfg["recover"] <= 86400 or not 1280 <= cfg["mtu"] <= 1500:
-            raise ValueError("Время возврата от 0 до 86400 секунд, MTU от 1280 до 1500.")
+        cfg["recover"] = integer(recover if recover is not None else cfg.get("recover", 60),
+                                 0, 86400, "Время возврата")
+        if mtu is not None and (mtu_main is not None or mtu_backup is not None):
+            raise ValueError("Выберите общий или индивидуальный MTU.")
+        cfg["mtu"] = integer(mtu if mtu is not None else cfg.get("mtu", 1400), 1280, 1500, "MTU")
+        if mtu is not None:
+            for role in ROLES:
+                cfg.pop("mtu_" + role, None)
+        for role, value in zip(ROLES, (mtu_main, mtu_backup)):
+            if value is not None:
+                cfg["mtu_" + role] = integer(value, 1280, 1500, "MTU " + role)
+            mtu_for(cfg, role)
+        if preferred is not None:
+            cfg["preferred"] = preferred
+        preference(cfg)
+        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred))
         if rollback:
             before = read(previous, {})
             if not before.get("main"):
                 raise ValueError("Нет предыдущей пары серверов.")
             main, backup = before["main"], before["backup"]
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
-        if cfg["main"] or cfg["backup"] or route is None:
+        if cfg["main"] or cfg["backup"] or (route is None and (not tuning or main or backup or rollback)):
             servers = settings(cfg)
-            ips = []
-            for i, (key, server) in enumerate(zip(ROLES, servers)):
-                # A DNS failure on an unchanged channel must not prevent
-                # saving a new URL for the other one.
-                try:
-                    ip = resolve(server["host"])
-                except ValueError:
-                    if cfg[key] != old.get(key) or not old.get("ips"):
-                        raise
-                    ip = old["ips"][i]
-                ips.append(ip)
+            if tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
+                ips = list(old["ips"])
+            else:
+                ips = []
+                for i, (key, server) in enumerate(zip(ROLES, servers)):
+                    try:
+                        ip = resolve(server["host"])
+                    except ValueError:
+                        if cfg[key] != old.get(key) or not old.get("ips"):
+                            raise
+                        ip = old["ips"][i]
+                    ips.append(ip)
             cfg["ips"] = ips
             check(directory, render(cfg, ips))
         if cfg != old:
@@ -129,11 +161,15 @@ def status(directory=BASE, runtime=RUN):
     fresh = (bool(cfg) and state.get("generation") == (directory / "config.json").stat().st_mtime_ns
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
-               running=fresh, active=state.get("active") if fresh else None)
+               running=fresh, active=state.get("active") if fresh else None,
+               preferred=preference(cfg), telemetry=state.get("telemetry") if fresh else None,
+               history=state.get("history", []) if fresh else [])
     servers = settings(cfg) if cfg.get("main") else ({}, {})
     for role, name, server in zip(ROLES, NAMES, servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
         ms = state.get("latency", {}).get(name) if fresh else None
-        view.update(ok=(ms is not None) if fresh and server else None, ms=ms)
+        view.update(ok=(ms is not None) if fresh and server else None, ms=ms,
+                    mtu=mtu_for(cfg, role),
+                    mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view
     return out

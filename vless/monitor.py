@@ -14,8 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings
+from . import pbr, telemetry
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -29,24 +29,28 @@ class Failover:
         self.failed = 0
         self.healthy_since = None
 
-    def choose(self, main_ok, backup_ok, now, recover):
-        if not main_ok:
+    def choose(self, main_ok, backup_ok, now, recover, preferred=MAIN):
+        # The manual preference changes priority, not the kill switch.
+        first, second = (BACKUP, MAIN) if preferred == BACKUP else (MAIN, BACKUP)
+        first_ok, second_ok = (backup_ok, main_ok) if first == BACKUP else (main_ok, backup_ok)
+        if not first_ok:
             self.healthy_since = None
         elif self.healthy_since is None:
             self.healthy_since = now
         if self.active is None:
-            self.active = MAIN if main_ok else BACKUP if backup_ok else None
-        elif self.active == MAIN:
-            self.failed = 0 if main_ok else self.failed + 1
+            self.active = first if first_ok else second if second_ok else None
+        elif self.active == first:
+            self.failed = 0 if first_ok else self.failed + 1
             if self.failed >= FAILS:
-                self.active = BACKUP if backup_ok else None
+                self.active = second if second_ok else None
         else:
-            self.failed = 0 if backup_ok else self.failed + 1
+            self.failed = 0 if second_ok else self.failed + 1
             if self.failed >= FAILS:
-                self.active = MAIN if main_ok else None
-            elif main_ok and now - self.healthy_since >= recover:
-                self.active = MAIN
-        if self.failed >= FAILS or (self.active == MAIN and main_ok):
+                self.active = first if first_ok else None
+            elif first_ok and now - self.healthy_since >= recover:
+                self.active = first
+                self.failed = 0
+        if self.failed >= FAILS or (self.active == first and first_ok):
             self.failed = 0
         return self.active
 
@@ -151,6 +155,14 @@ class Tunnel:
             self.close()
             raise
 
+    def actual_mtu(self):
+        if not self.child or self.child.poll() is not None:
+            return None
+        try:
+            return int((self.dev / "mtu").read_text().strip())
+        except (OSError, ValueError):
+            return None
+
     def measure(self, config):
         try:
             self.ensure(config)
@@ -185,6 +197,8 @@ def run():
     generation = cfg = last_active = last_error = None
     dns = pending = None
     policy = Failover()
+    sampler = telemetry.Sampler()
+    history = []
     ips = []
     failed = {name: 0 for name in NAMES}
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -200,11 +214,14 @@ def run():
                         continue
                     if cfg and cfg.get("main") and candidate.get("main"):
                         edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
-                        if "main" in edits:
-                            policy.healthy_since = None
-                        if ((policy.active == MAIN and "main" in edits)
-                                or (policy.active == BACKUP and "backup" in edits)):
+                        changed = [k for k in ("main", "backup")
+                                   if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
+                        if preference(cfg) != preference(candidate):
                             policy = Failover()
+                        elif changed:
+                            policy.healthy_since = None
+                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), NAMES)):
+                                policy = Failover()
                         kept = [candidate["ips"][i] if role in edits else ips[i]
                                 for i, role in enumerate(("main", "backup"))]
                         ips = kept if kept[0] != kept[1] else candidate["ips"]
@@ -239,7 +256,8 @@ def run():
                 if stop.is_set():
                     break
                 active = policy.choose(latency[MAIN] is not None, latency[BACKUP] is not None,
-                                       time.monotonic(), cfg["recover"])
+                                       time.monotonic(), cfg["recover"],
+                                       BACKUP if preference(cfg) == "backup" else MAIN)
                 try:
                     pbr.reconcile(cfg, active)
                     last_error = None
@@ -261,10 +279,15 @@ def run():
                         except (OSError, subprocess.TimeoutExpired):
                             pass
                     print("Активный канал", active or "отсутствует", flush=True)
+                    history.append({"time": int(time.time()), "from": last_active, "to": active,
+                                    "preferred": preference(cfg)})
+                    history = history[-50:]
                     last_active = active
+                pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(RUN / "state.json", {"active": active, "latency": latency,
-                                         "pids": {n: t.child.pid for n, t in tunnels.items()
-                                                  if t.child and t.child.poll() is None},
+                                         "pids": pids, "history": history,
+                                         "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
+                                         "telemetry": sampler.sample(pids),
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:

@@ -66,6 +66,21 @@ class FailoverTest(unittest.TestCase):
         self.select(50, True, True, MAIN)
 
 
+class PreferenceTest(unittest.TestCase):
+    def test_backup_priority_failover_and_return(self):
+        policy = Failover()
+        self.assertEqual(policy.choose(True, True, 0, 60, BACKUP), BACKUP)
+        for now in (5, 10):
+            self.assertEqual(policy.choose(True, False, now, 60, BACKUP), BACKUP)
+        self.assertEqual(policy.choose(True, False, 15, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(True, True, 20, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(True, True, 79, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(True, True, 80, 60, BACKUP), BACKUP)
+        for now in (85, 90):
+            policy.choose(False, False, now, 60, BACKUP)
+        self.assertIsNone(policy.choose(False, False, 95, 60, BACKUP))
+
+
 class ProbeTest(unittest.TestCase):
     @patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:3128", "ALL_PROXY": "socks5://proxy.invalid:1080"})
     @patch("vless.monitor._tls")

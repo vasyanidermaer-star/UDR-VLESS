@@ -251,6 +251,9 @@ def main():
     p = sub.add_parser("set")
     p.add_argument("--recover", type=int)
     p.add_argument("--mtu", type=int)
+    p.add_argument("--mtu-main", type=int)
+    p.add_argument("--mtu-backup", type=int)
+    p.add_argument("--preferred", choices=("auto", "main", "backup"))
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
@@ -270,7 +273,8 @@ def main():
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
     elif args.cmd == "set":
-        config.update(recover=args.recover, mtu=args.mtu)
+        config.update(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
+                      mtu_backup=args.mtu_backup, preferred=args.preferred)
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "cleanup":
