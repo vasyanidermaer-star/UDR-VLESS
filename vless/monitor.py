@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing
+from . import pbr, telemetry, dns as dns_control, routing, routecheck
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
 
 MAIN, BACKUP = NAMES
@@ -212,6 +212,8 @@ def run():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
+    inspector.start()
     path = BASE / "config.json"
     tunnels = {n: Tunnel(n) for n in NAMES}
     generation = cfg = last_active = last_error = None
@@ -324,6 +326,7 @@ def run():
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
+            stop.set()
             dns_manager.close()
             # Existing routing guards stay in place; closing both TUNs and
             # the PBR blackhole prevents forced traffic using the WAN.

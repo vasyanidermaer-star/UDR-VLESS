@@ -192,7 +192,7 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.web.routecheck.devices", return_value=[]) as discover:
             self.assertEqual(self.call("/api/routing/devices")[0], 200)
             discover.assert_called_once_with()
-        with patch("vless.web.routecheck.check", return_value={"rows": []}) as check:
+        with patch("vless.web.routecheck.request_check", return_value={"rows": []}) as check:
             self.assertEqual(self.call("/api/routing/check", {"domain": "example.com"})[0], 200)
             check.assert_called_once_with(directory=self.dir, domain="example.com")
             self.assertEqual(self.call("/api/routing/check", {"domain":"example.com","exec":"x"})[0], 400)

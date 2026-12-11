@@ -233,7 +233,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not server.scanning.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения диагностики."})
                 try:
-                    return self.reply(200, routecheck.check(directory=server.directory, **data))
+                    return self.reply(200, routecheck.request_check(directory=server.directory, **data))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:

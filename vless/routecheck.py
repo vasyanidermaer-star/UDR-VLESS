@@ -2,8 +2,10 @@
 import ipaddress
 import json
 import re
+import secrets
 import shlex
 import subprocess
+import time
 
 from . import config, dnswire, pbr, routeconfig as policy, routing
 
@@ -61,13 +63,20 @@ def resolve(domain):
     return sorted(values, key=ipaddress.IPv4Address)[:8]
 
 
-def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
+def validate(domain, mac="", source=""):
     domain = dnswire.hostname(domain.rstrip(".")) if isinstance(domain, str) else dnswire.hostname(domain)
     if not isinstance(mac, str) or (mac and not policy.MAC.fullmatch(mac)):
         raise ValueError("Неверный MAC.")
     if not isinstance(source, str):
         raise ValueError("Неверный IPv4 клиента.")
-    src = ipaddress.IPv4Address(source) if source else None
+    src = str(ipaddress.IPv4Address(source)) if source else ""
+    return dict(domain=domain, mac=mac.lower(), source=src)
+
+
+def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
+    args = validate(domain, mac, source)
+    domain, mac = args["domain"], args["mac"]
+    src = ipaddress.IPv4Address(args["source"]) if args["source"] else None
     cfg = config.read(directory / "config.json")
     status = config.status(directory, runtime)
     d = policy.normalize(cfg.get("routing"))
@@ -79,6 +88,7 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
     selected = policy.device_map(d["devices"]).get(mac.lower())
     extra = bool(src and any(src in ipaddress.IPv4Network(n) for n in d["extra_subnets"].split()))
     rows = []
+    keep = routing.read_keep(cfg, sets) if ready and state.get("effective_mode") != "all" else None
     for ip in addresses:
         addr = ipaddress.IPv4Address(ip)
         action, reason = "vpn", "UniFi PBR (предполагаемый выбранный клиент)"
@@ -97,7 +107,6 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
                     routing.TUNNEL in sets and contains(routing.TUNNEL, ip)):
                 action, reason = "vpn", "явный адрес через туннель"
             else:
-                keep = routing.read_keep(cfg, sets)
                 listset = state.get("listset")
                 if keep and any(matches_term(term, ip) for term in keep):
                     reason = "явное назначение UniFi PBR"
@@ -117,3 +126,60 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
         rows.append(dict(ip=ip, requested=action, effective=effective, interface=iface, reason=reason))
     return dict(domain=domain, active=active, rows=rows,
                 note="Оценка IPv4 для устройства под выделенным PBR; фактические правила других профилей, кэш DNS и IPv6 могут отличаться.")
+
+
+
+def request_check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN, timeout=22):
+    """Submit a bounded read-only check to the existing privileged controller.
+
+    The web service retains an empty CapabilityBoundingSet and read-only /run.
+    Only the data-directory mailbox is writable by the web service.
+    """
+    args = validate(domain, mac, source)
+    token = secrets.token_hex(16)
+    request = directory / "route-check-request.json"
+    config.save(request, {"token": token, "created": time.time(), "args": args})
+    try:
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            reply = config.read(runtime / "route-check-result.json", {})
+            if reply.get("token") == token:
+                if "error" in reply:
+                    raise ValueError(reply["error"])
+                return reply["result"]
+            time.sleep(.15)
+        raise ValueError("Контроллер не ответил на диагностику. Проверьте udr-vless или выполните команду domain через SSH.")
+    finally:
+        try:
+            if config.read(request, {}).get("token") == token:
+                request.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+
+def serve_requests(stop, directory=config.BASE, runtime=config.RUN):
+    """One bounded diagnostic worker, separate from the failover loop."""
+    previous = None
+    while not stop.is_set():
+        try:
+            job = config.read(directory / "route-check-request.json", {})
+            token, created = job.get("token"), job.get("created")
+            if (isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token)
+                    and token != previous and type(created) in (float, int)
+                    and 0 <= time.time() - created < 30):
+                previous = token
+                reply = {"token": token}
+                try:
+                    args = job.get("args")
+                    if not isinstance(args, dict) or set(args) != {"domain", "mac", "source"}:
+                        raise ValueError("Неверные параметры диагностики.")
+                    reply["result"] = check(directory=directory, runtime=runtime, **args)
+                except (ValueError, TypeError):
+                    reply["error"] = "Неверные параметры или не удалось прочитать конфигурацию маршрутизации."
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    reply["error"] = "Не удалось прочитать маршруты или ipset. Проверьте состояние контроллера."
+                if not stop.is_set():
+                    config.save(runtime / "route-check-result.json", reply)
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+        stop.wait(.2)
