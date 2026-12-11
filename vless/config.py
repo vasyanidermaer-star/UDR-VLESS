@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .links import parse_pair, xray_conf
-from . import dnswire
+from . import dnswire, routeconfig
 
 BASE = Path("/data/udr-vless")
 RUN = Path("/run/udr-vless")
@@ -178,6 +178,33 @@ def update_dns(value, directory=BASE):
     return d
 
 
+def update_routing(value, directory=BASE):
+    """Atomic independent policy edit. Do not resolve VPS or restart Xray."""
+    d = routeconfig.normalize(value)
+    target = directory / "config.json"
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = read(target, {})
+        if not cfg.get("rail"):
+            raise ValueError("Сначала настройте профиль PBR.")
+        if routeconfig.enabled(d):
+            if not (cfg.get("main") and cfg.get("backup")):
+                raise ValueError("Сначала подключите оба VLESS-сервера.")
+            import shutil
+            if not shutil.which("ipset"):
+                raise ValueError("Для маршрутизации нужен ipset на UDR.")
+        if cfg.get("routing") != d:
+            cfg["routing"] = d
+            save(target, cfg)
+    return d
+
+
+def refresh_lists(runtime=RUN):
+    import secrets
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    save(runtime / "routes-refresh.json", {"token": secrets.token_hex(16)})
+
+
 def status(directory=BASE, runtime=RUN):
     path = directory / "config.json"
     try:
@@ -197,7 +224,9 @@ def status(directory=BASE, runtime=RUN):
                preferred=preference(cfg), telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),
-               dns_status=state.get("dns") if fresh else None)
+               dns_status=state.get("dns") if fresh else None,
+               routing=routeconfig.normalize(cfg.get("routing")),
+               routing_status=state.get("routing") if fresh else None)
     servers = settings(cfg) if cfg.get("main") else ({}, {})
     for role, name, server in zip(ROLES, NAMES, servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}

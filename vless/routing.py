@@ -309,7 +309,10 @@ def set_names():
 
 
 def ensure_domains(d):
+    existing = set_names()
     for name in DOMSETS:
+        if name in existing:
+            continue
         family = "inet6" if name == TUNNEL6 else "inet"
         pbr._run("ipset", "create", name, "hash:ip", "family", family, "timeout", "3600",
                  "hashsize", "1024", "maxelem", "16384", "-exist")
@@ -374,6 +377,7 @@ class Manager:
                 if not policy.enabled(d):
                     self.cleanup()
                     self.d, self.error, self.warning = d, None, None
+                    self.listset, self.keep, self.last_active = None, None, active
                     self.initialized, self.ready = True, False
                     return
                 if not shutil.which("ipset"):
@@ -388,30 +392,35 @@ class Manager:
                     for n in (TUNNEL, TUNNEL6):
                         pbr._run("ipset", "flush", n)
                 self.d = d
-                self.protected = set(ips) | set(cfg.get("ips", []))
-                for ip in self.protected:
+                protected = set(ips) | set(cfg.get("ips", []))
+                for ip in protected - self.protected:
                     pbr._run("ipset", "del", DIRECT, ip, "-exist")
                     pbr._run("ipset", "del", TUNNEL, ip, "-exist")
+                self.protected = protected
                 bridges, extras, local, self.missing = local_routes(cfg, d)
                 self.listset = self.lists.prepare(d, active)
                 # Re-check native destination sets each pass to avoid using
                 # an obsolete KEEP policy after UniFi reprovisioning.
                 self.keep = read_keep(cfg, set_names()) if self.listset else []
+                effective = d
                 if not pbr_ok:
-                    # Do not make any direct exceptions against an obsolete
-                    # mark/table. Keep forced guards closed until rebind.
+                    # Don't clear an obsolete mark or force traffic using an
+                    # unknown routing table. Keep the independent guards.
                     active = None
                     self.listset = None
                     self.keep = None
-                # Preserve local VPN/LAN reachability; exclude transport IPs
-                # from new tunnel forcing. For an already marked client this
-                # does not exempt ordinary VPS traffic globally.
-                rules = decision_rules(d, cfg, bridges, extras, local,
+                    effective = dict(d, mode="all", direct_domains="", direct_subnets="",
+                        devices="\n".join(mac+" vpn" for mac,mode in policy.device_map(d["devices"]).items()
+                                          if mode == "vpn"), extra_mode="all")
+                rules = decision_rules(effective, cfg, bridges, extras, local,
                                        self.listset, self.keep, active)
+                if not pbr_ok:
+                    rules = ({n: [] for n in TABLES[0][4]}, rules[1],
+                             {n: [] for n in TABLES[2][4]}, rules[3])
                 # Install independent leak guards before introducing marks.
                 for i in (1, 3, 0, 2):
                     self.chains.sync(TABLES[i], rules[i])
-                self.ready, self.initialized, self.error = True, True, None
+                self.ready, self.initialized, self.error = bool(pbr_ok), True, None
                 self.last_active = active
                 self.warning = ("PBR не подтверждён: правила прямого доступа приостановлены." if not pbr_ok
                                 else "Нет готовых списков: пока всё выбранное PBR через VLESS."
@@ -420,6 +429,10 @@ class Manager:
                                 if self.listset and self.keep is None else None)
                 if self.missing:
                     self.warning = (self.warning or "") + " Не найдены VPN-интерфейсы для: " + ", ".join(self.missing)
+                dns = dnswire.normalize(cfg.get("dns"))
+                if (d["direct_domains"] or d["tunnel_domains"]) and not (dns["router"] or
+                        (dns["intercept"] and dns["intercept_target"] == "proxy")):
+                    self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
                 if not (self.lists.thread and self.lists.thread.is_alive()):
                     self.lists.prune(self.listset)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

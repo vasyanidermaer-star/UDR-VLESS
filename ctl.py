@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns
+from vless import bench, config, monitor, pbr, vps, web, dns, routing
 from vless.config import BASE, read, save
 
 
@@ -229,6 +229,7 @@ def setup(args):
         service("stop", "udr-vless")
     try:
         if changing:
+            routing.cleanup()
             dns.cleanup()
             pbr.cleanup(old)
         config.update(route=route)
@@ -285,6 +286,11 @@ def main():
     p = sub.add_parser("web")
     p.add_argument("bind", metavar="LAN_IP")
     p.add_argument("--port", type=int, default=4443)
+    p = sub.add_parser("routing", help="Routing settings, list refresh, emergency disable")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--off", action="store_true")
+    modes.add_argument("--config", type=Path, metavar="JSON_FILE")
+    modes.add_argument("--refresh", action="store_true")
     p = sub.add_parser("dns", help="DNS settings and emergency disable")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
@@ -316,6 +322,22 @@ def main():
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred))
+    elif args.cmd == "routing":
+        if args.off:
+            config.update_routing({})
+            if subprocess.run(["systemctl", "is-active", "--quiet", "udr-vless"], timeout=8).returncode:
+                routing.cleanup()
+            print("Routing overrides disabled; native UniFi PBR remains.")
+        elif args.config:
+            config.update_routing(read(args.config))
+            print("Routing settings saved.")
+        elif args.refresh:
+            config.refresh_lists()
+            print("List refresh requested. Check routing status.")
+        else:
+            view = config.status()
+            print(json.dumps({"routing": view["routing"], "routing_status": view["routing_status"]},
+                             indent=2, ensure_ascii=False))
     elif args.cmd == "dns":
         if args.off:
             d = config.status()["dns"]
@@ -333,6 +355,7 @@ def main():
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "cleanup":
+        routing.cleanup()
         dns.cleanup()
         if (BASE / "config.json").exists():
             pbr.cleanup(read(BASE / "config.json"))

@@ -165,18 +165,31 @@ class Lists:
         self.cache_mtime = None
         self.count = 0
         self.updated = None
+        self.worker_ready = None
 
-    def _work(self, d, active, key):
+    def _work(self, d, active, key, cached=None):
         try:
-            nets = download(d, active)
-            config.save(self.base / "route-lists.json", dict(key=key, timestamp=int(time.time()), nets=nets))
+            # All expensive download/parse and bulk ipset loading happens
+            # here, not in the health-check loop.
+            if cached is None:
+                nets = download(d, active)
+                record = dict(key=key, timestamp=int(time.time()), nets=nets)
+            else:
+                record = cached
+                nets = record["nets"]
+            swap(PREFIX + key, nets)
+            if cached is None:
+                config.save(self.base / "route-lists.json", record)
+            with self.lock:
+                self.worker_ready = (key, len(nets), record["timestamp"])
             error = None
         except (OSError, ValueError, RuntimeError) as exc:
             error = str(exc)[:180]
         with self.lock:
             if self.key == key:
                 self.error = error
-                self.next_try = time.monotonic() + (RETRY if error else AGE)
+                self.next_try = time.monotonic() + (RETRY if error else
+                    max(0, min(AGE, record["timestamp"] + AGE - time.time())))
 
     def prepare(self, d, active):
         key = key_for(d)
@@ -197,12 +210,12 @@ class Lists:
         cache = self.cache if isinstance(self.cache, dict) and self.cache.get("key") == key else None
         name = PREFIX + key
         ready = None
-        if cache and isinstance(cache.get("nets"), list) and cache["nets"]:
-            if (self.loaded != (key, self.cache_mtime)
-                    or name not in pbr._run("ipset", "list", "-n").splitlines()):
-                swap(name, cache["nets"])
-                self.loaded = (key, self.cache_mtime)
-            self.count, self.updated = len(cache["nets"]), cache.get("timestamp")
+        cache_valid = bool(cache and isinstance(cache.get("nets"), list) and cache["nets"]
+                           and isinstance(cache.get("timestamp"), int))
+        with self.lock:
+            completed = self.worker_ready
+        if completed and completed[0] == key and name in pbr._run("ipset", "list", "-n").splitlines():
+            _, self.count, self.updated = completed
             ready = name
         else:
             self.count, self.updated = 0, None
@@ -212,12 +225,15 @@ class Lists:
         stale = not self.updated or time.time() - self.updated >= AGE or time.time() < self.updated
         with self.lock:
             if (forced or (stale and time.monotonic() >= self.next_try)) and not (self.thread and self.thread.is_alive()):
-                # If only TUN download was requested, wait for a healthy TUN
-                # rather than spin or fall back to WAN.
-                if d["list_path"] != "tunnel" or active in config.NAMES:
-                    self.last_request = token
+                # Restore the last complete cache first, even offline. Fetch
+                # afterwards if it is stale or a refresh was requested.
+                restore_cache = cache if cache_valid and ready is None else None
+                if restore_cache is not None or d["list_path"] != "tunnel" or active in config.NAMES:
+                    if restore_cache is None:
+                        self.last_request = token
                     self.next_try = time.monotonic() + RETRY
-                    self.thread = threading.Thread(target=self._work, args=(dict(d), active, key), daemon=True)
+                    self.thread = threading.Thread(target=self._work,
+                        args=(dict(d), active, key, restore_cache), daemon=True)
                     self.thread.start()
         return ready
 

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control
+from . import pbr, telemetry, dns as dns_control, routing
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
 
 MAIN, BACKUP = NAMES
@@ -218,7 +218,8 @@ def run():
     dns = pending = None
     policy = Failover()
     sampler = telemetry.Sampler()
-    dns_manager = dns_control.Manager()
+    route_manager = routing.Manager()
+    dns_manager = dns_control.Manager(learn=route_manager.learn)
     history = []
     ips = []
     failed = {name: 0 for name in NAMES}
@@ -285,11 +286,13 @@ def run():
                 active = policy.choose(latency[MAIN] is not None, latency[BACKUP] is not None,
                                        time.monotonic(), cfg["recover"],
                                        BACKUP if preference(cfg) == "backup" else MAIN)
+                pbr_ok = True
                 try:
                     pbr.reconcile(cfg, active)
                     last_error = None
                 except RuntimeError as exc:
                     active = None
+                    pbr_ok = False
                     if last_error != str(exc):
                         print("Ошибка PBR.", exc, flush=True)
                         last_error = str(exc)
@@ -297,6 +300,7 @@ def run():
                         pbr.reconcile(cfg, None)
                     except RuntimeError:
                         pass
+                route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
                 dns_manager.reconcile(cfg, active, ips)
                 if active != last_active:
                     if last_active and shutil.which("conntrack"):
@@ -316,11 +320,14 @@ def run():
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,
-                                         "dns": dns_manager.status(),
+                                         "dns": dns_manager.status(), "routing": route_manager.status(),
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
             dns_manager.close()
+            if cfg:
+                # Preserve classification and close forced guards on stop.
+                route_manager.reconcile(cfg, None, ips)
             if cfg:
                 try:
                     pbr.reconcile(cfg, None)

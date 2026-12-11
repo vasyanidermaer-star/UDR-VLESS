@@ -208,7 +208,8 @@ class TCPHandler(socketserver.BaseRequestHandler):
 
 
 class Manager:
-    def __init__(self):
+    def __init__(self, learn=None):
+        self.learn = learn
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(32)
         self.settings = wire.normalize()
@@ -268,6 +269,8 @@ class Manager:
                                                         capture_output=True, timeout=3)
                                 if result.returncode:
                                     raise ValueError("UniFi routing set update failed")
+                    if self.learn is not None:
+                        self.learn(msg, answer)
                     return answer
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException):
                     continue
