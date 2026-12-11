@@ -1,0 +1,322 @@
+"""Small bounded DNS wire transport: IPv4, TCP/UDP, DoT, RFC 8484 DoH."""
+import functools
+import http.client
+import ipaddress
+import re
+import secrets
+import socket
+import ssl
+import struct
+import time
+
+MAX_DNS = 65535
+PORT = 1053
+TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
+DEFAULT = {
+    "intercept": False, "clients": "", "router": False, "block_dot": False,
+    "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
+    "secondary": "9.9.9.9", "secondary_host": "dns.quad9.net",
+    "cloud": False, "cloud_domains": "ui.com", "cloud_ip": "9.9.9.9",
+    "cloud_host": "dns.quad9.net", "encrypted_ips": "",
+}
+HOST = re.compile(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+PRIVATE = tuple(ipaddress.IPv4Network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def ipv4(value):
+    if not isinstance(value, str):
+        raise ValueError("DNS: нужен IPv4-адрес.")
+    try:
+        ip = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ValueError("DNS: нужен корректный IPv4-адрес.") from None
+    if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/30")):
+        raise ValueError("DNS: недопустимый IPv4-адрес.")
+    return str(ip)
+
+
+def hostname(value):
+    if not isinstance(value, str) or not HOST.fullmatch(value):
+        raise ValueError("DNS: укажите корректное DNS-имя для TLS/домена.")
+    return value.lower()
+
+
+def words(value, maximum):
+    if not isinstance(value, str) or len(value) > 4096:
+        raise ValueError("DNS: слишком длинный список.")
+    items = list(dict.fromkeys(value.replace(",", " ").split()))
+    if len(items) > maximum:
+        raise ValueError("DNS: слишком много элементов в списке.")
+    return items
+
+
+def networks(value):
+    out = []
+    for item in words(value, 32):
+        try:
+            net = ipaddress.IPv4Network(item, strict=False)
+        except ValueError:
+            raise ValueError("DNS: список клиентов должен содержать IPv4 или IPv4/CIDR.") from None
+        if net.prefixlen == 0 or net.is_loopback or net.is_multicast or net.is_link_local:
+            raise ValueError("DNS: недопустимая сеть клиентов.")
+        out.append(str(net))
+    return list(dict.fromkeys(out))
+
+
+def normalize(value=None):
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or set(value) - set(DEFAULT):
+        raise ValueError("DNS: неизвестные параметры.")
+    d = dict(DEFAULT, **value)
+    for k in ("intercept", "router", "block_dot", "cloud"):
+        if type(d[k]) is not bool:
+            raise ValueError("DNS: переключатели должны быть логическими.")
+    if d["mode"] not in ("udp", "doh", "dot"):
+        raise ValueError("DNS: режим udp, doh или dot.")
+    for key in ("primary", "secondary", "cloud_ip"):
+        d[key] = ipv4(d[key])
+    for key in ("primary_host", "secondary_host", "cloud_host"):
+        d[key] = hostname(d[key])
+    d["clients"] = "\n".join(networks(d["clients"]))
+    d["cloud_domains"] = "\n".join(dict.fromkeys(hostname(x) for x in words(d["cloud_domains"], 16)))
+    d["encrypted_ips"] = "\n".join(dict.fromkeys(ipv4(x) for x in words(d["encrypted_ips"], 16)))
+    if d["cloud"] and (not d["router"] or not d["cloud_domains"]):
+        raise ValueError("DNS облака UniFi требует включённого DNS роутера и списка доменов.")
+    if d["encrypted_ips"] and not d["router"]:
+        raise ValueError("IP зашифрованных DNS роутера требуют включённого DNS роутера.")
+    return d
+
+
+def scopes(d):
+    return [ipaddress.IPv4Network(x) for x in d["clients"].split()] or list(PRIVATE)
+
+
+def name_at(msg, pos):
+    """Decode a possibly compressed name with bounds and loop detection."""
+    labels = []
+    seen = set()
+    end = None
+    size = 0
+    while True:
+        if pos >= len(msg) or pos in seen or len(seen) >= 128:
+            raise ValueError("bad DNS name")
+        seen.add(pos)
+        n = msg[pos]
+        pos += 1
+        if n & 0xc0 == 0xc0:
+            if pos >= len(msg):
+                raise ValueError("bad DNS pointer")
+            if end is None:
+                end = pos + 1
+            pos = ((n & 0x3f) << 8) | msg[pos]
+            continue
+        if n > 63 or pos + n > len(msg):
+            raise ValueError("bad DNS label")
+        if n == 0:
+            return tuple(labels), end if end is not None else pos
+        label = msg[pos:pos+n].lower()
+        size += n + 1
+        if size > 254:
+            raise ValueError("DNS name too long")
+        labels.append(label)
+        pos += n
+
+
+def question(msg, response=False):
+    if not 12 <= len(msg) <= MAX_DNS:
+        raise ValueError("bad DNS length")
+    _, flags, count, _, _, _ = struct.unpack_from("!6H", msg)
+    if count != 1 or bool(flags & 0x8000) != response or flags & 0x7800:
+        raise ValueError("unsupported DNS message")
+    name, end = name_at(msg, 12)
+    if end + 4 > len(msg):
+        raise ValueError("bad DNS question")
+    kind, cls = struct.unpack_from("!HH", msg, end)
+    return (name, kind, cls), end + 4
+
+
+def cloud_question(q, d):
+    name = q[0]
+    for domain in d["cloud_domains"].split():
+        labels = tuple(x.encode("ascii") for x in domain.split("."))
+        if len(name) >= len(labels) and name[-len(labels):] == labels:
+            return True
+    return False
+
+
+def error_reply(msg, code=2, truncated=False):
+    # Reconstruct the question, so no compressed pointer refers to bytes omitted.
+    q, _ = question(msg)
+    name, typ, cls = q
+    flags = 0x8080 | (struct.unpack_from("!H", msg, 2)[0] & 0x0100) | code
+    if truncated:
+        flags |= 0x0200
+    return (msg[:2] + struct.pack("!5H", flags, 1, 0, 0, 0)
+            + b"".join(bytes([len(x)]) + x for x in name) + b"\0"
+            + struct.pack("!HH", typ, cls))
+
+
+def validate_answer(query, answer):
+    if (len(answer) < 12 or answer[:2] != query[:2]
+            or question(answer, True)[0] != question(query)[0]):
+        raise ValueError("mismatched DNS reply")
+    return struct.unpack_from("!H", answer, 2)[0]
+
+
+def rr_at(msg, pos):
+    owner, pos = name_at(msg, pos)
+    if pos + 10 > len(msg):
+        raise ValueError("bad resource record")
+    typ, cls, ttl, size = struct.unpack_from("!HHIH", msg, pos)
+    pos += 10
+    if pos + size > len(msg):
+        raise ValueError("bad rdata")
+    return owner, typ, cls, ttl, pos, pos + size
+
+
+def udp_limit(query):
+    try:
+        _, pos = question(query)
+        _, _, _, an, ns, ar = struct.unpack_from("!6H", query)
+        if an + ns + ar > 128:
+            return 512
+        for i in range(an + ns + ar):
+            _, typ, cls, _, _, pos = rr_at(query, pos)
+            if i >= an + ns and typ == 41:
+                return max(512, min(1232, cls))
+    except ValueError:
+        pass
+    return 512
+
+
+def cloud_answers(answer):
+    """Only public A records in the answer and reachable CNAME chain, not glue."""
+    (name, _, cls), pos = question(answer, True)
+    if cls != 1:
+        return []
+    count = struct.unpack_from("!H", answer, 6)[0]
+    if count > 128:
+        return []
+    aliases, records = {}, []
+    for _ in range(count):
+        owner, typ, rr_cls, ttl, start, pos = rr_at(answer, pos)
+        if rr_cls != 1:
+            continue
+        if typ == 5:
+            alias, end = name_at(answer, start)
+            if end == pos:
+                aliases[owner] = alias, ttl
+        elif typ == 1 and pos - start == 4:
+            ip = ipaddress.IPv4Address(answer[start:pos])
+            if ip.is_global and not ip.is_multicast and not ip.is_reserved:
+                records.append((owner, str(ip), ttl))
+    reachable = {name: 86400}
+    for _ in range(16):
+        if name not in aliases:
+            break
+        target, ttl = aliases[name]
+        if target in reachable:
+            break
+        reachable[target] = min(reachable[name], ttl)
+        name = target
+    return [(ip, min(ttl, reachable[owner], 86400)) for owner, ip, ttl in records
+            if owner in reachable and min(ttl, reachable[owner]) > 0][:16]
+
+
+def exact(sock, count, deadline=None):
+    chunks = bytearray()
+    while len(chunks) < count:
+        if deadline is not None:
+            sock.settimeout(remaining(deadline))
+        data = sock.recv(count - len(chunks))
+        if not data:
+            raise OSError("short DNS response")
+        chunks.extend(data)
+    return bytes(chunks)
+
+
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("DNS timeout")
+    return left
+
+
+@functools.lru_cache(maxsize=1)
+def tls_context():
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def bound_socket(name, ip, port, kind, deadline):
+    if name not in TUN_IP:
+        raise ValueError("no active TUN")
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+        sock.bind((TUN_IP[name], 0))
+        sock.settimeout(remaining(deadline))
+        sock.connect((ip, port))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def stream_query(name, ip, host, msg, mode, deadline):
+    port = {"udp": 53, "dot": 853, "doh": 443}[mode]
+    with bound_socket(name, ip, port, socket.SOCK_STREAM, deadline) as sock:
+        if mode == "udp":
+            return framed_query(sock, msg, deadline)
+        sock.settimeout(remaining(deadline))
+        with tls_context().wrap_socket(sock, server_hostname=host) as conn:
+            if mode == "dot":
+                return framed_query(conn, msg, deadline)
+            # Fixed path, host validated on save; no redirects, proxy or DNS.
+            headers = ("POST /dns-query HTTP/1.1\r\nHost: %s\r\n"
+                       "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n"
+                       "Content-Length: %d\r\nConnection: close\r\n\r\n" % (host, len(msg))).encode("ascii")
+            conn.settimeout(remaining(deadline))
+            conn.sendall(headers + msg)
+            conn.settimeout(remaining(deadline))
+            response = http.client.HTTPResponse(conn)
+            try:
+                response.begin()
+                if response.status != 200 or response.headers.get_content_type() != "application/dns-message":
+                    raise ValueError("DoH HTTP error")
+                conn.settimeout(remaining(deadline))
+                data = response.read(MAX_DNS + 1)
+                if len(data) > MAX_DNS:
+                    raise ValueError("DoH answer too large")
+                return data
+            finally:
+                response.close()
+
+
+def framed_query(sock, msg, deadline):
+    sock.settimeout(remaining(deadline))
+    sock.sendall(struct.pack("!H", len(msg)) + msg)
+    size = struct.unpack("!H", exact(sock, 2, deadline))[0]
+    return exact(sock, size, deadline)
+
+
+def query_upstream(name, ip, host, msg, mode, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    wire = secrets.token_bytes(2) + msg[2:]
+    if mode == "udp":
+        with bound_socket(name, ip, 53, socket.SOCK_DGRAM, deadline) as sock:
+            sock.sendall(wire)
+            sock.settimeout(remaining(deadline))
+            answer = sock.recv(MAX_DNS)
+        flags = validate_answer(wire, answer)
+        if flags & 0x0200:
+            answer = stream_query(name, ip, host, wire, "udp", deadline)
+    else:
+        answer = stream_query(name, ip, host, wire, mode, deadline)
+    flags = validate_answer(wire, answer)
+    if flags & 0x000f in (2, 5) or flags & 0x0200:
+        raise ValueError("upstream DNS unavailable")
+    return msg[:2] + answer[2:]
