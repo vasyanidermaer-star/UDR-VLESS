@@ -29,12 +29,14 @@ def run(role, report):
     name = config.NAMES[config.ROLES.index(role)]
     identity, _ = bench.snapshot(name)
     report("Диагностика " + name)
+    ok = True
     try:
         trace = request(name, "https://1.1.1.1/cdn-cgi/trace")
         fields = dict(line.split("=", 1) for line in trace.splitlines() if "=" in line)
         address = str(ipaddress.IPv4Address(fields.get("ip", "")))
         report("HTTPS: доступен. Внешний IPv4: " + address)
     except ValueError:
+        ok = False
         report("HTTPS / внешний IPv4: проверка не прошла.")
     try:
         answer = json.loads(request(name, "https://cloudflare-dns.com/dns-query?name=example.com&type=A",
@@ -47,7 +49,10 @@ def run(role, report):
             raise ValueError
         report("DNS-over-HTTPS через TUN: работает (" + ", ".join(ips[:4]) + ").")
     except (ValueError, KeyError, TypeError):
+        ok = False
         report("DNS-over-HTTPS через TUN: проверка не прошла.")
     if bench.snapshot(name)[0] != identity:
         raise ValueError("Туннель изменился во время диагностики.")
     report("Проверка DoH не заменяет проверку DNS обычного клиента LAN или UDP.")
+    if not ok:
+        raise ValueError("Одна или несколько проверок не прошли.")

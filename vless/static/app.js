@@ -6,7 +6,7 @@ let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
 const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input"};
 const tuningDirty = new Set();
-let tuningSaved = null, toolRunning = false, toolTask = null, toolAvailable = false;
+let tuningSaved = null, toolRunning = false, toolAvailable = false, lastTool = null;
 
 function tuningResult(text, ok = null) {
   const output = el("tuning-result");
@@ -38,7 +38,9 @@ function showTuning(data) {
 function showTool(job) {
   const finished = toolRunning && !job.running;
   toolRunning = job.running;
-  toolTask = job.task;
+  const fingerprint = JSON.stringify(job);
+  if (lastTool === fingerprint && !finished) return;
+  lastTool = fingerprint;
   if (!job.task) return;
   const output = (job.lines || []).join("\n");
   if (job.task === "tuning") {
@@ -69,7 +71,6 @@ async function startTool(path, payload, task) {
     const data = await api(path, payload);
     if (!data) return;
     toolRunning = true;
-    toolTask = task;
     if (task === "tuning") tuningDirty.clear();
   } catch (e) {
     if (task === "tuning") tuningResult(e.message, false);
@@ -250,7 +251,7 @@ function signedOut() {
   running = false;
   previousJob = null;
   toolRunning = false;
-  toolTask = null;
+  lastTool = null;
   toolAvailable = false;
   tuningSaved = null;
   tuningDirty.clear();
