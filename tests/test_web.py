@@ -169,6 +169,34 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/dns", data)[0], 400)
             self.assertFalse(self.panel.updating.locked())
 
+    def test_routing_api_authentication_validation_and_lock(self):
+        data = {"mode": "geoip", "countries": "cn"}
+        self.assertEqual(self.call("/api/routing", data)[0], 401)
+        self.assertEqual(self.call("/api/routing/devices")[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/routing", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call("/api/routing", data, Origin="null")[0], 403)
+        with self.panel.updating:
+            self.assertEqual(self.call("/api/routing", data)[0], 409)
+        with patch("vless.web.config.update_routing", return_value=data) as edit:
+            code, body = self.call("/api/routing", data)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["routing"], data)
+            edit.assert_called_once_with(data, directory=self.dir)
+            edit.side_effect = ValueError("Invalid routing")
+            self.assertEqual(self.call("/api/routing", data)[0], 400)
+        with patch("vless.web.config.refresh_lists") as update:
+            self.assertEqual(self.call("/api/routing/refresh", {})[0], 200)
+            update.assert_called_once_with()
+        with patch("vless.web.routecheck.devices", return_value=[]) as discover:
+            self.assertEqual(self.call("/api/routing/devices")[0], 200)
+            discover.assert_called_once_with()
+        with patch("vless.web.routecheck.check", return_value={"rows": []}) as check:
+            self.assertEqual(self.call("/api/routing/check", {"domain": "example.com"})[0], 200)
+            check.assert_called_once_with(directory=self.dir, domain="example.com")
+            self.assertEqual(self.call("/api/routing/check", {"domain":"example.com","exec":"x"})[0], 400)
+
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
         self.assertEqual(self.call("/api/tools/job")[0], 401)

@@ -264,3 +264,23 @@ class Configuration(unittest.TestCase):
         self.assertEqual(config.read(self.path), after)
         self.update(recover=80)
         self.assertEqual(config.read(self.path)["dns"], saved)
+
+
+    def test_routing_update_keeps_existing_server_pair_and_dns(self):
+        self.assertEqual(config.status(self.base, self.base)["routing"]["mode"], "all")
+        self.update(MAIN, BACKUP, mtu_main=1380)
+        config.update_dns({"router": True}, self.base)
+        before = config.read(self.path)
+        with patch("shutil.which", return_value="/usr/sbin/ipset"), \
+             patch("vless.config.resolve", side_effect=AssertionError("unexpected DNS")), \
+             patch("vless.config.check", side_effect=AssertionError("unexpected Xray check")):
+            saved = config.update_routing({"mode": "geoip", "countries": "CN HK",
+                                           "direct_domains": "baidu.com"}, self.base)
+        after = config.read(self.path)
+        self.assertEqual({k:v for k,v in after.items() if k != "routing"}, before)
+        self.assertEqual(saved["countries"], "cn hk")
+        with self.assertRaises(ValueError):
+            config.update_routing({"mode": "geoip"}, self.base)
+        self.assertEqual(config.read(self.path), after)
+        self.update(recover=80)
+        self.assertEqual(config.read(self.path)["routing"], saved)

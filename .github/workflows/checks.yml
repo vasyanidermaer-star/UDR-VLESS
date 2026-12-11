@@ -1,7 +1,7 @@
 name: UDR-VLESS checks
 on:
   push:
-    branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, dev-1.3.3, dev-1.4.0, main, 'release-*']
+    branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, dev-1.3.3, dev-1.4.0, dev-1.5.0, main, 'release-*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -36,3 +36,6 @@ jobs:
             sudo apt-get install -y --no-install-recommends ipset
           fi
           sudo -n python3 tests/dns_netns.py
+
+      - name: Routing and failover packet path
+        run: sudo -n python3 tests/routing_netns.py

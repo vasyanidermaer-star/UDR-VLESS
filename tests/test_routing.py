@@ -1,0 +1,127 @@
+import ipaddress
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from vless import config, dnswire, routeconfig as policy, routing, routelists, routecheck
+
+
+def query(domain="www.example.com", qtype=1):
+    return (b"\x42\xab" + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+            + b"".join(bytes([len(p)]) + p.encode() for p in domain.split("."))
+            + b"\0" + struct.pack("!HH", qtype, 1))
+
+
+def answer(msg, address):
+    _, end = dnswire.question(msg)
+    ip = ipaddress.ip_address(address)
+    return (msg[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + msg[12:end]
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1 if ip.version == 4 else 28, 1, 90, len(ip.packed))
+            + ip.packed)
+
+
+class Policy(unittest.TestCase):
+    def test_validation(self):
+        self.assertFalse(policy.enabled(policy.normalize()))
+        d = policy.normalize(dict(mode="geoip", countries="HK CN,CN", direct_domains="Example.com.",
+                                  tunnel_subnets="8.8.8.8", devices="AA:BB:CC:DD:EE:FF,vpn"))
+        self.assertEqual(d["countries"], "cn hk")
+        self.assertEqual(d["direct_domains"], "example.com")
+        self.assertEqual(d["tunnel_subnets"], "8.8.8.8/32")
+        self.assertEqual(d["devices"], "aa:bb:cc:dd:ee:ff vpn")
+        for bad in ({"mode":"geoip"}, {"mode":"only_countries","countries":"zz"},
+                    {"devices":"aa:bb:cc:dd:ee:ff bad"}, {"direct_subnets":"0.0.0.0/0"},
+                    {"list_urls":"http://example.com"}, {"list_urls":"https://127.0.0.1/x"},
+                    {"list_urls":"https://x:password@example.com/list"},
+                    {"tunnel_domains":"evil.com;touch"}, {"mode":"unknown"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                policy.normalize(bad)
+
+    def test_domain_priority(self):
+        d = policy.normalize({"direct_domains":"example.com", "tunnel_domains":"a.example.com badexample.com"})
+        self.assertEqual(policy.domain_kind("a.example.com", d), "direct")
+        self.assertEqual(policy.domain_kind("badexample.com", d), "vpn")
+        self.assertIsNone(policy.domain_kind("notexample.com", d))
+
+    def test_native_keep(self):
+        mark = "0x200000/0x3ffe0000"
+        native = ("-A UBIOS_PREROUTING_PBR -s 10.0.0.2/32 -j MARK --set-xmark 0x210000/0x3fff0000\n"
+                  "-A UBIOS_PREROUTING_PBR -d 8.8.8.8/32 -j MARK --set-xmark 0x210000/0x3fff0000\n"
+                  "-A UBIOS_PREROUTING_PBR -m set --match-set UBIOS_dest dst -j MARK --set-xmark 0x210000/0x3fff0000\n"
+                  "-A UBIOS_PREROUTING_PBR -d 9.9.9.9/32 -j MARK --set-xmark 0x400000/0x3ffe0000")
+        self.assertEqual(routing.native_keep(mark, native, {"UBIOS4dest"}),
+                         ["-d 8.8.8.8/32", "-m set --match-set UBIOS4dest dst"])
+        self.assertIsNone(routing.native_keep(mark, native, set()))
+        self.assertIsNone(routing.native_keep(mark, "", set()))
+        self.assertIsNone(routing.native_keep(mark, native.replace("-d 8.8.8.8/32", "-p tcp --dport 443"), {"UBIOS4dest"}))
+
+    def test_decision_order_and_empty_lists(self):
+        cfg = {"mark":"0x200000/0x3ffe0000"}
+        d = policy.normalize(dict(mode="geoip",countries="cn",direct_subnets="8.8.8.8",
+                                  tunnel_domains="example.com",devices="aa:bb:cc:dd:ee:ff vpn"))
+        r = routing.decision_rules(d,cfg,["br7"],[],["10.0.0.0/8"],"UVR_L_test",[],"vlbackup")
+        chain = r[0]["UVR4C"]
+        self.assertLess(next(i for i,x in enumerate(chain) if "--mac-source" in x),
+                        next(i for i,x in enumerate(chain) if "8.8.8.8/32" in x))
+        self.assertLess(next(i for i,x in enumerate(chain) if "8.8.8.8/32" in x),
+                        next(i for i,x in enumerate(chain) if "UVR_TUN4" in x))
+        self.assertIn("0x0/0x3fff0000", " ".join(r[0]["UVR4D"]))
+        self.assertEqual(r[1]["UVR4B"],["! -o vlbackup -j DROP"])
+        self.assertFalse(any("UVR_L_test" in x for x in routing.decision_rules(d,cfg,["br7"],[],[],None,[],None)[0]["UVR4C"]))
+
+    def test_dns_answer_records(self):
+        m=query()
+        self.assertEqual(routing.answer_records(answer(m,"8.8.8.8")),
+                         [(ipaddress.ip_address("8.8.8.8"),90)])
+        self.assertEqual(routing.answer_records(answer(m,"192.168.1.1")),[])
+        self.assertEqual(routing.answer_records(answer(query(qtype=28),"2001:4860:4860::8888")),
+                         [(ipaddress.ip_address("2001:4860:4860::8888"),90)])
+        mgr=routing.Manager()
+        mgr.d=policy.normalize({"tunnel_domains":"example.com"})
+        mgr.ready=True
+        with patch("vless.routing.routelists.restore") as restore:
+            mgr.learn(m,answer(m,"8.8.8.8"))
+            self.assertIn("add UVR_TUN4 8.8.8.8 timeout 90 -exist",restore.call_args.args[0])
+            mgr.protected={"9.9.9.9"}
+            restore.reset_mock()
+            mgr.learn(m,answer(m,"9.9.9.9"))
+            restore.assert_not_called()
+
+
+class Lists(unittest.TestCase):
+    def test_clean_and_transaction(self):
+        result=routelists.clean(b"# header\n8.8.8.8\n1.1.1.0/24\n10.0.0.0/8\n")
+        self.assertEqual({str(x) for x in result},{"8.8.8.8/32","1.1.1.0/24"})
+        for raw in (b"<html>",b"10.0.0.0/8",b"8.8.8.8\ninvalid",b"0.0.0.0/0"):
+            with self.assertRaises(ValueError):
+                routelists.clean(raw)
+        d=policy.normalize({"mode":"geoip","countries":"cn hk"})
+        self.assertEqual(len(policy.list_sources(d)),2)
+        def fetch(url,*args):
+            if "/hk/" in url: raise ValueError("network failed")
+            return b"1.1.1.0/24\n"
+        with self.assertRaises(ValueError):
+            routelists.download(d,"vlmain",fetch)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            cached=dict(key=routelists.key_for(d),timestamp=100,nets=["8.8.8.0/24"])
+            config.save(directory/"route-lists.json",cached)
+            manager=routelists.Lists(directory,directory)
+            manager.key=cached["key"]
+            with patch("vless.routelists.download",side_effect=ValueError("failed")), \
+                 patch("vless.routelists.swap") as swap:
+                manager._work(d,"vlmain",manager.key)
+                swap.assert_not_called()
+            self.assertEqual(config.read(directory/"route-lists.json"),cached)
+            self.assertEqual(manager.error,"failed")
+
+
+class Diagnose(unittest.TestCase):
+    def test_devices(self):
+        data=[dict(dst="192.168.84.50",lladdr="AA:BB:CC:DD:EE:FF",dev="br7"),
+              dict(dst="192.0.2.3",lladdr="aa:bb:cc:dd:ee:01",dev="eth3")]
+        with patch("vless.routecheck.pbr._run",return_value=json.dumps(data)):
+            self.assertEqual(routecheck.devices(),[dict(ip="192.168.84.50",mac="aa:bb:cc:dd:ee:ff",interface="br7")])
