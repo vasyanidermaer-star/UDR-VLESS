@@ -1,0 +1,136 @@
+"""Execute the full installer from a real old checkout to the new release.
+
+All project paths are in a temporary directory, systemctl is simulated.
+The source manifest, official Xray archive, Xray config tests, TLS and password
+verification are real. No actual router or system service is modified.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT=Path(__file__).resolve().parents[1]
+OLD=Path(os.environ["OLD_KIT"]).resolve()
+ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
+XRAY=Path(os.environ["XRAY_BIN"]).resolve()
+sys.path.insert(0,str(ROOT))
+from vless import config, upgrade
+from test_config import CFG, MAIN, BACKUP
+from test_upgrade import PASSWORD
+
+
+def command(args, **kw):
+    return subprocess.run([str(x) for x in args],check=True,capture_output=True,text=True,timeout=120,**kw)
+
+
+def password_login(app,base):
+    code=("import sys; sys.path.insert(0,sys.argv[1]); "
+          "from vless import web; "
+          "assert web._Auth(sys.argv[2]).login('192.168.84.50','admin',sys.stdin.read())[0]==200")
+    command([sys.executable,"-I","-B","-c",code,app,base],input=PASSWORD)
+
+
+def run():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp=Path(tmp)
+        base,units,kit,binpath=(tmp/n for n in ("base","units","kit","bin"))
+        for p in (base,units,kit,binpath):
+            p.mkdir(mode=0o700)
+        shutil.copytree(OLD,base/"app")
+        shutil.copy2(XRAY,base/"xray")
+        (base/"xray").chmod(0o700)
+        (base/"udr-vless").write_text("#!/bin/sh\nexit 0\n")
+        (base/"udr-vless").chmod(0o700)
+        for p in (OLD/"systemd").glob("*.service"):
+            shutil.copy2(p,units/p.name)
+        # Create the password with the old version's implementation.
+        command([sys.executable,"-I","-B","-c",
+                 "import sys;sys.path.insert(0,sys.argv[1]);from vless import web;web.set_password(sys.argv[2],sys.stdin.read())",
+                 base/"app",base],input=PASSWORD)
+        config.save(base/"config.json",dict(CFG,main=MAIN,backup=BACKUP,ips=["192.0.2.10","192.0.2.20"],
+                    mtu=1400,mtu_main=1380,mtu_backup=1450,recover=123,preferred="backup",
+                    dns={"router":True,"mode":"doh"},routing={"mode":"geoip","countries":"cn","native_scope":"full"},
+                    extra_future_field={"preserve":True}))
+        shutil.copyfile(base/"config.json",base/"previous.json")
+        config.save(base/"web.json",dict(bind="192.168.84.1",port=4444))
+        command(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                 "-subj","/CN=test","-keyout",base/"web.key","-out",base/"web.crt"])
+        (base/"rail.conf").write_bytes(b"old rail\n")
+        (base/"ssh").mkdir(mode=0o700)
+        (base/"ssh"/"known_hosts").write_bytes(b"old known hosts\n")
+        (base/"ssh"/"id_ed25519").write_bytes(b"old test key\n")
+        config.save(base/"route-lists.json",{"key":"test","nets":["1.1.1.0/24"]})
+        config.refresh_lists(base)
+        (base/"custom.conf").write_text("keep")
+        before=upgrade.signature(base)
+        password_login(base/"app",base)
+        manifest=(ROOT/"SHA256SUMS").read_text()
+        for line in manifest.splitlines():
+            _,name=line.split("  ",1)
+            target=kit/name
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(ROOT/name,target)
+        shutil.copy2(ROOT/"SHA256SUMS",kit/"SHA256SUMS")
+        # Only the test copy of the installer uses temporary paths and
+        # bypasses root/hardware checks. The production script never does.
+        script=(ROOT/"install.sh").read_text()
+        script=script.replace("BASE=/data/udr-vless","BASE="+str(base),1)
+        script=script.replace("UNITS=/etc/systemd/system","UNITS="+str(units),1)
+        script=script.replace("export PATH=","export PATH="+str(binpath)+":",1)
+        script=script.replace('[[ $EUID == 0 ]] || die "Запустите по SSH от root на UDR."','true')
+        script=script.replace('[[ -d /data && -d /run/systemd/system && -c /dev/net/tun ]] || die "Нужны UniFi OS с /data, systemd и /dev/net/tun."','true')
+        (kit/"install.sh").write_text(script)
+        # Fake services maintain active state, log calls, and can inject a
+        # failure specifically when the new panel is started.
+        mock=binpath/"systemctl"
+        mock.write_text("#!"+sys.executable+"\n"+r'''
+import json,os,sys
+from pathlib import Path
+p=Path(os.environ["MOCK_SYSTEMD"])
+s=json.loads(p.read_text())
+a=sys.argv[1:]; action,name=a[0],a[-1]
+with p.with_suffix(".log").open("a") as f:f.write(" ".join(a)+"\n")
+if action=="is-active":sys.exit(0 if s.get(name,False) else 3)
+if action=="stop":s[name]=False
+elif action=="start":
+    if os.environ.get("FAIL_NEW") and name=="udr-vless-web" and (Path(os.environ["MOCK_BASE"])/"app"/"VERSION").read_text().strip()=="1.5.2":
+        sys.exit(1)
+    s[name]=True
+elif action!="daemon-reload":sys.exit(2)
+p.write_text(json.dumps(s))
+''')
+        mock.chmod(0o700)
+        state=tmp/"systemd.json"
+        state.write_text(json.dumps({"udr-vless":True,"udr-vless-web":True}))
+        env=dict(os.environ,XRAY_ZIP=str(ZIP),MOCK_SYSTEMD=str(state),MOCK_BASE=str(base))
+        # Deliberately fail first, then execute a normal upgrade. Both
+        # transactions must retain the exact old password and settings.
+        fail=subprocess.run(["bash",str(kit/"install.sh"),"--update"],
+                            env=dict(env,FAIL_NEW="1"),capture_output=True,text=True,timeout=120)
+        assert fail.returncode!=0,fail.stdout
+        assert (base/"app"/"VERSION").read_text().strip()=="1.5.1",fail.stderr
+        assert upgrade.signature(base)==before
+        password_login(base/"app",base)
+        result=command(["bash",kit/"install.sh","--update"],env=env)
+        assert (base/"app"/"VERSION").read_text().strip()=="1.5.2",result.stdout
+        assert upgrade.signature(base)==before
+        assert (base/"custom.conf").read_text()=="keep"
+        assert json.loads(state.read_text())=={"udr-vless":True,"udr-vless-web":True}
+        password_login(base/"app",base)
+        backups=list((base/"backups").glob("pre-update-*"))
+        assert len(backups)==2
+        assert all(upgrade.signature(p/"state")==before for p in backups)
+        # A mistaken repeat of the original fresh-install command cannot
+        # silently replace the existing config or enter a password wizard.
+        repeat=subprocess.run(["bash",str(kit/"install.sh"),"--web","192.168.84.1","--port","4444"],
+                              env=env,capture_output=True,text=True,timeout=20)
+        assert repeat.returncode!=0
+        assert upgrade.signature(base)==before
+        print("Full installer 1.5.1 -> 1.5.2: rollback, exact state, same admin password, reinstall guard OK")
+
+
+if __name__=="__main__":
+    run()

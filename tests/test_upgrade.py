@@ -1,0 +1,152 @@
+"""Verify state preservation, password compatibility and failure recovery."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from vless import config, upgrade, web
+from test_config import MAIN, BACKUP, CFG
+
+PASSWORD = "Test admin пароль 123!"
+
+
+class FakeServices:
+    def __init__(self, base, web_active=True):
+        self.base = base
+        self.active = {"udr-vless": True, "udr-vless-web": web_active}
+        self.calls = []
+        self.fail_new = False
+
+    def __call__(self, *args, check=True):
+        self.calls.append(args)
+        action, name = args[0], args[-1]
+        if action == "is-active":
+            return self.active[name]
+        if action == "stop":
+            self.active[name] = False
+        if action == "start":
+            if self.fail_new and name == "udr-vless-web" and (self.base / "app" / "VERSION").read_text().strip() == "1.5.2":
+                raise RuntimeError("Simulated service failure")
+            self.active[name] = True
+        return True
+
+
+@unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+class Upgrade(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base, self.stage, self.units = (self.root / n for n in ("base","stage","units"))
+        for path in (self.base, self.stage, self.units):
+            path.mkdir(mode=0o700)
+        for directory, version in ((self.base, "1.5.1"), (self.stage, "1.5.2")):
+            app = directory / "app"
+            (app / "systemd").mkdir(parents=True)
+            (app / "VERSION").write_text(version + "\n")
+            for name in upgrade.SERVICES:
+                (app / "systemd" / (name + ".service")).write_text(version + " " + name)
+            for name in ("xray", "udr-vless"):
+                (directory / name).write_text(version + " " + name)
+                (directory / name).chmod(0o700)
+        for name in upgrade.SERVICES:
+            shutil.copyfile(self.base/"app"/"systemd"/(name+".service"), self.units/(name+".service"))
+        # Test configuration uses the same keys as an existing deployment,
+        # including a non-default DNS/routing policy and unknown future keys.
+        cfg = dict(CFG, main=MAIN, backup=BACKUP, ips=["192.0.2.10","192.0.2.20"],
+                   mtu=1400, mtu_main=1380, mtu_backup=1450, recover=123,
+                   preferred="backup", dns={"router":True,"mode":"doh"},
+                   routing={"mode":"geoip","countries":"cn","native_scope":"full",
+                            "devices":"aa:bb:cc:dd:ee:ff vpn"},
+                   future_extension={"keep": True})
+        config.save(self.base/"config.json", cfg)
+        config.save(self.base/"previous.json", dict(cfg, recover=60))
+        config.save(self.base/"web.json", dict(bind="192.168.84.1", port=4444))
+        web.set_password(self.base,PASSWORD)
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                        "-subj","/CN=test","-keyout",str(self.base/"web.key"),
+                        "-out",str(self.base/"web.crt")], check=True,capture_output=True)
+        (self.base/"rail.conf").write_bytes(b"test rail\n")
+        (self.base/"ssh").mkdir()
+        (self.base/"ssh"/"known_hosts").write_bytes(b"test known hosts\n")
+        (self.base/"ssh"/"id_ed25519").write_bytes(b"test private key\n")
+        config.save(self.base/"route-lists.json", {"key":"test","nets":["1.1.1.0/24"]})
+        config.refresh_lists(self.base)
+        (self.base/"operator-notes.txt").write_text("never delete unknown files")
+        self.before = upgrade.signature(self.base)
+        self.services = FakeServices(self.base)
+
+    def perform(self):
+        with patch("vless.upgrade.service",self.services), \
+             patch("vless.upgrade.time.sleep"), \
+             patch("vless.upgrade.config.check") as check:
+            result = upgrade.install_update(self.base,self.stage,self.units)
+            check.assert_called_once()
+            return result
+
+    def assert_state(self):
+        self.assertEqual(upgrade.signature(self.base),self.before)
+        self.assertTrue(web.verify_password(self.base,PASSWORD))
+        self.assertFalse(web.verify_password(self.base,"wrong-password"))
+        self.assertEqual(web._Auth(self.base).login("10.0.0.1","admin",PASSWORD)[0],200)
+        self.assertEqual((self.base/"operator-notes.txt").read_text(),"never delete unknown files")
+
+    def test_successful_update_keeps_every_state_file_and_password(self):
+        backup=self.perform()
+        self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.2\n")
+        self.assert_state()
+        self.assertEqual(upgrade.signature(backup/"state"),self.before)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode),0o700)
+        self.assertEqual(stat.S_IMODE((backup/"state"/"web.auth").stat().st_mode),0o600)
+        self.assertFalse((backup/"release").exists())
+        self.assertEqual(self.services.active,{"udr-vless":True,"udr-vless-web":True})
+        self.assertFalse(any(c[0] in ("enable","disable") for c in self.services.calls))
+
+    def test_failure_rolls_back_program_and_services_but_not_state(self):
+        self.services.fail_new=True
+        with self.assertRaisesRegex(RuntimeError,"Simulated"):
+            self.perform()
+        self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
+        self.assertEqual((self.base/"xray").read_text(),"1.5.1 xray")
+        self.assertEqual((self.base/"udr-vless").read_text(),"1.5.1 udr-vless")
+        self.assertEqual((self.units/"udr-vless.service").read_text(),"1.5.1 udr-vless")
+        self.assertEqual(self.services.active,{"udr-vless":True,"udr-vless-web":True})
+        self.assert_state()
+        backup=next((self.base/"backups").iterdir())
+        self.assertEqual(upgrade.signature(backup/"state"),self.before)
+
+    def test_missing_auth_is_not_recreated(self):
+        (self.base/"web.auth").unlink()
+        with self.assertRaisesRegex(ValueError,"web.auth"):
+            self.perform()
+        self.assertFalse((self.base/"web.auth").exists())
+        self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
+        self.assertEqual(self.services.active,{"udr-vless":True,"udr-vless-web":True})
+
+    def test_inactive_panel_stays_inactive_and_credentials_survive(self):
+        self.services.active["udr-vless-web"]=False
+        self.perform()
+        self.assertFalse(self.services.active["udr-vless-web"])
+        self.assert_state()
+
+    def test_refuses_concurrent_config_edit(self):
+        with (self.base/".config.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(ValueError,"Изменяются"):
+                self.perform()
+        self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
+        self.assert_state()
+
+    def test_state_symlink_rejected_without_following(self):
+        (self.base/"web.auth").unlink()
+        (self.base/"web.auth").symlink_to(self.root/"missing")
+        with self.assertRaisesRegex(ValueError,"тип файла"):
+            self.perform()
+        self.assertTrue((self.base/"web.auth").is_symlink())
+        self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
