@@ -12,7 +12,7 @@ const dnsBools = ["intercept","router","block_dot","cloud"];
 const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false;
-const rtKeys = ["mode","list_path","list_urls","direct_domains","tunnel_domains",
+const rtKeys = ["mode","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
   "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
 const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
 const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["ru"], {type:"region"}) : null;
@@ -60,9 +60,10 @@ function showRouting(data) {
   const stat=el("rt-status");
   stat.dataset.ok=s?.error?"false":"";
   stat.textContent=!data.running||!s?"Ожидается применение…":
-    "Активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
+    "Настроено: "+d.mode+" · активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
     " · "+(l?.downloading?"загрузка…":l?.updated?"обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"нет кэша")+
-    (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"");
+    (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
+    (s.native_reason&&!s.warning?" · "+s.native_reason:"");
 }
 function editRouting() {
   if(!rtSaved)return;
@@ -536,6 +537,7 @@ el("routing-fields").oninput = e => {
 el("routing-config").onsubmit=async event=>{
   event.preventDefault();rtButtons();if(el("rt-apply").disabled)return;
   const request=rtValue();
+  if(request.native_scope==="full"&&rtSaved?.native_scope!=="full"&&!confirm("Подтверждаете, что выделенный PBR UniFi направляет весь интернет? Явные назначения отдельных доменов/IP из UniFi не будут защищены от сужения GeoIP."))return;
   if(!confirm("Сохранить политику? Явные исключения и GeoIP могут отправлять выбранный трафик напрямую. Не используйте для устройств, где прямой интернет запрещён."))return;
   sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();rtResult("Сохраняю…");
   try{const data=await api("routing",request);if(data){rtDirty=false;rtResult("Сохранено. Проверьте активный режим и загрузку списков.",true);}}

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -70,9 +71,6 @@ class Policy(unittest.TestCase):
                  "-A UVR4V -j MARK --set-xmark 0x21660000/0x3ffe0000")
         self.assertEqual(routing.native_keep(mark, rules, set()), ["-d 8.8.8.8/32"])
         self.assertIsNone(routing.native_keep(mark, rules.replace("UBIOS4_local_networks", "unknown"), set()))
-        kept, reason = routing.native_keep_detail(mark, rules.replace("0x21670000/0x3fff0000", "0x21670000/0x3ffe0000", 1), set())
-        # The test below verifies a genuinely partial assignment; the
-        # previous form is accepted by the exact mask comparison.
         kept, reason = routing.native_keep_detail(mark, rules.replace("0x3fff0000", "0x21660000"), set())
         self.assertIsNone(kept)
         self.assertIn("маска", reason)
@@ -168,3 +166,33 @@ class Diagnose(unittest.TestCase):
               dict(dst="192.0.2.3",lladdr="aa:bb:cc:dd:ee:01",dev="eth3")]
         with patch("vless.routecheck.pbr._run",return_value=json.dumps(data)):
             self.assertEqual(routecheck.devices(),[dict(ip="192.168.84.50",mac="aa:bb:cc:dd:ee:ff",interface="br7")])
+
+
+    def test_controller_mailbox_and_writable_refresh_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "data"
+            runtime = Path(tmp) / "run"
+            directory.mkdir()
+            runtime.mkdir()
+            config.refresh_lists(directory)
+            token = config.read(directory / "routes-refresh.json")["token"]
+            self.assertEqual(len(token), 32)
+            self.assertFalse((runtime / "routes-refresh.json").exists())
+            stop = threading.Event()
+            expected = {"domain": "example.com", "rows": []}
+            with patch("vless.routecheck.check", return_value=expected) as check:
+                worker = threading.Thread(target=routecheck.serve_requests,
+                                          args=(stop, directory, runtime), daemon=True)
+                worker.start()
+                try:
+                    result = routecheck.request_check("example.com", directory=directory,
+                                                      runtime=runtime, timeout=3)
+                    self.assertEqual(result, expected)
+                    check.assert_called_once_with(directory=directory, runtime=runtime,
+                                                  domain="example.com", mac="", source="")
+                    self.assertFalse((directory / "route-check-request.json").exists())
+                    with self.assertRaises(ValueError):
+                        routecheck.request_check("evil;command", directory=directory, runtime=runtime, timeout=0)
+                finally:
+                    stop.set()
+                    worker.join(2)

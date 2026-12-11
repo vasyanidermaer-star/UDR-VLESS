@@ -13,7 +13,7 @@
 Выполните по SSH на UDR от root. На время перезапуска служб соединения могут прерваться. Сохраняются выбранный профиль, пара серверов, адрес и пароль панели.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.0/install.sh) --update
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.1/install.sh) --update
 ```
 
 Откройте панель по прежнему адресу и обновите страницу. Если она была выключена, включите её командой `/data/udr-vless/udr-vless web 192.168.10.1 --port 4444` со своим LAN-адресом. Для первой установки и перехода с UDR-Amnezia используйте инструкцию ниже.
@@ -39,7 +39,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 По SSH на роутере выполните команду, заменив `192.168.10.1` на **LAN-адрес вашего UDR**. Если порт 4443 уже занят, используйте, например, 4444.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.0/install.sh) --web 192.168.10.1 --port 4443
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.1/install.sh) --web 192.168.10.1 --port 4443
 ```
 
 Мастер предложит выбрать профиль и задать пароль администратора от 12 символов. Параметр `--rail wgclt2` пропускает интерактивный выбор, когда имя выделенного профиля уже известно.
@@ -88,7 +88,7 @@ sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control
 ## Установка через SSH без панели
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.0/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.1/install.sh)
 ```
 
 Мастер предложит ввести две ссылки или настроить VPS. Флаг `--vps` сразу открывает настройку VPS с выбором способа подключения для каждого канала. Ввод паролей и ссылок скрыт. Не вставляйте ссылки в аргументы команд или в отчёты об ошибках. Для работы мастера нужен интерактивный терминал.
@@ -101,14 +101,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 
 ```bash
 PROXY=socks5h://192.168.1.1:1078
-bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.0/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
+bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.5.1/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
 ```
 
 Адрес прокси и LAN_IP — примеры. Для обновления вместо параметров `--web` и `--port` передайте `--update`. При локальном запуске можно просто выполнить `bash install.sh --socks5 192.168.1.1:1078 --update`. Дополнительно поддерживается переменная `UDR_VLESS_PROXY` и стандартные переменные curl (`https_proxy`, `ALL_PROXY`, `NO_PROXY`); явный аргумент имеет приоритет над `UDR_VLESS_PROXY` и правилами обхода NO_PROXY. Если требуется аутентификация, curl поддерживает SOCKS5 URL с учётными данными; не вводите секреты в историю команд. Прокси установки UDR не передаётся в удалённый мастер VPS.
 
 При обрыве HTTPS-загрузки установщик повторит запрос (на curl с поддержкой `--retry-all-errors`); при окончательной ошибке установка прекращается до замены файлов. Альтернативный вариант — скачать проверяемый ZIP Xray отдельно и указать `XRAY_ZIP`.
 
-При недоступности GitHub с роутера скачайте [исходники 1.5.0](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.5.0.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
+При недоступности GitHub с роутера скачайте [исходники 1.5.1](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.5.1.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
 
 ```bash
 work=$(mktemp -d)
@@ -241,6 +241,15 @@ cd /data/udr-vless
 ```
 
 Команда domain и панель показывают оценку IPv4 по DNS роутера, текущему ipset и ip route get для предполагаемого выбранного PBR-клиента. Это не захват пакетов и не проверка доступности сайта. При удалении или отключении модуля убираются его цепочки и наборы, а нативный PBR и настройки DNS остаются. Для пакетного интеграционного теста на изолированном Linux: `sudo python3 tests/routing_netns.py`.
+
+### Исправления 1.5.1: совместимость PBR и обновление списков
+
+- Запрос ручного обновления списков теперь записывается в доступный веб-службе каталог /data/udr-vless (не в read-only /run). Права службы и её sandbox не расширены. Контроллер по-прежнему самостоятельно обновляет ipset.
+- Автоматический анализ поддерживает вложенные цепочки UniFi из mangle PREROUTING, явные назначения в родительской цепочке и варианты имён локальных ipset. При нераспознанном формате выводится конкретная причина, а GeoIP/чёрный список не снимают PBR-метку.
+- В разделе маршрутизации добавлен параметр `native_scope` (по умолчанию `auto`). Вариант `full` означает явное подтверждение оператором, что выделенное правило UniFi имеет назначение Internet / All Traffic. Использовать только в этом случае: тогда GeoIP не пытается сохранять отдельные назначения из UniFi, но собственные доменные/IP/MAC-правила, уникальная PBR-метка и защита VPN-трафика остаются. Это не отключение Kill Switch.
+- Проверка домена в веб-панели выполняется отдельным read-only диагностическим потоком контроллера, так как чтение kernel ipset требует CAP_NET_ADMIN. Веб-служба не получает дополнительные capabilities; она передаёт только проверенные домен/MAC/IPv4 через локальный mailbox. CLI `domain` работает как прежде.
+
+Если режим всё ещё `all` при загруженных списках, сначала посмотрите `native_reason` через `./udr-vless routing`, затем проверьте `ip -4 rule show` и `iptables -w 3 -t mangle -S`. На неизвестной прошивке не отключайте защиту VPN-трафика и не очищайте чужие цепочки.
 
 ## Проверка и обслуживание
 

@@ -74,6 +74,8 @@
             <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
             <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
           </div>
+          <label>Как учитывать назначения PBR UniFi<select id="rt-native_scope"><option value="auto">Автоматически — сохранять явные назначения UniFi</option><option value="full">Подтверждаю: выделенный PBR на весь интернет</option></select></label>
+          <p class="dns-note">Ручное подтверждение используйте только если назначение выделенного маршрута в UniFi — Internet / All Traffic, а не отдельные сайты или IP. Тогда GeoIP и списки определяют назначения самостоятельно, даже при неизвестном формате цепочек UniFi. Другие профили, failover и защита VPN-трафика сохраняются.</p>
           <div id="rt-countries-wrap" hidden>
             <label>Поиск страны<input id="rt-country-search" type="search" placeholder="Китай, Hong Kong, CN"></label>
             <div id="rt-countries" class="country-picker" role="group" aria-label="Страны"></div>
