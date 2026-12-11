@@ -1,0 +1,229 @@
+"""Root-only isolated network test: real marks, ip rules, ipsets and packet flow."""
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from vless import config, pbr, routing, routeconfig as policy, routelists
+from test_routing import query, answer
+
+PY=sys.executable
+SCRIPT=str(Path(__file__).resolve())
+IPS=("1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4","9.9.9.9","4.2.2.2")
+
+
+def cmd(*args, capture=False, timeout=15):
+    return subprocess.run(list(args),check=True,text=True,timeout=timeout,
+        stdout=subprocess.PIPE if capture else None).stdout
+
+
+def server(marker):
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.bind(("0.0.0.0",5300))
+        print("READY",flush=True)
+        while True:
+            data,addr=sock.recvfrom(1024)
+            sock.sendto(marker.encode(),addr)
+
+
+def client(ip,source):
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1.2)
+        try:
+            sock.bind((source,0))
+            sock.connect((ip,5300))
+            sock.sendall(b"test")
+            print(sock.recv(1024).decode())
+        except OSError:
+            print("BLOCK")
+
+
+def router(lan,extra,base):
+    cfg=dict(rail="wgclt1",table=179,mark="0x200000/0x3ffe0000",wan="wan0",
+             routing=dict(mode="geoip",countries="cn",direct_domains="direct.example",
+                          tunnel_domains="tunnel.example",direct_subnets="4.2.2.2",
+                          extra_subnets="10.88.0.0/24",extra_mode="policy"))
+    p=Path(base)
+    mgr=routing.Manager(p,p)
+    cmd("iptables","-t","mangle","-N","UBIOS_PREROUTING_PBR")
+    cmd("iptables","-t","mangle","-A","PREROUTING","-j","UBIOS_PREROUTING_PBR")
+    cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR","-i","br7","-s","10.77.0.10/32",
+        "-j","MARK","--set-xmark","0x210000/0x3fff0000")
+    # Explicit native destination must stay in the tunnel even in a direct country.
+    cmd("iptables","-t","mangle","-A","UBIOS_PREROUTING_PBR","-i","br7","-d","1.0.0.1/32",
+        "-j","MARK","--set-xmark","0x210000/0x3fff0000")
+    cmd("ip","-4","rule","add","priority","1000","fwmark",cfg["mark"],"lookup","179")
+    cmd("ip","-4","rule","add","priority","2000","fwmark","0x10000/0x10000","blackhole")
+
+    def cache(nets):
+        d=policy.normalize(cfg["routing"])
+        config.save(p/"route-lists.json",dict(key=routelists.key_for(d),timestamp=int(time.time()),nets=nets))
+
+    def apply(active):
+        # Same route+filter machinery as real failover; no dependency on
+        # named table aliases on this isolated test VM.
+        pbr._firewall(cfg,active)
+        pbr._routes(cfg,active)
+        mgr.reconcile(cfg,active,[])
+        if mgr.lists.thread and mgr.lists.thread.is_alive():
+            mgr.lists.thread.join(10)
+        mgr.reconcile(cfg,active,[])
+        state=mgr.status()
+        assert not state["error"],state
+        assert state["ready"],state
+        if cfg["routing"].get("mode") in ("geoip","blocked","only_countries"):
+            assert state["effective_mode"]==cfg["routing"]["mode"],state
+        return state
+
+    def ask(ip,expected,src="10.77.0.10",ns=lan):
+        got=cmd("ip","netns","exec",ns,PY,SCRIPT,"client",ip,src,capture=True,timeout=5).strip()
+        if got!=expected:
+            print("status:",mgr.status(),flush=True)
+            print(cmd("iptables","-t","mangle","-S",capture=True),flush=True)
+            print(cmd("iptables","-t","filter","-S",capture=True),flush=True)
+        assert got==expected,(ip,src,got,expected)
+
+    try:
+        cache(["1.1.1.1/32","1.0.0.1/32"])
+        apply("vlmain")
+        mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
+        mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
+        ask("1.1.1.1","MAIN")
+        ask("1.0.0.1","MAIN")
+        ask("8.8.4.4","WAN")
+        ask("4.2.2.2","WAN")
+        ask("8.8.8.8","MAIN")
+        ask("9.9.9.9","WAN","10.77.0.11")
+        ask("1.1.1.1","MAIN","10.77.0.11")
+        mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"9.9.9.9"))
+        ask("9.9.9.9","MAIN","10.77.0.11")
+        # A fresh country member with no explicit force rule remains direct.
+        cache(["1.1.1.1/32","1.0.0.1/32","4.2.2.2/32","8.8.8.8/32"])
+        # Explicit refresh uses real swap; bypass network fetching with local
+        # deterministic list data in the integration test.
+        from unittest.mock import patch
+        with patch("vless.routelists.download",return_value=["1.1.1.1/32","1.0.0.1/32","4.2.2.2/32","8.8.8.8/32"]):
+            config.refresh_lists(p)
+            apply("vlmain")
+        ask("8.8.8.8","WAN")
+        print("GeoIP, direct CIDR/domain, forced domain and native explicit route: OK",flush=True)
+        ask("8.8.8.8","WAN","10.88.0.2",extra)
+        ask("9.9.9.9","MAIN","10.88.0.2",extra)
+        cfg["routing"]["extra_mode"]="all"
+        apply("vlmain")
+        ask("8.8.8.8","MAIN","10.88.0.2",extra)
+        cfg["routing"]["extra_mode"]="policy"
+        cfg["routing"]["devices"]="02:00:00:00:00:10 direct"
+        apply("vlmain")
+        ask("9.9.9.9","WAN")
+        cfg["routing"]["devices"]="02:00:00:00:00:10 vpn"
+        apply("vlmain")
+        ask("4.2.2.2","MAIN")
+        ask("8.8.8.8","MAIN","10.77.0.11")
+        print("MAC overrides and VPN-server subnets: OK",flush=True)
+        cfg["routing"]["devices"]=""
+        apply("vlbackup")
+        ask("9.9.9.9","BACKUP")
+        ask("8.8.8.8","WAN")
+        apply(None)
+        ask("9.9.9.9","BLOCK")
+        ask("1.0.0.1","BLOCK")
+        ask("4.2.2.2","WAN")
+        ask("8.8.8.8","WAN")
+        ask("9.9.9.9","BLOCK","10.77.0.11")
+        ask("9.9.9.9","BLOCK","10.88.0.2",extra)
+        print("Failover and both-down fail-closed except explicit direct traffic: OK",flush=True)
+        cfg["routing"].update(mode="blocked",list_urls="https://example.com/list")
+        cache(["9.9.9.9/32"])
+        apply("vlbackup")
+        ask("9.9.9.9","BACKUP")
+        ask("8.8.8.8","WAN")
+        ask("1.0.0.1","BACKUP")
+        print("Blocked-list mode and preservation of explicit UniFi destination: OK",flush=True)
+        cfg["routing"]={}
+        mgr.reconcile(cfg,"vlbackup",[])
+        ask("8.8.8.8","BACKUP")
+        ask("9.9.9.9","WAN","10.77.0.11")
+        assert "UVR4P" not in cmd("iptables","-t","mangle","-S",capture=True)
+        assert "UBIOS_PREROUTING_PBR" in cmd("iptables","-t","mangle","-S",capture=True)
+        print("Module disable restores native PBR and preserves unrelated chains: OK",flush=True)
+    finally:
+        if mgr.lists.thread and mgr.lists.thread.is_alive():
+            mgr.lists.thread.join(10)
+        mgr.cleanup()
+        pbr._routes(cfg,None,remove=True)
+        pbr._firewall(cfg,None,remove=True)
+
+
+def run():
+    token=secrets.token_hex(3)
+    r,c,x,m,b,w=["uvr-"+token+"-"+n for n in "rcxmbw"]
+    processes,names,interfaces=[],[],[]
+    def ip(ns,*args): return cmd("ip","-n",ns,*args)
+    def ns(ns,*args): return cmd("ip","netns","exec",ns,*args)
+    def link(n,ns1,name1,addr1,ns2,name2,addr2):
+        a,z="uv"+token+str(n)+"a","uv"+token+str(n)+"b"
+        interfaces.extend([a,z])
+        cmd("ip","link","add",a,"type","veth","peer","name",z)
+        cmd("ip","link","set",a,"netns",ns1)
+        cmd("ip","link","set",z,"netns",ns2)
+        for s,old,new,addr in ((ns1,a,name1,addr1),(ns2,z,name2,addr2)):
+            ip(s,"link","set",old,"name",new)
+            ip(s,"addr","add",addr,"dev",new)
+            ip(s,"link","set",new,"up")
+            ns(s,"sysctl","-qw","net.ipv4.conf.%s.rp_filter=0"%new)
+    def start(space,marker):
+        proc=subprocess.Popen(["ip","netns","exec",space,PY,SCRIPT,"server",marker],
+                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        processes.append(proc)
+        ready,_,_=select.select([proc.stdout],[],[],5)
+        if not ready or proc.stdout.readline().strip()!="READY":
+            raise RuntimeError("echo server did not start")
+    try:
+        for s in (r,c,x,m,b,w):
+            cmd("ip","netns","add",s);names.append(s)
+            ip(s,"link","set","lo","up")
+            ns(s,"sysctl","-qw","net.ipv4.conf.all.rp_filter=0","net.ipv4.conf.default.rp_filter=0")
+        link(1,r,"br7","10.77.0.1/24",c,"eth0","10.77.0.10/24")
+        ip(c,"link","set","eth0","address","02:00:00:00:00:10")
+        ip(c,"addr","add","10.77.0.11/24","dev","eth0")
+        link(2,r,"wgsrv1","10.88.0.1/24",x,"eth0","10.88.0.2/24")
+        link(3,r,"vlmain","198.18.253.1/32",m,"eth0","203.0.113.1/32")
+        link(4,r,"vlbackup","198.18.253.2/32",b,"eth0","203.0.113.1/32")
+        link(5,r,"wan0","192.0.2.1/24",w,"eth0","192.0.2.2/24")
+        ns(r,"sysctl","-qw","net.ipv4.ip_forward=1")
+        ip(c,"route","add","default","via","10.77.0.1")
+        ip(x,"route","add","default","via","10.88.0.1")
+        ip(r,"route","add","default","via","192.0.2.2")
+        ip(m,"route","add","198.18.253.1/32","dev","eth0","scope","link")
+        ip(b,"route","add","198.18.253.2/32","dev","eth0","scope","link")
+        for net in ("10.77.0.0/24","10.88.0.0/24"):
+            ip(w,"route","add",net,"via","192.0.2.1")
+        for space,marker in ((m,"MAIN"),(b,"BACKUP"),(w,"WAN")):
+            for dest in IPS:
+                ip(space,"addr","add",dest+"/32","dev","eth0")
+            start(space,marker)
+        with tempfile.TemporaryDirectory() as tmp:
+            ns(r,PY,SCRIPT,"router",c,x,tmp)
+    finally:
+        for proc in processes:
+            proc.terminate()
+            try: proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: proc.kill();proc.wait()
+        for s in reversed(names):
+            subprocess.run(["ip","netns","del",s],capture_output=True,timeout=5)
+        for i in interfaces:
+            subprocess.run(["ip","link","del",i],capture_output=True,timeout=5)
+
+
+if __name__=="__main__":
+    if len(sys.argv)==1: run()
+    elif sys.argv[1]=="server": server(sys.argv[2])
+    elif sys.argv[1]=="client": client(*sys.argv[2:])
+    elif sys.argv[1]=="router": router(*sys.argv[2:])
