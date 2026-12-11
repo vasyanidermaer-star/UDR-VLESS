@@ -58,6 +58,35 @@ class Policy(unittest.TestCase):
         self.assertIsNone(routing.native_keep(mark, "", set()))
         self.assertIsNone(routing.native_keep(mark, native.replace("-d 8.8.8.8/32", "-p tcp --dport 443"), {"UBIOS4dest"}))
 
+    def test_nested_native_pbr_and_new_local_set_spelling(self):
+        mark = "0x21660000/0x3ffe0000"
+        rules = ("-A PREROUTING -j UBIOS_PREROUTING\n"
+                 "-A UBIOS_PREROUTING -j UBIOS_PREROUTING_PBR\n"
+                 "-A UBIOS_PREROUTING_PBR -m set ! --match-set UBIOS4_local_networks dst -j UBIOS_PBR_1\n"
+                 "-A UBIOS_PBR_1 -j MARK --set-xmark 0x21670000/0x3fff0000\n"
+                 "-A UBIOS_PREROUTING_PBR -d 8.8.8.8/32 -g UBIOS_PBR_2\n"
+                 "-A UBIOS_PBR_2 -j MARK --set-xmark 0x21670000/0x3fff0000\n"
+                 "-A PREROUTING -j UVR4V\n"
+                 "-A UVR4V -j MARK --set-xmark 0x21660000/0x3ffe0000")
+        self.assertEqual(routing.native_keep(mark, rules, set()), ["-d 8.8.8.8/32"])
+        self.assertIsNone(routing.native_keep(mark, rules.replace("UBIOS4_local_networks", "unknown"), set()))
+        kept, reason = routing.native_keep_detail(mark, rules.replace("0x21670000/0x3fff0000", "0x21670000/0x3ffe0000", 1), set())
+        # The test below verifies a genuinely partial assignment; the
+        # previous form is accepted by the exact mask comparison.
+        kept, reason = routing.native_keep_detail(mark, rules.replace("0x3fff0000", "0x21660000"), set())
+        self.assertIsNone(kept)
+        self.assertIn("маска", reason)
+        self.assertIsNone(routing.native_keep(mark, "-A PREROUTING -j UVR4V\n-A UVR4V -j MARK --set-xmark 0x21660000/0x3ffe0000", set()))
+
+    def test_explicit_full_scope_is_not_default(self):
+        cfg = {"mark": "0x21660000/0x3ffe0000", "routing": {"mode": "geoip", "countries": "cn"}}
+        with patch("vless.routing.pbr._run", side_effect=RuntimeError("test")):
+            self.assertIsNone(routing.read_keep(cfg, set()))
+            cfg["routing"]["native_scope"] = "full"
+            self.assertEqual(routing.read_keep(cfg, set()), [])
+        with self.assertRaises(ValueError):
+            policy.normalize({"native_scope": "unsafe"})
+
     def test_decision_order_and_empty_lists(self):
         cfg = {"mark":"0x200000/0x3ffe0000"}
         d = policy.normalize(dict(mode="geoip",countries="cn",direct_subnets="8.8.8.8",

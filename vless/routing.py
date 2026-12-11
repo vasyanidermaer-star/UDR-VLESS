@@ -32,63 +32,160 @@ def mark_parts(mark):
     return int(a, 16), int(b or "ffffffff", 16)
 
 
-def native_keep(mark, lines, sets):
-    """Recognize native explicit destination rules. Unknown rules => no narrowing."""
+def _local_set(name):
+    # Both spellings occur in UniFi-generated v4 and mixed-family sets.
+    return bool(re.fullmatch(r"UBIOS(?:4)?_?local_network[A-Za-z0-9_.:-]*", name, re.I))
+
+
+def _dest_terms(args, sets):
+    """Return safe over-approximation of explicit native destinations.
+    Preserve a superset for compound selectors; never accidentally narrow
+    an explicit route merely because the source selector is more specific.
+    """
+    terms = []
+    for i, word in enumerate(args):
+        neg = i > 0 and args[i-1] == "!"
+        if word in ("-d", "--destination"):
+            net = ipaddress.IPv4Network(args[i+1], strict=False)
+            if neg:
+                if not any(net.subnet_of(n) for n in policy.LOCAL4):
+                    return [], "Неподдерживаемое отрицание адреса назначения: " + str(net)
+            elif net.prefixlen:
+                terms.append("-d " + str(net))
+        elif word == "--match-set":
+            name, flags = args[i+1:i+3]
+            if "dst" not in flags.split(","):
+                continue
+            if flags != "dst":
+                return [], "Сложное назначение ipset: " + name
+            if neg:
+                if not _local_set(name):
+                    return [], "Неподдерживаемое отрицание набора назначения: " + name
+                continue
+            if not SETNAME.fullmatch(name):
+                return [], "Нераспознанное имя набора назначения."
+            alternatives = []
+            if name.startswith("UBIOS_"):
+                alternatives += ["UBIOS4" + name[6:], "UBIOS4_" + name[6:]]
+            alternatives.append(name)
+            actual = next((n for n in alternatives if n in sets), None)
+            if actual is None:
+                return [], "Не найден IPv4-набор назначения UniFi: " + name
+            terms.append("-m set --match-set %s dst" % actual)
+        elif word in ("--dport", "--dports", "--destination-port", "--destination-ports",
+                      "--dst-range", "--dscp", "--dscp-class"):
+            return [], "Неподдерживаемый селектор назначения: " + word
+        elif word in ("-p", "--protocol") and args[i+1] not in ("all", "0"):
+            return [], "Маршрут UniFi ограничен протоколом: " + args[i+1]
+    return terms, None
+
+
+def native_keep_detail(mark, lines, sets):
+    """Recognize native PBR marks, also in reachable nested chains.
+
+    None means it is not safe to narrow PBR by countries/lists automatically.
+    The second return value explains exactly why. Never guess a full-traffic
+    route from a missing chain or a partial mark assignment.
+    """
     num, mask = mark_parts(mark)
-    found, keep = False, []
-    for line in lines.splitlines():
-        try:
-            a = shlex.split(line)
-            if "-j" not in a or a[a.index("-j")+1] != "MARK":
-                continue
-            action = "--set-xmark" if "--set-xmark" in a else "--set-mark"
-            raw = a[a.index(action)+1]
-            val, _, bits = raw.partition("/")
-            value, changed = int(val, 0), int(bits, 0) if bits else 0xffffffff
-            if (value & mask) != num or changed & mask != mask:
-                continue
-            found = True
-            terms = []
-            for i, word in enumerate(a):
-                neg = i > 0 and a[i-1] == "!"
-                if word in ("-d", "--destination"):
-                    net = ipaddress.IPv4Network(a[i+1], strict=False)
-                    if neg:
-                        if not any(net.subnet_of(n) for n in policy.LOCAL4):
-                            return None
-                    elif net.prefixlen:
-                        terms.append("-d " + str(net))
-                elif word == "--match-set" and a[i+2] == "dst":
-                    name = a[i+1]
-                    if neg:
-                        if not name.startswith("UBIOS_local_network"):
-                            return None
-                        continue
-                    if not SETNAME.fullmatch(name):
-                        return None
-                    alt = "UBIOS4" + name[len("UBIOS_"):] if name.startswith("UBIOS_") else name
-                    name = alt if alt in sets else name
-                    if name not in sets:
-                        return None
-                    terms.append("-m set --match-set %s dst" % name)
-                elif word in ("--dport", "--dports", "--destination-port", "--destination-ports",
-                              "--dst-range", "--dscp", "--dscp-class"):
-                    # Cannot reconstruct arbitrary native matches without
-                    # widening them. Keep all PBR traffic in this case.
-                    return None
-            if terms:
-                keep.append(" ".join(terms))
-        except (ValueError, IndexError):
-            return None
-    return list(dict.fromkeys(keep)) if found else None
+    chains = {}
+    try:
+        for line in lines.splitlines():
+            args = shlex.split(line)
+            if len(args) >= 3 and args[0] == "-A":
+                chains.setdefault(args[1], []).append(args[2:])
+    except ValueError:
+        return None, "Не удалось разобрать синтаксис iptables."
+    if not chains:
+        return None, "Не найдены правила mangle PREROUTING."
+    def target(args):
+        for opt in ("-j", "--jump", "-g", "--goto"):
+            if opt in args:
+                return args[args.index(opt)+1]
+        return ""
+    def native(name):
+        return name.startswith("UBIOS") or name == "PREROUTING"
+
+    # Full snapshot permits traversal of UniFi PBR subchains. The isolated
+    # chain form remains supported for diagnostics and regression tests.
+    if "PREROUTING" in chains:
+        roots = ["PREROUTING"]
+    else:
+        roots = [n for n in chains if native(n) and
+                 ("PBR" in n.upper() or "TRAFFICROUTE" in n.upper())]
+        if "UBIOS_PREROUTING_PBR" in roots:
+            roots = ["UBIOS_PREROUTING_PBR"]
+    if not roots:
+        return None, "Не найдена цепочка PBR UniFi."
+    found = 0
+    keep = []
+    visits = 0
+
+    def walk(chain, inherited=(), inherited_error=None, trail=()):
+        nonlocal found, visits
+        if chain in trail or len(trail) >= 16:
+            raise ValueError("Цикл или слишком глубокая цепочка PBR.")
+        for args in chains.get(chain, ()):
+            visits += 1
+            if visits > 20000:
+                raise ValueError("Слишком много правил для безопасного анализа PBR.")
+            jump = target(args)
+            if jump == "MARK":
+                # A partially overlapping operation may affect our PBR
+                # bits. Only exact, full assignments qualify as a match.
+                action = next((o for o in ("--set-xmark", "--set-mark") if o in args), None)
+                if action is None:
+                    if chain == "PREROUTING" or "PBR" in chain.upper():
+                        raise ValueError("Неподдерживаемая операция MARK в " + chain)
+                    continue
+                raw = args[args.index(action)+1]
+                val, _, bits = raw.partition("/")
+                value, changed = int(val, 0), int(bits, 0) if bits else 0xffffffff
+                if (value & mask) != num:
+                    continue
+                if changed & mask != mask:
+                    raise ValueError("Метка PBR найдена, но маска неполная: " + raw)
+                found += 1
+                terms, error = _dest_terms(args, sets)
+                if inherited_error or error:
+                    raise ValueError(inherited_error or error)
+                keep.extend(inherited)
+                keep.extend(terms)
+            elif jump in chains and native(jump):
+                terms, error = _dest_terms(args, sets)
+                walk(jump, (*inherited, *terms), inherited_error or error, (*trail, chain))
+            # Non-native project chains aren't inspected. Never use our
+            # own UVR4V MARK rules as evidence of a native full PBR route.
+
+    try:
+        for root in roots:
+            walk(root)
+    except (ValueError, IndexError, TypeError) as exc:
+        return None, str(exc)[:180] or "Неподдерживаемый формат правила UniFi."
+    if not found:
+        return None, "Не найдено присваивание метки %s в доступных цепочках PBR UniFi." % mark
+    return list(dict.fromkeys(keep)), "Распознано правил UniFi: %d; явных назначений: %d." % (found, len(set(keep)))
+
+
+def native_keep(mark, lines, sets):
+    return native_keep_detail(mark, lines, sets)[0]
+
+
+def read_keep_detail(cfg, sets):
+    d = policy.normalize(cfg.get("routing"))
+    if d["native_scope"] == "full":
+        # Explicit operator choice. Only intended for native Internet/All
+        # Traffic PBR, NOT destination-specific policies.
+        return [], "Оператор подтвердил PBR на весь интернет."
+    try:
+        lines = pbr._run("iptables", "-w", "3", "-t", "mangle", "-S")
+    except RuntimeError as exc:
+        return None, "Не удалось прочитать mangle: " + str(exc)[:140]
+    return native_keep_detail(cfg["mark"], lines, sets)
 
 
 def read_keep(cfg, sets):
-    try:
-        lines = pbr._run("iptables", "-w", "3", "-t", "mangle", "-S", "UBIOS_PREROUTING_PBR")
-        return native_keep(cfg["mark"], lines, sets)
-    except RuntimeError:
-        return None
+    return read_keep_detail(cfg, sets)[0]
 
 
 def local_routes(cfg, d):
@@ -363,6 +460,7 @@ class Manager:
         self.ready = False
         self.listset = None
         self.keep = None
+        self.keep_reason = None
         self.protected = set()
         self.missing = []
         self.last_active = None
@@ -379,6 +477,7 @@ class Manager:
                     self.cleanup()
                     self.d, self.error, self.warning = d, None, None
                     self.listset, self.keep, self.last_active = None, None, active
+                    self.keep_reason = None
                     self.initialized, self.ready = True, False
                     return
                 if not shutil.which("ipset"):
@@ -402,13 +501,14 @@ class Manager:
                 self.listset = self.lists.prepare(d, active)
                 # Re-check native destination sets each pass to avoid using
                 # an obsolete KEEP policy after UniFi reprovisioning.
-                self.keep = read_keep(cfg, set_names()) if self.listset else []
+                self.keep, self.keep_reason = read_keep_detail(cfg, set_names()) if self.listset else ([], None)
                 effective = d
                 if not pbr_ok:
                     # Don't clear an obsolete mark or force traffic using an
                     # unknown routing table. Keep the independent guards.
                     active = None
                     self.keep = None
+                    self.keep_reason = "Профиль PBR не подтверждён."
                     effective = dict(d, mode="all", direct_domains="", direct_subnets="",
                         devices="\n".join(mac+" vpn" for mac,mode in policy.device_map(d["devices"]).items()
                                           if mode == "vpn"), extra_mode="all")
@@ -425,8 +525,10 @@ class Manager:
                 self.warning = ("PBR не подтверждён: правила прямого доступа приостановлены." if not pbr_ok
                                 else "Нет готовых списков: пока всё выбранное PBR через VLESS."
                                 if d["mode"] != "all" and not self.listset
-                                else "Не удалось безопасно прочитать явные маршруты UniFi: сужение списков выключено."
-                                if self.listset and self.keep is None else None)
+                                else "Сужение списков выключено: " + (self.keep_reason or "Не распознан PBR.")
+                                if self.listset and self.keep is None
+                                else "PBR на весь интернет подтверждён вручную; явные назначения UniFi не сохраняются."
+                                if self.listset and d["native_scope"] == "full" else None)
                 if self.missing:
                     self.warning = (self.warning or "") + " Не найдены VPN-интерфейсы для: " + ", ".join(self.missing)
                 dns = dnswire.normalize(cfg.get("dns"))
@@ -486,7 +588,7 @@ class Manager:
             return dict(ready=self.ready, error=self.error, warning=self.warning,
                         effective_mode=self.d["mode"] if self.listset and self.keep is not None else "all",
                         lists=self.lists.status(), missing=self.missing,
-                        native_keep=self.keep is not None,
+                        native_keep=self.keep is not None, native_reason=self.keep_reason,
                         listset=self.listset, active=self.last_active)
 
 

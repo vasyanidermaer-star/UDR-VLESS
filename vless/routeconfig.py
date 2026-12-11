@@ -15,7 +15,7 @@ LOCAL6 = ("::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
 DEFAULT = dict(mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
                tunnel_domains="", direct_subnets="", tunnel_subnets="", tunnel_clients="",
-               devices="", extra_subnets="", extra_mode="all", list_path="auto")
+               devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto")
 
 
 def words(value, limit=128, size=8192):
@@ -92,6 +92,8 @@ def normalize(value=None):
         raise ValueError("Маршрутизация: неверный режим.")
     if d["extra_mode"] not in ("all", "policy") or d["list_path"] not in ("auto", "tunnel", "direct"):
         raise ValueError("Маршрутизация: неверный режим подсетей или загрузки.")
+    if d["native_scope"] not in ("auto", "full"):
+        raise ValueError("Маршрутизация: неверный режим PBR.")
     cc = sorted(set(x.lower() for x in words(d["countries"], 64)))
     if any(x not in COUNTRIES for x in cc):
         raise ValueError("GeoIP: используйте двухбуквенные коды стран.")
