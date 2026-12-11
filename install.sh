@@ -13,8 +13,55 @@ TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
 
+# Only installer downloads use this proxy. Do not write it into service configuration.
+INSTALL_PROXY="${UDR_VLESS_PROXY:-}"
+PROXY_ARGS=()
+INSTALL_ARGS=()
+
+parse_proxy() {
+    local chosen=0 value
+    INSTALL_ARGS=()
+    while (( $# )); do
+        case "$1" in
+            --proxy|--socks5|--proxy=*|--socks5=*)
+                (( chosen == 0 )) || die "Укажите прокси только один раз."
+                chosen=1
+                case "$1" in
+                    *=*) value="${1#*=}" ;;
+                    *) [[ $# -ge 2 && "$2" != --* ]] || die "Укажите адрес SOCKS5."
+                       value="$2" ;;
+                esac
+                [[ -n "$value" ]] || die "Пустой адрес SOCKS5."
+                case "$1" in
+                    --socks5|--socks5=*) INSTALL_PROXY="socks5h://$value" ;;
+                    *) INSTALL_PROXY="$value" ;;
+                esac
+                case "$1" in *=*) shift ;; *) shift 2 ;; esac ;;
+            *) INSTALL_ARGS+=("$1"); shift ;;
+        esac
+    done
+    PROXY_ARGS=()
+    if [[ -n "$INSTALL_PROXY" ]]; then
+        case "$INSTALL_PROXY" in
+            socks5://?*|socks5h://?*) ;;
+            *) die "Прокси должен иметь вид socks5h://host:port или socks5://host:port." ;;
+        esac
+        [[ ! "$INSTALL_PROXY" =~ [[:space:][:cntrl:]] ]] || die "Недопустимый адрес прокси."
+        # An explicit proxy must override any NO_PROXY rules.
+        PROXY_ARGS=(--proxy "$INSTALL_PROXY" --noproxy "")
+    fi
+}
+
 download() {
-    curl -q -fSsL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 12 --max-time 240 "$1" -o "$2"
+    local -a retries=(--retry 3 --retry-max-time 600)
+    # Older curl versions lack --retry-all-errors. Preserve compatibility.
+    if [[ "$(curl -q --help all 2>/dev/null)" == *--retry-all-errors* ]]; then
+        retries+=(--retry-all-errors)
+    fi
+    if ! curl -q -fSsL --proto '=https' --proto-redir '=https' "${retries[@]}" \
+        --connect-timeout 12 --max-time 240 "${PROXY_ARGS[@]}" "$1" -o "$2"; then
+        die "Загрузка не удалась. Проверьте SOCKS5 или используйте локальный архив Xray (XRAY_ZIP)."
+    fi
 }
 
 verify_kit() {
@@ -74,10 +121,14 @@ uninstall() {
     echo "Отдельный профиль и правило PBR можно удалить в UniFi."
 }
 
+parse_proxy "$@"
+set -- "${INSTALL_ARGS[@]}"
 case "${1:-}" in
     --help|-h)
         echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps]'
         echo 'bash install.sh --update | --rail-file | --restore | --uninstall | --verify'
+        echo 'Дополнительно: --socks5 HOST:PORT или --proxy socks5h://HOST:PORT (DNS через прокси)'
+        echo 'Можно задать UDR_VLESS_PROXY=socks5h://HOST:PORT; обычные curl proxy-переменные тоже поддерживаются.'
         exit 0 ;;
     --verify)
         verify_kit "$(dirname -- "${BASH_SOURCE[0]}")"
@@ -103,6 +154,7 @@ for cmd in curl openssl sha256sum tar ip iptables ip6tables sysctl systemctl ins
 done
 /usr/bin/python3 -I -c 'import ssl, sys, zipfile; sys.exit(sys.version_info < (3,9))' || die "Нужен Python 3.9+."
 TMP=$(mktemp -d "$BASE/.stage.XXXXXX")
+if [[ -n "$INSTALL_PROXY" ]]; then echo "Загрузка через SOCKS5-прокси"; fi
 KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ! -e "$KIT/SHA256SUMS" ]]; then
     echo "Загрузка UDR-VLESS $VERSION"

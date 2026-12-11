@@ -1,7 +1,7 @@
 name: UDR-VLESS checks
 on:
   push:
-    branches: [development-1.3.0, dev-1.3.1, main, 'release-*']
+    branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, main, 'release-*']
   workflow_dispatch:
 permissions:
   contents: read

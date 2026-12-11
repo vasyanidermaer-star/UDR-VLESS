@@ -13,7 +13,7 @@
 Выполните по SSH на UDR от root. На время перезапуска служб соединения могут прерваться. Сохраняются выбранный профиль, пара серверов, адрес и пароль панели.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.1/install.sh) --update
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --update
 ```
 
 Откройте панель по прежнему адресу и обновите страницу. Если она была выключена, включите её командой `/data/udr-vless/udr-vless web 192.168.10.1 --port 4444` со своим LAN-адресом. Для первой установки и перехода с UDR-Amnezia используйте инструкцию ниже.
@@ -38,7 +38,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLES
 По SSH на роутере выполните команду, заменив `192.168.10.1` на **LAN-адрес вашего UDR**. Если порт 4443 уже занят, используйте, например, 4444.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.1/install.sh) --web 192.168.10.1 --port 4443
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --web 192.168.10.1 --port 4443
 ```
 
 Мастер предложит выбрать профиль и задать пароль администратора от 12 символов. Параметр `--rail wgclt2` пропускает интерактивный выбор, когда имя выделенного профиля уже известно.
@@ -87,12 +87,27 @@ sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control
 ## Установка через SSH без панели
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.1/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh)
 ```
 
 Мастер предложит ввести две ссылки или настроить VPS. Флаг `--vps` сразу открывает настройку VPS с выбором способа подключения для каждого канала. Ввод паролей и ссылок скрыт. Не вставляйте ссылки в аргументы команд или в отчёты об ошибках. Для работы мастера нужен интерактивный терминал.
 
-При недоступности GitHub с роутера скачайте [исходники 1.3.1](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.3.1.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
+### Загрузка через SOCKS5
+
+С версии 1.3.2 установщик принимает `--socks5 HOST:PORT` (DNS разрешается на стороне SOCKS5) или `--proxy socks5h://HOST:PORT`. Прокси используется для загрузки архива проекта и официального архива Xray, включая HTTPS-перенаправления. Проверка TLS и SHA-256 остаётся включённой. Прокси должен быть доступен непосредственно с UDR; параметр не меняет маршрутизацию, настройки VLESS и SSH, и не сохраняется в службах.
+
+Сначала через тот же прокси скачайте сам установщик:
+
+```bash
+PROXY=socks5h://192.168.1.1:1078
+bash <(curl -q -fsSL --proxy "$PROXY" --noproxy '' https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.3.2/install.sh) --proxy "$PROXY" --web 192.168.84.1 --port 4444
+```
+
+Адрес прокси и LAN_IP — примеры. Для обновления вместо параметров `--web` и `--port` передайте `--update`. При локальном запуске можно просто выполнить `bash install.sh --socks5 192.168.1.1:1078 --update`. Дополнительно поддерживается переменная `UDR_VLESS_PROXY` и стандартные переменные curl (`https_proxy`, `ALL_PROXY`, `NO_PROXY`); явный аргумент имеет приоритет над `UDR_VLESS_PROXY` и правилами обхода NO_PROXY. Если требуется аутентификация, curl поддерживает SOCKS5 URL с учётными данными; не вводите секреты в историю команд. Прокси установки UDR не передаётся в удалённый мастер VPS.
+
+При обрыве HTTPS-загрузки установщик повторит запрос (на curl с поддержкой `--retry-all-errors`); при окончательной ошибке установка прекращается до замены файлов. Альтернативный вариант — скачать проверяемый ZIP Xray отдельно и указать `XRAY_ZIP`.
+
+При недоступности GitHub с роутера скачайте [исходники 1.3.2](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.3.2.tar.gz) и [официальный архив Xray для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) на компьютер. Скопируйте их на роутер в `/tmp` под именами `udr-vless.tar.gz` и `Xray-linux-arm64-v8a.zip`. Затем по SSH выполните команды в новой временной папке.
 
 ```bash
 work=$(mktemp -d)
