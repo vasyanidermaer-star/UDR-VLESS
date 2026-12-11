@@ -1,0 +1,132 @@
+"""Routing policy settings. All inputs are data, never shell fragments."""
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+from . import dnswire
+
+COUNTRIES = frozenset("""ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tz ua ug um us uy uz va vc vg vi vn vu wf ws xk ye yt za zm zw""".split())
+GEO_URL = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/%s/ipv4-aggregated.txt"
+BLOCKED_URL = "https://antifilter.download/list/allyouneed.lst"
+LOCAL4 = tuple(ipaddress.IPv4Network(x) for x in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"))
+LOCAL6 = ("::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
+MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
+DEFAULT = dict(mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
+               tunnel_domains="", direct_subnets="", tunnel_subnets="", tunnel_clients="",
+               devices="", extra_subnets="", extra_mode="all", list_path="auto")
+
+
+def words(value, limit=128, size=8192):
+    if not isinstance(value, str) or len(value) > size:
+        raise ValueError("Маршрутизация: недопустимый размер списка.")
+    parts = list(dict.fromkeys(value.replace(",", " ").split()))
+    if len(parts) > limit:
+        raise ValueError("Маршрутизация: слишком много элементов.")
+    return parts
+
+
+def cidrs(value, limit=128):
+    out = []
+    for item in words(value, limit):
+        try:
+            net = ipaddress.IPv4Network(item, strict=False)
+        except ValueError:
+            raise ValueError("Маршрутизация: нужен IPv4 или IPv4/CIDR.") from None
+        if net.prefixlen == 0:
+            raise ValueError("Маршрутизация: 0.0.0.0/0 недопустим; используйте общий режим.")
+        out.append(str(net))
+    return list(dict.fromkeys(out))
+
+
+def public4(ip):
+    ip = ipaddress.IPv4Address(ip)
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def source_url(value):
+    if (not isinstance(value, str) or len(value) > 1024
+            or any(ord(c) < 33 or ord(c) > 126 for c in value) or "\\" in value):
+        raise ValueError("Список: нужен HTTPS URL.")
+    try:
+        u = urlsplit(value)
+        if (u.scheme != "https" or not u.hostname or u.username is not None
+                or u.password is not None or u.port not in (None, 443) or u.fragment):
+            raise ValueError
+        try:
+            ip = ipaddress.ip_address(u.hostname)
+        except ValueError:
+            dnswire.hostname(u.hostname)
+        else:
+            if ip.version != 4 or not public4(ip):
+                raise ValueError
+    except ValueError:
+        raise ValueError("Список: только публичный HTTPS URL без учётных данных, на порту 443.") from None
+    return value
+
+
+def device_map(value):
+    if not isinstance(value, str) or len(value) > 8192:
+        raise ValueError("Устройства: слишком длинный список.")
+    result = {}
+    for line in value.splitlines():
+        p = line.replace(",", " ").split()
+        if not p:
+            continue
+        if len(p) != 2 or not MAC.fullmatch(p[0]) or p[1] not in ("vpn", "direct"):
+            raise ValueError("Устройства: одна строка MAC vpn или MAC direct.")
+        result[p[0].lower()] = p[1]
+    if len(result) > 64:
+        raise ValueError("Устройства: не более 64 правил.")
+    return result
+
+
+def normalize(value=None):
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or set(value) - set(DEFAULT):
+        raise ValueError("Маршрутизация: неизвестные параметры.")
+    d = dict(DEFAULT, **value)
+    if d["mode"] not in ("all", "blocked", "geoip", "only_countries"):
+        raise ValueError("Маршрутизация: неверный режим.")
+    if d["extra_mode"] not in ("all", "policy") or d["list_path"] not in ("auto", "tunnel", "direct"):
+        raise ValueError("Маршрутизация: неверный режим подсетей или загрузки.")
+    cc = sorted(set(x.lower() for x in words(d["countries"], 64)))
+    if any(x not in COUNTRIES for x in cc):
+        raise ValueError("GeoIP: используйте двухбуквенные коды стран.")
+    d["countries"] = " ".join(cc)
+    d["list_urls"] = "\n".join(source_url(x) for x in words(d["list_urls"], 8)) or BLOCKED_URL
+    if d["mode"] in ("geoip", "only_countries") and not cc:
+        raise ValueError("GeoIP: выберите хотя бы одну страну.")
+    for key in ("direct_domains", "tunnel_domains"):
+        d[key] = "\n".join(sorted(set(dnswire.hostname(x.lstrip(".").rstrip(".")) for x in words(d[key], 256))))
+    for key in ("direct_subnets", "tunnel_subnets", "tunnel_clients", "extra_subnets"):
+        d[key] = "\n".join(cidrs(d[key], 32 if key == "extra_subnets" else 128))
+    d["devices"] = "\n".join("%s %s" % pair for pair in sorted(device_map(d["devices"]).items()))
+    return d
+
+
+def enabled(d):
+    return d["mode"] != "all" or any(d[x] for x in ("direct_domains", "tunnel_domains",
+        "direct_subnets", "tunnel_subnets", "devices", "extra_subnets"))
+
+
+def list_sources(d):
+    if d["mode"] in ("geoip", "only_countries"):
+        return [GEO_URL % x for x in d["countries"].split()]
+    if d["mode"] == "blocked":
+        return d["list_urls"].splitlines()
+    return []
+
+
+def domain_matches(name, values):
+    return any(name == d or name.endswith("." + d) for d in values.splitlines())
+
+
+def domain_kind(name, d):
+    if domain_matches(name, d["direct_domains"]):
+        return "direct"
+    if domain_matches(name, d["tunnel_domains"]):
+        return "vpn"
+    return None
