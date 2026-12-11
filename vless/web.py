@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps
+from . import vps, config, diagnostics, bench
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -99,10 +99,10 @@ class _Auth:
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover")}
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "telemetry", "history")}
     for role in ("main", "backup"):
         item = data.get(role) or {}
-        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms")}
+        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual")}
     return result
 
 
@@ -179,6 +179,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, dict(_public(server.status()), csrf=csrf))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
+            if not post and self.path == "/api/tools/job":
+                return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post and self.path == "/api/logout":
@@ -207,6 +209,46 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path == "/api/tuning":
+                bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400)}
+                if not data:
+                    return self.reply(400, {"error": "Нет настроек."})
+                for k, v in data.items():
+                    if k == "preferred":
+                        valid = v in ("auto", "main", "backup")
+                    else:
+                        valid = k in bounds and type(v) is int and bounds[k][0] <= v <= bounds[k][1]
+                    if not valid:
+                        return self.reply(400, {"error": "Проверьте MTU (1280–1500), задержку и режим."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    server.configure(**data)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+                return self.reply(200, {})
+            if post and self.path == "/api/tools/start":
+                kind, role = data.get("kind"), data.get("role")
+                streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
+                if (kind not in ("diagnose", "speed", "mtu") or role not in config.ROLES
+                        or type(streams) is not int or streams not in bench.STREAMS
+                        or type(mib) is not int or mib not in bench.SIZES
+                        or mode not in ("", "bbr", "cubic")
+                        or (kind == "mtu" and data.get("confirm") is not True)
+                        or any(k not in ("kind", "role", "streams", "mib", "mode", "confirm") for k in data)):
+                    return self.reply(400, {"error": "Неверные параметры теста или нет подтверждения."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                server.tool_job = dict(running=True, ok=None, kind=kind, role=role, message="Запускаю тест…")
+                try:
+                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode), daemon=True).start()
+                except RuntimeError:
+                    server.updating.release()
+                    server.tool_job = dict(running=False, ok=False, message="Не удалось запустить тест.")
+                    return self.reply(503, {"error": server.tool_job["message"]})
+                return self.reply(202, {"running": True})
             if post and self.path == "/api/configure":
                 links = [data.get(role, "") for role in ("main", "backup")]
                 if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
@@ -226,6 +268,44 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
+    def run_tool(self, kind, role, streams, mib, mode):
+        def progress(message):
+            self.tool_job = dict(running=True, ok=None, kind=kind, role=role, message=message)
+        try:
+            if kind == "diagnose":
+                progress("Проверяю HTTPS, DNS через UDP и внешний IPv4…")
+                result = diagnostics.diagnose(role)
+            elif kind == "speed":
+                progress("Замер загрузки и отдачи через выбранный TUN…")
+                cfg = config.read(self.directory / "config.json")
+                fingerprint = hashlib.sha256(cfg[role].encode()).hexdigest()
+                mtu = config.mtu_for(cfg, role)
+                result = diagnostics.speed(role, streams, mib)
+                result["mtu"] = mtu
+                result["mode"] = mode
+                if mode:
+                    # Only compare the same endpoint, MTU, size, number of streams and test IP.
+                    key = (role, fingerprint, mtu, streams, mib, result["target_ip"])
+                    pair = self.speed_runs.setdefault(key, {})
+                    pair[mode] = result.copy()
+                    if len(self.speed_runs) > 24:
+                        self.speed_runs.pop(next(iter(self.speed_runs)))
+                    if "bbr" in pair and "cubic" in pair:
+                        result["comparison"] = {m: {"download_mbps": row["samples"][-1]["mbps"],
+                                                    "upload_mbps": row["upload_mbps"]}
+                                                for m, row in pair.items()}
+            else:
+                result = diagnostics.tune(role, progress)
+            self.tool_job = dict(running=False, ok=True, kind=kind, role=role,
+                                 message="Тест завершён.", result=result)
+        except ValueError as exc:
+            self.tool_job = dict(running=False, ok=False, kind=kind, role=role, message=str(exc))
+        except Exception:
+            self.tool_job = dict(running=False, ok=False, kind=kind, role=role,
+                                 message="Ошибка теста. Проверьте доступность TUN и настройки.")
+        finally:
+            self.updating.release()
+
     def setup(self, data):
         # Only sanitized progress is visible to the browser. A refresh never
         # replays the SSH credentials or starts the installation twice.
@@ -250,6 +330,8 @@ class _Panel(ThreadingHTTPServer):
         self.status, self.configure = status, configure
         self.directory = Path(directory)
         self.job = dict(running=False, ok=None, message="")
+        self.tool_job = dict(running=False, ok=None, message="")
+        self.speed_runs = {}
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
         self.workers = threading.BoundedSemaphore(12)

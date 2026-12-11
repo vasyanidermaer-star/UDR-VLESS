@@ -82,4 +82,4 @@ def run(role, streams=4, mib=16):
                   (count, mbps, elapsed, 100 * (used - cpu) / elapsed), flush=True)
     print("Отношение скоростей %.2f×. Загрузка одного ядра соответствует 100%% CPU." %
           (results[1] / results[0]))
-    return dict(target=HOST, mib=mib, samples=samples, ratio=round(results[1] / results[0], 2))
+    return dict(target=HOST, target_ip=ip, mib=mib, samples=samples, ratio=round(results[1] / results[0], 2))

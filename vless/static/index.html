@@ -35,6 +35,51 @@
         <div><span>Возврат на основной</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
+      <section id="metrics" class="box tuning" hidden>
+        <h2>Трафик и ресурсы UDR</h2>
+        <p id="resource-summary">Нет данных.</p>
+        <div class="grid">
+          <div class="metric">
+            <h3>Основной · vlmain</h3><div id="vlmain-rates"></div>
+            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость основного туннеля за последние десять минут">
+              <path class="axis" d="M0 0 V95 H320"/><path id="vlmain-rx" class="rx-line"/><path id="vlmain-tx" class="tx-line"/>
+            </svg><div id="vlmain-scale" class="small"></div>
+          </div>
+          <div class="metric">
+            <h3>Резервный · vlbackup</h3><div id="vlbackup-rates"></div>
+            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость резервного туннеля за последние десять минут">
+              <path class="axis" d="M0 0 V95 H320"/><path id="vlbackup-rx" class="rx-line"/><path id="vlbackup-tx" class="tx-line"/>
+            </svg><div id="vlbackup-scale" class="small"></div>
+          </div>
+        </div>
+        <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
+        <details><summary>Последние переключения (до 50, за текущий запуск)</summary><pre id="switch-history"></pre></details>
+      </section>
+      <form id="tuning" class="box tuning" method="post" hidden>
+        <h2>Параметры туннелей</h2>
+        <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch.</p>
+        <fieldset id="tuning-fields" class="tuning-grid">
+          <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
+          <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
+          <label>Возврат на приоритетный, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
+          <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+        </fieldset>
+        <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
+      </form>
+      <form id="tools" class="box tuning" method="post" hidden>
+        <h2>Диагностика и тестирование</h2>
+        <p>Все сетевые тесты идут через указанный TUN, без прямого выхода в WAN. Тест скорости использует Cloudflare и расходует трафик.</p>
+        <fieldset id="tools-fields" class="tuning-grid">
+          <label>Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+          <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / внешний IPv4</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
+          <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
+          <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
+          <label class="speed-field" hidden>Алгоритм (проверен вами на VPS)<select id="tool-mode"><option value="">Не сравнивать</option><option value="bbr">BBR</option><option value="cubic">Cubic</option></select></label>
+        </fieldset>
+        <p id="tool-hint"></p>
+        <button id="tool-start" type="submit" disabled>Запустить</button>
+        <pre id="tool-result" role="status"></pre>
+      </form>
       <form id="config" class="box" method="post" autocomplete="off">
         <h2 id="form-title">Изменить серверы</h2>
         <p id="hint"></p>
@@ -118,6 +163,7 @@
       <div class="row"><h2></h2><span class="state"></span></div>
       <div class="address"></div>
       <div class="row details"><span class="transport"></span><span class="ms"></span></div>
+      <div class="mtu-details"></div>
     </article>
   </template>
 </body>

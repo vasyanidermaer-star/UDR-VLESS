@@ -121,3 +121,21 @@ details p {padding-left:16px}
   .connection .pair:first-child,.connection .pair {grid-template-columns:1fr}
   .switch button {font-size:12px}
 }
+
+.tuning {margin-bottom:18px}
+.tuning-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.tuning-actions {margin-top:16px}
+#tuning-result,.mtu-details,.small,.chart-key {font-size:13px;color:var(--dim);overflow-wrap:anywhere}
+#tuning-result[data-ok="false"],.mtu-details[data-ok="false"] {color:var(--alert)}
+#tuning-result[data-ok="true"] {color:var(--ok)}
+.mtu-details {margin-top:12px}
+.metric {min-width:0}
+.metric h3 {font-size:14px;margin:0 0 6px}
+.traffic-chart {width:100%;height:auto;margin-top:8px;display:block;background:var(--bg);border-radius:8px}
+.traffic-chart path {fill:none;stroke-width:1.6;vector-effect:non-scaling-stroke}
+.traffic-chart .axis {stroke:var(--line)}
+.rx-line {stroke:#2084ee}.tx-line {stroke:#d69b24}
+.rx-key {color:#2084ee}.tx-key {color:#bd871d}.chart-key {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+#tool-result,#switch-history {white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}
+#tool-result:empty {display:none}
+@media(max-width:720px){.tuning-grid{grid-template-columns:1fr}}

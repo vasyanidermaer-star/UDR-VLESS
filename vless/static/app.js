@@ -4,6 +4,84 @@ const names = {main:"Основной", backup:"Резервный"};
 const channels = {}, sources = {};
 let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
+let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
+const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input", preferred:"preferred-input"};
+const tuningDirty = new Set();
+const occupied = () => busy || running || toolRunning;
+function tuningValue(key) { const field = el(tuningIds[key]); return key === "preferred" ? field.value : field.valueAsNumber; }
+function tuningResult(text, ok = null) { el("tuning-result").textContent = text; el("tuning-result").dataset.ok = ok; }
+function tuningButtons() {
+  const disabled = occupied() || !tuningSaved;
+  el("tuning-fields").disabled = disabled;
+  el("tuning-apply").disabled = disabled || ![...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]) ||
+    [...tuningDirty].some(k => !el(tuningIds[k]).validity.valid);
+}
+function showTuning(data) {
+  el("tuning").hidden = !data.rail;
+  tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover, preferred:data.preferred || "auto"} : null;
+  if (tuningSaved) for (const [k,id] of Object.entries(tuningIds)) if (!tuningDirty.has(k)) el(id).value = tuningSaved[k];
+}
+const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : "—";
+const mibText = v => typeof v === "number" ? (v/1048576).toFixed(1) + " МиБ" : "—";
+function showMetrics(data) {
+  const t = data.telemetry, history = data.history || [];
+  el("metrics").hidden = !data.rail;
+  el("resource-summary").textContent = t ? "CPU UDR: " + (t.cpu ?? "—") + "% · RAM: " + mibText(t.memory?.used) + " / " + mibText(t.memory?.total) : "Нет свежих данных.";
+  for (const name of ["vlmain","vlbackup"]) {
+    const row = t?.channels?.[name] || {}, points = t?.series || [];
+    el(name+"-rates").textContent = "RX " + mbps(row.rx_bps) + " · TX " + mbps(row.tx_bps) +
+      " · Xray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss);
+    const values = points.flatMap(p => ["rx_bps","tx_bps"].map(k => p.channels?.[name]?.[k])).filter(Number.isFinite);
+    const maximum = Math.max(1000000, ...values);
+    for (const [key,suffix] of [["rx_bps","rx"],["tx_bps","tx"]]) {
+      let pen = false, path = "";
+      points.forEach((point,i) => {
+        const v = point.channels?.[name]?.[key];
+        if (!Number.isFinite(v)) { pen = false; return; }
+        const x = (320 * i / Math.max(119, points.length-1)).toFixed(1), y = (95 - 94 * v / maximum).toFixed(1);
+        path += (pen ? "L" : "M") + x + " " + y + " "; pen = true;
+      });
+      el(name+"-"+suffix).setAttribute("d",path);
+    }
+    el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
+  }
+  el("switch-history").textContent = history.slice().reverse().map(e =>
+    new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " + (e.to || "блок") + " · " + e.preferred
+  ).join("\n") || "Нет событий.";
+}
+function toolButtons() {
+  const kind = el("tool-kind").value, role = el("tool-role").value;
+  document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
+  el("tools-fields").disabled = occupied();
+  const inactive = latest?.active && latest.active !== (role === "main" ? "vlmain" : "vlbackup");
+  el("tool-start").disabled = occupied() || !latest?.running || !latest?.[role]?.host ||
+    (kind === "mtu" && (!inactive || !latest?.[role === "main" ? "backup" : "main"]?.ok));
+  el("tool-hint").textContent = kind === "mtu" ?
+    "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
+    kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
+    "UDP DNS проверяется запросом к 1.1.1.1:53, отдельно от HTTPS и внешнего IP.";
+}
+function showTool(job) {
+  toolRunning = Boolean(job.running);
+  const marker = JSON.stringify(job);
+  if (marker === previousTool) return;
+  previousTool = marker;
+  const r = job.result;
+  let lines = [job.message || ""];
+  if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс"),
+    "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "Внешний IPv4: " + (r.external_ip || "не получен"));
+  if (r && job.kind === "speed") {
+    lines.push("MTU " + r.mtu + " · " + r.target + " · " + r.mib + " МиБ");
+    r.samples.forEach(s => lines.push(s.streams + " соедин. · " + s.mbps + " Мбит/с · " + s.seconds + " с · CPU " + s.cpu + "%"));
+    lines.push("Отдача (1 соединение): " + (r.upload_mbps == null ? "нет подтверждения" : r.upload_mbps + " Мбит/с"), "Ускорение: " + r.ratio + "×");
+    if (r.comparison) for (const [mode,row] of Object.entries(r.comparison)) lines.push(mode.toUpperCase()+" (метка оператора): "+row.download_mbps+" / "+(row.upload_mbps ?? "—")+" Мбит/с");
+  }
+  if (r && job.kind === "mtu") {
+    r.samples.forEach(s => lines.push("MTU " + s.mtu + ": " + (s.mbps == null ? "нет результата" : s.mbps + " Мбит/с")));
+    lines.push("Исходный MTU: " + r.original, "Рекомендуемый: " + r.recommended, r.note);
+  }
+  el("tool-result").textContent = lines.join("\n");
+}
 
 function message(text) {
   el("notice").textContent = text;
@@ -170,6 +248,8 @@ function signedOut() {
   clearTimeout(timer);
   running = false;
   previousJob = null;
+  toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
+  el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   resetEditors();
   clearSecrets();
   result("");
@@ -182,15 +262,16 @@ function buttons() {
   const edits = Object.values(sources), servers = edits.filter(s => s.isVps());
   const install = servers.length > 0;
   const ready = edits.map(s => s.ready()).every(Boolean);
-  el("editors").disabled = busy || running;
+  el("editors").disabled = occupied();
   el("install-info").hidden = !install;
   el("confirm").disabled = !servers.every(s => s.checked());
   el("confirm-label").querySelector("span").textContent = servers.length === 1
     ? "Я сверил отпечаток ключа SSH и разрешаю установить Xray на этот VPS."
     : "Я сверил оба отпечатка SSH и разрешаю установить Xray на оба VPS.";
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
-  el("apply").disabled = busy || running || !ready ||
+  el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
+  tuningButtons(); toolButtons();
 }
 
 function display(data) {
@@ -200,6 +281,7 @@ function display(data) {
   const current = data.running && {vlmain:"main", vlbackup:"backup"}[data.active];
   const setup = !data.main.host || !data.backup.host;
   el("channels").hidden = setup;
+  latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   el("hint").textContent = setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
@@ -220,6 +302,9 @@ function display(data) {
     card.querySelector(".address").textContent = item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
     card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
+    const mtu = card.querySelector(".mtu-details");
+    mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
+    mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;
   }
   el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString("ru-RU");
 }
@@ -246,15 +331,18 @@ async function refresh() {
     if (n !== sequence || !state) return;
     const job = await api("vps/job");
     if (n !== sequence || !job) return;
+    const tool = await api("tools/job");
+    if (n !== sequence || !tool) return;
     message("");
     display(state);
     displayJob(job);
+    showTool(tool);
     buttons();
   } catch (_) {
     if (n !== sequence) return;
     message("Нет связи с панелью. Данные могут быть устаревшими.");
   }
-  if (n === sequence) timer = setTimeout(refresh, running ? 2000 : 5000);
+  if (n === sequence) timer = setTimeout(refresh, running || toolRunning ? 2000 : 5000);
 }
 
 el("login").onsubmit = async event => {
@@ -321,5 +409,32 @@ el("config").onsubmit = async event => {
     buttons();
     if (token) refresh();
   }
+};
+el("tuning").oninput = event => {
+  const key = Object.keys(tuningIds).find(k => tuningIds[k] === event.target.id);
+  if (!key || !tuningSaved) return;
+  if (tuningValue(key) === tuningSaved[key]) tuningDirty.delete(key); else tuningDirty.add(key);
+  tuningResult(""); tuningButtons();
+};
+el("tuning").onsubmit = async event => {
+  event.preventDefault(); tuningButtons(); if (el("tuning-apply").disabled) return;
+  const request = Object.fromEntries([...tuningDirty].filter(k => tuningValue(k) !== tuningSaved[k]).map(k => [k,tuningValue(k)]));
+  sequence++; clearTimeout(timer); busy = el("logout").disabled = true; buttons();
+  tuningResult("Проверяю и сохраняю…");
+  try { if (await api("tuning", request)) {tuningDirty.clear(); tuningResult("Сохранено. Проверьте фактический MTU и доступность.",true);} }
+  catch(e) {tuningResult(e.message,false);}
+  finally {busy = el("logout").disabled = false; buttons(); if(token) refresh();}
+};
+el("tools").oninput = toolButtons;
+el("tools").onsubmit = async event => {
+  event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
+  const kind = el("tool-kind").value, role = el("tool-role").value;
+  const request = {kind,role,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
+  if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
+  sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
+  el("tool-result").textContent="Запускаю…";
+  try {if(await api("tools/start",request)) toolRunning=true;}
+  catch(e){el("tool-result").textContent=e.message;}
+  finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
 };
 refresh();

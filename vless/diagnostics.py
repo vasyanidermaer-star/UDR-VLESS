@@ -68,6 +68,34 @@ def diagnose(role):
     return {"https_ms": ms, "udp_dns": dns is True, "external_ip": ip}
 
 
+def upload(name, ip, mib):
+    size = mib * bench.MIB
+    start = time.monotonic()
+    reply = subprocess.run(["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
+                            "--resolve", "%s:443:%s" % (bench.HOST, ip), "--http1.1",
+                            "--silent", "--max-time", "90", "--connect-timeout", "10",
+                            "--header", "Content-Type: application/octet-stream", "--header", "Expect:",
+                            "--data-binary", "@-", "--output", "/dev/null", "--max-filesize", "4096",
+                            "--write-out", "%{http_code} %{size_upload}",
+                            "https://%s/__up?bytes=%d" % (bench.HOST, size)],
+                           input=b"\0" * size, capture_output=True, timeout=95)
+    if reply.returncode or reply.stdout.split() != [b"200", str(size).encode()]:
+        return None
+    return round(size * 8 / max(time.monotonic() - start, .001) / 1e6, 2)
+
+
+def speed(role, streams, mib):
+    name = name_for(role)
+    identity, _ = bench.snapshot(name)
+    result = bench.run(role, streams, mib)
+    upload_mib = min(mib, 16)
+    result["upload_mib"] = upload_mib
+    result["upload_mbps"] = safe(upload, name, result["target_ip"], upload_mib)
+    if bench.snapshot(name)[0] != identity:
+        raise ValueError("Туннель изменился во время замера.")
+    return result
+
+
 def state_for(role, generation):
     name = name_for(role)
     other = next(n for n in config.NAMES if n != name)

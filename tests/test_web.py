@@ -122,6 +122,41 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/status")[0], 401)
 
+    def test_tuning_api_validation_and_lock(self):
+        data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup"}
+        self.assertEqual(self.call("/api/tuning", data)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/tuning", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        for bad in ({}, {"mtu_main": True}, {"mtu_backup": 1501}, {"mtu_main": "1400"},
+                    {"recover": -1}, {"preferred": "direct"}, {"main": "vless://secret"}):
+            self.assertEqual(self.call("/api/tuning", bad)[0], 400)
+        self.configure.assert_not_called()
+        with self.panel.updating:
+            self.assertEqual(self.call("/api/tuning", data)[0], 409)
+        self.assertEqual(self.call("/api/tuning", data)[0], 200)
+        self.configure.assert_called_once_with(**data)
+
+    def test_tools_authorization_and_validation(self):
+        data = {"kind": "diagnose", "role": "main"}
+        self.assertEqual(self.call("/api/tools/job")[0], 401)
+        self.assertEqual(self.call("/api/tools/start", data)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/tools/start", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        for bad in ({"kind": "mtu", "role": "backup"}, {"kind": "speed", "role": "eth3"},
+                    dict(data, streams=True), dict(data, url="https://example.com")):
+            self.assertEqual(self.call("/api/tools/start", bad)[0], 400)
+        with self.panel.updating:
+            self.assertEqual(self.call("/api/tools/start", data)[0], 409)
+        with patch("vless.web.diagnostics.diagnose", return_value={"https_ms": 42, "udp_dns": True, "external_ip": None}):
+            self.assertEqual(self.call("/api/tools/start", data)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["result"]["udp_dns"])
+
     def test_vps_access_control_and_scan(self):
         host = {"host": "192.0.2.20", "ssh_port": 2222}
         job = {"main": host}
