@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck
 from vless.config import BASE, read, save
 
 
@@ -286,6 +286,10 @@ def main():
     p = sub.add_parser("web")
     p.add_argument("bind", metavar="LAN_IP")
     p.add_argument("--port", type=int, default=4443)
+    p = sub.add_parser("domain", help="Inspect IPv4 route for a domain and PBR client")
+    p.add_argument("domain")
+    p.add_argument("--mac", default="")
+    p.add_argument("--source", default="")
     p = sub.add_parser("routing", help="Routing settings, list refresh, emergency disable")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
@@ -322,6 +326,8 @@ def main():
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred))
+    elif args.cmd == "domain":
+        print(json.dumps(routecheck.check(args.domain, args.mac, args.source), indent=2, ensure_ascii=False))
     elif args.cmd == "routing":
         if args.off:
             config.update_routing({})

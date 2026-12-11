@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench
+from . import vps, config, diagnostics, bench, routecheck
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -99,7 +99,7 @@ class _Auth:
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "telemetry", "history", "dns", "dns_status")}
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "telemetry", "history", "dns", "dns_status", "routing", "routing_status")}
     for role in ("main", "backup"):
         item = data.get(role) or {}
         result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual")}
@@ -179,6 +179,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, dict(_public(server.status()), csrf=csrf))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
+            if not post and self.path == "/api/routing/devices":
+                return self.reply(200, {"devices": routecheck.devices()})
             if not post and self.path == "/api/tools/job":
                 return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
@@ -209,6 +211,33 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path in ("/api/routing", "/api/routing/refresh"):
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    if self.path.endswith("/refresh"):
+                        if data:
+                            return self.reply(400, {"error": "Неверные параметры обновления."})
+                        config.refresh_lists()
+                        result = {"message": "Обновление запрошено."}
+                    else:
+                        result = {"routing": config.update_routing(data, directory=server.directory)}
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+                return self.reply(200, result)
+            if post and self.path == "/api/routing/check":
+                if set(data) - {"domain", "mac", "source"} or not isinstance(data.get("domain"), str):
+                    return self.reply(400, {"error": "Укажите домен, необязательно MAC и IPv4."})
+                if not server.scanning.acquire(blocking=False):
+                    return self.reply(429, {"error": "Дождитесь завершения диагностики."})
+                try:
+                    return self.reply(200, routecheck.check(directory=server.directory, **data))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.scanning.release()
             if post and self.path == "/api/dns":
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
