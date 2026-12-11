@@ -1,0 +1,328 @@
+"""Scoped DNS interception and TUN-bound resolver. No dnsmasq file edits."""
+import hashlib
+import ipaddress
+import re
+import shutil
+import socket
+import socketserver
+import struct
+import threading
+import time
+
+from . import dnswire as wire, pbr
+
+TAG = "udr-vless-dns."
+UISET = "UDRVLESS_UI4"
+TUN_SOURCE = "198.18.253.0/30"
+PORT = wire.PORT
+CHAINS = (
+    ("iptables", "filter", "INPUT"),
+    ("iptables", "filter", "OUTPUT"),
+    ("iptables", "mangle", "FORWARD"),
+    ("iptables", "mangle", "PREROUTING"),
+    ("iptables", "mangle", "OUTPUT"),
+    ("iptables", "nat", "PREROUTING"),
+    ("iptables", "nat", "OUTPUT"),
+)
+
+
+def normalized(d):
+    return wire.normalize(d)
+
+
+def _specs(cfg, d, bridges, active, protected):
+    """Return only our own rules; no modification to UniFi's dnsmasq or DHCP."""
+    rules = {key: [] for key in CHAINS}
+    inp = rules[("iptables", "filter", "INPUT")]
+    out = rules[("iptables", "filter", "OUTPUT")]
+    fwd = rules[("iptables", "mangle", "FORWARD")]
+    pre = rules[("iptables", "mangle", "PREROUTING")]
+    marks = rules[("iptables", "mangle", "OUTPUT")]
+    nat = rules[("iptables", "nat", "PREROUTING")]
+    local = rules[("iptables", "nat", "OUTPUT")]
+    if d["router"]:
+        for proto in ("udp", "tcp"):
+            inp.append("-i lo -p %s --dport %d -j ACCEPT" % (proto, PORT))
+            local.append("! -s %s -p %s --dport 53 -m addrtype ! --dst-type LOCAL "
+                         "-j REDIRECT --to-ports %d" % (TUN_SOURCE, proto, PORT))
+            # If a NAT hook disappears but our filter remains, don't fall through to WAN.
+            out.append("! -o vl+ -p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % proto)
+    if d["intercept"] or d["block_dot"]:
+        for iface in bridges:
+            for net in wire.scopes(d):
+                src = "-i %s -s %s" % (iface, net)
+                for proto in ("udp", "tcp"):
+                    if d["intercept"]:
+                        inp.append("%s -p %s --dport %d -m conntrack --ctstate DNAT "
+                                   "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT))
+                        nat.append("%s -p %s --dport 53 -m addrtype ! --dst-type LOCAL "
+                                   "-j REDIRECT --to-ports %d" % (src, proto, PORT))
+                        # NAT-ed DNS is local INPUT, never forwarded.
+                        fwd.append("%s -p %s --dport 53 -j DROP" % (src, proto))
+                    if d["block_dot"]:
+                        pre.append("%s -p %s --dport 853 -j DROP" % (src, proto))
+    if d["router"] or d["intercept"]:
+        for proto in ("udp", "tcp"):
+            inp.append("-p %s --dport %d -j DROP" % (proto, PORT))
+    # Route only explicitly selected encrypted resolvers, and the A records
+    # learned from router DNS for UniFi domains. Exclude VLESS endpoints and
+    # the resolver proxy's own TUN-bound sockets.
+    destinations = ["-d " + ip for ip in d["encrypted_ips"].split() if ip not in protected]
+    if d["cloud"]:
+        destinations.append("-m set --match-set %s dst" % UISET)
+    for dest in destinations:
+        # Only outbound connections (not replies to inbound management sessions).
+        for proto in ("tcp", "udp"):
+            ports = "443,853" if dest.startswith("-d ") else "443"
+            prefix = ("%s ! -s %s -p %s -m multiport --dports %s "
+                      "-m conntrack --ctdir ORIGINAL" % (dest, TUN_SOURCE, proto, ports))
+            marks.append(prefix + " -j MARK --set-xmark " + cfg["mark"])
+            out.append(prefix + (" ! -o " + active if active else "") + " -j DROP")
+    return rules
+
+
+def _sync(key, specs):
+    unique = list(dict.fromkeys(specs))
+    pbr._sync_chain(*key, TAG, [(hashlib.sha256(s.encode()).hexdigest()[:16], s) for s in unique])
+
+
+def _set_exists():
+    return shutil.which("ipset") and UISET in pbr._run("ipset", "list", "-n").splitlines()
+
+
+def _destroy_set():
+    if _set_exists():
+        pbr._run("ipset", "destroy", UISET)
+
+
+def cleanup():
+    for key in reversed(CHAINS):
+        _sync(key, [])
+    _destroy_set()
+
+
+def bridge_names(wan):
+    return sorted(name for _, name in socket.if_nameindex()
+                  if name != wan and re.fullmatch(r"br[0-9]{1,10}", name))
+
+
+class _BoundServer(socketserver.ThreadingMixIn):
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+    request_queue_size = 32
+    max_packet_size = wire.MAX_DNS
+
+    def __init__(self, iface, manager, handler, port=PORT):
+        self.iface = iface
+        self.manager = manager
+        super().__init__(("0.0.0.0", port), handler, bind_and_activate=False)
+        try:
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+    def server_bind(self):
+        # Even if UniFi flushes INPUT, never listen on the WAN interface.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                               self.iface.encode("ascii") + b"\0")
+        super().server_bind()
+
+    def verify_request(self, request, address):
+        return self.manager.allowed(self.iface, address[0])
+
+    def process_request(self, request, address):
+        if not self.manager.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.manager.slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.manager.slots.release()
+
+    def handle_error(self, request, client_address):
+        pass  # no query names or addresses in logs
+
+
+class _UDP(_BoundServer, socketserver.UDPServer):
+    pass
+
+
+class _TCP(_BoundServer, socketserver.TCPServer):
+    pass
+
+
+class UDPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, sock = self.request
+        answer = self.server.manager.answer(query, self.server.iface, self.client_address[0])
+        if answer:
+            if len(answer) > wire.udp_limit(query):
+                answer = wire.error_reply(query, code=0, truncated=True)
+            sock.sendto(answer, self.client_address)
+
+
+class TCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        # Bounded connection lifetime and worker count.
+        try:
+            for _ in range(8):
+                deadline = time.monotonic() + 4
+                size = struct.unpack("!H", wire.exact(self.request, 2, deadline))[0]
+                query = wire.exact(self.request, size, deadline)
+                answer = self.server.manager.answer(query, self.server.iface, self.client_address[0])
+                if not answer:
+                    return
+                self.request.settimeout(3)
+                self.request.sendall(struct.pack("!H", len(answer)) + answer)
+        except (OSError, ValueError):
+            return
+
+
+class Manager:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.slots = threading.BoundedSemaphore(32)
+        self.settings = wire.normalize()
+        self.active = None
+        self.protected = set()
+        self.bridges = []
+        self.servers = {}
+        self.requests = self.failed = 0
+        self.error = None
+        self.initialized = False
+
+    def allowed(self, iface, source):
+        try:
+            ip = ipaddress.IPv4Address(source)
+            with self.lock:
+                if iface == "lo":
+                    return self.settings["router"] and ip.is_loopback
+                return (self.settings["intercept"] and iface in self.bridges
+                        and any(ip in net for net in wire.scopes(self.settings)))
+        except ValueError:
+            return False
+
+    def answer(self, msg, iface, source):
+        if not self.allowed(iface, source):
+            return None
+        try:
+            q, _ = wire.question(msg)
+        except ValueError:
+            return None
+        with self.lock:
+            self.requests += 1
+            d, active = self.settings, self.active
+        special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
+        endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
+        if special:
+            endpoints.insert(0, (d["cloud_ip"], d["cloud_host"]))
+        if active:
+            for ip, host in dict.fromkeys(endpoints):
+                try:
+                    answer = wire.query_upstream(active, ip, host, msg, d["mode"])
+                    # If active or DNS settings changed during the request,
+                    # don't publish stale cloud routing state.
+                    with self.lock:
+                        if self.active != active or self.settings != d:
+                            break
+                        if special:
+                            for address, ttl in wire.cloud_answers(answer):
+                                if address not in self.protected:
+                                    try:
+                                        pbr._run("ipset", "add", UISET, address, "timeout", str(ttl), "-exist")
+                                    except RuntimeError:
+                                        # Do not advertise newly resolved cloud IPs if
+                                        # their routing set could not be populated.
+                                        raise ValueError("UniFi routing set update failed") from None
+                    return answer
+                except (OSError, ValueError, RuntimeError):
+                    continue
+        with self.lock:
+            self.failed += 1
+        return wire.error_reply(msg)
+
+    def listeners(self, wanted):
+        for key in list(self.servers):
+            if key not in wanted:
+                server, thread = self.servers.pop(key)
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=1)
+        for iface, proto in sorted(wanted - self.servers.keys()):
+            cls, handler = (_UDP, UDPHandler) if proto == "udp" else (_TCP, TCPHandler)
+            server = cls(iface, self, handler)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
+            thread.start()
+            self.servers[(iface, proto)] = server, thread
+
+    def reconcile(self, cfg, active, ips):
+        d = wire.normalize(cfg.get("dns"))
+        enabled = d["router"] or d["intercept"] or d["block_dot"]
+        if not enabled and not self.initialized:
+            # Fresh default-off config must also remove stale rules left by an
+            # earlier run, without touching unrelated chains.
+            cleanup()
+            self.initialized = True
+            return
+        if not enabled and self.initialized and not self.servers and not any(
+                self.settings[x] for x in ("router", "intercept", "block_dot")) and not self.error:
+            self.settings = d
+            return
+        bridges = bridge_names(cfg["wan"]) if d["intercept"] or d["block_dot"] else []
+        protected = set(ips) | {d["primary"], d["secondary"], d["cloud_ip"]}
+        with self.lock:
+            # Fail closed while updating route/firewall state.
+            self.settings = d
+            self.active = None
+            self.bridges = bridges
+            self.protected = protected
+        try:
+            if d["cloud"]:
+                if not shutil.which("ipset"):
+                    raise RuntimeError("ipset is required for UniFi cloud routing.")
+                pbr._run("ipset", "create", UISET, "hash:ip", "family", "inet",
+                         "timeout", "600", "maxelem", "4096", "-exist")
+                for ip in protected:
+                    pbr._run("ipset", "del", UISET, ip, "-exist")
+            rules = _specs(cfg, d, bridges, active, protected)
+            for key in CHAINS:
+                _sync(key, rules[key])
+            wanted = {(name, proto) for name in (bridges if d["intercept"] else [])
+                      for proto in ("udp", "tcp")}
+            if d["router"]:
+                wanted.update({("lo", "udp"), ("lo", "tcp")})
+            self.listeners(wanted)
+            if not d["cloud"]:
+                _destroy_set()
+            with self.lock:
+                self.active = active
+                self.error = ("No eligible UniFi LAN bridge." if d["intercept"] and not bridges else None)
+            self.initialized = True
+        except (OSError, RuntimeError, ValueError) as exc:
+            with self.lock:
+                self.active = None
+                self.error = "DNS rules/listener failed: " + str(exc)[:180]
+            # Keep existing rules/listeners; no direct upstream fallback.
+            # Monitor will retry. Do not stop PBR or other tunnel traffic.
+            self.initialized = True
+
+    def close(self):
+        with self.lock:
+            self.active = None
+        self.listeners(set())
+
+    def status(self):
+        with self.lock:
+            return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
+                    "requests": self.requests, "failed": self.failed, "error": self.error}
