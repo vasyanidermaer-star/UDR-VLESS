@@ -188,7 +188,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/routing", data)[0], 400)
         with patch("vless.web.config.refresh_lists") as update:
             self.assertEqual(self.call("/api/routing/refresh", {})[0], 200)
-            update.assert_called_once_with()
+            update.assert_called_once_with(directory=self.dir)
         with patch("vless.web.routecheck.devices", return_value=[]) as discover:
             self.assertEqual(self.call("/api/routing/devices")[0], 200)
             discover.assert_called_once_with()

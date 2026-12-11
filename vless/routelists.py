@@ -221,7 +221,7 @@ class Lists:
             self.count, self.updated = 0, None
             if completed and completed[0] == key:
                 self.next_try = min(self.next_try, time.monotonic())
-        req = config.read(self.runtime / "routes-refresh.json", {})
+        req = config.read(self.base / "routes-refresh.json", {})
         token = req.get("token")
         forced = bool(token and token != self.last_request)
         stale = not self.updated or time.time() - self.updated >= AGE or time.time() < self.updated

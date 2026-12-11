@@ -199,10 +199,12 @@ def update_routing(value, directory=BASE):
     return d
 
 
-def refresh_lists(runtime=RUN):
+def refresh_lists(directory=BASE):
+    """The unprivileged HTTPS service may write BASE, but not /run.
+    The controller is the only process that changes the kernel ipsets.
+    """
     import secrets
-    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-    save(runtime / "routes-refresh.json", {"token": secrets.token_hex(16)})
+    save(directory / "routes-refresh.json", {"token": secrets.token_hex(16)})
 
 
 def status(directory=BASE, runtime=RUN):

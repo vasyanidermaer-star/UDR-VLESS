@@ -218,7 +218,7 @@ class _Handler(BaseHTTPRequestHandler):
                     if self.path.endswith("/refresh"):
                         if data:
                             return self.reply(400, {"error": "Неверные параметры обновления."})
-                        config.refresh_lists()
+                        config.refresh_lists(directory=server.directory)
                         result = {"message": "Обновление запрошено."}
                     else:
                         result = {"routing": config.update_routing(data, directory=server.directory)}
