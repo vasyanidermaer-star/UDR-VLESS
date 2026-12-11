@@ -313,6 +313,14 @@ class Manager:
             self.bridges = bridges
             self.protected = protected
         try:
+            if d["cloud"] and changed:
+                basic = dict(d, cloud=False)
+                base_rules = _specs(cfg, basic, bridges, active, protected)
+                for key in CHAINS:
+                    # Do not replace existing OUTPUT cloud safeguards before
+                    # the replacement set is ready.
+                    if key not in (("iptables", "filter", "OUTPUT"), ("iptables", "mangle", "OUTPUT")):
+                        _sync(key, base_rules[key])
             if d["cloud"]:
                 if not shutil.which("ipset"):
                     raise RuntimeError("ipset is required for UniFi cloud routing.")

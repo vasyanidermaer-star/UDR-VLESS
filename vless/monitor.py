@@ -265,6 +265,7 @@ def run():
                 if cfg.get("main"):
                     if pending is not None and pending.done():
                         ips, pending = pending.result(), None
+                        dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
                         pending = pool.submit(refresh, servers, ips)
                         dns = start + 300
