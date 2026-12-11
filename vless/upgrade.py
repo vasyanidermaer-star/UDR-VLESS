@@ -1,0 +1,284 @@
+"""Conservative, reversible application upgrade; persistent state is never replaced."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+# Also invoked as a script from the verified staged application.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vless import config, dnswire, pbr, routeconfig, web
+
+STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
+         "web.crt", "rail.conf", "ssh", "route-lists.json", "routes-refresh.json")
+CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "routes-refresh.json"))
+ARTIFACTS = ("app", "xray", "udr-vless")
+SERVICES = ("udr-vless", "udr-vless-web")
+
+
+def _entries(base, names):
+    """Only project-owned persistent paths. Do not follow symbolic links."""
+    def walk(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            yield path, True
+            for child in sorted(path.iterdir()):
+                yield from walk(child)
+        elif stat.S_ISREG(mode):
+            yield path, False
+        else:
+            raise ValueError("Неподдерживаемый тип файла: " + str(path.relative_to(base)))
+    for name in names:
+        path = base / name
+        if path.exists() or path.is_symlink():
+            yield from walk(path)
+
+
+def _hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def signature(base, names=STATE):
+    return {str(path.relative_to(base)): ("dir",) if directory else ("file", _hash(path))
+            for path, directory in _entries(base, names)}
+
+
+def snapshot(base, backup):
+    """Private, non-overwriting copy, verified byte for byte."""
+    target = backup / "state"
+    target.mkdir(mode=0o700)
+    before = signature(base)
+    for path, directory in _entries(base, STATE):
+        dest = target / path.relative_to(base)
+        if directory:
+            dest.mkdir(mode=0o700)
+        else:
+            with dest.open("xb") as out, path.open("rb") as src:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+            dest.chmod(0o600)
+    if signature(target) != before or signature(base) != before:
+        raise ValueError("Настройки изменились во время резервного копирования. Повторите обновление.")
+    return before
+
+
+def backup_dir(base):
+    root = base / "backups"
+    if root.is_symlink():
+        raise ValueError("Каталог backups не должен быть ссылкой.")
+    root.mkdir(mode=0o700, exist_ok=True)
+    root.chmod(0o700)
+    prefix = time.strftime("pre-update-%Y%m%d-%H%M%S-", time.gmtime())
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=root))
+
+
+def validate(base, stage):
+    """Check existing config and auth without changing anything."""
+    cfg = config.read(base / "config.json")
+    pbr._validate(cfg)
+    config.preference(cfg)
+    for role in config.ROLES:
+        config.mtu_for(cfg, role)
+    config.integer(cfg["recover"], 0, 86400, "Время возврата")
+    dnswire.normalize(cfg.get("dns"))
+    routeconfig.normalize(cfg.get("routing"))
+    if cfg.get("main") or cfg.get("backup"):
+        config.check(stage, config.render(cfg, cfg["ips"]))
+    auth = base / "web.auth"
+    if auth.exists() and len(auth.read_bytes()) != 48:
+        raise ValueError("Повреждён web.auth. Задайте пароль командой passwd; обновление отменено.")
+    if (base / "web.json").exists():
+        panel = config.read(base / "web.json")
+        if not auth.exists():
+            raise ValueError("Отсутствует web.auth. Задайте пароль командой passwd; обновление отменено.")
+        if (not isinstance(panel, dict) or set(panel) != {"bind", "port"}
+                or not web._local(panel["bind"]) or type(panel["port"]) is not int
+                or not 1024 <= panel["port"] <= 65535):
+            raise ValueError("Некорректен web.json. Обновление отменено.")
+        # Verify certificate/key pair without regenerating or rotating it.
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(base / "web.crt"), str(base / "web.key"))
+        except (OSError, ssl.SSLError):
+            raise ValueError("Не удалось прочитать TLS-пару панели. Исправьте web.crt/web.key до обновления.") from None
+
+
+def service(*args, check=True):
+    try:
+        p = subprocess.run(["systemctl", *args], capture_output=True, timeout=70)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("systemctl: не удалось выполнить " + args[0]) from None
+    if check and p.returncode:
+        raise RuntimeError("systemctl: ошибка " + " ".join(args))
+    return p.returncode == 0
+
+
+def _copy_unit(src, dst):
+    """Atomic replacement even when /data and /etc are different filesystems."""
+    fd, name = tempfile.mkstemp(prefix=".udr-vless-unit-", dir=dst.parent)
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as stream:
+            shutil.copyfileobj(stream, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(name, stat.S_IMODE(src.stat().st_mode))
+        os.replace(name, dst)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def install_update(base, stage, units):
+    """Replace only managed program artifacts and units; on failure restore old release.
+    Services that were inactive/disabled are not enabled or started by an update.
+    """
+    base, stage, units = map(Path, (base, stage, units))
+    for name in ARTIFACTS:
+        old, new = base / name, stage / name
+        if not old.exists() or old.is_symlink() or not new.exists() or new.is_symlink():
+            raise ValueError("Неполная установка: " + name + ". Используйте восстановление.")
+    active = {name: service("is-active", "--quiet", name, check=False) for name in SERVICES}
+    backup = backup_dir(base)
+    print("Резервная копия перед обновлением: " + str(backup), flush=True)
+    release = backup / "release"
+    release.mkdir(mode=0o700)
+    old_units = release / "units"
+    old_units.mkdir(mode=0o700)
+    moved, deployed, unit_changes, stopped = [], [], [], []
+    reloaded = False
+    with (base / ".config.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Изменяются настройки UDR-VLESS. Завершите операцию и повторите обновление.") from None
+        try:
+            # Downloads/verification are completed before entering this step.
+            # Quiesce both services so the snapshot includes the last saved state.
+            for name in reversed(SERVICES):
+                if active[name] or (units / (name + ".service")).exists():
+                    stopped.append(name)
+                    service("stop", name)
+            expected = snapshot(base, backup)
+            critical = signature(base, CRITICAL)
+            validate(base, stage)
+            for name in SERVICES:
+                target = units / (name + ".service")
+                if target.is_symlink():
+                    raise ValueError("Не заменяю символьную ссылку systemd: " + name)
+                if target.exists():
+                    shutil.copy2(target, old_units / target.name)
+            # Old program files reside in a persistent rollback directory,
+            # outside the disposable installer stage.
+            for name in ARTIFACTS:
+                os.replace(base / name, release / name)
+                moved.append(name)
+                os.replace(stage / name, base / name)
+                deployed.append(name)
+            _sync_dir(base)
+            _sync_dir(release)
+            for name in SERVICES:
+                target = units / (name + ".service")
+                unit_changes.append(name)
+                _copy_unit(base / "app" / "systemd" / target.name, target)
+                # The packaged units have mode 0600 in the verified app.
+                target.chmod(0o644)
+            _sync_dir(units)
+            if signature(base) != expected:
+                raise RuntimeError("Настройки изменились во время обновления.")
+            service("daemon-reload")
+            reloaded = True
+            for name in SERVICES:
+                if active[name]:
+                    service("start", name)
+            if any(active.values()):
+                time.sleep(2)
+                for name in SERVICES:
+                    if active[name] and not service("is-active", "--quiet", name, check=False):
+                        raise RuntimeError("Не запустилась прежняя активная служба " + name)
+            # List cache can legitimately be refreshed by the new monitor.
+            if signature(base, CRITICAL) != critical:
+                raise RuntimeError("Критические настройки изменились после запуска.")
+        except BaseException:
+            # Do not restore an older password/config over a concurrent
+            # operator edit. The original snapshots remain available.
+            try:
+                if moved or unit_changes:
+                    for name in reversed(SERVICES):
+                        if active[name] or name in stopped:
+                            service("stop", name, check=False)
+                    for name in reversed(moved):
+                        target = base / name
+                        if name in deployed and target.exists():
+                            failed = release / ("failed-" + name)
+                            os.replace(target, failed)
+                        os.replace(release / name, target)
+                    for name in reversed(unit_changes):
+                        target = units / (name + ".service")
+                        old = old_units / target.name
+                        if old.exists():
+                            _copy_unit(old, target)
+                        else:
+                            target.unlink(missing_ok=True)
+                    service("daemon-reload")
+                for name in SERVICES:
+                    if active[name] and name in stopped:
+                        service("start", name)
+                print("Обновление отменено; прежние файлы программы и службы восстановлены.", flush=True)
+            except BaseException:
+                print("Автооткат не завершён. Прежние файлы и настройки находятся в " + str(backup),
+                      file=sys.stderr, flush=True)
+            raise
+    # Successful upgrades retain the private settings backup only. Never
+    # delete another backup or any files in the live settings directory.
+    shutil.rmtree(release)
+    print("Настройки, пароль admin, TLS и ключи SSH сохранены без изменений.", flush=True)
+    print("Обновление завершено. Сеансы веб-панели нужно открыть заново.", flush=True)
+    return backup
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("base", type=Path)
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("units", type=Path)
+    args = parser.parse_args()
+    # A normal SIGTERM/SIGINT should go through the rollback handler.
+    def interrupted(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        os.umask(0o077)
+        install_update(args.base, args.stage, args.units)
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, KeyboardInterrupt) as exc:
+        # Never echo arbitrary JSON, credentials, or config contents.
+        if isinstance(exc, (ValueError, RuntimeError)) and not isinstance(exc, (KeyError,)):
+            print("Ошибка обновления: " + str(exc)[:240], file=sys.stderr)
+        else:
+            print("Ошибка обновления. Проверьте локальную резервную копию и службы.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
