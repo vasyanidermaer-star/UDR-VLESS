@@ -258,6 +258,8 @@ def run():
                             pbr.reconcile(cfg, None)
                         except RuntimeError as exc:
                             print("PBR ещё не готов.", exc, flush=True)
+                    # Refresh endpoint exclusions before starting/restarting Xray.
+                    dns_manager.reconcile(cfg, last_active, ips)
                 latency = dict.fromkeys(NAMES)
                 test_token = None
                 if cfg.get("main"):

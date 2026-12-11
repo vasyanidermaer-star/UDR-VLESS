@@ -1,5 +1,6 @@
 """Scoped DNS interception and TUN-bound resolver. No dnsmasq file edits."""
 import hashlib
+import http.client
 import ipaddress
 import re
 import shutil
@@ -218,7 +219,9 @@ class Manager:
             ip = ipaddress.IPv4Address(source)
             with self.lock:
                 if iface == "lo":
-                    return self.settings["router"] and ip.is_loopback
+                    # OUTPUT REDIRECT can retain the original local WAN source.
+                    # The listener is bound to lo; external ingress cannot reach it.
+                    return self.settings["router"]
                 return (self.settings["intercept"] and iface in self.bridges
                         and any(ip in net for net in wire.scopes(self.settings)))
         except ValueError:
@@ -259,7 +262,7 @@ class Manager:
                                 if result.returncode:
                                     raise ValueError("UniFi routing set update failed")
                     return answer
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException):
                     continue
         with self.lock:
             self.failed += 1

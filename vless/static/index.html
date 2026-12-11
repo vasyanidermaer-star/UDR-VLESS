@@ -66,6 +66,42 @@
         </fieldset>
         <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
       </form>
+      <form id="dns-config" class="box tuning" method="post" hidden>
+        <h2>DNS · маршрутизация</h2>
+        <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе обоих каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
+        <fieldset id="dns-fields">
+          <div class="tuning-grid">
+            <label>Протокол<select id="dns-mode"><option value="doh">DNS-over-HTTPS (443)</option><option value="dot">DNS-over-TLS (853)</option><option value="udp">DNS UDP / TCP (53)</option></select></label>
+            <label>Основной IPv4<input id="dns-primary" required maxlength="15"></label>
+            <label>TLS-имя основного<input id="dns-primary_host" required maxlength="253"></label>
+            <label>Резервный IPv4<input id="dns-secondary" required maxlength="15"></label>
+            <label>TLS-имя резервного<input id="dns-secondary_host" required maxlength="253"></label>
+          </div>
+          <div class="dns-switches">
+            <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53) через VLESS</span></label>
+            <label>IPv4 / CIDR клиентов, по одному на строку<textarea id="dns-clients" rows="3" maxlength="4096" placeholder="192.168.84.50&#10;192.168.85.0/24"></textarea></label>
+            <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Внешние запросы при перехвате обходят фильтр DNS UniFi.</p>
+            <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через VLESS (TCP/UDP 53)</span></label>
+            <p class="dns-note">Влияет и на внешние запросы dnsmasq всех клиентов. IPv6 DNS к внешним серверам блокируется. Для DNS Shield отключите его в UniFi или укажите известные IPv4 его серверов ниже. Нельзя автоматически распознать весь DoH.</p>
+            <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>
+            <label class="dns-toggle"><input type="checkbox" id="dns-block_dot"><span>Блокировать сторонние DoT/DoQ устройств (TCP/UDP 853)</span></label>
+            <p class="dns-note">DoH на порту 443 этим не блокируется. При пустом списке клиентов дополнительно блокируется внешний IPv6 DNS/DoT на LAN; для заданных IPv4-сетей IPv6 проверьте отдельно.</p>
+            <label class="dns-toggle"><input type="checkbox" id="dns-cloud"><span>Отдельный DNS и маршрутизация HTTPS облака UniFi</span></label>
+            <div class="tuning-grid">
+              <label>Домены облака<textarea id="dns-cloud_domains" rows="2" maxlength="4096"></textarea></label>
+              <label>IPv4 DNS облака<input id="dns-cloud_ip" required maxlength="15"></label>
+              <label>TLS-имя DNS облака<input id="dns-cloud_host" required maxlength="253"></label>
+            </div>
+            <p class="dns-note">Требует DNS роутера и ipset. Маршрутизируются только IPv4 HTTPS/QUIC назначения, полученные из ответов DNS облака, до истечения TTL; общий IP CDN может обслуживать другие сайты. Кэшированные до включения адреса, IPv6 и другие порты не охватываются.</p>
+          </div>
+        </fieldset>
+        <div class="row actions tuning-actions">
+          <span id="dns-result" role="status"></span>
+          <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
+        </div>
+        <div id="dns-status" class="dns-note" role="status"></div>
+        <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа двух каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
+      </form>
       <form id="tools" class="box tuning" method="post" hidden>
         <h2>Диагностика и тестирование</h2>
         <p>Все сетевые тесты идут через указанный TUN, без прямого выхода в WAN. Тест скорости использует Cloudflare и расходует трафик.</p>

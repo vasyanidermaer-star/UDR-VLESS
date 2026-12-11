@@ -139,3 +139,11 @@ details p {padding-left:16px}
 #tool-result,#switch-history {white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}
 #tool-result:empty {display:none}
 @media(max-width:720px){.tuning-grid{grid-template-columns:1fr}}
+
+.dns-switches {display:grid; gap:9px; margin-top:16px}
+.dns-toggle {display:flex; align-items:flex-start; gap:9px}
+.dns-toggle input {flex:none; width:18px; height:18px; accent-color:var(--blue)}
+#dns-fields textarea {display:block; width:100%; min-height:56px; padding:9px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:inherit; font:inherit; resize:vertical}
+.dns-note {font-size:13px; color:var(--dim); overflow-wrap:anywhere; margin:4px 0 8px}
+#dns-result[data-ok="false"],#dns-status[data-ok="false"] {color:var(--alert)}
+#dns-result[data-ok="true"] {color:var(--ok)}

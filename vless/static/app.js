@@ -8,6 +8,43 @@ let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
 const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input", preferred:"preferred-input"};
 const tuningDirty = new Set();
 const occupied = () => busy || running || toolRunning;
+const dnsBools = ["intercept","router","block_dot","cloud"];
+const dnsStrings = ["mode","primary","primary_host","secondary","secondary_host","clients",
+  "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
+let dnsSaved = null, dnsDirty = false;
+function dnsValue() {
+  const values = {};
+  for (const k of dnsBools) values[k] = el("dns-"+k).checked;
+  for (const k of dnsStrings) values[k] = el("dns-"+k).value.trim();
+  return values;
+}
+function dnsButtons() {
+  el("dns-fields").disabled = occupied() || !dnsSaved;
+  el("dns-apply").disabled = el("dns-fields").disabled || !dnsDirty || !el("dns-config").checkValidity();
+}
+function dnsResult(value, ok=null) {
+  el("dns-result").textContent=value; el("dns-result").dataset.ok=ok;
+}
+function showDNS(data) {
+  const d = data.dns, state = data.dns_status;
+  const configured = Boolean(data.rail && data.main?.host && data.backup?.host && d);
+  el("dns-config").hidden = !configured;
+  dnsSaved = configured ? d : null;
+  if (!configured) return;
+  if (!dnsDirty) {
+    for (const k of dnsBools) el("dns-"+k).checked=Boolean(d[k]);
+    for (const k of dnsStrings) el("dns-"+k).value=d[k] ?? "";
+  }
+  const enabled = d.intercept || d.router || d.block_dot;
+  const status = el("dns-status");
+  status.dataset.ok = state?.error ? "false" : "";
+  status.textContent = state?.error ? state.error :
+    !enabled ? "Управление DNS отключено." :
+    !data.running || !state ? "Ожидается применение настроек…" :
+    "DNS: " + (state.active || "нет активного канала") +
+    " · интерфейсы: " + (state.listeners?.join(", ") || "—") +
+    " · запросов: " + (state.requests ?? 0) + " · ошибок: " + (state.failed ?? 0);
+}
 function tuningValue(key) { const field = el(tuningIds[key]); return key === "preferred" ? field.value : field.valueAsNumber; }
 function tuningResult(text, ok = null) { el("tuning-result").textContent = text; el("tuning-result").dataset.ok = ok; }
 function tuningButtons() {
@@ -250,6 +287,7 @@ function signedOut() {
   previousJob = null;
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
+  dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   resetEditors();
   clearSecrets();
   result("");
@@ -271,7 +309,7 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons();
+  tuningButtons(); toolButtons(); dnsButtons();
 }
 
 function display(data) {
@@ -282,6 +320,7 @@ function display(data) {
   const setup = !data.main.host || !data.backup.host;
   el("channels").hidden = setup;
   latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
+  showDNS(data);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   el("hint").textContent = setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
@@ -424,6 +463,26 @@ el("tuning").onsubmit = async event => {
   try { const data = await api("tuning", request); if (data) {tuningDirty.clear(); tuningResult(data.message || "Настройки сохранены.",true);} }
   catch(e) {tuningDirty.clear(); tuningResult(e.message,false);}
   finally {busy = el("logout").disabled = false; buttons(); if(token) refresh();}
+};
+el("dns-config").oninput = () => {
+  if (!dnsSaved) return;
+  const value = dnsValue();
+  dnsDirty = [...dnsBools,...dnsStrings].some(k => value[k] !== dnsSaved[k]);
+  dnsResult(""); dnsButtons();
+};
+el("dns-config").onsubmit = async event => {
+  event.preventDefault(); dnsButtons();
+  if (el("dns-apply").disabled) return;
+  const request = dnsValue();
+  if ((request.router || request.intercept || request.cloud) &&
+      !confirm("Изменить DNS? При отказе VLESS контролируемый DNS будет недоступен. DNS роутера влияет на все его внешние DNS-запросы.")) return;
+  sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
+  dnsResult("Сохраняю DNS…");
+  try {
+    const data=await api("dns", request);
+    if (data) {dnsDirty=false; dnsResult("Сохранено. Проверьте состояние DNS после применения.",true);}
+  } catch(e) {dnsResult(e.message,false);}
+  finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
 };
 el("tools").oninput = toolButtons;
 el("tools").onsubmit = async event => {
