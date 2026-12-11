@@ -1,0 +1,210 @@
+"""DNS parser, transport, selection, scoped firewall and lifecycle tests."""
+import http.server
+import ipaddress
+import shutil
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from vless import dns, dnswire as wire
+
+
+def query(domain="www.ui.com", ident=b"\x12\x34", qtype=1):
+    return (ident + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+            + b"".join(bytes([len(p)]) + p.encode() for p in domain.split("."))
+            + b"\0" + struct.pack("!HH", qtype, 1))
+
+
+def response(msg, ip="8.8.4.4"):
+    q, end = wire.question(msg)
+    return (msg[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + msg[12:end]
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 120, 4)
+            + ipaddress.IPv4Address(ip).packed)
+
+
+class Settings(unittest.TestCase):
+    def test_validation(self):
+        default = wire.normalize()
+        self.assertFalse(default["router"])
+        self.assertFalse(default["intercept"])
+        self.assertEqual(default["mode"], "doh")
+        for bad in ({"mode": "bad"}, {"primary": "127.0.0.1"}, {"primary": "198.18.253.1"},
+                    {"router": 1}, {"cloud": True}, {"clients": "0.0.0.0/0"},
+                    {"primary_host": "bad\r\nHost: x"}, {"secondary": "ff00::1"},
+                    {"encrypted_ips": "1.1.1.1"}, {"command": "evil"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                wire.normalize(bad)
+        d = wire.normalize(dict(router=True, cloud=True,
+                                clients="192.168.84.50, 192.168.85.4/24\n192.168.84.50",
+                                cloud_domains="UI.COM ubnt.com", encrypted_ips="1.1.1.1"))
+        self.assertEqual(d["clients"], "192.168.84.50/32\n192.168.85.0/24")
+        self.assertEqual(d["cloud_domains"], "ui.com\nubnt.com")
+
+    def test_question_and_bad_packets(self):
+        msg = query()
+        self.assertEqual(wire.question(msg)[0][0], (b"www", b"ui", b"com"))
+        answer = response(msg)
+        self.assertEqual(wire.validate_answer(msg, answer), 0x8180)
+        self.assertEqual(wire.cloud_answers(answer), [("8.8.4.4", 120)])
+        self.assertEqual(wire.cloud_answers(response(msg, "10.0.0.1")), [])
+        self.assertEqual(wire.error_reply(msg)[3] & 15, 2)
+        self.assertTrue(wire.error_reply(msg, 0, True)[2] & 2)
+        self.assertEqual(wire.udp_limit(msg), 512)
+        with self.assertRaises(ValueError):
+            wire.validate_answer(msg, response(query(ident=b"xx")))
+        for bad in (b"", msg[:12] + b"\xc0\x0c\0\1\0\1", msg[:12] + b"\xff"):
+            with self.assertRaises(ValueError):
+                wire.question(bad)
+
+    def test_cloud_matching_is_by_label(self):
+        d = wire.normalize(dict(router=True, cloud=True))
+        self.assertTrue(wire.cloud_question(wire.question(query("www.ui.com"))[0], d))
+        self.assertFalse(wire.cloud_question(wire.question(query("evilui.com"))[0], d))
+
+    def test_edns_size(self):
+        msg = bytearray(query())
+        msg[10:12] = b"\0\1"
+        msg += b"\0" + struct.pack("!HHIH", 41, 4096, 0, 0)
+        self.assertEqual(wire.udp_limit(msg), 1232)
+
+
+class Policy(unittest.TestCase):
+    def test_rules_are_scoped_and_exclude_endpoints(self):
+        cfg = {"mark": "0x21660000/0x3ffe0000"}
+        d = wire.normalize(dict(router=True, intercept=True, block_dot=True, cloud=True,
+                                clients="192.168.84.50", encrypted_ips="1.1.1.1 8.8.8.8"))
+        rules = dns._specs(cfg, d, ["br7"], "vlbackup", {"8.8.8.8"})
+        nat = " ".join(rules["iptables", "nat", "PREROUTING"])
+        self.assertIn("-i br7 -s 192.168.84.50/32", nat)
+        self.assertIn("! --dst-type LOCAL", nat)
+        self.assertIn("--to-ports 1053", nat)
+        self.assertIn("--dport 853", " ".join(rules["iptables", "mangle", "PREROUTING"]))
+        self.assertFalse(rules["ip6tables", "mangle", "PREROUTING"])
+        marks = " ".join(rules["iptables", "mangle", "OUTPUT"])
+        self.assertIn("-d 1.1.1.1", marks)
+        self.assertNotIn("-d 8.8.8.8", marks)
+        self.assertIn("UDRVLESS_UI4", marks)
+        self.assertIn("! -s 198.18.253.0/30", marks)
+        out = " ".join(rules["iptables", "filter", "OUTPUT"])
+        self.assertIn("! -o vlbackup -j DROP", out)
+        off = dns._specs(cfg, d, ["br7"], None, {"8.8.8.8"})
+        self.assertNotIn("! -o vlbackup", " ".join(off["iptables", "filter", "OUTPUT"]))
+        self.assertTrue(all(not v for v in dns._specs(cfg, wire.normalize(), [], None, set()).values()))
+
+    def test_ipv6_scope(self):
+        d = wire.normalize({"block_dot": True})
+        rules = dns._specs({"mark": "0x1"}, d, ["br0"], None, set())
+        self.assertIn("--dport 853", " ".join(rules["ip6tables", "mangle", "PREROUTING"]))
+        self.assertIn("--dport 53", " ".join(rules["ip6tables", "mangle", "PREROUTING"]))
+
+    def test_fallback_resolvers_follow_active_and_fail_closed(self):
+        mgr = dns.Manager()
+        mgr.settings = wire.normalize({"intercept": True, "clients": "192.168.84.50"})
+        mgr.bridges = ["br0"]
+        msg = query()
+        with patch("vless.dns.wire.query_upstream", side_effect=[OSError(), response(msg)]) as upstream:
+            mgr.active = "vlmain"
+            self.assertEqual(mgr.answer(msg, "br0", "192.168.84.50"), response(msg))
+            self.assertEqual([c.args[:2] for c in upstream.call_args_list],
+                             [("vlmain", "1.1.1.1"), ("vlmain", "9.9.9.9")])
+        with patch("vless.dns.wire.query_upstream", return_value=response(msg)) as upstream:
+            mgr.active = "vlbackup"
+            self.assertEqual(mgr.answer(msg, "br0", "192.168.84.50"), response(msg))
+            self.assertEqual(upstream.call_args.args[0], "vlbackup")
+            self.assertIsNone(mgr.answer(msg, "br0", "192.168.84.51"))
+            self.assertIsNone(mgr.answer(msg, "eth3", "192.168.84.50"))
+        with patch("vless.dns.wire.query_upstream") as upstream:
+            mgr.active = None
+            self.assertEqual(mgr.answer(msg, "br0", "192.168.84.50")[3] & 15, 2)
+            upstream.assert_not_called()
+
+    def test_rule_error_does_not_expose_upstream(self):
+        mgr = dns.Manager()
+        with patch("vless.dns._sync", side_effect=RuntimeError("test firewall error")):
+            mgr.reconcile(dict(wan="eth3", mark="0x1", dns={"router": True}), "vlmain", [])
+        self.assertIsNone(mgr.active)
+        self.assertIn("firewall", mgr.status()["error"])
+
+
+class Transport(unittest.TestCase):
+    def test_udp_truncation_uses_tcp_same_tun(self):
+        msg = query()
+        class Fake:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def sendall(self, data):
+                self.data = data
+            def settimeout(self, value):
+                pass
+            def recv(self, size):
+                return wire.error_reply(self.data, 0, True)
+        with patch("vless.dnswire.bound_socket", return_value=Fake()) as bound, \
+             patch("vless.dnswire.stream_query", side_effect=lambda n,i,h,m,mode,deadline: response(m)) as tcp:
+            self.assertEqual(wire.query_upstream("vlmain", "1.1.1.1", "cloudflare-dns.com", msg, "udp"),
+                             response(msg))
+            self.assertEqual(bound.call_args.args[:4], ("vlmain", "1.1.1.1", 53, socket.SOCK_DGRAM))
+            self.assertEqual(tcp.call_args.args[:3], ("vlmain", "1.1.1.1", "cloudflare-dns.com"))
+            self.assertEqual(tcp.call_args.args[4], "udp")
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS tests need openssl")
+    def test_real_doh_and_dot_tls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = Path(tmp)/"cert.pem", Path(tmp)/"key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=dns.example", "-addext", "subjectAltName=DNS:dns.example",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            client = ssl.create_default_context(cafile=str(cert))
+
+            class HTTPS(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+                def do_POST(self):
+                    if self.path != "/dns-query":
+                        self.send_error(404)
+                        return
+                    raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    out = response(raw)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/dns-message")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            class DOT(socketserver.BaseRequestHandler):
+                def handle(self):
+                    size = struct.unpack("!H", wire.exact(self.request, 2))[0]
+                    out = response(wire.exact(self.request, size))
+                    self.request.sendall(struct.pack("!H", len(out)) + out)
+
+            for mode, server_type, handler in (("doh", http.server.HTTPServer, HTTPS),
+                                                ("dot", socketserver.TCPServer, DOT)):
+                with self.subTest(mode=mode), server_type(("127.0.0.1", 0), handler) as srv:
+                    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+                    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+                    thread.start()
+                    def loopback(name, ip, port, kind, deadline):
+                        self.assertEqual(name, "vlbackup")
+                        self.assertEqual(port, 443 if mode == "doh" else 853)
+                        return socket.create_connection(srv.server_address, timeout=2)
+                    try:
+                        with patch("vless.dnswire.bound_socket", side_effect=loopback), \
+                             patch("vless.dnswire.tls_context", return_value=client):
+                            msg = query("example.com")
+                            self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9", "dns.example", msg, mode),
+                                             response(msg))
+                            with self.assertRaises(ssl.SSLError):
+                                wire.query_upstream("vlbackup", "9.9.9.9", "wrong.example", msg, mode)
+                    finally:
+                        srv.shutdown()
+                        thread.join(timeout=3)

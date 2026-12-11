@@ -151,6 +151,24 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn("восстановлена", json.loads(body)["error"])
         self.assertFalse(self.panel.updating.locked())
 
+    def test_dns_api_authentication_validation_and_lock(self):
+        data = {"router": True, "primary": "1.1.1.1"}
+        self.assertEqual(self.call("/api/dns", data)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/dns", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call("/api/dns", data, Origin="null")[0], 403)
+        with self.panel.updating:
+            self.assertEqual(self.call("/api/dns", data)[0], 409)
+        with patch("vless.web.config.update_dns", return_value=data) as edit:
+            code, body = self.call("/api/dns", data)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["dns"], data)
+            edit.assert_called_once_with(data, directory=self.dir)
+            edit.side_effect = ValueError("Invalid DNS")
+            self.assertEqual(self.call("/api/dns", data)[0], 400)
+            self.assertFalse(self.panel.updating.locked())
+
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
         self.assertEqual(self.call("/api/tools/job")[0], 401)

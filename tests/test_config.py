@@ -243,3 +243,24 @@ class Configuration(unittest.TestCase):
             value = next(line.split(" = ", 1)[1] for line in raw.splitlines() if line.startswith(key + " = "))
             self.assertEqual(len(base64.b64decode(value, validate=True)), 32)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+    def test_dns_update_is_independent_and_default_off(self):
+        self.assertFalse(config.status(self.base, self.base)["dns"]["router"])
+        with self.assertRaises(ValueError):
+            config.update_dns({"router": True}, self.base)
+        self.update(MAIN, BACKUP, mtu_main=1380)
+        before = config.read(self.path)
+        with patch("vless.config.resolve", side_effect=AssertionError("unexpected DNS")), \
+             patch("vless.config.check", side_effect=AssertionError("unexpected Xray check")):
+            saved = config.update_dns({"router": True, "intercept": True,
+                                       "clients": "192.168.84.50"}, self.base)
+        after = config.read(self.path)
+        self.assertEqual({k:v for k,v in after.items() if k != "dns"}, before)
+        self.assertEqual(saved["clients"], "192.168.84.50/32")
+        self.assertTrue(config.status(self.base, self.base)["dns"]["router"])
+        with self.assertRaises(ValueError):
+            config.update_dns({"primary": "127.0.0.1"}, self.base)
+        self.assertEqual(config.read(self.path), after)
+        self.update(recover=80)
+        self.assertEqual(config.read(self.path)["dns"], saved)
