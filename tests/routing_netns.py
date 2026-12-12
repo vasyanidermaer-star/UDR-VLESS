@@ -10,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import config, pbr, routing, routeconfig as policy, routelists
+from vless import config, pbr, routing, routeconfig as policy, routelists, wantrace
 from test_routing import query, answer
 
 PY=sys.executable
@@ -58,6 +58,15 @@ def router(lan,extra,base):
                           tunnel_domains="tunnel.example",direct_subnets="4.2.2.2",
                           extra_subnets="10.88.0.0/24",extra_mode="policy"))
     p=Path(base)
+    trace_dir = p / "trace"
+    trace_dir.mkdir()
+    link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=none"
+    config.save(trace_dir / "config.json", dict(cfg, main=link % "192.0.2.2", backup=link % "192.0.2.3",
+                                                ips=["192.0.2.2", "192.0.2.3"]))
+    trace = wantrace.trace("main", max_hops=3, directory=trace_dir)
+    assert trace["reached"], trace
+    assert len(trace["hops"]) == 1 and trace["hops"][0]["rtt_ms"] is not None, trace
+    assert "address" not in trace["hops"][0], trace
     config.save(p/"config.json", cfg)
     assert routing.discover_vpn_subnets(p) == [
         {"cidr":"10.88.0.0/24","interface":"tlprt0","configured":True,"kind":"teleport"}

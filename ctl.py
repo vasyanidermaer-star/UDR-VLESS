@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -429,6 +429,11 @@ def main():
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
     p.add_argument("--mib", type=int, choices=bench.SIZES, default=16, help="МиБ для каждого из двух замеров (16)")
     p.add_argument("--profile", choices=profiles.IDS)
+    p = sub.add_parser("trace", help="Трассировка TCP через WAN до сервера VLESS")
+    p.add_argument("role", choices=config.ROLES)
+    p.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+    p.add_argument("--max-hops", type=int, default=16)
+    p.add_argument("--show-addresses", action="store_true", help="Показать IP-адреса в отчёте")
     p = sub.add_parser("bulk-check", help="Проверить полную загрузку через каналы VLESS")
     p.add_argument("--profile", choices=("all", "primary", *profiles.IDS), default="all")
     p.add_argument("--mib", choices=bulkcheck.SIZES, type=int, default=3)
@@ -592,6 +597,11 @@ def main():
         setup_vps(args.role)
     elif args.cmd == "bench":
         bench.run(args.role, args.streams, args.mib, profile=args.profile)
+    elif args.cmd == "trace":
+        result = wantrace.trace(args.role, args.profile, args.max_hops, args.show_addresses)
+        print(json.dumps(result, indent=2))
+        if not result["reached"]:
+            raise SystemExit(1)
     elif args.cmd == "bulk-check":
         result = bulkcheck.run(args.profile, args.mib, args.samples, args.timeout)
         print(json.dumps(result, indent=2, ensure_ascii=False))
