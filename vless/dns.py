@@ -237,6 +237,7 @@ class Manager:
         self.bridges = []
         self.servers = {}
         self.requests = self.failed = 0
+        self.doh = wire.DoHPool()
         self.error = None
         self.initialized = False
 
@@ -263,7 +264,7 @@ class Manager:
             return None
         with self.lock:
             self.requests += 1
-            d, active, wan = self.settings, self.active, self.wan
+            d, active, wan, doh = self.settings, self.active, self.wan, self.doh
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
@@ -275,11 +276,12 @@ class Manager:
         if active:
             for ip, host in dict.fromkeys(endpoints):
                 try:
-                    answer = wire.query_upstream(target, ip, host, msg, "doh" if target != active else d["mode"])
+                    answer = wire.query_upstream(target, ip, host, msg,
+                                                 "doh" if target != active else d["mode"], doh_pool=doh)
                     # If active or DNS settings changed during the request,
                     # don't publish stale cloud routing state.
                     with self.lock:
-                        if self.active != active or self.settings != d or self.wan != wan:
+                        if self.doh is not doh or self.active != active or self.settings != d or self.wan != wan:
                             break
                         if special:
                             skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
@@ -339,12 +341,15 @@ class Manager:
         bridges = bridge_names(cfg["wan"]) if needs_lan else []
         protected = set(ips) | set(cfg.get("ips", []))
         with self.lock:
-            self.wan = cfg.get("wan")
-            changed = (self.settings != d or self.active != active or self.bridges != bridges
+            wan = cfg.get("wan")
+            changed = (self.settings != d or self.active != active or self.wan != wan or self.bridges != bridges
                        or self.protected != protected or self.error not in (None, NO_BRIDGE))
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
                 self.active = None
+                self.doh.close()
+                self.doh = wire.DoHPool()
+            self.wan = wan
             self.settings = d
             self.bridges = bridges
             self.protected = protected
@@ -410,9 +415,11 @@ class Manager:
     def close(self):
         with self.lock:
             self.active = None
+            self.doh.close()
         self.listeners(set())
 
     def status(self):
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
-                    "requests": self.requests, "failed": self.failed, "error": self.error}
+                    "requests": self.requests, "failed": self.failed,
+                    "doh_reused": self.doh.reused, "error": self.error}

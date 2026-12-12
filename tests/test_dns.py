@@ -273,21 +273,28 @@ class Transport(unittest.TestCase):
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
             client = ssl.create_default_context(cafile=str(cert))
+            peer_ports = []
 
             class HTTPS(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
                 def log_message(self, *args):
                     pass
+
                 def do_POST(self):
                     if self.path != "/dns-query":
                         self.send_error(404)
                         return
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    peer_ports.append(self.client_address[1])
                     out = response(raw)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/dns-message")
                     self.send_header("Content-Length", str(len(out)))
                     self.end_headers()
                     self.wfile.write(out)
+                    if wire.question(raw)[0][0][0] == b"retire":
+                        self.close_connection = True
 
             class DOT(socketserver.BaseRequestHandler):
                 def handle(self):
@@ -313,6 +320,23 @@ class Transport(unittest.TestCase):
                                              response(msg))
                             with self.assertRaises(ssl.SSLError):
                                 wire.query_upstream("vlbackup", "9.9.9.9", "wrong.example", msg, mode)
+                            if mode == "doh":
+                                pool = wire.DoHPool()
+                                try:
+                                    for name in ("first.example", "retire.example", "retry.example", "after.example"):
+                                        q = query(name)
+                                        self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9",
+                                                           "dns.example", q, mode, doh_pool=pool), response(q))
+                                    first, retired, retry, after = peer_ports[-4:]
+                                    self.assertEqual(first, retired)
+                                    self.assertNotEqual(retired, retry)
+                                    self.assertEqual(retry, after)
+                                    self.assertEqual(pool.reused, 2)
+                                finally:
+                                    pool.close()
+                                with self.assertRaises(OSError):
+                                    wire.query_upstream("vlbackup", "9.9.9.9", "dns.example",
+                                                        msg, mode, doh_pool=pool)
                     finally:
                         srv.shutdown()
                         thread.join(timeout=3)
