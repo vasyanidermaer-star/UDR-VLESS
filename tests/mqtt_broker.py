@@ -1,6 +1,7 @@
 """Run in CI with Mosquitto bound only to an ephemeral loopback port."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -90,5 +91,5 @@ def run(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("MQTT_TEST_ROOT")) as work:
         run(Path(work))
