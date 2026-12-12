@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, restart, pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
@@ -386,9 +386,12 @@ def run(profile=None):
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     workers = profiles.Workers() if primary else None
-    counter = None
+    counter = mqtt_worker = None
     if primary:
-        from . import accounting, backup_remote, backup_schedule
+        from . import accounting, backup_remote, backup_schedule, mqtt
+
+        mqtt_worker = threading.Thread(target=mqtt.run, args=(stop, BASE, RUN), daemon=True)
+        mqtt_worker.start()
 
         counter = threading.Thread(target=accounting.run, args=(stop, BASE, RUN), daemon=True)
         counter.start()
@@ -416,6 +419,7 @@ def run(profile=None):
     ips = []
     windows = {name: ProbeWindow() for name in names}
     last_trial = None
+    last_restart = time.monotonic()
     worker_error = None
     with ThreadPoolExecutor(max_workers=3) as pool:
         try:
@@ -520,7 +524,18 @@ def run(profile=None):
                               limit=0 if temporary else latency_limit(cfg),
                               loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
                 repair = repair_token(runtime)
+                restart_role, last_restart = restart.take(runtime, generation, last_restart, now)
+                target = restart.prepare(policy, restart_role, latency) if test_token is None else None
                 active, pbr_ok, problem = apply_route(cfg, policy, latency)
+                if restart_role:
+                    safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
+                    if safe:
+                        tunnels[target].close()
+                        latency[target] = None
+                        windows[target] = ProbeWindow()
+                        quality[target] = windows[target].stats(now)
+                        priority_applied = False
+                    events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
                 if problem and last_error != problem:
                     print("Ошибка PBR.", problem, flush=True)
                 last_error = problem
@@ -564,6 +579,8 @@ def run(profile=None):
             stop.set()
             if counter:
                 counter.join(timeout=8)
+            if mqtt_worker:
+                mqtt_worker.join(timeout=2)
             if workers:
                 workers.close()
             if dns_manager:

@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -417,6 +417,31 @@ def main():
     export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
     metric_token = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
     metric_token.add_argument("--revoke", action="store_true")
+    home = sub.add_parser("mqtt", help="Интеграция Home Assistant через MQTT")
+    mqtt_actions = home.add_subparsers(dest="action", required=True)
+    mqtt_actions.add_parser("status")
+    mqtt_actions.add_parser("off")
+    mqtt_set = mqtt_actions.add_parser("set")
+    mqtt_set.add_argument("address", help="IPv4 брокера")
+    mqtt_set.add_argument("--port", type=int)
+    mqtt_set.add_argument("--node", default="udrvless")
+    mqtt_set.add_argument("--hostname", default="", help="Имя брокера в сертификате")
+    mqtt_set.add_argument("--fingerprint", default="", help="Проверенный SHA-256 сертификата брокера")
+    mqtt_set.add_argument("--username", default="", help="Пароль будет запрошен отдельно")
+    mqtt_set.add_argument("--plain", action="store_true", help="Без TLS только анонимная телеметрия LAN")
+    mqtt_set.add_argument("--control", action="store_true", help="Разрешить приоритет и перезапуск каналов")
+    mqtt_set.add_argument("--allow-reboot", action="store_true", help="Разрешить отдельную команду перезагрузки UDR")
+    api_tokens = sub.add_parser("tokens", help="Именованные токены REST API")
+    token_actions = api_tokens.add_subparsers(dest="action", required=True)
+    token_actions.add_parser("list")
+    token_actions.add_parser("revoke").add_argument("name")
+    token_issue = token_actions.add_parser("issue")
+    token_issue.add_argument("name")
+    token_issue.add_argument("--scope", choices=integrations.SCOPES, default="read")
+    token_issue.add_argument("--days", type=int, default=90)
+    restart_parser = sub.add_parser("restart-channel", help="Перезапустить один канал под защитой второго")
+    restart_parser.add_argument("role", choices=config.ROLES)
+    restart_parser.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
     profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
@@ -600,6 +625,33 @@ def dispatch(args):
             print(json.dumps(data, ensure_ascii=False))
         else:
             print(metrics.prometheus(data), end="")
+    elif args.cmd == "mqtt":
+        if args.action == "status":
+            print(json.dumps(mqtt.public(), indent=2))
+        elif args.action == "off":
+            mqtt.configure(None)
+            print("MQTT выключен.")
+        else:
+            port = args.port if args.port is not None else (1883 if args.plain else 8883)
+            password_value = secret("Пароль MQTT   ") if args.username else ""
+            if args.allow_reboot and input("Для разрешения перезагрузки UDR через MQTT введите REBOOT   ") != "REBOOT":
+                raise ValueError("Разрешение не подтверждено. Настройки не изменены.")
+            mqtt.configure(dict(address=args.address, port=port, node=args.node, tls=not args.plain,
+                                hostname=args.hostname, fingerprint=args.fingerprint, username=args.username,
+                                password=password_value, control=args.control, reboot=args.allow_reboot))
+            print("Настройки сохранены. Проверьте подключение командой mqtt status.")
+    elif args.cmd == "tokens":
+        if args.action == "list":
+            print(json.dumps(integrations.listing(), indent=2))
+        elif args.action == "issue":
+            print(integrations.issue(args.name, args.scope, args.days))
+        else:
+            integrations.revoke(args.name)
+            print("Токен отозван.")
+    elif args.cmd == "restart-channel":
+        entry = integrations.snapshot()["profiles"].get(args.profile, {})
+        profile_control.request("restart", {"id": args.profile, "rail": entry.get("rail"), "role": args.role})
+        print("Запрос принят. Итог перезапуска появится в журнале.")
     elif args.cmd == "metrics-token":
         if args.revoke:
             metrics.revoke_token()

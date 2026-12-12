@@ -207,7 +207,7 @@ function showMetrics(data) {
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
   const reason = {loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
-    temporary:"временный приоритет",
+    temporary:"временный приоритет", restart:"перезапуск канала",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
     new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " +
@@ -493,6 +493,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
+  resetMqtt();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -545,7 +546,7 @@ function profileButtons() {
 function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
   const until = current ? observedAt + current.remaining_seconds * 1000 : 0;
   const temporary = until > Date.now();
-  for (const control of ["role", "seconds", "set"]) el(prefix + "-priority-" + control).disabled = disabled;
+  for (const control of ["role", "seconds", "set", "restart"]) el(prefix + "-priority-" + control).disabled = disabled;
   el(prefix + "-priority-clear").disabled = disabled || !temporary;
   el(prefix + "-priority-status").textContent = temporary
     ? names[current.role] + " до " + new Date(until).toLocaleTimeString("ru-RU")
@@ -558,14 +559,15 @@ function priorityFields(prefix, clear) {
   };
 }
 
-async function changePrimaryPriority(clear) {
+async function changePrimaryPriority(clear, restart = false) {
   if (occupied() || !latest?.rail) return;
   busy = true;
   tuningResult("Применяем…");
   buttons();
   try {
-    if (!await api("profiles/priority", {id:"primary", rail:latest.rail, ...priorityFields("primary", clear)})) return;
-    tuningResult(clear ? "Временный приоритет отменён." : "Команда принята. Дождитесь следующей пробы.", true);
+    const fields = restart ? {role:el("primary-priority-role").value} : priorityFields("primary", clear);
+    if (!await api(restart ? "profiles/restart" : "profiles/priority", {id:"primary", rail:latest.rail, ...fields})) return;
+    tuningResult(restart ? restartAccepted : clear ? "Временный приоритет отменён." : "Команда принята. Дождитесь следующей пробы.", true);
     await refresh();
   } catch (error) {
     tuningResult(error.message, false);
@@ -673,6 +675,13 @@ el("profile-priority-set").onclick = () => changeProfile("priority", priorityFie
   "Команда принята. Дождитесь следующей пробы.");
 el("profile-priority-clear").onclick = () => changeProfile("priority", priorityFields("profile", true),
   "Временный приоритет отменён.");
+const restartAccepted = "Запрос принят. Итог перезапуска появится в журнале.";
+for (const prefix of ["primary", "profile"]) el(prefix + "-priority-restart").onclick = () => {
+  const role = el(prefix + "-priority-role").value;
+  if (!confirm("Перезапустить канал «" + names[role] + "»? Трафик на время перейдёт на другой канал. Соединения могут прерваться.")) return;
+  if (prefix === "primary") changePrimaryPriority(false, true);
+  else changeProfile("restart", {role}, restartAccepted);
+};
 el("primary-priority-set").onclick = () => changePrimaryPriority(false);
 el("primary-priority-clear").onclick = () => changePrimaryPriority(true);
 el("profile-swap").onclick = () => {
@@ -956,8 +965,73 @@ async function refresh() {
 }
 
 let accessBusy = false, touchTime = 0, operatorEntries = {};
+const mqttInputs = ["address", "port", "node", "hostname", "fingerprint", "username"];
+let mqttBusy = false;
+function clearMqttPasswords() {
+  el("mqtt-password").value = el("mqtt-confirm").value = "";
+}
+function resetMqtt() {
+  el("mqtt-panel").open = false;
+  clearMqttPasswords();
+  for (const id of mqttInputs) el("mqtt-" + id).value = "";
+  el("mqtt-tls").checked = true; el("mqtt-control").checked = false;
+  el("mqtt-state").textContent = "";
+}
+async function mqttAction(action = "") {
+  if (mqttBusy) return;
+  const notice = el("mqtt-state");
+  const session = token;
+  mqttBusy = true;
+  try {
+    if (action) {
+      const data = {password:el("mqtt-confirm").value};
+      if (action === "set") {
+        const settings = {tls:el("mqtt-tls").checked, control:el("mqtt-control").checked, password:el("mqtt-password").value};
+        for (const id of mqttInputs) settings[id] = el("mqtt-" + id).value.trim();
+        settings.port = Number(settings.port);
+        data.settings = settings;
+        if (!confirm(settings.control ? "Включить датчики и управление каналами из MQTT?" : "Включить передачу показателей на брокер MQTT?")) return;
+      } else if (!confirm("Отключить MQTT и убрать параметры подключения?")) return;
+      clearMqttPasswords();
+      if (!(await api("mqtt/" + action, data)) || token !== session) return;
+    }
+    const result = await api("mqtt");
+    if (!result || token !== session || !el("mqtt-panel").open) return;
+    clearMqttPasswords();
+    const settings = result.settings;
+    for (const id of mqttInputs) el("mqtt-" + id).value = settings[id];
+    el("mqtt-control").checked = settings.control;
+    el("mqtt-tls").checked = settings.tls;
+    el("mqtt-off").disabled = !result.enabled;
+    const descriptions = {online:"Брокер подключён", disabled:"Выключено", tls:"Не удалось проверить TLS брокера",
+      unavailable:"Не удалось подключиться к брокеру", pending:"Ожидается подключение"};
+    notice.textContent = (descriptions[result.state] || "Нет данных") + (settings.reboot ? " · разрешена перезагрузка UDR" : "");
+  } catch (error) { notice.textContent = error.message; }
+  finally { mqttBusy = false; }
+}
+el("mqtt-panel").ontoggle = () => {
+  if (el("mqtt-panel").open) mqttAction();
+  else clearMqttPasswords();
+};
+el("mqtt-tls").onchange = () => {
+  const tls = el("mqtt-tls").checked;
+  el("mqtt-port").value = tls ? 8883 : 1883;
+  if (!tls) {
+    for (const id of ["username", "password", "hostname", "fingerprint"]) el("mqtt-" + id).value = "";
+    el("mqtt-control").checked = false;
+  }
+};
+el("mqtt-refresh").onclick = () => mqttAction();
+el("mqtt-save").onclick = () => mqttAction("set");
+el("mqtt-off").onclick = () => mqttAction("off");
+
 const roleNames = {admin:"Администратор", operator:"Оператор", viewer:"Просмотр"};
+function clearApiToken() {
+  el("api-token-secret").textContent = "";
+  el("api-token-output").hidden = true;
+}
 function clearAccessInputs() {
+  clearApiToken();
   for (const id of ["factor-code", "access-password", "access-new", "access-repeat"]) el(id).value = "";
 }
 function resetAccess() {
@@ -965,7 +1039,10 @@ function resetAccess() {
   operatorEntries = {};
   el("access-panel").open = false;
   el("factor-secret").hidden = el("factor-finish").hidden = el("factor-code-wrap").hidden = true;
-  el("access-name").value = el("cert-host").value = "";
+  el("access-name").value = el("cert-host").value = el("api-token-name").value = "";
+  el("api-token-list").replaceChildren();
+  el("api-token-scope").value = "read";
+  el("api-token-days").value = 90;
   el("user-controls").hidden = true;
   for (const id of ["session-list", "user-list", "factor-key", "access-result", "account-status",
                      "limited-state", "operator-profile", "operator-result"]) el(id).replaceChildren();
@@ -1006,6 +1083,9 @@ function accountLine(text, label, action) {
 function showAccounts(data) {
   el("account-status").textContent = data.user + " · " + roleNames[data.role] + (data.totp ? " · TOTP включён" : " · TOTP выключен");
   el("user-controls").hidden = data.role !== "admin";
+  el("api-token-list").replaceChildren(...(data.tokens || []).map(row =>
+    accountLine([row.name, row.scope, "до " + new Date(row.expires*1000).toLocaleString("ru-RU")].join(" · "),
+      "Отозвать", () => { if (confirm("Отозвать токен " + row.name + "?")) changeAccess("tokens/revoke", {name:row.name}); })));
   el("cert-mode").value = data.certificate?.mode || "local";
   el("cert-host").value = data.certificate?.hostname || "";
   el("cert-host-wrap").hidden = el("cert-mode").value === "local";
@@ -1028,11 +1108,18 @@ async function changeAccess(action = "", data = {}) {
   const result = el("access-result");
   result.textContent = "";
   if (action && !["totp/finish","session/revoke"].includes(action)) data.password = el("access-password").value;
+  clearApiToken();
   if (action) clearAccessInputs();
   try {
     if (action) {
       const updated = await api(action, data);
       if (!updated) return;
+      if (action === "tokens/issue" && updated.token && token && el("access-panel").open) {
+        el("api-token-secret").textContent = updated.token;
+        el("api-token-output").hidden = false;
+        el("api-token-scope").value = "read";
+        el("api-token-name").value = "";
+      }
       if (action === "certificate") {
         signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + "/"); return;
       }
@@ -1053,6 +1140,12 @@ async function changeAccess(action = "", data = {}) {
 el("access-panel").ontoggle = () => {
   if (el("access-panel").open) changeAccess();
   else {clearAccessInputs(); el("factor-key").textContent = "";}
+};
+el("api-token-hide").onclick = clearApiToken;
+el("api-token-issue").onclick = () => {
+  const scope = el("api-token-scope").value;
+  if (scope === "control" && !confirm("Разрешить приоритет и перезапуск каналов по этому токену?")) return;
+  changeAccess("tokens/issue", {name:el("api-token-name").value.trim(), scope, days:Number(el("api-token-days").value)});
 };
 el("cert-mode").onchange = () => { el("cert-host-wrap").hidden = el("cert-mode").value === "local"; };
 el("cert-apply").onclick = () => {

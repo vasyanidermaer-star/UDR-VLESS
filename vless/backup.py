@@ -14,14 +14,14 @@ import tarfile
 import tempfile
 import time
 
-from . import config, pbr, profiles, selftest, upgrade
+from . import config, integrations, mqtt, pbr, profiles, selftest, upgrade
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_MEMBERS = 256
 MAGIC_NAME = "UDR-VLESS-BACKUP"
 MAGIC = b"UDR-VLESS backup 1\n"
 AUTH_ENVELOPED = bytes.fromhex("060b2a864886f70d0109100117")
-PORTABLE_STATE = tuple(name for name in upgrade.STATE if name != config.BACKUP_REMOTE)
+PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, integrations.FILE, mqtt.FILE))
 
 
 def _lock(path, mode):
@@ -285,7 +285,7 @@ def _restore_state(base, staged):
             if (staged / name).exists():
                 os.replace(staged / name, base / name)
                 deployed.append(name)
-        previous = {name: digest for name, digest in before.items() if name != config.BACKUP_REMOTE}
+        previous = {name: digest for name, digest in before.items() if name.split("/")[0] in PORTABLE_STATE}
         if (upgrade.signature(retired, PORTABLE_STATE) != previous
                 or upgrade.signature(base, PORTABLE_STATE) != expected):
             raise RuntimeError("Содержимое настроек изменилось во время восстановления.")

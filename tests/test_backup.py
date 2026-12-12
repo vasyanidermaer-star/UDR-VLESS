@@ -21,6 +21,9 @@ class BackupTest(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
+        runtime = patch.object(config, "RUN", self.root)
+        runtime.start()
+        self.addCleanup(runtime.stop)
         self.base = self.root / "installed"
         self.base.mkdir()
         self.config = dict(ROUTE, main=f"vless://{UUID}@192.0.2.10:443?security=tls&type=tcp&sni=server.example",
@@ -87,9 +90,13 @@ class BackupTest(unittest.TestCase):
                 self.assertFalse((self.root / "config.json").exists())
 
     def test_restore_replaces_only_managed_state_and_rolls_back(self):
+        from vless import integrations
+        old_token = integrations.issue("client", "control", 7, self.base)
         config.save(self.base / "config.json", dict(self.config, recover=120))
         backup.export(self.archive, self.cert, base=self.base)
         config.save(self.base / "config.json", dict(self.config, recover=60))
+        integrations.revoke("client", self.base)
+        current = integrations.issue("client", "read", 7, self.base)
         unrelated = self.base / "separate-service.conf"
         unrelated.write_bytes(b"untouched")
         original = upgrade.signature(self.base)
@@ -108,6 +115,8 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(upgrade.signature(rollback), original)
         self.assertEqual(config.read(self.base / "config.json")["recover"], 120)
         self.assertEqual(unrelated.read_bytes(), b"untouched")
+        self.assertIsNone(integrations.scope(["Bearer " + old_token], self.base))
+        self.assertEqual(integrations.scope(["Bearer " + current], self.base), "read")
 
     def test_restore_refuses_different_bindings_before_stopping(self):
         backup.export(self.archive, self.cert, base=self.base)

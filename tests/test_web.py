@@ -94,6 +94,73 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_mqtt_requires_admin_password_and_blocks_reboot(self):
+        from vless import mqtt
+        self.assertEqual(self.call("/api/mqtt")[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        fields = dict(mqtt.DEFAULTS, address="192.168.10.5", node="testnode", username="mqtttest",
+                      password="broker-test-password", control=True)
+        args = dict(settings=fields, password=self.login_data["password"])
+        self.assertEqual(self.call("/api/mqtt/set", args)[0], 400)
+        fields.pop("reboot")
+        self.assertEqual(self.call("/api/mqtt/set", dict(args, password="wrong"))[0], 403)
+        self.assertEqual(self.call("/api/mqtt/set", args)[0], 200)
+        code, response = self.call("/api/mqtt")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(response)["enabled"])
+        self.assertFalse(json.loads(response)["settings"]["reboot"])
+        self.assertNotIn(fields["password"].encode(), response)
+        self.assertNotIn(fields["password"].encode(), self.call("/api/events")[1])
+        self.assertEqual(self.call("/api/mqtt/off", {"password": args["password"]})[0], 200)
+        self.assertFalse((self.dir / mqtt.FILE).exists())
+
+    def test_rest_read_control_and_browser_separation(self):
+        from vless import integrations, metrics
+        self.headers["X-CSRF"] = self.login()
+        new = dict(name="automation", scope="control", days=30, password=self.login_data["password"])
+        self.assertEqual(self.call("/api/tokens/issue", dict(new, password="wrong"))[0], 403)
+        status, response = self.call("/api/tokens/issue", new)
+        self.assertEqual(status, 201)
+        secret = json.loads(response)["token"]
+        self.assertNotIn(secret.encode(), self.call("/api/access")[1])
+        write = {"Authorization": "Bearer " + secret}
+        read = {"Authorization": "Bearer " + integrations.issue("reader", "read", 30, self.dir)}
+        legacy = {"Authorization": "Bearer " + metrics.issue_token(self.dir)}
+        fields = {"id": "primary", "role": "backup", "rail": "wgclt1", "seconds": 300}
+        status_path, path = "/api/v1/status", "/api/v1/priority"
+        self.assertEqual(self.call(status_path, **write)[0], 401)
+        browser = self.cookie
+        self.cookie = ""
+        self.headers.pop("Origin")
+        self.headers.pop("X-CSRF")
+        self.assertEqual(self.call(status_path, **legacy)[0], 401)
+        for auth in (read, write):
+            self.assertEqual(self.call(status_path, **auth)[0], 200)
+            self.assertEqual(self.call("/api/v1/events", **auth)[0], 200)
+            self.assertEqual(self.call("/metrics", **auth)[0], 200)
+            self.assertEqual(self.call("/api/metrics", **auth)[0], 200)
+            self.assertEqual(self.call("/api/status", **auth)[0], 401)
+            self.assertEqual(self.call("/api/history", **auth)[0], 401)
+            self.assertEqual(self.call("/api/tokens/issue", new, **auth)[0], 403)
+            self.assertEqual(self.call("/api/v1/remove", fields, **auth)[0], 404)
+        with patch("vless.profile_control.request") as operation:
+            self.assertEqual(self.call(path, fields, **read)[0], 403)
+            self.assertEqual(self.call(path, fields, **legacy)[0], 401)
+            self.assertEqual(self.call(path, fields, Origin="https://elsewhere.test", **write)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, seconds=True), **write)[0], 400)
+            operation.assert_not_called()
+            self.assertEqual(self.call(path, fields, **write)[0], 202)
+            fields.pop("seconds")
+            self.assertEqual(self.call("/api/v1/restart", fields, **write)[0], 202)
+            self.assertEqual(operation.call_count, 2)
+        self.assertNotIn(secret.encode(), self.call("/api/v1/events", **read)[1])
+        self.cookie = browser
+        self.headers["Origin"] = self.origin
+        self.headers["X-CSRF"] = json.loads(self.call("/api/status")[1])["csrf"]
+        self.assertEqual(self.call("/api/tokens/revoke", dict(name=new["name"], password=new["password"]))[0], 200)
+        self.cookie = ""
+        self.assertEqual(self.call(status_path, **write)[0], 401)
+
     def test_metrics_token_is_scoped_and_revocable(self):
         from vless import metrics
 

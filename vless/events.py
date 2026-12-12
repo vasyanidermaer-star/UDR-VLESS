@@ -10,14 +10,14 @@ from . import config
 
 JOURNAL = "events.jsonl"
 MAX_BYTES = 192 * 1024
-ORIGINS = ("cli", "panel", "monitor", "api", "bot", "installer")
+ORIGINS = ("cli", "panel", "monitor", "api", "bot", "mqtt", "installer")
 OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
 WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 history/export history/restore tools/start routing/check traffic/settings
-users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate
+users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 """.split())
 
 
