@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vless import dns, dnswire as wire
 
@@ -131,6 +131,29 @@ class Policy(unittest.TestCase):
             mgr.active = None
             self.assertEqual(mgr.answer(msg, "br0", "192.168.84.50")[3] & 15, 2)
             upstream.assert_not_called()
+
+    def test_prewarm_only_active_doh_resolver(self):
+        manager = dns.Manager(use_ali=lambda _: True)
+        manager.doh = Mock()
+        manager.doh_changed = Mock()
+        manager.wan = "eth3"
+
+        def warm_once():
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            manager.warm_doh(stop)
+
+        manager.settings = wire.normalize({"router": True})
+        warm_once()
+        manager.active = "vlbackup"
+        manager.settings = wire.normalize({"router": True, "mode": "dot"})
+        warm_once()
+        manager.settings = wire.normalize({"intercept": True, "intercept_target": "router"})
+        warm_once()
+        manager.doh.warm.assert_not_called()
+        manager.settings = wire.normalize({"router": True})
+        warm_once()
+        manager.doh.warm.assert_called_once_with("vlbackup", "1.1.1.1", "cloudflare-dns.com")
 
     def test_rule_error_does_not_expose_upstream(self):
         mgr = dns.Manager()
@@ -313,7 +336,7 @@ class Transport(unittest.TestCase):
                         self.assertEqual(port, 443 if mode == "doh" else 853)
                         return socket.create_connection(srv.server_address, timeout=2)
                     try:
-                        with patch("vless.dnswire.bound_socket", side_effect=loopback), \
+                        with patch("vless.dnswire.bound_socket", side_effect=loopback) as sockets, \
                              patch("vless.dnswire.tls_context", return_value=client):
                             msg = query("example.com")
                             self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9", "dns.example", msg, mode),
@@ -323,6 +346,13 @@ class Transport(unittest.TestCase):
                             if mode == "doh":
                                 pool = wire.DoHPool()
                                 try:
+                                    before = list(peer_ports)
+                                    calls = sockets.call_count
+                                    pool.warm("vlbackup", "9.9.9.9", "dns.example")
+                                    pool.warm("vlbackup", "9.9.9.9", "dns.example")
+                                    self.assertEqual(peer_ports, before)
+                                    self.assertEqual(sockets.call_count, calls + 1)
+                                    self.assertEqual(pool.preconnected, 1)
                                     for name in ("first.example", "retire.example", "retry.example", "after.example"):
                                         q = query(name)
                                         self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9",
@@ -331,7 +361,7 @@ class Transport(unittest.TestCase):
                                     self.assertEqual(first, retired)
                                     self.assertNotEqual(retired, retry)
                                     self.assertEqual(retry, after)
-                                    self.assertEqual(pool.reused, 2)
+                                    self.assertEqual(pool.reused, 3)
                                 finally:
                                     pool.close()
                                 with self.assertRaises(OSError):

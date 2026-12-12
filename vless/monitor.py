@@ -274,6 +274,8 @@ def run(profile=None):
     route_manager = routing.Manager() if primary else None
     dns_manager = (dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
                    if primary else None)
+    if dns_manager:
+        threading.Thread(target=dns_manager.warm_doh, args=(stop,), daemon=True).start()
     history = []
     ips = []
     failed = dict.fromkeys(names, 0)

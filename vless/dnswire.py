@@ -1,9 +1,11 @@
 """Small bounded DNS wire transport: IPv4, TCP/UDP, DoT, RFC 8484 DoH."""
+from collections import Counter
 import functools
 import http.client
 import ipaddress
 import re
 import secrets
+import select
 import socket
 import ssl
 import struct
@@ -12,6 +14,8 @@ import time
 
 MAX_DNS = 65535
 PORT = 1053
+DOH_IDLE = 60
+DOH_WARM_INTERVAL = 5
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
@@ -325,14 +329,44 @@ def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
         response.close()
 
 
+def _doh_connect(key, deadline):
+    name, ip, host = key
+    with bound_socket(name, ip, 443, socket.SOCK_STREAM, deadline) as sock:
+        sock.settimeout(remaining(deadline))
+        return tls_context().wrap_socket(sock, server_hostname=host)
+
+
+def _idle_open(conn):
+    """Consume pending TLS control records and discard EOF or unsolicited data."""
+    try:
+        if conn.pending():
+            return False
+        if not select.select([conn], [], [], 0)[0]:
+            return True
+        timeout = conn.gettimeout()
+        try:
+            conn.setblocking(False)
+            conn.recv(1)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return True
+        finally:
+            conn.settimeout(timeout)
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 class DoHPool:
     """One idle TLS connection per bound route and resolver, up to eight total."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.idle = {}
+        self.in_flight = Counter()
         self.closed = False
         self.reused = 0
+        self.preconnected = 0
+        self.next_warm = 0
 
     def close(self):
         with self.lock:
@@ -341,21 +375,15 @@ class DoHPool:
                 conn.close()
             self.idle.clear()
 
-    def _take(self, key):
-        with self.lock:
-            if self.closed:
-                raise OSError("DNS route changed")
-            now = time.monotonic()
-            for old, (until, conn) in list(self.idle.items()):
-                if until <= now:
-                    conn.close()
-                    del self.idle[old]
-            row = self.idle.pop(key, None)
-            return row[1] if row else None
+    def _prune(self, key, now):
+        for old, (until, conn) in list(self.idle.items()):
+            if until <= now or (old == key and not _idle_open(conn)):
+                conn.close()
+                del self.idle[old]
 
-    def _keep(self, key, conn):
+    def _keep(self, key, conn, *, warmed=False):
         with self.lock:
-            if self.closed:
+            if self.closed or (warmed and (key in self.idle or self.in_flight[key])):
                 return False
             previous = self.idle.pop(key, None)
             if previous:
@@ -363,8 +391,28 @@ class DoHPool:
             elif len(self.idle) >= 8:
                 _, oldest = self.idle.pop(next(iter(self.idle)))
                 oldest.close()
-            self.idle[key] = (time.monotonic() + 15, conn)
+            self.idle[key] = (time.monotonic() + DOH_IDLE, conn)
+            if warmed:
+                self.preconnected += 1
             return True
+
+    def warm(self, name, ip, host):
+        """Prepare TLS only. No DNS question is sent on a background connection."""
+        key = (name, ip, host)
+        with self.lock:
+            if self.closed:
+                return
+            now = time.monotonic()
+            self._prune(key, now)
+            if key in self.idle or self.in_flight[key] or now < self.next_warm:
+                return
+            self.next_warm = now + DOH_WARM_INTERVAL
+        try:
+            conn = _doh_connect(key, time.monotonic() + 2.5)
+        except OSError:
+            return
+        if not self._keep(key, conn, warmed=True):
+            conn.close()
 
     def _exchange(self, key, conn, msg, deadline):
         retained = False
@@ -378,23 +426,31 @@ class DoHPool:
 
     def query(self, name, ip, host, msg, deadline):
         key = (name, ip, host)
-        conn = self._take(key)
-        if conn is not None:
-            try:
-                answer = self._exchange(key, conn, msg, min(deadline, time.monotonic() + 1))
-            except (OSError, http.client.HTTPException):
-                # The resolver or network can silently retire an idle connection.
-                with self.lock:
-                    if self.closed:
-                        raise
-            else:
-                with self.lock:
-                    self.reused += 1
-                return answer
-        with bound_socket(name, ip, 443, socket.SOCK_STREAM, deadline) as sock:
-            sock.settimeout(remaining(deadline))
-            conn = tls_context().wrap_socket(sock, server_hostname=host)
-        return self._exchange(key, conn, msg, deadline)
+        with self.lock:
+            if self.closed:
+                raise OSError("DNS route changed")
+            self._prune(key, time.monotonic())
+            cached = self.idle.pop(key, None)
+            self.in_flight[key] += 1
+        try:
+            if cached:
+                try:
+                    answer = self._exchange(key, cached[1], msg, min(deadline, time.monotonic() + 1))
+                except (OSError, http.client.HTTPException):
+                    # The resolver or network can silently retire an idle connection.
+                    with self.lock:
+                        if self.closed:
+                            raise
+                else:
+                    with self.lock:
+                        self.reused += 1
+                    return answer
+            return self._exchange(key, _doh_connect(key, deadline), msg, deadline)
+        finally:
+            with self.lock:
+                self.in_flight[key] -= 1
+                if not self.in_flight[key]:
+                    del self.in_flight[key]
 
 
 def framed_query(sock, msg, deadline):

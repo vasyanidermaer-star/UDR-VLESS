@@ -238,6 +238,7 @@ class Manager:
         self.servers = {}
         self.requests = self.failed = 0
         self.doh = wire.DoHPool()
+        self.doh_changed = threading.Event()
         self.error = None
         self.initialized = False
 
@@ -254,6 +255,18 @@ class Manager:
                         and any(ip in net for net in wire.scopes(self.settings)))
         except ValueError:
             return False
+
+    def warm_doh(self, stop):
+        while not stop.is_set():
+            with self.lock:
+                settings = self.settings
+                enabled = (settings["router"] or
+                           (settings["intercept"] and settings["intercept_target"] == "proxy"))
+                active, pool = self.active, self.doh
+            if enabled and settings["mode"] == "doh" and active in wire.TUN_IP:
+                pool.warm(active, settings["primary"], settings["primary_host"])
+            self.doh_changed.wait(2)
+            self.doh_changed.clear()
 
     def answer(self, msg, iface, source):
         if not self.allowed(iface, source):
@@ -391,6 +404,8 @@ class Manager:
             with self.lock:
                 self.active = active
                 self.error = NO_BRIDGE if needs_lan and not bridges else None
+                if changed:
+                    self.doh_changed.set()
             self.initialized = True
         except (OSError, RuntimeError, ValueError) as exc:
             with self.lock:
@@ -416,10 +431,12 @@ class Manager:
         with self.lock:
             self.active = None
             self.doh.close()
+            self.doh_changed.set()
         self.listeners(set())
 
     def status(self):
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
                     "requests": self.requests, "failed": self.failed,
-                    "doh_reused": self.doh.reused, "error": self.error}
+                    "doh_reused": self.doh.reused, "doh_preconnected": self.doh.preconnected,
+                    "error": self.error}
