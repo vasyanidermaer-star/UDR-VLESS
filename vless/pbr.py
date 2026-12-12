@@ -17,6 +17,8 @@ RULE = re.compile(
     r"^\s*\d+:\s+from\s+all\s+fwmark\s+(\S+)\s+lookup\s+(\d+)\.(wgclt[0-9]+)(?:\s|$)"
 )
 IFNAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
+FIREWALL_LABEL = re.compile(r"udr-vless\.\d+\.0x[\da-f]+(?:-0x[\da-f]+)?\.\d+\.[\w.-]+")
+DNS_GUARD_LABEL = re.compile(r"udr-vless-dns\.\d+\.[0-9a-f]{16}")
 
 
 def _run(*cmd):
@@ -131,11 +133,10 @@ def _sync_chain(cmd, table, chain, tag, rules):
             continue
         label = args[args.index("--comment") + 1]
         if (after_dns and pos == offset and args[-2:] == ["-j", "DROP"]
-                and re.fullmatch(r"udr-vless-dns\.\d+\.[0-9a-f]{16}", label)):
+                and DNS_GUARD_LABEL.fullmatch(label)):
             offset += 1
             head = offset
-        if pos == head and tag.startswith("udr-vless.") and re.fullmatch(
-                r"udr-vless\.\d+\.0x[\da-f]+(?:-0x[\da-f]+)?\.\d+\.[\w.-]+", label):
+        if pos == head and tag.startswith("udr-vless.") and FIREWALL_LABEL.fullmatch(label):
             head += 1
         if label.startswith(tag):
             old.append((pos, label, args[2:]))
@@ -160,9 +161,8 @@ def firewall_tag(cfg):
     return "udr-vless.%d.%s." % (cfg["table"], cfg["mark"].replace("/", "-"))
 
 
-def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
+def firewall_rules(cfg, active, tunnels=TUNNELS):
     mark = cfg["mark"]
-    tag = firewall_tag(cfg)
     marked = "-m mark --mark " + mark
     forward = []
     if active:
@@ -179,12 +179,17 @@ def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
         for direction in ("i", "o"):
             mss.append((direction + dev, "-%s %s -p tcp -m tcp --tcp-flags SYN,RST SYN "
                         "-j TCPMSS --clamp-mss-to-pmtu" % (direction, dev)))
-    chains = [
+    return [
         ("iptables", "filter", "FORWARD", forward),
         ("ip6tables", "filter", "FORWARD", [("block6", marked + " -j DROP")]),
         ("iptables", "mangle", "FORWARD", mss),
         ("iptables", "nat", "POSTROUTING", nat),
     ]
+
+
+def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
+    tag = firewall_tag(cfg)
+    chains = firewall_rules(cfg, active, tunnels)
     for cmd, table, chain, rules in (reversed(chains) if remove else chains):
         _sync_chain(cmd, table, chain, tag, [] if remove else rules)
 
