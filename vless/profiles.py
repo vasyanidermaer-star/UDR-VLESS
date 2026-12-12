@@ -59,27 +59,31 @@ def worker_lock(profile):
         yield
 
 
-def set_profile(profile, route, main, backup):
+def set_profile(profile, route, main, backup, *, existing=None):
     names, _ = layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
         previous = registry.get(profile, {})
+        if existing is not None and (profile in registry) != existing:
+            raise ValueError("Список профилей изменился. Обновите его.")
         primary = config.read(base / "config.json")
         check_primary_endpoints(primary.get("ips", []))
         route = pbr._validate(route)
         if pbr.detect(route["rail"]) != route:
             raise ValueError("Настройка UniFi изменилась во время ввода.")
+        pbr.require_dedicated(route)
         if overlaps(route, primary):
             raise ValueError("Этот профиль UniFi пересекается с основным маршрутом.")
         require_available(route, registry, profile)
         if previous and any(previous[key] != route[key] for key in ("rail", "table", "mark")):
             raise ValueError("Для другого профиля UniFi выберите отдельный ID.")
-        current = dict(route, enabled=True, main=main.strip(), backup=backup.strip(),
-                       mtu=previous.get("mtu", 1400), recover=previous.get("recover", 60))
-        if "latency_limit_ms" in previous:
-            current["latency_limit_ms"] = config.latency_limit(previous)
+        current = {**previous, **route, "enabled": True,
+                   "main": main.strip() or previous.get("main", ""),
+                   "backup": backup.strip() or previous.get("backup", "")}
+        current.setdefault("mtu", 1400)
+        current.setdefault("recover", 60)
         current["ips"] = [config.link_ip(role, current[role], server["host"], previous)
                           for role, server in zip(config.ROLES, config.settings(current))]
         config.check(base, config.render(current, current["ips"], names), names)
@@ -88,60 +92,64 @@ def set_profile(profile, route, main, backup):
             registry[profile] = dict(current, enabled=False)
             config.save(base / REGISTRY, registry)
             pbr.reconcile(route, None, names)
-        registry[profile] = current
-        config.save(base / REGISTRY, registry)
+        if current != previous:
+            registry[profile] = current
+            config.save(base / REGISTRY, registry)
 
 
-def disable(profile):
+def _entry(registry, profile, rail):
+    entry = registry.get(profile)
+    if entry is None:
+        raise ValueError("Такого профиля нет.")
+    if rail is not None and rail != entry["rail"]:
+        raise ValueError("Профиль изменился. Обновите список.")
+    return entry
+
+
+def disable(profile, *, rail=None):
     layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
-        if profile not in registry:
-            raise ValueError("Такого профиля нет.")
-        registry[profile]["enabled"] = False
-        config.save(base / REGISTRY, registry)
+        entry = _entry(registry, profile, rail)
+        if entry.get("enabled"):
+            entry["enabled"] = False
+            config.save(base / REGISTRY, registry)
 
 
-def swap_roles(profile):
+def swap_roles(profile, *, rail=None):
     names, _ = layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
-        if profile not in registry:
-            raise ValueError("Такого профиля нет.")
-        swapped = config.reversed_roles(registry[profile])
+        swapped = config.reversed_roles(_entry(registry, profile, rail))
         config.check(base, config.render(swapped, swapped["ips"], names), names)
         registry[profile] = swapped
         config.save(base / REGISTRY, registry)
 
 
-def set_latency_limit(profile, value):
+def set_latency_limit(profile, value, *, rail=None):
     layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
-        if profile not in registry:
-            raise ValueError("Такого профиля нет.")
-        entry = dict(registry[profile], latency_limit_ms=value)
+        entry = dict(_entry(registry, profile, rail), latency_limit_ms=value)
         config.latency_limit(entry)
         if entry != registry[profile]:
             registry[profile] = entry
             config.save(base / REGISTRY, registry)
 
 
-def remove(profile):
+def remove(profile, *, rail=None):
     names, _ = layout(profile)
     base = config.BASE
     with worker_lock(profile), (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
-        if profile not in registry:
-            raise ValueError("Такого профиля нет.")
-        route = registry[profile]
+        route = _entry(registry, profile, rail)
         if route["enabled"] or pbr.rail_in_use(route):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
         pbr.cleanup(route, names)
@@ -149,15 +157,23 @@ def remove(profile):
         config.save(base / REGISTRY, registry)
 
 
-def status():
+def status(directory=None, runtime=None):
+    directory = config.BASE if directory is None else directory
+    runtime = config.RUN if runtime is None else runtime
+    try:
+        generation = (directory / REGISTRY).stat().st_mtime_ns
+    except FileNotFoundError:
+        return {}
     result = {}
-    for profile, entry in sorted(read_registry(config.BASE).items()):
-        state = config.read(config.RUN / ("profile-" + profile) / "state.json", {})
+    for profile, entry in sorted(read_registry(directory).items()):
+        state = config.read(runtime / ("profile-" + profile) / "state.json", {})
         names, _ = layout(profile)
         active = state.get("active")
-        fresh = 0 <= time.monotonic() - state.get("stamp", -1e9) < 30
+        fresh = (state.get("generation") == generation
+                 and 0 <= time.monotonic() - state.get("stamp", -1e9) < 30)
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
-        result[profile]["active"] = config.ROLES[names.index(active)] if fresh and active in names else None
+        result[profile]["active"] = (config.ROLES[names.index(active)]
+                                     if fresh and entry["enabled"] and active in names else None)
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
     return result
 

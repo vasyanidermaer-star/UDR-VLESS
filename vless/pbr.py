@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+from pathlib import Path
 
 TUNNELS = ("vlmain", "vlbackup")
 PROTO = "196"  # локальный номер для отличия своих маршрутов при удалении
@@ -75,6 +76,25 @@ def detect(rail=None):
     wan = re.search(r"\bdev\s+(\S+)", route)
     return _validate({"rail": name, "table": int(table), "mark": mark,
                       "wan": wan.group(1) if wan else ""})
+
+
+def rails():
+    return sorted({match[3] for line in _run("ip", "-4", "rule", "show").splitlines()
+                   if (match := RULE.match(line))})
+
+
+def require_dedicated(route, root=Path("/data/awg")):
+    for file in [root / "awg.env", *(root / "route.d").glob("*.env")]:
+        if not file.exists():
+            continue
+        entries = {}
+        for line in file.read_text(errors="replace").splitlines():
+            key, _, value = line.strip().partition("=")
+            entries[key] = value.strip(" '\"")
+        if (entries.get("TABLE") == str(route["table"]) or entries.get("RAIL_IF") == route["rail"]
+                or entries.get("MARK") == route["mark"]):
+            raise ValueError("Профиль занят UDR-Amnezia. Выберите отдельный профиль UniFi.")
+    return route
 
 
 def marks_overlap(first, second):

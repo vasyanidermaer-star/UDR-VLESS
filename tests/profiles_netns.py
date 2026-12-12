@@ -5,10 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, profiles
+from vless import config, monitor, pbr, profile_control, profiles
 
 ROUTE = dict(rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000", wan="wanlab")
 
@@ -47,13 +48,35 @@ def scenario():
     cmd("ip", "-4", "rule", "add", "priority", "1002", "fwmark", ROUTE["mark"], "lookup", "179")
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
+        config.BASE = root
+        config.RUN = run = root / "run"
+        run.mkdir(mode=0o700)
         (root / "xray").symlink_to(Path(os.environ["XRAY_BIN"]).resolve(strict=True))
-        record = dict(ROUTE, enabled=True, recover=2, mtu=1400, latency_limit_ms=1000,
-                      ips=["10.7.0.41", "10.7.0.42"])
-        for role, address in zip(config.ROLES, record["ips"]):
-            record[role] = ("vless://12345678-1234-1234-1234-123456789abc@" + address
-                            + ":443?security=none&type=tcp")
+        config.save(root / "config.json", {"rail": "wgclt1", "table": 178,
+                                          "mark": "0x21640000/0x3ffe0000", "ips": ["10.7.0.11", "10.7.0.12"]})
+        pbr.detect = lambda _: ROUTE.copy()
+        stop = threading.Event()
+        controller = threading.Thread(target=profile_control.serve, args=(stop, run), daemon=True)
+        controller.start()
+        for _ in range(50):
+            if (run / profile_control.SOCKET).exists():
+                break
+            time.sleep(.05)
+        fields = {"id": "1", "rail": ROUTE["rail"]}
+
+        def action(name, **changes):
+            profile_control.request(name, dict(fields, **changes), runtime=run, timeout=10)
+
+        def link(address):
+            return ("vless://12345678-1234-1234-1234-123456789abc@" + address
+                    + ":443?security=none&type=tcp")
+
+        action("set", main=link("10.7.0.41"), backup=link("10.7.0.42"), existing=False)
+        assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+        action("quality", latency_limit_ms=1000)
         registry = root / profiles.REGISTRY
+        record = config.read(registry)["1"]
+        record["recover"] = 2
         config.save(registry, {"1": record})
         process = subprocess.Popen([sys.executable, "-B", __file__, "worker", str(root)])
         state = root / "run/profile-1/state.json"
@@ -81,8 +104,7 @@ def scenario():
             wait_active(names[0], "preferred")
             (root / "fail-main").touch()
             wait_active(names[1], "unavailable")
-            record["enabled"] = False
-            config.save(registry, {"1": record})
+            action("disable")
             wait_active(None)
             assert all(not (Path("/sys/class/net") / name).exists() for name in names)
             assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
@@ -95,7 +117,19 @@ def scenario():
                     process.kill()
                     process.wait()
         assert process.returncode == 0
-    print("Two Xray TUNs verified quality failover, recovery, outage and fail-closed shutdown.")
+        try:
+            action("remove")
+        except ValueError:
+            assert "1" in config.read(registry)
+        else:
+            raise AssertionError("Profile removed while the UniFi rule was still attached")
+        cmd("ip", "-4", "rule", "del", "priority", "1002")
+        action("remove")
+        assert config.read(registry) == {}
+        stop.set()
+        controller.join(timeout=3)
+        assert not controller.is_alive()
+    print("Profile socket verified creation, tuning, failover, shutdown and guarded removal with Xray.")
 
 
 if __name__ == "__main__":

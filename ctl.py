@@ -79,27 +79,11 @@ def rail_file():
     print("Copy the configuration below to rail.conf or download it via SCP.\n")
     print(contents)
 
-def dedicated(route):
-    root = Path("/data/awg")
-    for file in [root / "awg.env", *(root / "route.d").glob("*.env")]:
-        if not file.exists():
-            continue
-        entries = {}
-        for line in file.read_text(errors="replace").splitlines():
-            key, _, value = line.strip().partition("=")
-            entries[key] = value.strip(" '\"")
-        if (entries.get("TABLE") == str(route["table"]) or entries.get("RAIL_IF") == route["rail"]
-                or entries.get("MARK") == route["mark"]):
-            raise ValueError("Профиль уже указан в %s. Создайте отдельный wgcltN для VLESS." % file)
-    return route
-
-
 def choose_rail(name):
     if name:
-        return dedicated(pbr.detect(name))
+        return pbr.require_dedicated(pbr.detect(name))
     while True:
-        rules = subprocess.check_output(["ip", "-4", "rule", "show"], text=True)
-        options = sorted({m[3] for row in rules.splitlines() if (m := pbr.RULE.match(row))})
+        options = pbr.rails()
         if options:
             print("UniFi PBR profiles:", ", ".join(options))
         else:
@@ -112,7 +96,7 @@ def choose_rail(name):
             input("After creating the UniFi PBR rule, press Enter > ")
             continue
         try:
-            return dedicated(pbr.detect(reply))
+            return pbr.require_dedicated(pbr.detect(reply))
         except (RuntimeError, ValueError) as exc:
             print(exc)
 

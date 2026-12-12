@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions, metrics
+from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -218,6 +218,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
             if not post and self.path == "/api/subscriptions":
                 return self.reply(200, {"sources": subscriptions.list_nodes(directory=server.directory)})
+            if not post and self.path == "/api/profiles":
+                current = profiles.status(server.directory)
+                primary_rail = config.read(server.directory / "config.json", {}).get("rail")
+                used = {row["rail"] for row in current.values()} | {primary_rail}
+                return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
                 return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
@@ -225,6 +230,8 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/logout":
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")
+            if post and self.path.startswith("/api/profiles/"):
+                return self.profile_action(self.path.removeprefix("/api/profiles/"), data)
             if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh",
                                       "/api/subscriptions/remove", "/api/subscriptions/apply"):
                 return self.subscription_action(data)
@@ -354,6 +361,19 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "Страница не найдена."})
         except Exception:
             return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
+
+    def profile_action(self, action, data):
+        if not self.server.updating.acquire(blocking=False):
+            return self.reply(409, {"error": "Дождитесь завершения операции."})
+        try:
+            profile_control.request(action, data)
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        except ConnectionError as exc:
+            return self.reply(503, {"error": str(exc)})
+        finally:
+            self.server.updating.release()
+        return self.reply(200, {})
 
     def subscription_action(self, data):
         server = self.server
