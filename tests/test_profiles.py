@@ -1,0 +1,55 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from vless import config, monitor, profiles
+
+
+class ProfileTest(unittest.TestCase):
+    def test_tunnel_names_and_addresses_are_unique(self):
+        names, addresses = set(config.NAMES), set(config.TUN_IP.values())
+        for profile in profiles.IDS:
+            pair, ips = profiles.layout(profile)
+            self.assertFalse(names.intersection(pair))
+            self.assertFalse(addresses.intersection(ips.values()))
+            names.update(pair)
+            addresses.update(ips.values())
+        with self.assertRaises(ValueError):
+            profiles.layout("../1")
+
+    def test_failover_uses_the_profile_pair(self):
+        names, _ = profiles.layout("1")
+        failover = monitor.Failover(names)
+        self.assertEqual(failover.choose(True, True, 0, 60), names[0])
+        for step in range(1, monitor.FAILS + 1):
+            active = failover.choose(False, True, step, 60)
+        self.assertEqual(active, names[1])
+
+    def test_status_omits_urls_and_endpoint_addresses(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cfg = {"enabled": True, "rail": "wgclt2", "table": 179, "mark": "0x21680000/0x3ffe0000",
+                   "main": "private", "backup": "private", "ips": ["192.0.2.1", "192.0.2.2"]}
+            config.save(root / profiles.REGISTRY, {"1": cfg})
+            state = root / "profile-1"
+            state.mkdir()
+            config.save(state / "state.json", {"active": "vlr1b", "stamp": 20})
+            with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
+                    patch.object(profiles.time, "monotonic", return_value=25):
+                result = profiles.status()["1"]
+        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active"})
+        self.assertEqual(result["active"], "backup")
+
+    def test_detach_keeps_config_when_native_rule_is_present(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            path = root / profiles.REGISTRY
+            config.save(path, {"1": {"enabled": False}})
+            with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
+                    patch.object(profiles.pbr, "rail_in_use", return_value=True), \
+                    patch.object(profiles.pbr, "cleanup") as cleanup:
+                with self.assertRaises(ValueError):
+                    profiles.remove("1")
+                cleanup.assert_not_called()
+                self.assertIn("1", profiles.read_registry(root))

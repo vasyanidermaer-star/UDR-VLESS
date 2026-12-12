@@ -15,10 +15,11 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, dnswire, pbr, routeconfig, web
+from vless import config, dnswire, pbr, profiles, routeconfig, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
-         "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json")
+         "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
+         profiles.REGISTRY)
 CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
@@ -105,6 +106,15 @@ def validate(base, stage):
     routeconfig.normalize(cfg.get("routing"))
     if cfg.get("main") or cfg.get("backup"):
         config.check(stage, config.render(cfg, cfg["ips"]))
+    registry = profiles.read_registry(base)
+    if registry:
+        profiles.require_available(cfg, registry)
+    for profile, entry in registry.items():
+        names, _ = profiles.layout(profile)
+        pbr._validate(entry)
+        profiles.require_available(entry, registry, profile)
+        config.integer(entry.get("recover", 60), 0, 86400, "Время возврата")
+        config.check(stage, config.render(entry, entry["ips"], names), names)
     auth = base / "web.auth"
     if auth.exists() and len(auth.read_bytes()) != 48:
         raise ValueError("Повреждён web.auth. Задайте пароль командой passwd; обновление отменено.")

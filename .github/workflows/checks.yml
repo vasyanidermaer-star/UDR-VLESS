@@ -39,7 +39,9 @@ jobs:
           sudo -n python3 tests/dns_netns.py
 
       - name: Routing and failover packet path
-        run: sudo -n python3 tests/routing_netns.py
+        run: |
+          sudo -n python3 tests/routing_netns.py
+          sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
 
       - name: Full upgrades from 1.5.2 and 1.5.3 with preserved admin credentials
         run: |

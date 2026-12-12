@@ -18,6 +18,7 @@ RUN = Path("/run/udr-vless")
 NAMES = ("vlmain", "vlbackup")
 ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
+TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/27")
 
 
 def read(path, default=None):
@@ -105,23 +106,26 @@ def preference(cfg):
     return value
 
 
-def render(cfg, ips):
+def render(cfg, ips, names=NAMES):
     if not isinstance(ips, (list, tuple)) or len(ips) != len(ROLES):
         raise ValueError("Нужны два IPv4-адреса серверов.")
     if ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
     configs = {}
-    for role, name, server, ip in zip(ROLES, NAMES, settings(cfg), ips):
+    for role, name, server, ip in zip(ROLES, names, settings(cfg), ips):
         # The link parser accepts only canonical IPv4 or a non-numeric DNS name.
         if server["host"].replace(".", "").isdigit() and server["host"] != ip:
             raise ValueError("IPv4 сервера не соответствует ссылке.")
-        configs[name] = xray_conf(name, server, _validate_ip(ip), mtu_for(cfg, role), cfg["wan"])
+        address = _validate_ip(ip)
+        if names != NAMES and ipaddress.IPv4Address(address) in TUN_NETWORK:
+            raise ValueError("IPv4 сервера совпадает с диапазоном дополнительных TUN.")
+        configs[name] = xray_conf(name, server, address, mtu_for(cfg, role), cfg["wan"])
     return configs
 
 
-def check(directory, configs):
+def check(directory, configs, names=NAMES):
     # A mixed VPS plan preflights only the manually supplied or retained channel.
-    if not configs or set(configs) - set(NAMES):
+    if not configs or set(configs) - set(names):
         raise ValueError("Некорректный набор конфигураций Xray.")
     # The files are never passed as strings on the command line. Suppress
     # Xray diagnostics, which can quote invalid tokens or parts of the URI.
@@ -135,22 +139,26 @@ def check(directory, configs):
             except (OSError, subprocess.TimeoutExpired):
                 raise ValueError("Не удалось запустить проверку Xray.") from None
             if result.returncode:
-                which = "основного" if name == "vlmain" else "резервного"
+                which = "основного" if name == names[0] else "резервного"
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
            mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None,
            planned_ips=None):
+    from .profiles import check_primary_endpoints, read_registry, require_available
+
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = read(target, {})
+        registry = read_registry(directory)
         if expected is not None and old != expected:
             raise ValueError("Конфигурация UDR изменилась во время установки. Проверьте её и повторите настройку VPS.")
         cfg = old.copy()
         if route is not None:
+            require_available(route, registry)
             cfg.update(route)
         if not cfg.get("rail"):
             raise ValueError("Сначала выберите отдельный профиль PBR в мастере установки.")
@@ -192,6 +200,8 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
                 ips = [link_ip(key, cfg[key], server["host"], snapshot)
                        for key, server in zip(ROLES, servers)]
             cfg["ips"] = ips
+            if registry:
+                check_primary_endpoints(ips)
             check(directory, render(cfg, ips))
         if cfg != old:
             if old.get("main") and any(cfg[k] != old[k] for k in ROLES):
