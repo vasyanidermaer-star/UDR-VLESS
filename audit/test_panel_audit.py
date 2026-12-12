@@ -158,7 +158,12 @@ class PanelAudit(unittest.TestCase):
         status, original, etag = self.call("status")
         self.assertEqual(status, 200)
         draft = dict(original["routing"], list_path="direct")
-        self.assertTrue(all(len(v) <= 8192 for v in draft.values()))
+        self.assertIs(draft["geoip_cn"], True)
+        self.assertIs(draft["geourl_cn"], False)
+        for key, value in draft.items():
+            if key not in ("geoip_cn", "geourl_cn"):
+                self.assertIsInstance(value, str, key)
+                self.assertLessEqual(len(value), 8192, key)
         status, body, _ = self.call("routing", draft, etag)
         self.assertEqual(status, 200, body)
         self.assertEqual(config.read(self.path)["routing"], draft)
