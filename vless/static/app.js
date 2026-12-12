@@ -211,15 +211,20 @@ function showMetrics(data) {
 function toolButtons() {
   const kind = el("tool-kind").value, role = el("tool-role").value;
   el("tool-role-label").hidden = kind === "bulk";
+  el("tool-profile-label").hidden = kind !== "trace";
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
   const inactive = latest?.active && latest.active !== (role === "main" ? "vlmain" : "vlbackup");
-  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !latest?.[role]?.host) ||
+  const profile = el("tool-profile").value;
+  const channelReady = kind === "trace" && profile !== "primary" ?
+    profileView?.profiles[profile]?.enabled : latest?.[role]?.host;
+  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !channelReady) ||
     (kind === "mtu" && (!inactive || !latest?.[role === "main" ? "backup" : "main"]?.ok));
   el("tool-hint").textContent = kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
     kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый основной и резервный канал." :
+    kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
     "UDP DNS проверяется запросом к 1.1.1.1:53, отдельно от HTTPS и внешнего IP.";
 }
 function showTool(job) {
@@ -253,6 +258,23 @@ function showTool(job) {
           lines.push(parts.join(" · "));
         }
       }
+    }
+  }
+  if (r && job.kind === "trace") {
+    const errors = {
+      wan_route_unavailable: "Не найден маршрут через WAN профиля.",
+      traceroute_missing: "На UDR отсутствует traceroute с поддержкой TCP.",
+      traceroute_timeout: "Истекло время трассировки.",
+      traceroute_failed: "Не удалось выполнить TCP-трассировку.",
+      invalid_result: "Получен неполный вывод traceroute.",
+    };
+    const profile = r.profile === "primary" ? "Основной профиль" : "Профиль " + r.profile;
+    lines.push(profile + " · " + names[r.role]);
+    if (r.error) lines.push(errors[r.error] || "Ошибка трассировки.");
+    else if (r.reached) lines.push("Адрес назначения ответил.");
+    for (const hop of r.hops) {
+      lines.push(hop.hop + " · " + (hop.rtt_ms == null ? "нет ответа" : hop.rtt_ms + " мс")
+        + (hop.annotation ? " · " + hop.annotation : ""));
     }
   }
   if (r && job.kind === "mtu") {
@@ -444,6 +466,7 @@ function signedOut() {
   showSubscriptions({});
   el("sub-result").textContent="";
   profileView = null;
+  el("tool-profile").replaceChildren(new Option("Основной профиль", "primary"));
   el("profiles-form").reset();
   el("profiles-panel").open = false;
   el("profile-id").replaceChildren();
@@ -560,6 +583,12 @@ async function loadProfiles() {
     return new Option(row ? number + " · " + row.rail : number + " · свободен", number);
   }));
   select.value = id;
+  const traceProfile = el("tool-profile"), selected = traceProfile.value;
+  traceProfile.replaceChildren(new Option("Основной профиль", "primary"),
+    ...Object.entries(data.profiles).filter(([, row]) => row.enabled)
+      .map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
+  if (Array.from(traceProfile.options).some(option => option.value === selected)) traceProfile.value = selected;
+  toolButtons();
   showProfileSelection();
 }
 
@@ -982,11 +1011,14 @@ el("dns-config").onsubmit = async event => {
   } catch(e) {saveError(e,"dns",dnsResult);}
   finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
 };
-el("tools").oninput = toolButtons;
+el("tools").oninput = () => {
+  toolButtons();
+  if (el("tool-kind").value === "trace" && !profileView) refreshProfiles();
+};
 el("tools").onsubmit = async event => {
   event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
   const kind = el("tool-kind").value, role = el("tool-role").value;
-  const request = kind === "bulk" ? {kind} :
+  const request = kind === "bulk" ? {kind} : kind === "trace" ? {kind, role, profile:el("tool-profile").value} :
     {kind,role,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
   if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();

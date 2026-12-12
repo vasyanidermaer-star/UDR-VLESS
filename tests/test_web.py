@@ -400,6 +400,28 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(result["result"], report)
             run.assert_called_once_with(mib=3, samples=1, timeout=12)
 
+    def test_trace_job_requires_session_csrf_and_fixed_parameters(self):
+        data = {"kind": "trace", "profile": "1", "role": "backup"}
+        self.assertEqual(self.call("/api/tools/start", data)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call("/api/tools/start", data)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        for bad in (dict(data, host="127.0.0.1"), dict(data, show_addresses=True),
+                    dict(data, profile="9"), dict(data, role="wan")):
+            self.assertEqual(self.call("/api/tools/start", bad)[0], 400)
+        result = {"profile": "1", "role": "backup", "reached": False, "hops": [{"hop": 1, "rtt_ms": None}]}
+        with patch("vless.web.routecheck.request_trace", return_value=result) as trace:
+            self.assertEqual(self.call("/api/tools/start", data)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            job = json.loads(body)
+            self.assertFalse(job["ok"])
+            self.assertEqual(job["kind"], "trace")
+            self.assertEqual(job["result"], result)
+            trace.assert_called_once_with("1", "backup", directory=self.dir)
+
     def test_vps_access_control_and_scan(self):
         host = {"host": "192.0.2.20", "ssh_port": 2222}
         job = {"main": host}
