@@ -492,6 +492,7 @@ function signedOut() {
   clearSecrets();
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
+  resetAccess();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -879,7 +880,11 @@ function display(data) {
   el("dashboard").hidden = el("logout").hidden = false;
   el("login").hidden = true;
   const current = data.running && {vlmain:"main", vlbackup:"backup"}[data.active];
-  const setup = !data.main.host || !data.backup.host;
+  const limited = Boolean(data.role && data.role !== "admin");
+  el("dashboard").toggleAttribute("data-limited", limited);
+  el("limited-profiles").hidden = !limited;
+  el("operator-controls").hidden = data.role !== "operator";
+  const setup = limited ? !data.rail : !data.main.host || !data.backup.host;
   el("channels").hidden = setup;
   el("profiles-panel").hidden = setup;
   latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
@@ -902,7 +907,7 @@ function display(data) {
     const state = card.querySelector(".state");
     state.dataset.ok = ok;
     state.textContent = ok == null ? "Нет данных" : ok ? "Доступен" : "Недоступен";
-    card.querySelector(".address").textContent = item.host ? item.host + ":" + item.port : "Не настроен";
+    card.querySelector(".address").textContent = limited ? "Адрес скрыт" : item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
     card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
     card.querySelector(".probe-details").textContent = probeSummary(item.quality);
@@ -939,6 +944,7 @@ async function refresh() {
     if (n !== sequence || !tool) return;
     message("");
     display(state);
+    if (state.role && state.role !== "admin") await showLimited(state);
     displayJob(job);
     showTool(tool);
     buttons();
@@ -949,17 +955,138 @@ async function refresh() {
   if (n === sequence) timer = setTimeout(refresh, running || toolRunning ? 2000 : 5000);
 }
 
+let accessBusy = false, touchTime = 0, operatorEntries = {};
+const roleNames = {admin:"Администратор", operator:"Оператор", viewer:"Просмотр"};
+function clearAccessInputs() {
+  for (const id of ["factor-code", "access-password", "access-new", "access-repeat"]) el(id).value = "";
+}
+function resetAccess() {
+  clearAccessInputs();
+  operatorEntries = {};
+  el("access-panel").open = false;
+  el("factor-secret").hidden = el("factor-finish").hidden = el("factor-code-wrap").hidden = true;
+  el("access-name").value = el("cert-host").value = "";
+  el("user-controls").hidden = true;
+  for (const id of ["session-list", "user-list", "factor-key", "access-result", "account-status",
+                     "limited-state", "operator-profile", "operator-result"]) el(id).replaceChildren();
+}
+async function showLimited(state) {
+  const view = await api("profiles");
+  if (!view) return;
+  operatorEntries = {primary:{rail:state.rail, enabled:!!state.rail, active:({vlmain:"main", vlbackup:"backup"})[state.active]},
+                     ...view.profiles};
+  const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
+  el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " + (names[item.active] || "нет канала")).join("\n");
+  const select = el("operator-profile"), old = select.value;
+  select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
+  if (operatorEntries[old]?.enabled) select.value = old;
+}
+el("operator-submit").onclick = async () => {
+  const id = el("operator-profile").value, role = el("operator-role").value;
+  if (!operatorEntries[id] || !confirm("Изменить временный приоритет " + operatorEntries[id].rail + "?")) return;
+  el("operator-submit").disabled = true;
+  try {
+    if (await api("profiles/priority", {id, rail:operatorEntries[id].rail, role, seconds:role === "auto" ? 0 : 300}))
+      el("operator-result").textContent = "Команда принята.";
+  } catch (error) { el("operator-result").textContent = error.message; }
+  finally { el("operator-submit").disabled = false; }
+};
+function accountLine(text, label, action) {
+  const line = document.createElement("div");
+  line.className = "row";
+  const status = document.createElement("span");
+  status.textContent = text; line.append(status);
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button"; button.className = "quiet"; button.textContent = label;
+    button.onclick = action; line.append(button);
+  }
+  return line;
+}
+function showAccounts(data) {
+  el("account-status").textContent = data.user + " · " + roleNames[data.role] + (data.totp ? " · TOTP включён" : " · TOTP выключен");
+  el("user-controls").hidden = data.role !== "admin";
+  el("cert-mode").value = data.certificate?.mode || "local";
+  el("cert-host").value = data.certificate?.hostname || "";
+  el("cert-host-wrap").hidden = el("cert-mode").value === "local";
+  el("factor-begin").hidden = data.totp;
+  el("factor-disable").hidden = !data.totp;
+  el("factor-code-wrap").hidden = !data.totp;
+  el("factor-secret").hidden = el("factor-finish").hidden = true;
+  el("factor-key").textContent = "";
+  el("user-list").replaceChildren(...data.users.filter(row => row.role !== "admin").map(row =>
+    accountLine([row.name,roleNames[row.role],row.totp ? "TOTP" : ""].filter(Boolean).join(" · "), "Удалить", () => {
+      if (confirm("Удалить пользователя " + row.name + "?")) changeAccess("users/remove", {name:row.name});
+    })));
+  el("session-list").replaceChildren(...data.sessions.map(row =>
+    accountLine([row.user, row.ip, new Date(row.started*1000).toLocaleString("ru-RU"), row.current ? "этот сеанс" : ""].filter(Boolean).join(" · "),
+      "Завершить", row.current ? null : () => changeAccess("session/revoke", {id:row.id}))));
+}
+async function changeAccess(action = "", data = {}) {
+  if (accessBusy) return;
+  accessBusy = true;
+  const result = el("access-result");
+  result.textContent = "";
+  if (action && !["totp/finish","session/revoke"].includes(action)) data.password = el("access-password").value;
+  if (action) clearAccessInputs();
+  try {
+    if (action) {
+      const updated = await api(action, data);
+      if (!updated) return;
+      if (action === "certificate") {
+        signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + "/"); return;
+      }
+      if (updated.reauth) {
+        signedOut(); message("Настройки TOTP изменены. Войдите заново со следующим кодом, если он включён."); return;
+      }
+      if (updated.secret) {
+        el("factor-secret").hidden = el("factor-code-wrap").hidden = el("factor-finish").hidden = false;
+        el("factor-key").textContent = updated.secret; el("factor-code").focus(); return;
+      }
+      result.textContent = "Сохранено.";
+    }
+    const view = await api("access");
+    if (view) showAccounts(view);
+  } catch (error) { result.textContent = error.message; }
+  finally { accessBusy = false; }
+}
+el("access-panel").ontoggle = () => {
+  if (el("access-panel").open) changeAccess();
+  else {clearAccessInputs(); el("factor-key").textContent = "";}
+};
+el("cert-mode").onchange = () => { el("cert-host-wrap").hidden = el("cert-mode").value === "local"; };
+el("cert-apply").onclick = () => {
+  const mode = el("cert-mode").value;
+  const hostname = mode === "local" ? "" : el("cert-host").value.trim();
+  if (confirm("Сменить сертификат и завершить все сеансы панели?")) changeAccess("certificate", {mode,hostname});
+};
+el("access-refresh").onclick = () => changeAccess();
+el("factor-begin").onclick = () => changeAccess("totp/begin");
+el("factor-finish").onclick = () => changeAccess("totp/finish", {code:el("factor-code").value});
+el("factor-disable").onclick = () => {
+  if (confirm("Отключить двухфакторную защиту?")) changeAccess("totp/disable", {code:el("factor-code").value});
+};
+el("access-save").onclick = () => {
+  if (el("access-new").value !== el("access-repeat").value) { el("access-result").textContent = "Пароли не совпадают."; return; }
+  changeAccess("users/set", {name:el("access-name").value, role:el("access-role").value, new_password:el("access-new").value});
+};
+for (const event of ["keydown", "pointerdown"]) document.addEventListener(event, e => {
+  if (!token || !e.isTrusted || Date.now() - touchTime < 60000) return;
+  touchTime = Date.now();
+  api("session/touch", {}).catch(() => {});
+});
+
 el("login").onsubmit = async event => {
   event.preventDefault();
   const submit = el("login").querySelector("button");
   submit.disabled = true;
   try {
-    await api("login", {user:el("user").value, password:el("password").value});
+    await api("login", {user:el("user").value, password:el("password").value, code:el("login-code").value});
     await refresh();
   } catch (e) {
     message(e.message);
   } finally {
-    el("password").value = "";
+    el("password").value = ""; el("login-code").value = "";
     submit.disabled = false;
   }
 };

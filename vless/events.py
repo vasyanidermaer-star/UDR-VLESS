@@ -17,6 +17,7 @@ login logout configure tuning channels/swap routing routing/refresh dns vps/setu
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 history/export history/restore tools/start routing/check traffic/settings
+users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate
 """.split())
 
 
@@ -85,6 +86,8 @@ def cli_action(args):
     command = args.cmd
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
                    "domain", "trace", "bench", "bulk-check", "dashboard", "events"):
+        return None
+    if command == "certificate" and (args.mode == "status" or args.check):
         return None
     if command in ("routing", "dns") and not (args.off or args.config):
         return None

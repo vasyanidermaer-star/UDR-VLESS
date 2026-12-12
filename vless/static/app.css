@@ -156,6 +156,12 @@ details p {padding-left:16px}
 .country-picker input {flex:none;width:16px;height:16px;accent-color:var(--blue)}
 #rt-result[data-ok="false"],#rt-status[data-ok="false"] {color:var(--alert)}
 #rt-result[data-ok="true"] {color:var(--ok)}
+#dashboard[data-limited] :is(#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#factor-key {display:block;letter-spacing:1px;padding:12px;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px}
+#access-panel .row {margin:8px 0;flex-wrap:wrap}
+#access-panel h3 {margin-top:20px}
+#session-list .row,#user-list .row {padding:8px 0;border-bottom:1px solid var(--line)}
+#limited-state {white-space:pre-line}
 #lan-picker .row {flex-wrap:wrap;margin:10px 0}
 #rt-device {margin:8px 0;max-height:300px;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))}
 #rt-device label {padding:8px;align-items:flex-start;overflow-wrap:anywhere;border-radius:6px}
