@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
-from vless import backup, backup_schedule
+from vless import backup, backup_remote, backup_schedule
 from vless.config import BASE, read, save
 
 
@@ -366,6 +366,16 @@ def main():
     schedule_set.add_argument("--keep", type=int, default=7)
     for action in ("status", "run", "off"):
         schedule_actions.add_parser(action)
+    remote = actions_backup.add_parser("remote", help="Отправка зашифрованных копий на VPS по SFTP")
+    remote_actions = remote.add_subparsers(dest="remote_action", required=True)
+    remote_set = remote_actions.add_parser("set")
+    remote_set.add_argument("--ip", required=True)
+    remote_set.add_argument("--port", type=int, default=22)
+    remote_set.add_argument("--user", required=True)
+    remote_set.add_argument("--directory", required=True)
+    remote_set.add_argument("--fingerprint", required=True)
+    for action in ("key", "status", "sync", "off"):
+        remote_actions.add_parser(action)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=("main", "backup", "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
@@ -464,6 +474,20 @@ def main():
             else:
                 backup_schedule.disable()
                 print("Расписание отключено.")
+        elif args.backup_action == "remote":
+            if args.remote_action == "key":
+                print(backup_remote.public_key())
+            elif args.remote_action == "set":
+                backup_remote.configure(args.ip, args.port, args.user, args.directory, args.fingerprint)
+                print("Внешнее хранилище SFTP настроено.")
+            elif args.remote_action == "status":
+                print(json.dumps(backup_remote.status(), ensure_ascii=False))
+            elif args.remote_action == "sync":
+                sent = backup_remote.sync()
+                print("Копия отправлена: " + sent if sent else "Очередь отправки пуста.")
+            else:
+                backup_remote.disable()
+                print("Отправка на VPS отключена.")
         else:
             passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
             if args.backup_action == "inspect":

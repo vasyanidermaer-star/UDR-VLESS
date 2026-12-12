@@ -20,6 +20,7 @@ MAX_MEMBERS = 256
 MAGIC_NAME = "UDR-VLESS-BACKUP"
 MAGIC = b"UDR-VLESS backup 1\n"
 AUTH_ENVELOPED = bytes.fromhex("060b2a864886f70d0109100117")
+PORTABLE_STATE = tuple(name for name in upgrade.STATE if name != config.BACKUP_REMOTE)
 
 
 def _lock(path, mode):
@@ -76,12 +77,12 @@ def _member_name(name, directory):
     if any(part in (".", "..") or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", part) for part in parts):
         return False
     return ((parts[0] == "ssh" and (len(parts) > 1 or directory))
-            or (len(parts) == 1 and name != "ssh" and name in upgrade.STATE and not directory))
+            or (len(parts) == 1 and name != "ssh" and name in PORTABLE_STATE and not directory))
 
 
 def _tar(base):
     with _lock(base / ".config.lock", fcntl.LOCK_SH):
-        before = upgrade.signature(base)
+        before = upgrade.signature(base, PORTABLE_STATE)
         if "config.json" not in before or len(before) >= MAX_MEMBERS:
             raise ValueError("Нет конфигурации или слишком много файлов для резервной копии.")
         actual = {}
@@ -90,7 +91,7 @@ def _tar(base):
             marker = tarfile.TarInfo(MAGIC_NAME)
             marker.mode, marker.size = 0o600, len(MAGIC)
             archive.addfile(marker, io.BytesIO(MAGIC))
-            for path, directory in upgrade._entries(base, upgrade.STATE):
+            for path, directory in upgrade._entries(base, PORTABLE_STATE):
                 name = path.relative_to(base).as_posix()
                 if not _member_name(name, directory):
                     raise ValueError("Недопустимый путь в настройках резервной копии.")
@@ -110,7 +111,7 @@ def _tar(base):
                     member.mode, member.size = 0o600, size
                     archive.addfile(member, io.BytesIO(data))
                     actual[name] = ("file", hashlib.sha256(data).hexdigest())
-        if actual != before or upgrade.signature(base) != before:
+        if actual != before or upgrade.signature(base, PORTABLE_STATE) != before:
             raise ValueError("Настройки изменились во время резервного копирования.")
         if output.tell() > MAX_ARCHIVE:
             raise ValueError("Настройки превышают предельный размер архива.")
@@ -276,14 +277,16 @@ def _restore_state(base, staged):
             upgrade.service("stop", name)
         before = upgrade.snapshot(base, backup)
         expected = upgrade.signature(staged)
-        for name in upgrade.STATE:
+        for name in PORTABLE_STATE:
             if (base / name).exists():
                 os.replace(base / name, retired / name)
                 moved.append(name)
             if (staged / name).exists():
                 os.replace(staged / name, base / name)
                 deployed.append(name)
-        if upgrade.signature(retired) != before or upgrade.signature(base) != expected:
+        previous = {name: digest for name, digest in before.items() if name != config.BACKUP_REMOTE}
+        if (upgrade.signature(retired, PORTABLE_STATE) != previous
+                or upgrade.signature(base, PORTABLE_STATE) != expected):
             raise RuntimeError("Содержимое настроек изменилось во время восстановления.")
         for path in (retired, staged, base):
             upgrade._sync_dir(path)
