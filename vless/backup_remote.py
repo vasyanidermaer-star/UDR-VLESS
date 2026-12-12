@@ -1,4 +1,4 @@
-"""Transfer encrypted scheduled archives over pinned, key-only SFTP."""
+"""Send and retrieve encrypted archives over pinned, key-only SFTP."""
 
 import fcntl
 import hashlib
@@ -15,11 +15,13 @@ import time
 from . import backup, config, ssh, upgrade
 
 PLAN = config.BACKUP_REMOTE
-KEY = "backup_ed25519"
+KEY = config.BACKUP_SFTP_KEY
 RECEIPTS = ".offsite.json"
 ERROR = "backup-remote-error.json"
 INTERVAL = 60
+MAX_LISTING = 4 * 1024 * 1024
 ARCHIVE = re.compile(r"udr-[0-9a-f]{64}-\d{8}T\d{6}Z-[0-9a-f]{12}\.cms")
+REMOTE_ARCHIVE = re.compile(r"udr-([0-9a-f]{64})\.cms")
 
 
 def _target(data):
@@ -123,12 +125,49 @@ def _command(plan, key, work):
             plan["user"] + "@" + plan["ip"]]
 
 
-def _batch(command, work, lines, timeout=90):
-    return ssh._execute(command, work, data=("\n".join(lines) + "\n").encode("ascii"), timeout=timeout)
+def _batch(command, work, lines, timeout=90, **kwargs):
+    return ssh._execute(command, work, data=("\n".join(lines) + "\n").encode("ascii"), timeout=timeout, **kwargs)
 
 
 def _sftp_quote(path):
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _read_remote(base, work, lines, *, limit=None, **options):
+    with backup._lock(base / "install.lock", fcntl.LOCK_SH), _lock(base):
+        plan = settings(base)
+        if not plan:
+            raise ValueError("Сначала настройте внешний VPS.")
+        command = _command(plan, _identity(base), work)
+        if limit is not None:
+            command = ["prlimit", f"--fsize={limit}:{limit}", "--", *command]
+        rc, output = _batch(command, work, ["cd " + plan["directory"], *lines], **options)
+    if rc == 255:
+        raise ValueError("Не удалось подключиться к SFTP с сохранённым отпечатком.")
+    if rc:
+        raise ValueError("Не удалось прочитать данные по SFTP. Проверьте каталог, имя и размер архива.")
+    return output
+
+
+def list_archives(*, base=config.BASE):
+    with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as temp:
+        output = _read_remote(base, Path(temp), ["ls -1"], max_output=MAX_LISTING)
+    return sorted({name for name in output.decode("ascii", errors="replace").split("\n")
+                   if REMOTE_ARCHIVE.fullmatch(name)})
+
+
+def restore(archive, recipient, key, passphrase=None, *, base=config.BASE):
+    match = REMOTE_ARCHIVE.fullmatch(archive)
+    if not match:
+        raise ValueError("Укажите имя архива из команды backup remote list.")
+    with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as temp:
+        work = Path(temp)
+        downloaded = work / "incoming.cms"
+        _read_remote(base, work, [f"get {archive} {_sftp_quote(downloaded)}"], limit=backup.MAX_ARCHIVE + 16384)
+        if not downloaded.is_file() or upgrade._hash(downloaded) != match[1]:
+            raise ValueError("SHA-256 скачанной копии не совпадает с именем файла.")
+        # The transfer locks must be released before restore takes install.lock exclusively.
+        return backup.restore(downloaded, recipient, key, passphrase, base)
 
 
 def _send(source, plan, identity):

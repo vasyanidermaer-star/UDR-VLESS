@@ -76,3 +76,47 @@ class OffsiteBackup(unittest.TestCase):
                 config.save(self.base / remote.PLAN, dict(self.plan, **{field: invalid}))
                 with self.assertRaises(ValueError):
                     remote.settings(self.base)
+
+    def test_list_filters_partial_and_unrelated_paths(self):
+        first = "udr-" + "0" * 64 + ".cms"
+        second = "udr-" + "b" * 64 + ".cms"
+        listing = f"sftp> ls -1\n{second}\n.{second}.part\nother/{first}\n{first}\n{second}\n"
+        with patch.object(remote, "_identity", return_value=self.base / "unused"), \
+                patch.object(remote, "_batch", return_value=(0, listing.encode())) as batch:
+            self.assertEqual(remote.list_archives(base=self.base), [first, second])
+        self.assertEqual(batch.call_args.args[2], ["cd /incoming", "ls -1"])
+        self.assertIn("-oStrictHostKeyChecking=yes", batch.call_args.args[0])
+
+    def test_restore_checks_transfer_and_digest_before_applying(self):
+        cipher = schedule.run_now(**self.options).read_bytes()
+        name = "udr-" + hashlib.sha256(cipher).hexdigest() + ".cms"
+        cert, key = self.base / "cert.pem", self.base / "key.pem"
+
+        def apply(archive, recipient, identity, passphrase, base):
+            self.assertEqual(archive.read_bytes(), cipher)
+            self.assertEqual((recipient, identity, passphrase, base), (cert, key, "secret", self.base))
+            with backup._lock(base / "install.lock", remote.fcntl.LOCK_EX):
+                return archive
+
+        for result, payload in ((0, cipher), (0, b"tampered"), (1, cipher), (255, cipher)):
+            with self.subTest(result=result, valid_payload=payload == cipher):
+                def transfer(command, work, lines):
+                    self.assertIn(f"--fsize={backup.MAX_ARCHIVE + 16384}:{backup.MAX_ARCHIVE + 16384}", command)
+                    self.assertEqual(lines, ["cd /incoming", f"get {name} {remote._sftp_quote(work / 'incoming.cms')}"])
+                    (work / "incoming.cms").write_bytes(payload)
+                    return result, b""
+
+                with patch.object(remote, "_identity", return_value=self.base / "unused"), \
+                        patch.object(remote, "_batch", side_effect=transfer) as batch, \
+                        patch.object(backup, "restore", side_effect=apply) as restore:
+                    with self.assertRaises(ValueError):
+                        remote.restore("../" + name, cert, key, base=self.base)
+                    batch.assert_not_called()
+                    if result or payload != cipher:
+                        with self.assertRaises(ValueError):
+                            remote.restore(name, cert, key, "secret", base=self.base)
+                        restore.assert_not_called()
+                    else:
+                        temporary_archive = remote.restore(name, cert, key, "secret", base=self.base)
+                        restore.assert_called_once()
+                        self.assertFalse(temporary_archive.exists())
