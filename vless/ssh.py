@@ -57,7 +57,7 @@ def _folder(directory):
     return folder
 
 
-def _execute(cmd, work, data=b"", password=b"", timeout=300):
+def _execute(cmd, work, data=b"", password=b"", timeout=300, *, max_output=65536):
     """Bound stdin, stdout and authentication to the same process deadline."""
     env = dict(_ENV)
     with selectors.DefaultSelector() as queue, contextlib.ExitStack() as stack:
@@ -99,7 +99,7 @@ def _execute(cmd, work, data=b"", password=b"", timeout=300):
                         if not chunk:
                             return proc.wait(timeout=max(.01, deadline - time.monotonic())), bytes(output)
                         output.extend(chunk)
-                        if len(output) > 65536:
+                        if len(output) > max_output:
                             raise _Failure(_BAD)
         finally:
             if proc.poll() is None:

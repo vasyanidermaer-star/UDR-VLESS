@@ -117,3 +117,18 @@ class BackupTest(unittest.TestCase):
                 backup.restore(self.archive, self.cert, self.key, "unit-test-only", self.base)
             service.assert_not_called()
         self.assertEqual(config.read(self.base / "config.json")["table"], 180)
+
+    def test_restore_keeps_the_key_for_the_current_sftp_destination(self):
+        key = self.base / "ssh" / config.BACKUP_SFTP_KEY
+        key.write_bytes(b"old-sftp-key")
+        backup.export(self.archive, self.cert, base=self.base)
+        key.write_bytes(b"current-sftp-key")
+        plan = {"destination": "local"}
+        config.save(self.base / config.BACKUP_REMOTE, plan)
+        with patch("vless.pbr.detect", return_value=ROUTE), \
+                patch("vless.upgrade.service_state", return_value="inactive"):
+            before = backup.restore(self.archive, self.cert, self.key, "unit-test-only", self.base)
+        self.assertEqual(key.read_bytes(), b"current-sftp-key")
+        self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+        self.assertEqual(config.read(self.base / config.BACKUP_REMOTE), plan)
+        self.assertEqual((before / "ssh" / key.name).read_bytes(), b"current-sftp-key")

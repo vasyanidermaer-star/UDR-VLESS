@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -312,6 +313,25 @@ def _restore_state(base, staged):
     return original
 
 
+def _preserve_sftp_key(base, staged):
+    # The destination settings are local and are excluded from portable archives.
+    # Keep the private key for those settings even when restoring an older archive.
+    source = base / "ssh" / config.BACKUP_SFTP_KEY
+    if not (base / config.BACKUP_REMOTE).is_file() or not source.exists():
+        return
+    if source.parent.is_symlink() or source.is_symlink() or not source.is_file():
+        raise ValueError("Некорректен действующий ключ SFTP.")
+    target = staged / "ssh" / config.BACKUP_SFTP_KEY
+    target.parent.mkdir(mode=0o700, exist_ok=True)
+    with source.open("rb") as src, target.open("wb") as out:
+        os.fchmod(out.fileno(), 0o600)
+        shutil.copyfileobj(src, out)
+        out.flush()
+        os.fsync(out.fileno())
+    upgrade._sync_dir(target.parent)
+    upgrade._sync_dir(staged)
+
+
 def restore(source, recipient, key, passphrase=None, base=config.BASE):
     with _lock(base / "install.lock", fcntl.LOCK_EX):
         with tempfile.TemporaryDirectory(prefix=".udr-backup-", dir=base) as temp:
@@ -319,4 +339,5 @@ def restore(source, recipient, key, passphrase=None, base=config.BASE):
             staged.mkdir(mode=0o700)
             _validated(source, recipient, key, passphrase, staged, base)
             with _lock(base / ".config.lock", fcntl.LOCK_EX):
+                _preserve_sftp_key(base, staged)
                 return _restore_state(base, staged)

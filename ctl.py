@@ -349,13 +349,17 @@ def main():
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
+
+    def decryption_options(command):
+        command.add_argument("--key", type=Path, required=True)
+        command.add_argument("--ask-key-passphrase", action="store_true")
+
     for action in ("export", "inspect", "unpack", "restore"):
         command = actions_backup.add_parser(action)
         command.add_argument("archive", type=Path)
         command.add_argument("--recipient", type=Path, required=True)
         if action != "export":
-            command.add_argument("--key", type=Path, required=True)
-            command.add_argument("--ask-key-passphrase", action="store_true")
+            decryption_options(command)
         if action == "unpack":
             command.add_argument("destination", type=Path)
     scheduled = actions_backup.add_parser("schedule", help="Локальные копии по расписанию")
@@ -366,7 +370,7 @@ def main():
     schedule_set.add_argument("--keep", type=int, default=7)
     for action in ("status", "run", "off"):
         schedule_actions.add_parser(action)
-    remote = actions_backup.add_parser("remote", help="Отправка зашифрованных копий на VPS по SFTP")
+    remote = actions_backup.add_parser("remote", help="Отправка и восстановление копий по SFTP")
     remote_actions = remote.add_subparsers(dest="remote_action", required=True)
     remote_set = remote_actions.add_parser("set")
     remote_set.add_argument("--ip", required=True)
@@ -374,8 +378,12 @@ def main():
     remote_set.add_argument("--user", required=True)
     remote_set.add_argument("--directory", required=True)
     remote_set.add_argument("--fingerprint", required=True)
-    for action in ("key", "status", "sync", "off"):
+    for action in ("key", "status", "sync", "off", "list"):
         remote_actions.add_parser(action)
+    remote_restore = remote_actions.add_parser("restore")
+    remote_restore.add_argument("archive")
+    remote_restore.add_argument("--recipient", type=Path, required=True)
+    decryption_options(remote_restore)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=("main", "backup", "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
@@ -466,7 +474,19 @@ def main():
     elif args.cmd == "run":
         monitor.run()
     elif args.cmd == "backup":
-        if args.backup_action == "export":
+        from_remote = args.backup_action == "remote" and args.remote_action == "restore"
+        if args.backup_action == "restore" or from_remote:
+            passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
+
+            def interrupt(*_):
+                raise KeyboardInterrupt
+
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, interrupt)
+            restore = backup_remote.restore if from_remote else backup.restore
+            original = restore(args.archive, args.recipient, args.key, passphrase)
+            print("Настройки восстановлены. Прежняя конфигурация сохранена в " + str(original))
+        elif args.backup_action == "export":
             backup.export(args.archive, args.recipient)
             print("Зашифрованная копия сохранена.")
         elif args.backup_action == "schedule":
@@ -491,6 +511,8 @@ def main():
             elif args.remote_action == "sync":
                 sent = backup_remote.sync()
                 print("Копия отправлена: " + sent if sent else "Очередь отправки пуста.")
+            elif args.remote_action == "list":
+                print(json.dumps(backup_remote.list_archives()))
             else:
                 backup_remote.disable()
                 print("Отправка на VPS отключена.")
@@ -498,17 +520,9 @@ def main():
             passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
             if args.backup_action == "inspect":
                 print(json.dumps(backup.inspect(args.archive, args.recipient, args.key, passphrase)))
-            elif args.backup_action == "unpack":
+            else:
                 backup.unpack(args.archive, args.destination, args.recipient, args.key, passphrase)
                 print("Настройки распакованы в отдельный каталог.")
-            else:
-                def interrupt(*_):
-                    raise KeyboardInterrupt
-
-                for sig in (signal.SIGHUP, signal.SIGTERM):
-                    signal.signal(sig, interrupt)
-                original = backup.restore(args.archive, args.recipient, args.key, passphrase)
-                print("Настройки восстановлены. Прежняя конфигурация сохранена в " + str(original))
     elif args.cmd == "priority":
         entry = (profiles.read_registry().get(args.profile, {}) if args.profile
                  else read(BASE / "config.json", {}))
