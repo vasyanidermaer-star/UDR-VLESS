@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions, backup_schedule
+from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit
 
 MAIN, BACKUP = NAMES
@@ -259,7 +259,7 @@ def run(profile=None):
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     workers = profiles.Workers() if primary else None
     if primary:
-        from . import backup_remote
+        from . import backup_remote, backup_schedule
 
         inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
         inspector.start()
