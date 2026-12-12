@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.11
-MANIFEST=e247c15fbf7ba6c1e26b2da38f231bb8a2fa441a661977da12bfb11f07e980ed
+VERSION=1.6.0-rc.12
+MANIFEST=af0837b3207212858ca6ef5c01ce3a38b11ad2eccf5edc6b2dfd2df265b2bacc
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -188,15 +188,19 @@ install -m 700 "$KIT/install.sh" "$TMP/app/install.sh"
 cat > "$TMP/udr-vless" <<'CMD'
 #!/bin/bash
 set -eu
-cd /data/udr-vless
+BASE=/data/udr-vless
+if [[ "${1:-}" != "backup" ]]; then cd "$BASE"; fi
 case "${1:-}" in
     restore|uninstall) exec bash ./app/install.sh "--$1" ;;
     *)
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
-        exec 8>install.lock
-        flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
-        exec /usr/bin/python3 -X utf8 -IB ./app/ctl.py "$@" ;;
+        # backup restore acquires the exclusive installer lock in Python.
+        if [[ "${1:-} ${2:-}" != "backup restore" ]]; then
+            exec 8>"$BASE/install.lock"
+            flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
+        fi
+        exec /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" "$@" ;;
 esac
 CMD
 chmod 700 "$TMP/udr-vless"
