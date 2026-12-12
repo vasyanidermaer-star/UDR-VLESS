@@ -62,7 +62,8 @@ class SelfTest(unittest.TestCase):
             primary = root / "config.json"
             config.save(primary, dict(CFG, main="vless://secret-token@private.example"))
             config.save(root / "state.json", dict(generation=primary.stat().st_mtime_ns,
-                                                  active="vlmain", stamp=20))
+                        active="vlmain", stamp=20, latency={"vlmain": 42, "vlbackup": None},
+                        probe_failures={"vlmain": [], "vlbackup": ["tls_certificate", "private.example"]}))
             shell = lambda *args: "Xray 26.11.9 hidden-build-host" if args[-1] == "version" else "active"
             with patch.object(selftest, "command", side_effect=shell), \
                     patch.object(selftest.time, "monotonic", return_value=25), \
@@ -73,6 +74,14 @@ class SelfTest(unittest.TestCase):
                 result = selftest.report(root, root)
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["profiles"]["primary"]["active"], "main")
+                diagnosis = result["profiles"]["primary"]["diagnosis"]
+                self.assertEqual(diagnosis["status"], "degraded")
+                self.assertEqual(diagnosis["causes"], ["standby_failed"])
+                self.assertEqual(diagnosis["channels"]["backup"],
+                                 {"status": "failed", "latency_ms": None, "failed_stages": ["tls_certificate"]})
+                explained = selftest.explain(result)
+                self.assertIn(selftest.STAGES["tls_certificate"], explained)
+                self.assertNotIn("private.example", explained)
                 lookup.side_effect = RuntimeError("private.example failed")
                 detect.side_effect = RuntimeError("private.example failed")
                 drift = selftest.report(root, root)["profiles"]["primary"]
@@ -86,6 +95,34 @@ class SelfTest(unittest.TestCase):
                 self.assertFalse(stale["monitor"])
                 self.assertIsNone(stale["effective_route"])
                 self.assertIn("stale_monitor", stale["issues"])
+                self.assertEqual(stale["diagnosis"]["channels"]["main"]["status"], "unknown")
         rendered = json.dumps(result)
         for secret in ("secret-token", "private.example", "hidden-build-host", CFG["mark"], CFG["wan"]):
             self.assertNotIn(secret, rendered)
+
+    def test_current_monitor_distinguishes_channel_failures_from_pbr_failure(self):
+        state = {"generation": 10, "stamp": 20, "active": None, "pbr_ok": False,
+                 "latency": {"vlmain": None, "vlbackup": None},
+                 "probe_failures": {"vlmain": ["tunnel_setup"], "vlbackup": ["tcp_connect", "http_status"]}}
+        with patch.object(selftest.time, "monotonic", return_value=25), \
+                patch.object(pbr, "detect", return_value=CFG), \
+                patch.object(pbr, "inspect_defaults", return_value=(True, [])):
+            view = selftest._profile(CFG, config.NAMES, state, True, 10, firewall(None))
+        tree = view["diagnosis"]
+        self.assertEqual(tree["status"], "unavailable")
+        self.assertEqual(tree["causes"], ["no_active_channel", "pbr_reconcile", "both_channels_failed"])
+        self.assertEqual(tree["channels"]["main"]["failed_stages"], ["tunnel_setup"])
+        self.assertEqual(tree["channels"]["backup"]["failed_stages"], ["tcp_connect", "http_status"])
+
+    def test_selected_channel_failure_is_visible_during_failover_hold(self):
+        state = {"generation": 10, "stamp": 20, "active": "vlmain", "pbr_ok": True,
+                 "latency": {"vlmain": None, "vlbackup": 85},
+                 "probe_failures": {"vlmain": ["tcp_connect"]}}
+        with patch.object(selftest.time, "monotonic", return_value=25), \
+                patch.object(pbr, "detect", return_value=CFG), \
+                patch.object(pbr, "inspect_defaults", return_value=(True, ["vlmain"])), \
+                patch.object(selftest, "_lookup", return_value=True):
+            view = selftest._profile(CFG, config.NAMES, state, True, 10, firewall())
+        self.assertTrue(view["ok"])
+        self.assertEqual(view["diagnosis"]["status"], "degraded")
+        self.assertEqual(view["diagnosis"]["causes"], ["active_probe_failed"])

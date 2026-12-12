@@ -81,6 +81,12 @@ def _tls():
     return ssl.create_default_context()
 
 
+class _ProbeError(OSError):
+    def __init__(self, stage):
+        super().__init__(stage)
+        self.stage = stage
+
+
 def https_status(name, url, timeout=2):
     """Check a literal IPv4 destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
@@ -97,35 +103,53 @@ def https_status(name, url, timeout=2):
         return left
 
     request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", ip)).encode("ascii")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
-        sock.settimeout(remaining())
-        sock.connect((ip, 443))
-        sock.settimeout(remaining())
-        with _tls().wrap_socket(sock, server_hostname=ip) as conn:
-            conn.settimeout(remaining())
-            conn.sendall(request)
-            header = bytearray()
-            while b"\r\n" not in header:
-                if len(header) >= 4096:
-                    return False
+    stage = "tun_socket"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+            stage = "tcp_connect"
+            sock.settimeout(remaining())
+            sock.connect((ip, 443))
+            stage = "tls_handshake"
+            sock.settimeout(remaining())
+            with _tls().wrap_socket(sock, server_hostname=ip) as conn:
+                stage = "http_exchange"
                 conn.settimeout(remaining())
-                chunk = conn.recv(4096 - len(header))
-                if not chunk:
-                    return False
-                header.extend(chunk)
-            return bool(re.match(rb"HTTP/1\.[01] [234][0-9]{2}(?: |\r\n)", header))
+                conn.sendall(request)
+                header = bytearray()
+                while b"\r\n" not in header:
+                    if len(header) >= 4096:
+                        return False
+                    conn.settimeout(remaining())
+                    chunk = conn.recv(4096 - len(header))
+                    if not chunk:
+                        return False
+                    header.extend(chunk)
+                return bool(re.match(rb"HTTP/1\.[01] [234][0-9]{2}(?: |\r\n)", header))
+    except ssl.SSLCertVerificationError:
+        raise _ProbeError("tls_certificate") from None
+    except OSError:
+        raise _ProbeError(stage) from None
 
 
-def probe(name):
+def probe_result(name):
+    failures = []
     for url in TARGETS:
         start = time.monotonic()
         try:
             if https_status(name, url):
-                return max(1, round((time.monotonic() - start) * 1000))
+                return max(1, round((time.monotonic() - start) * 1000)), failures
+        except _ProbeError as error:
+            failures.append(error.stage)
         except (OSError, ValueError):
-            continue
-    return None
+            failures.append("probe_unknown")
+        else:
+            failures.append("http_status")
+    return None, failures
+
+
+def probe(name):
+    return probe_result(name)[0]
 
 
 class Tunnel:
@@ -189,10 +213,10 @@ class Tunnel:
     def measure(self, config):
         try:
             self.ensure(config)
-            return probe(self.name)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
-            return None
+            return None, ["tunnel_setup"]
+        return probe_result(self.name)
 
 
 def refresh(servers, ips):
@@ -336,6 +360,7 @@ def run(profile=None):
                     if dns_manager:
                         dns_manager.reconcile(cfg, last_active, ips)
                 latency = dict.fromkeys(names)
+                probe_failures = {}
                 test_token = None
                 if cfg.get("main") and (primary or cfg.get("enabled")):
                     if pending is not None and pending.done():
@@ -350,7 +375,8 @@ def run(profile=None):
                     effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)
                     configs = render(effective, ips, names)
                     jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in names}
-                    latency = {name: job.result() for name, job in jobs.items()}
+                    for name, job in jobs.items():
+                        latency[name], probe_failures[name] = job.result()
                     for n in names:
                         failed[n] = failed[n] + 1 if latency[n] is None else 0
                         if failed[n] >= 12:
@@ -411,6 +437,7 @@ def run(profile=None):
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "latency": latency,
+                                         "probe_failures": probe_failures, "pbr_ok": pbr_ok,
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,

@@ -345,7 +345,8 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "panel", "configure", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
-    sub.add_parser("selftest", help="Проверить службу, маршруты и kill switch")
+    check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
+    check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
@@ -644,7 +645,10 @@ def main():
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd in ("selftest", "report"):
         diagnostics = selftest.report()
-        print(json.dumps(diagnostics, indent=2, ensure_ascii=False))
+        if args.cmd == "selftest" and args.explain:
+            print(selftest.explain(diagnostics))
+        else:
+            print(json.dumps(diagnostics, indent=2, ensure_ascii=False))
         if args.cmd == "selftest" and not diagnostics["ok"]:
             raise SystemExit(1)
     elif args.cmd == "cleanup":

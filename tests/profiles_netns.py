@@ -26,14 +26,14 @@ def worker(root):
     # Keep the actual firewall, route, Xray and tunnel lifecycle.
     pbr.detect = lambda _: ROUTE.copy()
 
-    def probe(name):
+    def probe_result(name):
         if name != "vlr1m":
-            return None if (root / "fail-backup").exists() else 500
+            return (None, ["tcp_connect"]) if (root / "fail-backup").exists() else (500, [])
         if (root / "fail-main").exists():
-            return None
-        return 1400 if (root / "slow-main").exists() else 700
+            return None, ["tcp_connect"]
+        return (1400 if (root / "slow-main").exists() else 700), []
 
-    monitor.probe = probe
+    monitor.probe_result = probe_result
     with profiles.worker_lock("1"):
         monitor.run("1")
 
@@ -125,6 +125,9 @@ def scenario():
             wait_active(names[0], "preferred")
             (root / "fail-main").touch()
             wait_active(names[1], "unavailable")
+            status = config.read(state)
+            assert status["probe_failures"][names[0]] == ["tcp_connect"]
+            assert status["probe_failures"][names[1]] == [] and status["pbr_ok"] is True
             action("disable")
             wait_active(None)
             assert all(not (Path("/sys/class/net") / name).exists() for name in names)
