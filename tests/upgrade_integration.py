@@ -19,7 +19,7 @@ XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
 sys.path.insert(0,str(ROOT))
-from vless import config, upgrade
+from vless import config, upgrade, core
 from test_config import CFG, MAIN, BACKUP
 from test_upgrade import PASSWORD
 
@@ -135,6 +135,24 @@ p.write_text(json.dumps(s))
                               env=env,capture_output=True,text=True,timeout=20)
         assert repeat.returncode!=0
         assert upgrade.signature(base)==before
+        # No download and no replacement of the operator's selected client.
+        selection=dict(core.current(base),managed=True)
+        config.save(base/core.SELECTED,selection)
+        unavailable=dict(env,XRAY_ZIP=str(tmp/"unavailable.zip"))
+        command(["bash",kit/"install.sh","--update"],env=unavailable)
+        assert core.current(base)==selection
+        assert upgrade.signature(base)==before
+        password_login(base/"app",base)
+        log=state.with_suffix(".log")
+        operations=log.read_bytes()
+        for name,value in ((core.PENDING,{}),(core.SELECTED,dict(selection,sha256="0"*64))):
+            config.save(base/name,value)
+            invalid=subprocess.run(["bash",str(kit/"install.sh"),"--update"],
+                                   env=env,capture_output=True,text=True,timeout=30)
+            assert invalid.returncode!=0
+            assert log.read_bytes()==operations
+            assert upgrade.signature(base)==before
+            (base/name).unlink()
         print(f"Full installer {OLD_VERSION} -> {NEW_VERSION}: rollback, exact state, same admin password, reinstall guard OK")
 
 

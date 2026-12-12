@@ -1,0 +1,7 @@
+# The installed kit is byte-verified on Linux, also after a Windows checkout.
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+vless/static/* text eol=lf
+VERSION text eol=lf
+SHA256SUMS text eol=lf

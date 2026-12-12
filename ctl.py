@@ -350,6 +350,16 @@ def main():
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     summary = sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     summary.add_argument("--days", type=int, choices=reports.PERIODS, help="Сводка работы профилей за период")
+    xray = sub.add_parser("xray", help="Проверка, обновление и откат Xray")
+    operations = xray.add_subparsers(dest="action", required=True)
+    for action in ("status", "version", "latest", "check", "update", "rollback", "pinned", "recover"):
+        task = operations.add_parser(action)
+        if action in ("check", "update", "pinned", "latest"):
+            task.add_argument("--via", choices=("auto", "tunnel", "direct"), default="auto")
+        if action in ("check", "update", "pinned"):
+            task.add_argument("--archive", type=Path)
+        if action in ("check", "update"):
+            task.add_argument("--version")
     sub.add_parser("router", help="Ресурсы, службы и диагностика UDR")
     watch = sub.add_parser("dashboard", help="Интерактивная SSH-панель состояния")
     watch.add_argument("--once", action="store_true", help="Показать один снимок и завершить")
@@ -577,6 +587,12 @@ def dispatch(args):
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "xray":
+        from vless import core
+        core.protect()
+        value = core.run(args.action, version=getattr(args, "version", None),
+                         archive=getattr(args, "archive", None), via=getattr(args, "via", "auto"))
+        print(value["current"]["version"] if args.action == "version" else json.dumps(value, indent=2))
     elif args.cmd == "backup":
         from_remote = args.backup_action == "remote" and args.remote_action == "restore"
         if args.backup_action == "restore" or from_remote:

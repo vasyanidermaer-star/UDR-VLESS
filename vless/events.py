@@ -18,7 +18,7 @@ profiles/set profiles/priority profiles/quality profiles/swap profiles/disable p
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 history/export history/restore tools/start routing/check traffic/settings
 users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
-notify/set notify/off notify/test notify/mute notify/bot
+xray notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 
 
@@ -94,6 +94,8 @@ def cli_action(args):
     command = args.cmd
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
                    "domain", "trace", "bench", "bulk-check", "dashboard", "events", "router"):
+        return None
+    if command == "xray" and args.action in ("version", "latest", "check"):
         return None
     if command == "certificate" and (args.mode == "status" or args.check):
         return None

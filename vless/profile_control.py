@@ -26,6 +26,9 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "xray":
+        from . import core_jobs
+        return core_jobs.validate(fields)
     if action == "quality":
         if not {"id", "rail"} < set(fields) <= ACTIONS[action]:
             raise ValueError("Укажите пороги качества профиля.")
@@ -54,6 +57,9 @@ def validate(action, fields):
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "xray":
+        from . import core_jobs
+        return core_jobs.launch(fields)
     slot, rail = fields["id"], fields["rail"]
     if action == "set":
         profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],

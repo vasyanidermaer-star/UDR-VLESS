@@ -207,6 +207,21 @@ class InstallerProxy(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.decode().splitlines(), ["", "--update"])
 
+    def test_wrapper_locks_and_working_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            script = SCRIPT.read_text().split('<<\'CMD\'\n', 1)[1].split('\nCMD\n', 1)[0]
+            script = script.replace("BASE=/data/udr-vless", "BASE=" + str(base))
+            script = script.replace('exec /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" "$@"',
+                                    'pwd; flock -n "$BASE/install.lock" true')
+            for args in (("xray", "check"), ("backup", "restore"), ("backup", "remote", "restore")):
+                result = subprocess.run(["bash", "-c", script, "wrapper", *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(Path.cwd()))
+            other = subprocess.run(["bash", "-c", script, "wrapper", "status"], capture_output=True, text=True)
+            self.assertNotEqual(other.returncode, 0)
+            self.assertEqual(other.stdout.strip(), str(base))
+
     def test_bad_arguments_rejected_before_install(self):
         for args in (["--socks5"], ["--proxy", "--update"],
                      ["--proxy", "http://127.0.0.1:1080"], ["--proxy="],

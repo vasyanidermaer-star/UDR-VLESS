@@ -494,7 +494,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications();
+  resetMqtt(); resetNotifications(); resetCore();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -1056,6 +1056,72 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let coreState = null, coreTimer = null, coreBusy = false;
+const coreActions = ["latest","check","update","rollback","pinned"];
+function resetCore() {
+  clearTimeout(coreTimer);
+  coreState = null;
+  el("core-panel").open = false;
+  el("core-password").value = "";
+  el("core-view").textContent = el("core-result").textContent = "";
+  for (const action of coreActions) el("core-" + action).disabled = true;
+}
+function showCore(view) {
+  coreState = view;
+  const job = view.job || {}, item = view.current, prev = view.previous;
+  el("core-result").textContent = job.message || "";
+  const locked = !item || view.pending || job.running;
+  for (const action of coreActions) el("core-" + action).disabled = true;
+  if (locked) {
+    el("core-view").textContent = view.pending ? "Нужно восстановление по SSH. Выполните udr-vless xray recover." : "Ожидаем результат…";
+    if (job.running) coreTimer = setTimeout(() => coreAction(), 3000);
+    return;
+  }
+  const lines = ["Сейчас " + item.version + (item.managed ? " · выбран вручную" : " · из комплекта"),
+    "В комплекте " + view.pinned, prev ? "Для отката " + prev.version : "Копии для отката пока нет"];
+  el("core-view").textContent = lines.join(" · ");
+  const checked = job.ok && job.expected === item.sha256 && ["latest","check"].includes(job.action);
+  el("core-latest").disabled = false;
+  el("core-check").disabled = !checked;
+  el("core-update").disabled = !checked || job.version.localeCompare(item.version, "en", {numeric:true}) <= 0;
+  el("core-rollback").disabled = !prev;
+  el("core-pinned").disabled = !item.managed && item.version === view.pinned;
+}
+async function coreAction(action) {
+  if (coreBusy || !el("core-panel").open) return;
+  const session = token, output = el("core-result");
+  let body = null;
+  if (action) {
+    const view = coreState;
+    if (!view?.current || el("core-" + action).disabled) return;
+    const version = action === "latest" ? null : action === "pinned" ? view.pinned :
+      action === "rollback" ? view.previous.version : view.job.version;
+    body = {operation:action, expected:view.current.sha256, version};
+    if (!["latest","check"].includes(action)) {
+      body.password = el("core-password").value;
+      el("core-password").value = "";
+      if (!body.password) { output.textContent = "Введите пароль администратора."; return; }
+      if (!confirm("Установить Xray " + version + "? Связь кратко прервётся. После перезапуска войдите заново.")) return;
+    }
+  }
+  clearTimeout(coreTimer);
+  coreBusy = true;
+  for (const item of coreActions) el("core-" + item).disabled = true;
+  try {
+    let result = await api("xray", body);
+    if (!result || session !== token || !el("core-panel").open) return;
+    if (action) result = await api("xray");
+    if (result && session === token && el("core-panel").open) showCore(result);
+  } catch (error) {
+    if (session !== token || !el("core-panel").open) return;
+    if (coreState) showCore(coreState);
+    output.textContent = error.status ? error.message : "Связь прервана. Обновите состояние после перезапуска.";
+  } finally { coreBusy = false; }
+}
+el("core-panel").ontoggle = () => { if (el("core-panel").open) coreAction(); else resetCore(); };
+el("core-refresh").onclick = () => coreAction();
+for (const action of coreActions) el("core-" + action).onclick = () => coreAction(action);
+
 function resetNotifications() {
   notificationState = null;
   clearNotifications();

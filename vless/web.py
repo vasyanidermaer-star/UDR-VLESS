@@ -185,6 +185,12 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/xray":
+                from . import core_jobs
+                try:
+                    return self.reply(200, core_jobs.status(server.directory))
+                except (ValueError, RuntimeError, OSError):
+                    return self.reply(409, {"error": "Проверьте udr-vless xray status по SSH."})
             if not post and self.path == "/api/notify":
                 return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
             if not post and self.path == "/api/mqtt":
@@ -236,6 +242,24 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path == "/api/xray":
+                from . import core_jobs
+                fields = dict(data)
+                password = fields.pop("password", None)
+                try:
+                    core_jobs.validate(fields)
+                    if fields["operation"] not in ("latest", "check"):
+                        code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                        if code != 200:
+                            return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    if server.updating.locked():
+                        return self.reply(409, {"error": "Дождитесь завершения операции."})
+                    profile_control.request("xray", fields, timeout=20)
+                    return self.reply(202, {"running": True})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Не удалось подтвердить запуск. Проверьте состояние Xray."})
             if post and self.path in ("/api/notify/set", "/api/notify/off", "/api/notify/test", "/api/notify/mute", "/api/notify/bot"):
                 action = self.path.rsplit("/", 1)[1]
                 expected = {"password", "seconds"} if action == "mute" else {"password", "kind"}
