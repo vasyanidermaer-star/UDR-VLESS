@@ -1,0 +1,151 @@
+"""Export an allowlisted snapshot of the routing workers' telemetry."""
+
+import hashlib
+import hmac
+import math
+import re
+import secrets
+import time
+
+from . import config, profiles
+
+TOKEN_FILE = "metrics.auth"
+_BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43})")
+_PROFILE = (
+    ("enabled", "profile_enabled", "Profile configured and enabled."),
+    ("ready", "profile_ready", "Profile has a current worker snapshot."),
+)
+_CHANNEL = (
+    ("active", "channel_active", "Channel selected for routing."),
+    ("up", "channel_up", "Channel passed the latest health probe."),
+    ("latency_seconds", "channel_latency_seconds", "Health probe latency in seconds."),
+    ("mtu_bytes", "channel_mtu_bytes", "Current tunnel MTU in bytes."),
+    ("rx_bytes", "channel_receive_bytes_total", "Bytes received by the current tunnel interface.", "counter"),
+    ("tx_bytes", "channel_transmit_bytes_total", "Bytes sent by the current tunnel interface.", "counter"),
+    ("rx_bps", "channel_receive_bits_per_second", "Tunnel receive rate in bits per second."),
+    ("tx_bps", "channel_transmit_bits_per_second", "Tunnel transmit rate in bits per second."),
+    ("rss_bytes", "channel_process_resident_memory_bytes", "Resident memory of the Xray process in bytes."),
+    ("cpu_ratio", "channel_process_cpu_ratio", "Xray CPU usage as a fraction of one logical CPU."),
+)
+_HOST = (
+    ("cpu_ratio", "host_cpu_ratio", "Router CPU usage as a fraction of all logical CPUs."),
+    ("memory_total_bytes", "host_memory_total_bytes", "Total router memory in bytes."),
+    ("memory_used_bytes", "host_memory_used_bytes", "Used router memory in bytes."),
+)
+
+
+def _digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def issue_token(directory=config.BASE):
+    token = secrets.token_urlsafe(32)
+    config.save(directory / TOKEN_FILE, {"sha256": _digest(token)})
+    return token
+
+
+def revoke_token(directory=config.BASE):
+    (directory / TOKEN_FILE).unlink(missing_ok=True)
+
+
+def authorized(headers, directory):
+    if len(headers) != 1 or not (match := _BEARER.fullmatch(headers[0])):
+        return False
+    try:
+        stored = _row(config.read(directory / TOKEN_FILE, {})).get("sha256")
+    except (OSError, ValueError):
+        return False
+    return (isinstance(stored, str) and bool(re.fullmatch(r"[a-f0-9]{64}", stored))
+            and hmac.compare_digest(stored, _digest(match[1])))
+
+
+def _row(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value, scale=1):
+    if type(value) is int and 0 <= value <= 2**64 - 1:
+        return value if scale == 1 else value / scale
+    if type(value) is float and math.isfinite(value) and value >= 0:
+        return value / scale
+    return None
+
+
+def _version(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _state(path, generation, runtime):
+    state = _row(config.read(runtime / "state.json", {}))
+    stamp = _number(state.get("stamp"))
+    if (generation is not None and generation == state.get("generation") == _version(path)
+            and stamp is not None and 0 <= time.monotonic() - stamp <= 25):
+        return state
+    return {}
+
+
+def _profile(enabled, state, names):
+    active = state.get("active")
+    telemetry = _row(state.get("telemetry"))
+    channels = {}
+    for role, name in zip(config.ROLES, names):
+        row = _row(_row(telemetry.get("channels")).get(name))
+        latency = _number(_row(state.get("latency")).get(name), 1000)
+        channels[role] = {
+            "active": active == name,
+            "up": latency is not None,
+            "latency_seconds": latency,
+            "mtu_bytes": _number(_row(state.get("mtu_actual")).get(name)),
+            **{key: _number(row.get(key)) for key in ("rx_bytes", "tx_bytes", "rx_bps", "tx_bps")},
+            "rss_bytes": _number(row.get("rss")),
+            "cpu_ratio": _number(row.get("cpu"), 100),
+        }
+    return {"enabled": enabled, "ready": bool(state),
+            "active": next((role for role, row in channels.items() if row["active"]), None),
+            "channels": channels}
+
+
+def snapshot(directory=config.BASE, runtime=config.RUN):
+    path = directory / "config.json"
+    generation = _version(path)
+    enabled = bool(_row(config.read(path, {})).get("main"))
+    state = _state(path, generation, runtime) if enabled else {}
+    result = {"primary": _profile(enabled, state, config.NAMES)}
+    host = _row(state.get("telemetry"))
+    path = directory / profiles.REGISTRY
+    generation = _version(path)
+    for profile, entry in sorted(profiles.read_registry(directory).items()):
+        enabled = entry.get("enabled") is True
+        state = _state(path, generation, runtime / ("profile-" + profile)) if enabled else {}
+        result[profile] = _profile(enabled, state, profiles.layout(profile)[0])
+        if not host:
+            host = _row(state.get("telemetry"))
+    memory = _row(host.get("memory"))
+    return {"profiles": result, "host": {
+        "cpu_ratio": _number(host.get("cpu"), 100),
+        "memory_total_bytes": _number(memory.get("total")),
+        "memory_used_bytes": _number(memory.get("used")),
+    }}
+
+
+def prometheus(data):
+    rows = {
+        _HOST: [("", data["host"])],
+        _PROFILE: [(f'{{profile="{profile}"}}', row) for profile, row in data["profiles"].items()],
+        _CHANNEL: [(f'{{profile="{profile}",role="{role}"}}', channel)
+                   for profile, row in data["profiles"].items()
+                   for role, channel in row["channels"].items()],
+    }
+    lines = []
+    for definitions, samples in rows.items():
+        for key, suffix, description, *kind in definitions:
+            name = "udr_vless_" + suffix
+            lines.extend((f"# HELP {name} {description}", f"# TYPE {name} {kind[0] if kind else 'gauge'}"))
+            for label, sample in samples:
+                value = sample[key]
+                if value is not None:
+                    lines.append(f"{name}{label} {int(value) if type(value) is bool else value}")
+    return "\n".join(lines) + "\n"

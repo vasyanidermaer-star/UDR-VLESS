@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions
+from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions, metrics
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -185,6 +185,14 @@ class _Handler(BaseHTTPRequestHandler):
             filename, mime = _ASSETS[self.path]
             return self.reply(200, (Path(__file__).parent / "static" / filename).read_bytes(), mime)
         try:
+            if not post and self.path in ("/metrics", "/api/metrics"):
+                if not metrics.authorized(self.headers.get_all("Authorization", ()), server.directory):
+                    return self.reply(401, {"error": "Требуется токен метрик."})
+                snapshot = metrics.snapshot(server.directory)
+                if self.path == "/metrics":
+                    return self.reply(200, metrics.prometheus(snapshot).encode("utf-8"),
+                                      "text/plain; version=0.0.4")
+                return self.reply(200, snapshot)
             if post and self.path == "/api/login":
                 code, token = server.auth.login(ip, data.get("user"), data.get("password"))
                 if code == 429:

@@ -94,6 +94,31 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_metrics_token_is_scoped_and_revocable(self):
+        from vless import metrics
+
+        self.assertEqual(self.call("/metrics")[0], 401)
+        token = metrics.issue_token(self.dir)
+        self.assertNotIn(token, (self.dir / metrics.TOKEN_FILE).read_text())
+        self.assertEqual((self.dir / metrics.TOKEN_FILE).stat().st_mode & 0o777, 0o600)
+        auth = {"Authorization": f"Bearer {token}"}
+        code, body = self.call("/metrics", **auth)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.received["Content-Type"], "text/plain; version=0.0.4; charset=utf-8")
+        self.assertIn(b'udr_vless_profile_enabled{profile="primary"} 0\n', body)
+        code, body = self.call("/api/metrics", **auth)
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["profiles"]["primary"]["ready"])
+        self.assertEqual(self.call("/api/status", **auth)[0], 401)
+        self.assertEqual(self.call("/api/metrics?token=" + token)[0], 401)
+        new_token = metrics.issue_token(self.dir)
+        self.assertEqual(self.call("/metrics", **auth)[0], 401)
+        self.assertEqual(self.call("/metrics", Authorization=f"Bearer {new_token}")[0], 200)
+        metrics.revoke_token(self.dir)
+        self.assertEqual(self.call("/metrics", Authorization=f"Bearer {new_token}")[0], 401)
+        self.login()
+        self.assertEqual(self.call("/api/metrics")[0], 401)
+
     def test_security_and_update(self):
         for path in web._ASSETS:
             self.assertEqual(self.call(path)[0], 200)

@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions, selftest
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions, selftest, metrics
 from vless.config import BASE, read, save
 
 
@@ -361,6 +361,10 @@ def main():
         sub.add_parser(name)
     sub.add_parser("selftest", help="Проверить службу, маршруты и kill switch")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    export = sub.add_parser("metrics", help="Вывести метрики работоспособности")
+    export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
+    access = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
+    access.add_argument("--revoke", action="store_true")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
     profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
@@ -432,6 +436,17 @@ def main():
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "metrics":
+        data = metrics.snapshot()
+        if args.format == "json":
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            print(metrics.prometheus(data), end="")
+    elif args.cmd == "metrics-token":
+        if args.revoke:
+            metrics.revoke_token()
+        else:
+            print(metrics.issue_token())
     elif args.cmd == "run-profile":
         with profiles.worker_lock(args.id):
             monitor.run(args.id)
