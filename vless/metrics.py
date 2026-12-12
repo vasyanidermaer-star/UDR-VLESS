@@ -33,6 +33,10 @@ _HOST = (
     ("cpu_ratio", "host_cpu_ratio", "Router CPU usage as a fraction of all logical CPUs."),
     ("memory_total_bytes", "host_memory_total_bytes", "Total router memory in bytes."),
     ("memory_used_bytes", "host_memory_used_bytes", "Used router memory in bytes."),
+    ("disk_total_bytes", "host_disk_total_bytes", "Total size of the data filesystem in bytes."),
+    ("disk_free_bytes", "host_disk_free_bytes", "Available space on the data filesystem in bytes."),
+    ("temperature_c", "host_temperature_celsius", "Hottest reported router thermal zone in Celsius."),
+    ("uptime_seconds", "host_uptime_seconds", "Router uptime in seconds."),
 )
 
 
@@ -133,6 +137,10 @@ def snapshot(directory=config.BASE, runtime=config.RUN):
         "cpu_ratio": _number(host.get("cpu"), 100),
         "memory_total_bytes": _number(memory.get("total")),
         "memory_used_bytes": _number(memory.get("used")),
+        "disk_total_bytes": _number(_row(host.get("disk")).get("total")),
+        "disk_free_bytes": _number(_row(host.get("disk")).get("free")),
+        "temperature_c": _number(host.get("temperature_c")),
+        "uptime_seconds": _number(host.get("uptime_seconds")),
     }}
 
 

@@ -1,5 +1,6 @@
 """Bounded RAM-only operational telemetry, no addresses or connection logs."""
 import os
+import shutil
 import time
 from pathlib import Path
 from .config import NAMES
@@ -19,6 +20,30 @@ def memory():
     return {"total": values["MemTotal"], "used": values["MemTotal"] - values["MemAvailable"]}
 
 
+def disk(path="/data"):
+    values = shutil.disk_usage(path)
+    return {"total": values.total, "used": values.used, "free": values.free}
+
+
+def temperature(root=Path("/sys/class")):
+    sensors = list((root / "thermal").glob("thermal_zone*/temp"))
+    if not sensors:
+        sensors = list((root / "hwmon").glob("hwmon*/temp*_input"))
+    current = []
+    for path in sensors[:64]:
+        try:
+            value = int(path.read_text().strip()) / 1000
+            if -20 <= value <= 140:
+                current.append(value)
+        except (ValueError, OSError):
+            pass
+    return round(max(current), 1) if current else None
+
+
+def uptime(path=Path("/proc/uptime")):
+    return int(float(path.read_text().split()[0]))
+
+
 def interface(name):
     root = Path("/sys/class/net") / name
     stats = root / "statistics"
@@ -34,7 +59,7 @@ def process(pid):
 def safe(fn, *args):
     try:
         return fn(*args)
-    except (OSError, ValueError, IndexError, KeyError):
+    except (OSError, ValueError, IndexError, KeyError, OverflowError):
         return None
 
 
@@ -43,6 +68,8 @@ class Sampler:
         self.names = tuple(names)
         self.last = None
         self.series = []
+        self.host = {}
+        self.sampled = None
 
     def sample(self, pids):
         now = time.monotonic()
@@ -50,6 +77,10 @@ class Sampler:
         nets = {n: safe(interface, n) for n in self.names}
         procs = {n: safe(process, pids[n]) if n in pids else None for n in self.names}
         output = {"time": int(time.time()), "cpu": None, "memory": safe(memory), "channels": {}}
+        if self.sampled is None or now - self.sampled >= 30:
+            self.host = {"disk": safe(disk), "temperature_c": safe(temperature)}
+            self.sampled = now
+        output.update(self.host, uptime_seconds=safe(uptime))
         old = self.last
         elapsed = now - old[0] if old else 0
         if old and host and old[1] and host[0] > old[1][0]:

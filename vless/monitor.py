@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
@@ -386,8 +386,12 @@ def run(profile=None):
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     workers = profiles.Workers() if primary else None
+    counter = None
     if primary:
-        from . import backup_remote, backup_schedule
+        from . import accounting, backup_remote, backup_schedule
+
+        counter = threading.Thread(target=accounting.run, args=(stop, BASE, RUN), daemon=True)
+        counter.start()
 
         inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
         inspector.start()
@@ -540,6 +544,9 @@ def run(profile=None):
                                     "preferred": role,
                                     "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
+                    target = ("main" if active == main else "backup" if active else "blocked")
+                    events.record("monitor", "switch." + target + "." + history[-1]["reason"],
+                                  bool(active), profile or "primary", BASE)
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "latency": latency,
@@ -555,6 +562,8 @@ def run(profile=None):
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
             stop.set()
+            if counter:
+                counter.join(timeout=8)
             if workers:
                 workers.close()
             if dns_manager:

@@ -190,6 +190,21 @@ class TestHTTPS(unittest.TestCase):
             discovery.assert_called_once_with(self.dir)
             self.configure.assert_not_called()
 
+    def test_accounting_and_event_view_require_authentication(self):
+        for path in ("/api/events", "/api/traffic/7"):
+            self.assertEqual(self.call(path)[0], 401)
+        csrf = self.login()
+        path = "/api/traffic/settings"
+        self.assertEqual(self.call(path, {"enabled": True})[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call(path, {"enabled": 1})[0], 400)
+        self.assertEqual(self.call(path, {"enabled": True})[0], 200)
+        code, data = self.call("/api/events")
+        self.assertEqual(code, 200)
+        self.assertIn(b"traffic.settings", data)
+        self.assertNotIn(self.login_data["password"].encode(), data)
+        self.assertEqual(self.call(path, {"enabled": False})[0], 200)
+
     def test_history_masks_links_rechecks_export_password_and_guards_restore(self):
         path = "/api/history"
         self.assertEqual(self.call(path)[0], 401)

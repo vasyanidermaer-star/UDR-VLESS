@@ -10,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import config, pbr, routing, routeconfig as policy, routelists, wantrace
+from vless import accounting, config, pbr, routing, routeconfig as policy, routelists, wantrace
 from test_routing import query, answer
 
 PY=sys.executable
@@ -131,6 +131,26 @@ def router(lan,extra,base):
         mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
         ask("1.1.1.1","MAIN")
+        accounting.configure(True, p)
+        meter = accounting.Collector(p, p)
+        try:
+            meter.poll()
+            ask("1.1.1.1","MAIN")
+            meter.poll()
+            usage = accounting.report(1, p, p)
+            assert usage["running"] and usage["rx"] > 0 and usage["tx"] > 0, usage
+            ask("8.8.4.4","WAN")
+            meter.poll()
+            assert accounting.report(1, p, p) == usage
+            accounting.configure(False, p)
+            meter.poll()
+            assert not accounting.report(7, p, p)["enabled"]
+            assert accounting.report(30, p, p)["tx"] == usage["tx"]
+            hook = "UVT" + accounting.settings(p)["key"]
+            assert hook not in cmd("iptables", "-t", "mangle", "-S", capture=True)
+            assert hook not in cmd("ipset", "list", "-n", capture=True)
+        finally:
+            meter.close()
         ask("1.0.0.1","MAIN")
         ask("8.8.4.4","WAN")
         ask("4.2.2.2","WAN")

@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -349,6 +349,18 @@ def main():
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    watch = sub.add_parser("dashboard", help="Интерактивная SSH-панель состояния")
+    watch.add_argument("--once", action="store_true", help="Показать один снимок и завершить")
+    log = sub.add_parser("events", help="События панели, CLI и переключений")
+    log.add_argument("--limit", type=int, default=50)
+    lan = sub.add_parser("clients", help="Устройства LAN и исключения по MAC")
+    client_actions = lan.add_subparsers(dest="action", required=True)
+    client_actions.add_parser("list").add_argument("--search", default="")
+    client_actions.add_parser("accounting").add_argument("state", choices=("on", "off"))
+    client_actions.add_parser("traffic").add_argument("--days", type=int, choices=accounting.PERIODS, default=7)
+    device_edit = client_actions.add_parser("set")
+    device_edit.add_argument("mode", choices=("vpn", "direct", "auto"))
+    device_edit.add_argument("mac", nargs="+")
     history = sub.add_parser("history", help="Версии настроек пары VLESS")
     revisions = history.add_subparsers(dest="action", required=True)
     revisions.add_parser("list")
@@ -490,7 +502,22 @@ def main():
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
-    if args.cmd in ("setup", "rebind"):
+    operation = events.cli_action(args)
+    ok = False
+    try:
+        dispatch(args)
+        ok = True
+    finally:
+        if operation:
+            events.record("cli", operation, ok, directory=BASE)
+
+
+def dispatch(args):
+    if args.cmd == "dashboard":
+        dashboard.run(args.once)
+    elif args.cmd == "events":
+        print(json.dumps(events.recent(args.limit), indent=2, ensure_ascii=False))
+    elif args.cmd in ("setup", "rebind"):
         setup(args)
     elif args.cmd == "rail":
         rail_file()
@@ -666,6 +693,17 @@ def main():
             print(json.dumps({"dns": view["dns"], "dns_status": view["dns_status"]}, indent=2, ensure_ascii=False))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
+    elif args.cmd == "clients":
+        if args.action == "list":
+            print(json.dumps(clients.inventory(routecheck.devices(), args.search), indent=2, ensure_ascii=False))
+        elif args.action == "accounting":
+            accounting.configure(args.state == "on")
+            print("Учёт клиентского трафика изменится в течение 30 секунд.")
+        elif args.action == "traffic":
+            print(json.dumps(accounting.report(args.days), indent=2))
+        else:
+            clients.edit(args.mac, args.mode)
+            print("Политика устройств сохранена.")
     elif args.cmd == "history":
         if args.action == "list":
             print(json.dumps(versions.listing(), indent=2, ensure_ascii=False))
@@ -689,6 +727,9 @@ def main():
         if args.cmd == "selftest" and not diagnostics["ok"]:
             raise SystemExit(1)
     elif args.cmd == "cleanup":
+        traffic = accounting.settings()
+        if traffic:
+            accounting.cleanup(traffic["key"])
         routing.cleanup()
         dns.cleanup()
         if (BASE / "config.json").exists():
