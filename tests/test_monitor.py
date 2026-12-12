@@ -224,6 +224,34 @@ class ProbeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 monitor.https_status(MAIN, url)
 
+    @patch("vless.monitor._tls")
+    @patch("vless.monitor.socket.socket")
+    def test_records_failed_probe_stage_and_uses_healthy_fallback(self, factory, tls):
+        raw = factory.return_value.__enter__.return_value
+        handshake = tls.return_value.wrap_socket
+        conn = handshake.return_value.__enter__.return_value
+        conn.recv.return_value = b"HTTP/1.1 200 OK\r\n"
+        cases = ((raw.setsockopt, OSError("private"), "tun_socket"),
+                 (raw.connect, TimeoutError("private"), "tcp_connect"),
+                 (handshake, ssl.SSLError("private"), "tls_handshake"),
+                 (handshake, ssl.SSLCertVerificationError("private"), "tls_certificate"),
+                 (conn.sendall, BrokenPipeError("private"), "http_exchange"),
+                 (conn.recv, b"HTTP/1.1 503 Unavailable\r\n", "http_status"))
+        for operation, failure, code in cases:
+            with self.subTest(stage=code):
+                operation.side_effect = [failure, operation.return_value]
+                ms, stages = monitor.probe_result(MAIN)
+                self.assertGreaterEqual(ms, 1)
+                self.assertEqual(stages, [code])
+                operation.side_effect = None
+
+    def test_tunnel_setup_failure_does_not_run_https_probe(self):
+        tunnel = monitor.Tunnel(MAIN)
+        with patch.object(tunnel, "ensure", side_effect=RuntimeError("test")), \
+                patch.object(monitor, "probe_result") as probe, patch("builtins.print"):
+            self.assertEqual(tunnel.measure({}), (None, ["tunnel_setup"]))
+        probe.assert_not_called()
+
 
 class RefreshTest(unittest.TestCase):
     servers = [{"host": "main.example"}, {"host": "backup.example"}]
