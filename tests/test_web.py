@@ -199,13 +199,15 @@ class TestHTTPS(unittest.TestCase):
             swap.assert_called_once_with(self.dir)
 
     def test_tuning_api_validation_and_lock(self):
-        data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup"}
+        data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup",
+                "latency_limit_ms": 1000}
         self.assertEqual(self.call("/api/tuning", data)[0], 401)
         csrf = self.login()
         self.assertEqual(self.call("/api/tuning", data)[0], 403)
         self.headers["X-CSRF"] = csrf
         for bad in ({}, {"mtu_main": True}, {"mtu_backup": 1501}, {"mtu_main": "1400"},
-                    {"recover": -1}, {"preferred": "direct"}, {"main": "vless://secret"}):
+                    {"recover": -1}, {"preferred": "direct"}, {"main": "vless://secret"},
+                    {"latency_limit_ms": 2001}, {"latency_limit_ms": False}):
             self.assertEqual(self.call("/api/tuning", bad)[0], 400)
         self.configure.assert_not_called()
         with self.panel.updating:

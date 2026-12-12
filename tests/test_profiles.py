@@ -21,9 +21,9 @@ class ProfileTest(unittest.TestCase):
     def test_failover_uses_the_profile_pair(self):
         names, _ = profiles.layout("1")
         failover = monitor.Failover(names)
-        self.assertEqual(failover.choose(True, True, 0, 60), names[0])
+        self.assertEqual(failover.choose(dict.fromkeys(names, 50), 0, 60), names[0])
         for step in range(1, monitor.FAILS + 1):
-            active = failover.choose(False, True, step, 60)
+            active = failover.choose({names[0]: None, names[1]: 50}, step, 60)
         self.assertEqual(active, names[1])
 
     def test_status_omits_urls_and_endpoint_addresses(self):
@@ -38,8 +38,22 @@ class ProfileTest(unittest.TestCase):
             with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]
-        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active"})
+        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms"})
         self.assertEqual(result["active"], "backup")
+        self.assertEqual(result["latency_limit_ms"], 0)
+
+    def test_quality_setting_is_scoped_to_one_profile(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config.save(root / profiles.REGISTRY, {"1": {"enabled": True}, "2": {"enabled": False}})
+            with patch.object(config, "BASE", root):
+                profiles.set_latency_limit("1", 900)
+                with self.assertRaises(ValueError):
+                    profiles.set_latency_limit("1", 2001)
+                with self.assertRaises(ValueError):
+                    profiles.set_latency_limit("3", 900)
+            self.assertEqual(profiles.read_registry(root),
+                             {"1": {"enabled": True, "latency_limit_ms": 900}, "2": {"enabled": False}})
 
     def test_detach_keeps_config_when_native_rule_is_present(self):
         with tempfile.TemporaryDirectory() as work:

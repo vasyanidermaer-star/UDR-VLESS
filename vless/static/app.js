@@ -5,7 +5,8 @@ const channels = {}, sources = {};
 let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
 let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
-const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input", preferred:"preferred-input"};
+const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input",
+  preferred:"preferred-input", latency_limit_ms:"latency-limit"};
 const tuningDirty = new Set();
 const occupied = () => busy || running || toolRunning;
 const dnsBools = ["intercept","router","block_dot","cloud"];
@@ -169,7 +170,8 @@ function tuningButtons() {
 }
 function showTuning(data) {
   el("tuning").hidden = !data.rail;
-  tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover, preferred:data.preferred || "auto"} : null;
+  tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover,
+    preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0} : null;
   if (tuningSaved) for (const [k,id] of Object.entries(tuningIds)) if (!tuningDirty.has(k)) el(id).value = tuningSaved[k];
 }
 const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : "—";
@@ -196,8 +198,11 @@ function showMetrics(data) {
     }
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
+  const reason = {quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
+    preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
-    new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " + (e.to || "блок") + " · " + e.preferred
+    new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " +
+      (e.to || "блок") + " · " + (reason[e.reason] || e.preferred)
   ).join("\n") || "Нет событий.";
 }
 function toolButtons() {

@@ -78,6 +78,8 @@ def set_profile(profile, route, main, backup):
             raise ValueError("Для другого профиля UniFi выберите отдельный ID.")
         current = dict(route, enabled=True, main=main.strip(), backup=backup.strip(),
                        mtu=previous.get("mtu", 1400), recover=previous.get("recover", 60))
+        if "latency_limit_ms" in previous:
+            current["latency_limit_ms"] = config.latency_limit(previous)
         current["ips"] = [config.link_ip(role, current[role], server["host"], previous)
                           for role, server in zip(config.ROLES, config.settings(current))]
         config.check(base, config.render(current, current["ips"], names), names)
@@ -116,6 +118,21 @@ def swap_roles(profile):
         config.save(base / REGISTRY, registry)
 
 
+def set_latency_limit(profile, value):
+    layout(profile)
+    base = config.BASE
+    with (base / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = read_registry(base)
+        if profile not in registry:
+            raise ValueError("Такого профиля нет.")
+        entry = dict(registry[profile], latency_limit_ms=value)
+        config.latency_limit(entry)
+        if entry != registry[profile]:
+            registry[profile] = entry
+            config.save(base / REGISTRY, registry)
+
+
 def remove(profile):
     names, _ = layout(profile)
     base = config.BASE
@@ -141,6 +158,7 @@ def status():
         fresh = 0 <= time.monotonic() - state.get("stamp", -1e9) < 30
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
         result[profile]["active"] = config.ROLES[names.index(active)] if fresh and active in names else None
+        result[profile]["latency_limit_ms"] = config.latency_limit(entry)
     return result
 
 

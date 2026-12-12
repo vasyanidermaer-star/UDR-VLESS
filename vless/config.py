@@ -20,6 +20,7 @@ ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
 TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/27")
 ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred")
+MAX_LATENCY_MS = 2000
 
 
 def read(path, default=None):
@@ -107,6 +108,10 @@ def preference(cfg):
     return value
 
 
+def latency_limit(cfg):
+    return integer(cfg.get("latency_limit_ms", 0), 0, MAX_LATENCY_MS, "Порог задержки, мс")
+
+
 def render(cfg, ips, names=NAMES):
     if not isinstance(ips, (list, tuple)) or len(ips) != len(ROLES):
         raise ValueError("Нужны два IPv4-адреса серверов.")
@@ -169,7 +174,7 @@ def swap_roles(directory=BASE):
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
-           mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None,
+           mtu_backup=None, preferred=None, latency_limit_ms=None, rollback=False, directory=BASE, expected=None,
            planned_ips=None):
     from .profiles import check_primary_endpoints, read_registry, require_available
 
@@ -202,7 +207,10 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         if preferred is not None:
             cfg["preferred"] = preferred
         preference(cfg)
-        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred))
+        if latency_limit_ms is not None:
+            cfg["latency_limit_ms"] = latency_limit_ms
+        latency_limit(cfg)
+        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred, latency_limit_ms))
         snapshot = old
         restore_roles = False
         if rollback:
@@ -329,7 +337,8 @@ def status(directory=BASE, runtime=RUN):
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
                running=fresh, active=state.get("active") if fresh else None,
-               preferred=preference(cfg), telemetry=state.get("telemetry") if fresh else None,
+               preferred=preference(cfg), latency_limit_ms=latency_limit(cfg),
+               telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),
                dns_status=state.get("dns") if fresh else None,
