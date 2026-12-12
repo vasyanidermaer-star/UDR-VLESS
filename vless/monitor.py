@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck, profile_control, profiles, subscriptions
+from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit
 
 MAIN, BACKUP = NAMES
@@ -268,6 +268,8 @@ def run(profile=None):
     generation = cfg = last_active = last_error = None
     dns = pending = None
     policy = Failover(names)
+    previous_priority = None
+    priority_applied = False
     sampler = telemetry.Sampler(names)
     route_manager = routing.Manager() if primary else None
     dns_manager = (dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
@@ -351,9 +353,25 @@ def run(profile=None):
                             dns = 0
                 if stop.is_set():
                     break
-                active = policy.choose(latency, time.monotonic(), cfg["recover"],
-                                       backup if preference(cfg) == "backup" else main,
-                                       limit=latency_limit(cfg), trial=test_token is not None)
+                now = time.monotonic()
+                temporary = priority.current(runtime, generation, now)
+                if test_token is not None and temporary != previous_priority:
+                    temporary = None
+                if temporary != previous_priority:
+                    policy.reset_quality()
+                    previous_priority = temporary
+                    priority_applied = False
+                preferred = preference(cfg)
+                role = temporary["role"] if temporary else preferred
+                preferred_name = backup if role == "backup" else main
+                apply_now = (temporary is not None and not priority_applied and test_token is None
+                             and latency[preferred_name] is not None)
+                active = policy.choose(latency, now, 0 if apply_now else cfg["recover"], preferred_name,
+                                       limit=0 if temporary else latency_limit(cfg), trial=test_token is not None)
+                if apply_now and active == preferred_name:
+                    priority_applied = True
+                    if policy.reason in ("preferred", "available"):
+                        policy.reason = "temporary"
                 pbr_ok = True
                 try:
                     pbr.reconcile(cfg, active, names)
@@ -381,7 +399,7 @@ def run(profile=None):
                             pass
                     print("Активный канал", active or "отсутствует", flush=True)
                     history.append({"time": int(time.time()), "from": last_active, "to": active,
-                                    "preferred": preference(cfg),
+                                    "preferred": role,
                                     "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
                     last_active = active
@@ -390,6 +408,7 @@ def run(profile=None):
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,
+                                         "temporary_priority": temporary,
                                          "dns": dns_manager.status() if primary else None,
                                          "routing": route_manager.status() if primary else None,
                                          "stamp": time.monotonic(), "generation": generation})

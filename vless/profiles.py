@@ -158,6 +158,8 @@ def remove(profile, *, rail=None):
 
 
 def status(directory=None, runtime=None):
+    from . import priority
+
     directory = config.BASE if directory is None else directory
     runtime = config.RUN if runtime is None else runtime
     try:
@@ -166,7 +168,8 @@ def status(directory=None, runtime=None):
         return {}
     result = {}
     for profile, entry in sorted(read_registry(directory).items()):
-        state = config.read(runtime / ("profile-" + profile) / "state.json", {})
+        worker = runtime / ("profile-" + profile)
+        state = config.read(worker / "state.json", {})
         names, _ = layout(profile)
         active = state.get("active")
         fresh = (state.get("generation") == generation
@@ -175,6 +178,8 @@ def status(directory=None, runtime=None):
         result[profile]["active"] = (config.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
+        request = priority.current(worker, generation, time.monotonic()) if fresh and entry["enabled"] else None
+        result[profile]["temporary_priority"] = priority.public(request)
     return result
 
 

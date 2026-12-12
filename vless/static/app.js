@@ -168,6 +168,7 @@ function tuningButtons() {
   el("tuning-apply").disabled = disabled || !edited ||
     [...tuningDirty].some(k => !el(tuningIds[k]).validity.valid);
   el("tuning-swap").disabled = disabled || edited || !latest?.main?.host || !latest?.backup?.host;
+  priorityButtons("primary", disabled || !latest?.running || edited, latest?.temporary_priority);
 }
 function showTuning(data) {
   el("tuning").hidden = !data.rail;
@@ -200,6 +201,7 @@ function showMetrics(data) {
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
   const reason = {quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
+    temporary:"временный приоритет",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
     new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " +
@@ -478,6 +480,40 @@ function profileButtons() {
   el("profile-swap").disabled = disabled || !row;
   el("profile-disable").disabled = disabled || !row?.enabled;
   el("profile-remove").disabled = disabled || !row || row.enabled;
+  priorityButtons("profile", disabled || !row?.enabled || hasLinks, row?.temporary_priority, profileView?.observedAt);
+}
+
+function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
+  const until = current ? observedAt + current.remaining_seconds * 1000 : 0;
+  const temporary = until > Date.now();
+  for (const control of ["role", "seconds", "set"]) el(prefix + "-priority-" + control).disabled = disabled;
+  el(prefix + "-priority-clear").disabled = disabled || !temporary;
+  el(prefix + "-priority-status").textContent = temporary
+    ? names[current.role] + " до " + new Date(until).toLocaleTimeString("ru-RU")
+    : "";
+}
+
+function priorityFields(prefix, clear) {
+  return clear ? {role:"auto", seconds:0} : {
+    role:el(prefix + "-priority-role").value, seconds:Number(el(prefix + "-priority-seconds").value)
+  };
+}
+
+async function changePrimaryPriority(clear) {
+  if (occupied() || !latest?.rail) return;
+  busy = true;
+  tuningResult("Применяем…");
+  buttons();
+  try {
+    if (!await api("profiles/priority", {id:"primary", rail:latest.rail, ...priorityFields("primary", clear)})) return;
+    tuningResult(clear ? "Временный приоритет отменён." : "Команда принята. Дождитесь следующей пробы.", true);
+    await refresh();
+  } catch (error) {
+    tuningResult(error.message, false);
+  } finally {
+    busy = false;
+    buttons();
+  }
 }
 
 function showProfileSelection() {
@@ -498,7 +534,7 @@ async function loadProfiles() {
   if (!data) return;
   const select = el("profile-id");
   const id = select.value || Object.keys(data.profiles)[0] || "1";
-  profileView = data;
+  profileView = {...data, observedAt:Date.now()};
   select.replaceChildren(...Array.from({length:8}, (_, index) => {
     const number = String(index + 1), row = data.profiles[number];
     return new Option(row ? number + " · " + row.rail : number + " · свободен", number);
@@ -552,6 +588,12 @@ el("profiles-form").onsubmit = event => {
 };
 el("profile-quality").onclick = () => changeProfile("quality",
   {latency_limit_ms:el("profile-latency").valueAsNumber}, "Порог задержки сохранён.");
+el("profile-priority-set").onclick = () => changeProfile("priority", priorityFields("profile", false),
+  "Команда принята. Дождитесь следующей пробы.");
+el("profile-priority-clear").onclick = () => changeProfile("priority", priorityFields("profile", true),
+  "Временный приоритет отменён.");
+el("primary-priority-set").onclick = () => changePrimaryPriority(false);
+el("primary-priority-clear").onclick = () => changePrimaryPriority(true);
 el("profile-swap").onclick = () => {
   if (confirm("Поменять основной и резервный серверы? Соединения могут прерваться."))
     changeProfile("swap", {}, "Роли каналов поменялись.");

@@ -55,6 +55,15 @@
             <button type="button" class="quiet" id="profile-remove" disabled>Удалить</button>
             <button type="submit" id="profile-save" disabled>Сохранить профиль</button>
           </div>
+          <div class="tuning-grid">
+            <label>Временный приоритет<select id="profile-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+            <label>Срок<select id="profile-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option></select></label>
+          </div>
+          <div class="row actions tuning-actions">
+            <span id="profile-priority-status" role="status"></span>
+            <button type="button" class="quiet" id="profile-priority-clear" disabled>Отменить временный приоритет</button>
+            <button type="button" class="quiet" id="profile-priority-set" disabled>Задать временный приоритет</button>
+          </div>
           <p id="profile-result" role="status"></p>
         </form>
       </details>
@@ -107,6 +116,15 @@
           <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="latency-limit" type="number" min="0" max="2000" step="1" required></label>
         </fieldset>
         <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="button" class="quiet" id="tuning-swap" disabled>Поменять роли</button><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
+        <div class="tuning-grid">
+          <label>Временный приоритет<select id="primary-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+          <label>Срок<select id="primary-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option></select></label>
+        </div>
+        <div class="row actions tuning-actions">
+          <span id="primary-priority-status" role="status"></span>
+          <button type="button" class="quiet" id="primary-priority-clear" disabled>Отменить временный приоритет</button>
+          <button type="button" class="quiet" id="primary-priority-set" disabled>Задать временный приоритет</button>
+        </div>
       </form>
       <form id="routing-config" class="box tuning" method="post" hidden>
         <h2>Маршрутизация · списки, GeoIP и исключения</h2>

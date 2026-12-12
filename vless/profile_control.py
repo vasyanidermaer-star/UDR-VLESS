@@ -8,13 +8,14 @@ import stat
 import struct
 import time
 
-from . import config, pbr, profiles
+from . import config, pbr, priority, profiles
 
 SOCKET = "profiles.sock"
 LIMIT = 32768
 ACTIONS = {
     "set": {"id", "rail", "main", "backup", "existing"},
     "quality": {"id", "rail", "latency_limit_ms"},
+    "priority": {"id", "rail", "role", "seconds"},
     "swap": {"id", "rail"},
     "disable": {"id", "rail"},
     "remove": {"id", "rail"},
@@ -24,7 +25,8 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict) or set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
-    if fields["id"] not in profiles.IDS:
+    allowed = (*profiles.IDS, "primary") if action == "priority" else profiles.IDS
+    if fields["id"] not in allowed:
         raise ValueError("Выберите ID профиля от 1 до 8.")
     if not isinstance(fields["rail"], str) or not pbr.RAIL.fullmatch(fields["rail"]):
         raise ValueError("Выберите профиль UniFi вида wgcltN.")
@@ -37,6 +39,8 @@ def validate(action, fields):
             raise ValueError("Вставьте обе ссылки VLESS.")
     elif action == "quality":
         config.latency_limit(fields)
+    elif action == "priority":
+        priority.validate(fields["role"], fields["seconds"])
 
 
 def _apply(action, fields):
@@ -47,6 +51,8 @@ def _apply(action, fields):
                              existing=fields["existing"])
     elif action == "quality":
         profiles.set_latency_limit(slot, fields["latency_limit_ms"], rail=rail)
+    elif action == "priority":
+        priority.set_priority(slot, rail, fields["role"], fields["seconds"])
     else:
         methods = {"swap": profiles.swap_roles, "disable": profiles.disable, "remove": profiles.remove}
         methods[action](slot, rail=rail)
