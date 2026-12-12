@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles
 from vless.config import BASE, read, save
 
 
@@ -302,6 +302,7 @@ def setup(args):
     except FileNotFoundError:
         old, fresh = {}, True
     route = choose_rail(args.rail or old.get("rail"))
+    profiles.require_available(route, profiles.read_registry(BASE))
     changing = bool(old and any(old.get(k) != v for k, v in route.items()))
     if changing and args.cmd != "rebind":
         raise ValueError("Профиль PBR или WAN изменился. Используйте команду rebind --rail wgcltN.")
@@ -358,6 +359,16 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "panel", "configure", "rollback", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
+    worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
+    worker.add_argument("id", choices=profiles.IDS)
+    profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
+    actions = profile.add_subparsers(dest="action", required=True)
+    actions.add_parser("status")
+    add = actions.add_parser("set")
+    add.add_argument("id", choices=profiles.IDS)
+    add.add_argument("--rail", required=True)
+    for action in ("disable", "remove"):
+        actions.add_parser(action).add_argument("id", choices=profiles.IDS)
     p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
@@ -404,6 +415,21 @@ def main():
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "run-profile":
+        with profiles.worker_lock(args.id):
+            monitor.run(args.id)
+    elif args.cmd == "profiles":
+        if args.action == "status":
+            print(json.dumps(profiles.status(), indent=2, ensure_ascii=False))
+        elif args.action == "set":
+            route = choose_rail(args.rail)
+            main_link = secret("Основная ссылка VLESS ")
+            backup_link = secret("Резервная ссылка VLESS ")
+            profiles.set_profile(args.id, route, main_link, backup_link)
+        elif args.action == "disable":
+            profiles.disable(args.id)
+        elif args.action == "remove":
+            profiles.remove(args.id)
     elif args.cmd == "configure":
         change_links()
     elif args.cmd == "vps":
@@ -455,6 +481,8 @@ def main():
         dns.cleanup()
         if (BASE / "config.json").exists():
             pbr.cleanup(read(BASE / "config.json"))
+        for profile_id, entry in profiles.read_registry(BASE).items():
+            pbr.cleanup(entry, profiles.layout(profile_id)[0])
     elif args.cmd == "passwd":
         if args.check:
             if not web.verify_password(BASE, secret("Текущий пароль admin   ")):

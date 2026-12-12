@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck
+from . import pbr, telemetry, dns as dns_control, routing, routecheck, profiles
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
 
 MAIN, BACKUP = NAMES
@@ -24,15 +24,17 @@ TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
 
 
 class Failover:
-    def __init__(self):
+    def __init__(self, names=NAMES):
+        self.names = names
         self.active = None
         self.failed = 0
         self.healthy_since = None
 
     def choose(self, main_ok, backup_ok, now, recover, preferred=MAIN):
         # The manual preference changes priority, not the kill switch.
-        first, second = (BACKUP, MAIN) if preferred == BACKUP else (MAIN, BACKUP)
-        first_ok, second_ok = (backup_ok, main_ok) if first == BACKUP else (main_ok, backup_ok)
+        main, backup = self.names
+        first, second = (backup, main) if preferred == backup else (main, backup)
+        first_ok, second_ok = (backup_ok, main_ok) if first == backup else (main_ok, backup_ok)
         if not first_ok:
             self.healthy_since = None
         elif self.healthy_since is None:
@@ -65,7 +67,8 @@ def https_status(name, url, timeout=2):
     """Check a literal IPv4 destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
     ip = str(ipaddress.IPv4Address(target.hostname))
-    if name not in NAMES or target.scheme != "https" or target.port is not None:
+    if (name not in NAMES and not re.fullmatch(r"vlr[1-8][mb]", name)
+            or target.scheme != "https" or target.port is not None):
         raise ValueError("Проверьте интерфейс и адрес проверки.")
     deadline = time.monotonic() + timeout
 
@@ -108,8 +111,10 @@ def probe(name):
 
 
 class Tunnel:
-    def __init__(self, name):
+    def __init__(self, name, runtime=RUN, address=None):
         self.name = name
+        self.runtime = runtime
+        self.address = address or TUN_IP[name]
         self.child = self.config = None
         self.dev = Path("/sys/class/net") / name
 
@@ -131,7 +136,7 @@ class Tunnel:
         self.close()
         if self.dev.exists():
             raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
-        path = RUN / (self.name + ".json")
+        path = self.runtime / (self.name + ".json")
         save(path, config)
         self.child = subprocess.Popen([str(BASE / "xray"), "run", "-c", str(path)],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -146,7 +151,7 @@ class Tunnel:
             else:
                 raise RuntimeError("Нет интерфейса " + self.name)
             mtu = config["inbounds"][0]["settings"]["mtu"]
-            for args in (["ip", "-4", "addr", "replace", TUN_IP[self.name] + "/32", "dev", self.name],
+            for args in (["ip", "-4", "addr", "replace", self.address + "/32", "dev", self.name],
                          ["ip", "link", "set", "dev", self.name, "mtu", str(mtu), "up"],
                          ["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % self.name]):
                 subprocess.run(args, check=True, timeout=4)
@@ -224,34 +229,52 @@ def transient_config(cfg, generation, active):
         return cfg, None
 
 
-def run():
+def run(profile=None):
     os.umask(0o077)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
-    inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
-    inspector.start()
-    path = BASE / "config.json"
-    tunnels = {n: Tunnel(n) for n in NAMES}
+    primary = profile is None
+    names, addresses = (NAMES, TUN_IP) if primary else profiles.layout(profile)
+    main, backup = names
+    runtime = RUN if primary else RUN / ("profile-" + profile)
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workers = profiles.Workers() if primary else None
+    if primary:
+        inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
+        inspector.start()
+    path = BASE / ("config.json" if primary else profiles.REGISTRY)
+    tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}
     generation = cfg = last_active = last_error = None
     dns = pending = None
-    policy = Failover()
+    policy = Failover(names)
     sampler = telemetry.Sampler()
-    route_manager = routing.Manager()
-    dns_manager = dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
+    route_manager = routing.Manager() if primary else None
+    dns_manager = (dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
+                   if primary else None)
     history = []
     ips = []
-    failed = {name: 0 for name in NAMES}
+    failed = dict.fromkeys(names, 0)
+    worker_error = None
     with ThreadPoolExecutor(max_workers=3) as pool:
         try:
             while not stop.is_set():
                 start = time.monotonic()
+                if workers:
+                    try:
+                        workers.refresh()
+                        worker_error = None
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if str(exc) != worker_error:
+                            worker_error = str(exc)
+                            print("PBR profiles:", worker_error, flush=True)
                 version = path.stat().st_mtime_ns
                 if version != generation:
                     # A replacement is a complete snapshot. Never load URLs from
                     # two different generations in the same pair.
-                    candidate = read(path)
+                    candidate = read(path) if primary else profiles.read_registry(BASE).get(profile)
+                    if candidate is None:
+                        break
                     if path.stat().st_mtime_ns != version:
                         continue
                     if cfg and cfg.get("main") and candidate.get("main"):
@@ -259,41 +282,48 @@ def run():
                         changed = [k for k in ("main", "backup")
                                    if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
                         if preference(cfg) != preference(candidate):
-                            policy = Failover()
+                            policy = Failover(names)
                         elif changed:
                             policy.healthy_since = None
-                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), NAMES)):
-                                policy = Failover()
+                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
+                                policy = Failover(names)
                         ips = updated_ips(cfg, candidate, ips)
                     else:
                         ips = candidate.get("ips", [])
                     cfg, generation = candidate, version
+                    if not primary and not cfg.get("enabled"):
+                        policy = Failover(names)
+                        for tunnel in tunnels.values():
+                            tunnel.close()
                     if cfg.get("main"):
                         servers = settings(cfg)
                     dns, pending = start + 300, None
-                    failed = {name: 0 for name in NAMES}
+                    failed = dict.fromkeys(names, 0)
                     if last_active is None:
                         try:
-                            pbr.reconcile(cfg, None)
+                            pbr.reconcile(cfg, None, names)
                         except RuntimeError as exc:
                             print("PBR ещё не готов.", exc, flush=True)
                     # Refresh endpoint exclusions before starting/restarting Xray.
-                    dns_manager.reconcile(cfg, last_active, ips)
-                latency = dict.fromkeys(NAMES)
+                    if dns_manager:
+                        dns_manager.reconcile(cfg, last_active, ips)
+                latency = dict.fromkeys(names)
                 test_token = None
-                if cfg.get("main"):
+                if cfg.get("main") and (primary or cfg.get("enabled")):
                     if pending is not None and pending.done():
                         ips, pending = pending.result(), None
-                        dns_manager.reconcile(cfg, last_active, ips)
+                        if dns_manager:
+                            dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
                         pending = pool.submit(refresh, servers, ips)
                         dns = start + 300
-                    dns_manager.protect_endpoints(ips)
-                    effective, test_token = transient_config(cfg, generation, last_active)
-                    configs = render(effective, ips)
-                    jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in NAMES}
-                    latency = {n: jobs[n].result() for n in NAMES}
-                    for n in NAMES:
+                    if dns_manager:
+                        dns_manager.protect_endpoints(ips)
+                    effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)
+                    configs = render(effective, ips, names)
+                    jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in names}
+                    latency = {name: job.result() for name, job in jobs.items()}
+                    for n in names:
                         failed[n] = failed[n] + 1 if latency[n] is None else 0
                         if failed[n] >= 12:
                             tunnels[n].close()
@@ -301,12 +331,12 @@ def run():
                             dns = 0
                 if stop.is_set():
                     break
-                active = policy.choose(latency[MAIN] is not None, latency[BACKUP] is not None,
+                active = policy.choose(latency[main] is not None, latency[backup] is not None,
                                        time.monotonic(), cfg["recover"],
-                                       BACKUP if preference(cfg) == "backup" else MAIN)
+                                       backup if preference(cfg) == "backup" else main)
                 pbr_ok = True
                 try:
-                    pbr.reconcile(cfg, active)
+                    pbr.reconcile(cfg, active, names)
                     last_error = None
                 except RuntimeError as exc:
                     active = None
@@ -315,16 +345,17 @@ def run():
                         print("Ошибка PBR.", exc, flush=True)
                         last_error = str(exc)
                     try:
-                        pbr.reconcile(cfg, None)
+                        pbr.reconcile(cfg, None, names)
                     except RuntimeError:
                         pass
-                route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
-                dns_manager.reconcile(cfg, active, ips)
+                if primary:
+                    route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
+                    dns_manager.reconcile(cfg, active, ips)
                 if active != last_active:
                     if last_active and shutil.which("conntrack"):
                         # Evict only NAT state belonging to the previous TUN.
                         try:
-                            subprocess.run(["conntrack", "-D", "-q", TUN_IP[last_active]],
+                            subprocess.run(["conntrack", "-D", "-q", addresses[last_active]],
                                            capture_output=True, timeout=3)
                         except (OSError, subprocess.TimeoutExpired):
                             pass
@@ -334,23 +365,27 @@ def run():
                     history = history[-50:]
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
-                save(RUN / "state.json", {"active": active, "latency": latency,
+                save(runtime / "state.json", {"active": active, "latency": latency,
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,
-                                         "dns": dns_manager.status(), "routing": route_manager.status(),
+                                         "dns": dns_manager.status() if primary else None,
+                                         "routing": route_manager.status() if primary else None,
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
             stop.set()
-            dns_manager.close()
+            if workers:
+                workers.close()
+            if dns_manager:
+                dns_manager.close()
             # Existing routing guards stay in place; closing both TUNs and
             # the PBR blackhole prevents forced traffic using the WAN.
             if cfg:
                 try:
-                    pbr.reconcile(cfg, None)
+                    pbr.reconcile(cfg, None, names)
                 except RuntimeError as exc:
                     print("Не удалось проверить блокировку PBR.", exc, flush=True)
             for tunnel in tunnels.values():
                 tunnel.close()
-            (RUN / "state.json").unlink(missing_ok=True)
+            (runtime / "state.json").unlink(missing_ok=True)

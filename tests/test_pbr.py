@@ -20,6 +20,7 @@ class Router:
         self.rules = "0: from all lookup local\n" + RULE + "32766: from all lookup main\n"
         self.wan = "eth3"
         self.routes = ["default dev wgclt1 metric 37", "192.168.1.0/24 dev br0"]
+        self.second_routes = ["default dev wgclt2 metric 37"]
         self.chains = {FILTER: [("-j", "UBIOS_FORWARD")], V6: [("-j", "UBIOS_FORWARD")]}
         self.changes = []
         self.block = "6"
@@ -29,25 +30,28 @@ class Router:
             return self.rules
         if args == ("ip", "-4", "route", "get", "1.1.1.1"):
             return "1.1.1.1 via 192.0.2.1 dev %s table 201.%s" % (self.wan, self.wan)
-        if args == ("ip", "-4", "-N", "route", "show", "table", "178"):
-            return "\n".join(self.routes)
+        if args[:6] == ("ip", "-4", "-N", "route", "show", "table"):
+            return "\n".join({"178": self.routes, "179": self.second_routes}[args[6]])
         if args[0] == "ip":
             assert args[:3] == ("ip", "-4", "route")
-            assert args[-4:] == ("proto", "196", "table", "178")
+            assert args[-4:-1] == ("proto", "196", "table")
+            table = args[-1]
+            routes = {"178": self.routes, "179": self.second_routes}[table]
             self.changes.append(args)
             if args[4:6] == ("blackhole", "default"):
                 assert args[6:8] == ("metric", "6")
                 line = self.block + " default proto 196 metric 6"
             else:
-                assert args[4:6] == ("default", "dev") and args[6] in ("vlmain", "vlbackup")
+                names = {"178": ("vlmain", "vlbackup"), "179": ("vlr1m", "vlr1b")}
+                assert args[4:6] == ("default", "dev") and args[6] in names[table]
                 assert args[7:9] == ("metric", "5")
                 line = "default dev %s proto 196 scope 253 metric 5" % args[6]
             if args[3] == "add":
-                assert line not in self.routes
-                self.routes.append(line)
+                assert line not in routes
+                routes.append(line)
             else:
                 assert args[3] == "del"
-                self.routes.remove(line)
+                routes.remove(line)
             return ""
         assert args[0] in ("iptables", "ip6tables") and args[1:4] == ("-w", "3", "-t")
         cmd, table, action, chain = args[0], args[4], args[5], args[6]
@@ -80,6 +84,36 @@ class PBRTest(unittest.TestCase):
         patcher = patch.object(pbr, "_run", self.r.run)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_second_profile_fails_over_without_changing_primary(self):
+        self.r.rules += MORE
+        route = pbr.detect("wgclt2")
+        names = ("vlr1m", "vlr1b")
+        pbr.reconcile(CFG, "vlmain")
+        primary = self.r.routes[:]
+        pbr.reconcile(route, "vlr1m", names)
+        second = self.r.second_routes[:]
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        pbr.reconcile(route, "vlr1m", names)
+        self.assertEqual(self.r.changes, [])
+        self.assertEqual(self.r.routes, primary)
+        self.assertEqual(self.r.second_routes, second)
+        pbr.reconcile(route, "vlr1b", names)
+        self.assertTrue(any("dev vlr1b" in row for row in self.r.second_routes))
+        pbr.reconcile(route, None, names)
+        self.assertTrue(any("default proto 196 metric 6" in row for row in self.r.second_routes))
+        self.assertTrue(any(route["mark"] in row and "DROP" in row for row in self.r.chains[FILTER]))
+        self.assertEqual(self.r.routes, primary)
+        pbr.cleanup(route, names)
+        self.assertEqual(self.r.routes, primary)
+        self.assertEqual(self.r.second_routes, ["default dev wgclt2 metric 37"])
+        self.assertTrue(self.r.guarded())
+
+    def test_rejects_overlapping_marks_with_different_masks(self):
+        self.r.rules += MORE.replace("0x21520000/0x3ffe0000", "0x21500000/0x3ff00000")
+        with self.assertRaises(RuntimeError):
+            pbr.detect("wgclt1")
 
     def test_detect(self):
         self.assertEqual(pbr.detect(), CFG)
