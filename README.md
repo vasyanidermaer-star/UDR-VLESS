@@ -8,6 +8,18 @@
 
 Самостоятельный форк [stebasha/UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с историей оригинальной ветки [main до df19455](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). Взяты за основу импорт VLESS и настройка Xray, обработка интерфейсов TUN, обнаружение таблицы и метки UniFi, схема переключения и защиты. Служба поддерживает отдельную пару VLESS на каждый настроенный профиль UniFi PBR. Серверный мастер разворачивает VLESS TCP с REALITY и XTLS Vision.
 
+## 1.6.0-rc.20 · трассировка до серверов VLESS
+
+```bash
+udr-vless trace main
+udr-vless trace backup --profile 1 --max-hops 20
+udr-vless trace backup --show-addresses
+```
+
+Для команды нужны права root и Linux `traceroute` с поддержкой TCP. Она использует сохранённый IPv4 и порт выбранного канала, отправляет по одной TCP-пробе на переход через его WAN и выводит JSON. Для узла без ответа `rtt_ms` равен `null`. По умолчанию адреса скрыты. `--show-addresses` раскрывает IP, порт и интерфейс.
+
+Трассировка измеряет путь от UDR до входа на VPS. Доступность HTTPS внутри туннеля показывает `udr-vless selftest --explain`. При фильтрации ответов промежуточные узлы могут отсутствовать в отчёте. `reached` показывает, получен ли ответ от адреса назначения. Если такого ответа нет, команда возвращает код 1.
+
 ## 1.6.0-rc.19 · причины сбоев по профилям
 
 `udr-vless selftest --explain` показывает состояние каждого профиля, выбранный канал и причины сбоев. Отчёт различает сбой запуска Xray или настройки TUN и сбои на этапах привязки сокета, TCP, TLS и HTTP. Порядок проб в отчёте соответствует порядку их выполнения.
@@ -534,7 +546,7 @@ XRAY_BIN=/path/to/xray XRAY_ZIP=/path/to/Xray-linux-64.zip python3 -m unittest d
 PYTHONPATH=.:tests XRAY_BIN=/path/to/xray python3 -m unittest discover -s audit -v
 ```
 
-В изолированной Linux-среде с iptables, ipset и правами root выполните также `python3 tests/dns_netns.py` и `python3 tests/routing_netns.py`. Тесты создают временные сетевые пространства имён и передают пакеты между виртуальными интерфейсами.
+В изолированной Linux-среде с iptables, ipset, traceroute и правами root выполните также `python3 tests/dns_netns.py` и `python3 tests/routing_netns.py`. Тесты создают временные сетевые пространства имён и передают пакеты между виртуальными интерфейсами.
 
 После изменений в коде выполните `bash tools/checksums.sh` и заново запустите тесты. Укажите архив Xray для архитектуры тестового хоста. Без бинарника и архива соответствующие проверки пропускаются.
 
