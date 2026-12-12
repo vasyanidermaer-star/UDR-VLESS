@@ -12,6 +12,7 @@ const dnsBools = ["intercept","router","block_dot","cloud"];
 const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false, dnsTag = null;
+const cnKeys = ["geoip_cn","geourl_cn"];
 const rtKeys = ["mode","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
   "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
 const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
@@ -47,6 +48,7 @@ function rtCountries() {
 }
 function rtValue() {
   const values = {countries:rtCountries()};
+  for(const k of cnKeys) values[k]=el("rt-"+k).checked;
   for (const k of rtKeys) values[k]=el("rt-"+k).value.trim();
   return values;
 }
@@ -59,10 +61,25 @@ function rtButtons() {
   el("rt-country-summary").textContent=rtCountries().split(" ").filter(Boolean).map(countryName).join(", ")||"Страны не выбраны";
   const disabled=occupied()||rtBusy||!rtSaved;
   el("routing-fields").disabled=disabled;
-  el("rt-apply").disabled=disabled||!rtDirty||(geo&&!rtCountries());
+  const cn=geo&&countryInputs.get("cn").checked;
+  el("cn-bases").hidden=!cn;
+  const empty=cn&&!cnKeys.some(k=>el("rt-"+k).checked);
+  if(cn&&rtSaved){
+    for (const [key,id] of [["geoip_cn","cn-ip-info"],["geourl_cn","cn-url-info"]]){
+      const info=el(id);
+      if(!el("rt-"+key).checked)info.textContent="Отключено";
+      else if(!rtSaved[key]||!rtSaved.countries.split(" ").includes("cn"))info.textContent="Загрузится после сохранения";
+      else info.textContent=info.dataset.saved||"Ожидает применения";
+    }
+  }
+  el("cn-help").textContent=empty?"Выберите хотя бы одну базу или снимите выбор Китая.":
+    !el("rt-geourl_cn").checked?"Для Китая используются только IPv4-сети.":
+    mode==="geoip"?"Домены базы, .cn и белого списка используют AliDNS через WAN. Остальные запросы идут через VLESS.":
+    "Домены базы направляются через VLESS. Используется DNS туннеля.";
+  el("rt-apply").disabled=disabled||!rtDirty||empty||(geo&&!rtCountries());
   el("rt-reload").disabled=disabled;
   if (!rtDirty) el("rt-reload").hidden=true;
-  el("rt-refresh").disabled=disabled||rtDirty||rtSaved?.mode==="all"||Boolean(latest?.routing_status?.lists?.downloading);
+  el("rt-refresh").disabled=disabled||rtDirty||rtSaved?.mode==="all"||Boolean(latest?.routing_status?.lists?.downloading||latest?.routing_status?.geourl?.downloading);
   el("rt-check").disabled=disabled;
 }
 function showRouting(data) {
@@ -74,14 +91,24 @@ function showRouting(data) {
   if (!rtDirty) {
     rtSaved=d;
     for(const k of rtKeys) el("rt-"+k).value=d[k]??"";
+    for(const k of cnKeys) el("rt-"+k).checked=Boolean(d[k]);
     const selected=new Set((d.countries||"").split(" "));
     for(const [code,input] of countryInputs) input.checked=selected.has(code);
   }
+  function describe(enabled,db,unit) {
+    if(!enabled)return "Отключено";
+    if(!db)return "Ожидает применения";
+    const count=db.updated?db.count.toLocaleString("ru-RU")+" "+unit+" · "+new Date(db.updated*1000).toLocaleString("ru-RU"):"Нет кэша";
+    return count+(db.downloading?" · загрузка…":"")+(db.error?" · "+db.error:"");
+  }
+  el("cn-ip-info").dataset.saved=describe(d.geoip_cn,l,d.countries==="cn"?"сетей":"сетей всех стран");
+  el("cn-url-info").dataset.saved=describe(d.geourl_cn,s?.geourl,"доменов");
   const stat=el("rt-status");
   stat.dataset.ok=s?.error?"false":"";
   stat.textContent=!data.running||!s?"Ожидается применение…":
     "Настроено: "+d.mode+" · активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
-    " · "+(l?.downloading?"загрузка…":l?.updated?"обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"нет кэша")+
+    (s.geourl?" · доменов CN: "+s.geourl.count:"")+
+    (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"")+
     (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
     (s.native_reason&&!s.warning?" · "+s.native_reason:"");
 }

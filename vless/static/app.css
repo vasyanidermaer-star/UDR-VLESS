@@ -158,3 +158,9 @@ details p {padding-left:16px}
 #rt-result[data-ok="true"] {color:var(--ok)}
 #rt-check-result {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 @media (max-width:720px) {.routing-pair,.country-picker {grid-template-columns:1fr}}
+
+#cn-bases {padding:14px;border:1px solid var(--line);border-radius:10px;margin:12px 0}
+#cn-bases label {display:grid;grid-template-columns:18px 1fr;align-items:center;gap:6px 9px;cursor:pointer}
+#cn-bases input {width:17px;height:17px;accent-color:var(--blue)}
+#cn-bases small {grid-column:2;font-weight:400;line-height:1.45;overflow-wrap:anywhere}
+#cn-bases .routing-pair {margin-top:12px}

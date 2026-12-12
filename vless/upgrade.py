@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vless import config, dnswire, pbr, routeconfig, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
-         "web.crt", "rail.conf", "ssh", "route-lists.json", "routes-refresh.json")
-CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "routes-refresh.json"))
+         "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json")
+CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
 

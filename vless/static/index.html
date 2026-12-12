@@ -80,6 +80,17 @@
             <label>Поиск страны<input id="rt-country-search" type="search" placeholder="Китай, Hong Kong, CN"></label>
             <div id="rt-countries" class="country-picker" role="group" aria-label="Страны"></div>
             <p id="rt-country-summary" class="dns-note"></p>
+            <div id="cn-bases" hidden>
+              <strong>Китай · базы маршрутизации</strong>
+              <div class="routing-pair">
+                <label><input id="rt-geoip_cn" type="checkbox" checked> GeoIP CN · сети IPv4
+                  <small id="cn-ip-info"></small></label>
+                <label><input id="rt-geourl_cn" type="checkbox"> Geo URL CN · домены
+                  <small id="cn-url-info"></small></label>
+              </div>
+              <p class="dns-note" id="cn-help"></p>
+              <p class="dns-note">После сохранения выбранные базы загружаются и обновляются раз в сутки. Для ручной загрузки нажмите «Обновить списки».</p>
+            </div>
           </div>
           <label id="rt-urls-wrap" hidden>HTTPS URL списков (IPv4/CIDR по строке)<textarea id="rt-list_urls" rows="3" maxlength="8192"></textarea></label>
           <div class="routing-pair">

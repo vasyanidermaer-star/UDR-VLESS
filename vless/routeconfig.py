@@ -13,7 +13,7 @@ LOCAL4 = tuple(ipaddress.IPv4Network(x) for x in (
     "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"))
 LOCAL6 = ("::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
-DEFAULT = dict(mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
+DEFAULT = dict(geoip_cn=True, geourl_cn=False, mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
                tunnel_domains="", direct_subnets="", tunnel_subnets="", tunnel_clients="",
                devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto")
 
@@ -98,6 +98,10 @@ def normalize(value=None):
     if any(x not in COUNTRIES for x in cc):
         raise ValueError("GeoIP: используйте двухбуквенные коды стран.")
     d["countries"] = " ".join(cc)
+    if any(type(d[k]) is not bool for k in ("geoip_cn", "geourl_cn")):
+        raise ValueError("Для баз CN нужны логические значения.")
+    if cn_selected(d) and not (d["geoip_cn"] or d["geourl_cn"]):
+        raise ValueError("Выберите хотя бы одну базу CN или снимите выбор Китая.")
     d["list_urls"] = "\n".join(source_url(x) for x in words(d["list_urls"], 8)) or BLOCKED_URL
     if d["mode"] in ("geoip", "only_countries") and not cc:
         raise ValueError("GeoIP: выберите хотя бы одну страну.")
@@ -114,9 +118,17 @@ def enabled(d):
         "direct_subnets", "tunnel_subnets", "devices", "extra_subnets"))
 
 
+def cn_selected(d):
+    return d["mode"] in ("geoip", "only_countries") and "cn" in d["countries"].split()
+
+
+def use_domains(d):
+    return cn_selected(d) and d.get("geourl_cn", False)
+
+
 def list_sources(d):
     if d["mode"] in ("geoip", "only_countries"):
-        return [GEO_URL % x for x in d["countries"].split()]
+        return [GEO_URL % x for x in d["countries"].split() if x != "cn" or d.get("geoip_cn", True)]
     if d["mode"] == "blocked":
         return d["list_urls"].splitlines()
     return []

@@ -110,6 +110,13 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
                 listset = state.get("listset")
                 if keep and any(matches_term(term, ip) for term in keep):
                     reason = "явное назначение UniFi PBR"
+                elif (keep is not None and policy.use_domains(d) and
+                      state.get("cn_ready") and routing.CN4 in sets
+                      and contains(routing.CN4, ip)):
+                    action = "direct" if d["mode"] == "geoip" else "vpn"
+                    reason = "Geo URL CN"
+                elif keep is not None and d["mode"] == "only_countries" and not policy.list_sources(d):
+                    action, reason = "direct", "вне Geo URL CN"
                 elif listset in sets and keep is not None:
                     hit = contains(listset, ip)
                     mode = state.get("effective_mode")

@@ -239,7 +239,7 @@ def run():
     policy = Failover()
     sampler = telemetry.Sampler()
     route_manager = routing.Manager()
-    dns_manager = dns_control.Manager(learn=route_manager.learn)
+    dns_manager = dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
     history = []
     ips = []
     failed = {name: 0 for name in NAMES}

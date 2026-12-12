@@ -203,6 +203,22 @@ class TestHTTPS(unittest.TestCase):
             check.assert_called_once_with(directory=self.dir, domain="example.com")
             self.assertEqual(self.call("/api/routing/check", {"domain":"example.com","exec":"x"})[0], 400)
 
+    def test_cn_bases_roundtrip(self):
+        self.headers["X-CSRF"] = self.login()
+        path = self.dir / "config.json"
+        from test_config import MAIN, BACKUP, CFG
+        config.save(path, dict(CFG, main=MAIN, backup=BACKUP))
+        self.status.side_effect = lambda: config.status(self.dir, self.dir)
+        for ip, url in [(True, True), (False, True), (True, False)]:
+            self.assertEqual(self.call("/api/status")[0], 200)
+            self.headers["If-Match"] = self.received["ETag"]
+            data = dict(mode="geoip", countries="cn", geoip_cn=ip, geourl_cn=url)
+            with patch("shutil.which", return_value="/sbin/ipset"):
+                self.assertEqual(self.call("/api/routing", data)[0], 200)
+            loaded = json.loads(self.call("/api/status")[1])["routing"]
+            self.assertEqual((loaded["geoip_cn"], loaded["geourl_cn"]), (ip,url))
+            self.assertEqual(loaded, config.read(path)["routing"])
+
     def test_policy_etag_ignores_metrics_and_rejects_stale_writes(self):
         self.headers["X-CSRF"] = self.login()
         path = self.dir / "config.json"

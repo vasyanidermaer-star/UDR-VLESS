@@ -10,12 +10,13 @@ import subprocess
 import threading
 import time
 
-from . import config, dnswire, pbr, routeconfig as policy, routelists
+from . import config, dnswire, geourl, pbr, routeconfig as policy, routelists
 
 DIRECT = "UVR_DIRECT4"
 TUNNEL = "UVR_TUN4"
 TUNNEL6 = "UVR_TUN6"
-DOMSETS = (DIRECT, TUNNEL, TUNNEL6)
+CN4, CN6 = "UVR_CN4", "UVR_CN6"
+DOMSETS = (DIRECT, TUNNEL, TUNNEL6, CN4, CN6)
 KS = 0x10000
 TAG = "udr-vless-routing"
 SETNAME = re.compile(r"[A-Za-z0-9_.:-]{1,31}")
@@ -330,6 +331,14 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         for dest in native:
             result.append(rule(("" if force_base else marked + " ") + dest,
                                vpn if force_base or guard else "-j RETURN"))
+        if keep is not None and d.get("_cn_ready"):
+            scope = "" if force_base else marked + " "
+            if d["mode"] == "geoip":
+                result.append(rule(scope + _match_set(CN4), direct_action))
+            else:
+                result.append(rule(scope + _match_set(CN4), vpn if guard or force_base else "-j RETURN"))
+                if not policy.list_sources(d):
+                    result.append(rule(scope, direct_action))
         if narrowing:
             spec = _match_set(listset)
             if d["mode"] in ("blocked", "only_countries"):
@@ -373,6 +382,8 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
             if mode == "direct":
                 m6["UVR6P"].append(rule(src + " " + marked, "-g UVR6D"))
             g6["UVR6Q"].append(rule(src, "-j DROP" if mode == "vpn" else "-j RETURN"))
+    if d.get("_cn_ready") and d["mode"] == "only_countries":
+        g6["UVR6Q"].append(rule(_match_set(CN6), "-j DROP"))
     if d["tunnel_domains"]:
         # IPv4 client CIDRs have no safe IPv6 equivalent. Conservatively
         # prevent these learned IPv6 destinations on LAN for all clients.
@@ -463,7 +474,7 @@ def ensure_domains(d):
     for name in DOMSETS:
         if name in existing:
             continue
-        family = "inet6" if name == TUNNEL6 else "inet"
+        family = "inet6" if name in (TUNNEL6, CN6) else "inet"
         pbr._run("ipset", "create", name, "hash:ip", "family", family, "timeout", "3600",
                  "hashsize", "1024", "maxelem", "16384", "-exist")
 
@@ -505,6 +516,8 @@ class Manager:
         self.lock = threading.RLock()
         self.chains = Chains()
         self.lists = routelists.Lists(base, runtime)
+        self.domains = geourl.Domains(self.lists.base)
+        self.cn_ready = False
         self.d = policy.normalize()
         self.error = None
         self.warning = None
@@ -543,7 +556,17 @@ class Manager:
                 # Build list cache/sets separately from DNS rules. A failed
                 # list refresh does not take down either VLESS channel.
                 old = self.d
+                enabled = policy.use_domains(d)
+                if enabled:
+                    self.domains.prepare(active, d["list_path"])
+                dns = dnswire.normalize(cfg.get("dns"))
+                controlled = dns["router"] or (dns["intercept"] and dns["intercept_target"] == "proxy")
+                self.cn_ready = enabled and controlled and bool(self.domains.names)
                 ensure_domains(d)
+                if enabled and (not policy.use_domains(old) or old["mode"] != d["mode"]
+                                or old["tunnel_domains"] != d["tunnel_domains"] or not self.initialized):
+                    for n in (CN4, CN6):
+                        pbr._run("ipset", "flush", n)
                 if old["direct_domains"] != d["direct_domains"]:
                     pbr._run("ipset", "flush", DIRECT)
                 if old["tunnel_domains"] != d["tunnel_domains"]:
@@ -552,6 +575,7 @@ class Manager:
                 self.d = d
                 protected = set(ips) | set(cfg.get("ips", []))
                 for ip in protected - self.protected:
+                    pbr._run("ipset", "del", CN4, ip, "-exist")
                     pbr._run("ipset", "del", DIRECT, ip, "-exist")
                     pbr._run("ipset", "del", TUNNEL, ip, "-exist")
                 self.protected = protected
@@ -559,8 +583,10 @@ class Manager:
                 self.listset = self.lists.prepare(d, active)
                 # Re-check native destination sets each pass to avoid using
                 # an obsolete KEEP policy after UniFi reprovisioning.
-                self.keep, self.keep_reason = read_keep_detail(cfg, set_names()) if self.listset else ([], None)
-                effective = d
+                self.keep, self.keep_reason = read_keep_detail(cfg, set_names()) if self.listset or self.cn_ready else ([], None)
+                if enabled and d["mode"] == "only_countries" and not self.cn_ready:
+                    self.keep, self.keep_reason = None, "Ожидается Geo URL CN и контролируемый DNS."
+                effective = dict(d, _cn_ready=self.cn_ready)
                 if not pbr_ok:
                     # Don't clear an obsolete mark or force traffic using an
                     # unknown routing table. Keep the independent guards.
@@ -582,16 +608,14 @@ class Manager:
                 self.last_active = active
                 self.warning = ("PBR не подтверждён: правила прямого доступа приостановлены." if not pbr_ok
                                 else "Нет готовых списков: пока всё выбранное PBR через VLESS."
-                                if d["mode"] != "all" and not self.listset
+                                if d["mode"] != "all" and not (self.listset or self.cn_ready)
                                 else "Сужение списков выключено: " + (self.keep_reason or "Не распознан PBR.")
-                                if self.listset and self.keep is None
+                                if (self.listset or self.cn_ready) and self.keep is None
                                 else "PBR на весь интернет подтверждён вручную; явные назначения UniFi не сохраняются."
                                 if self.listset and d["native_scope"] == "full" else None)
                 if self.missing:
                     self.warning = (self.warning or "") + " Не найдены VPN-интерфейсы для: " + ", ".join(self.missing)
-                dns = dnswire.normalize(cfg.get("dns"))
-                if (d["direct_domains"] or d["tunnel_domains"]) and not (dns["router"] or
-                        (dns["intercept"] and dns["intercept_target"] == "proxy")):
+                if (enabled or d["direct_domains"] or d["tunnel_domains"]) and not controlled:
                     self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
                 if not self.lists.busy():
                     key = routelists.key_for(d)
@@ -604,17 +628,36 @@ class Manager:
                 self.ready = False
                 self.initialized = True
 
+    def use_ali(self, q):
+        if q[2] != 1 or any(b"." in label for label in q[0]):
+            return False
+        try:
+            name = b".".join(q[0]).decode("ascii").lower()
+        except UnicodeError:
+            return False
+        with self.lock:
+            if not self.ready or not policy.use_domains(self.d) or self.d["mode"] != "geoip":
+                return False
+            manual = policy.domain_kind(name, self.d)
+            if manual:
+                return manual == "direct"
+            return name.endswith(".cn") or self.domains.matches(name)
+
     def learn(self, msg, answer):
         # Called only by the controlled DNS resolver, before replying.
         with self.lock:
-            if not (self.d["direct_domains"] or self.d["tunnel_domains"]):
+            if not (self.cn_ready or self.d["direct_domains"] or self.d["tunnel_domains"]):
                 return
             q, _ = dnswire.question(msg)
             try:
                 name = b".".join(q[0]).decode("ascii").lower()
             except UnicodeError:
                 return
+            if any(b"." in label for label in q[0]):
+                return
             kind = policy.domain_kind(name, self.d)
+            if not kind and self.cn_ready and self.domains.matches(name):
+                kind = "cn"
             if not kind:
                 return
             if not self.ready:
@@ -623,7 +666,9 @@ class Manager:
             for addr, ttl in answer_records(answer):
                 if str(addr) in self.protected:
                     continue
-                target = (TUNNEL6 if addr.version == 6 and kind == "vpn"
+                target = (CN4 if kind == "cn" and addr.version == 4 else
+                          CN6 if kind == "cn" and self.d["mode"] == "only_countries" else
+                          TUNNEL6 if addr.version == 6 and kind == "vpn"
                           else TUNNEL if addr.version == 4 and kind == "vpn"
                           else DIRECT if addr.version == 4 else None)
                 if target:
@@ -632,6 +677,7 @@ class Manager:
                 routelists.restore("\n".join(lines) + "\n", timeout=3)
 
     def cleanup(self):
+        self.cn_ready = False
         self.lists.reset()
         for definition in reversed(TABLES):
             self.chains.sync(definition)
@@ -647,7 +693,8 @@ class Manager:
     def status(self):
         with self.lock:
             return dict(ready=self.ready, error=self.error, warning=self.warning,
-                        effective_mode=self.d["mode"] if self.listset and self.keep is not None else "all",
+                        effective_mode=self.d["mode"] if (self.listset or self.cn_ready) and self.keep is not None else "all",
+                        cn_ready=self.cn_ready, geourl=self.domains.status() if policy.use_domains(self.d) else None,
                         lists=self.lists.status(), missing=self.missing,
                         native_keep=self.keep is not None, native_reason=self.keep_reason,
                         listset=self.listset, active=self.last_active)

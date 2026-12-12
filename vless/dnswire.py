@@ -254,12 +254,20 @@ def tls_context():
 
 
 def bound_socket(name, ip, port, kind, deadline):
-    if name not in TUN_IP:
+    # Direct DoH is restricted to the configured WAN and the two AliDNS endpoints.
+    if (isinstance(name, tuple) and len(name) == 2 and name[0] == "wan"
+            and ip in ("223.5.5.5", "223.6.6.6") and port == 443 and kind == socket.SOCK_STREAM):
+        name, source = name[1], "0.0.0.0"
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name) or name in TUN_IP:
+            raise ValueError("invalid WAN")
+    elif name in TUN_IP:
+        source = TUN_IP[name]
+    else:
         raise ValueError("no active TUN")
     sock = socket.socket(socket.AF_INET, kind)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
-        sock.bind((TUN_IP[name], 0))
+        sock.bind((source, 0))
         sock.settimeout(remaining(deadline))
         sock.connect((ip, port))
         return sock

@@ -225,8 +225,10 @@ class TCPHandler(socketserver.BaseRequestHandler):
 
 
 class Manager:
-    def __init__(self, learn=None):
+    def __init__(self, learn=None, use_ali=None):
         self.learn = learn
+        self.use_ali = use_ali
+        self.wan = None
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(32)
         self.settings = wire.normalize()
@@ -261,19 +263,23 @@ class Manager:
             return None
         with self.lock:
             self.requests += 1
-            d, active = self.settings, self.active
+            d, active, wan = self.settings, self.active, self.wan
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
             endpoints.insert(0, (d["cloud_ip"], d["cloud_host"]))
+        target = active
+        if not special and wan and self.use_ali and self.use_ali(q):
+            target = ("wan", wan)
+            endpoints = [("223.5.5.5", "dns.alidns.com"), ("223.6.6.6", "dns.alidns.com")]
         if active:
             for ip, host in dict.fromkeys(endpoints):
                 try:
-                    answer = wire.query_upstream(active, ip, host, msg, d["mode"])
+                    answer = wire.query_upstream(target, ip, host, msg, "doh" if target != active else d["mode"])
                     # If active or DNS settings changed during the request,
                     # don't publish stale cloud routing state.
                     with self.lock:
-                        if self.active != active or self.settings != d:
+                        if self.active != active or self.settings != d or self.wan != wan:
                             break
                         if special:
                             skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
@@ -333,6 +339,7 @@ class Manager:
         bridges = bridge_names(cfg["wan"]) if needs_lan else []
         protected = set(ips) | set(cfg.get("ips", []))
         with self.lock:
+            self.wan = cfg.get("wan")
             changed = (self.settings != d or self.active != active or self.bridges != bridges
                        or self.protected != protected or self.error not in (None, NO_BRIDGE))
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
