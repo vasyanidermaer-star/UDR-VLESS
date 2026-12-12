@@ -9,21 +9,49 @@ from vless import config, pbr, selftest
 CFG = dict(rail="wgclt1", table=178, mark="0x21660000/0x3ffe0000", wan="eth3")
 
 
-def rule(tool):
-    suffix = "block" if tool == "iptables" else "block6"
-    return ("-A FORWARD -m comment --comment " + pbr.firewall_tag(CFG) + "0." + suffix
-            + " -m mark --mark " + CFG["mark"] + " -j DROP\n")
+def firewall(active="vlmain"):
+    return {(tool, table, chain): [
+        ["-m", "comment", "--comment", pbr.firewall_tag(CFG) + "0." + label, *spec.split()]
+        for label, spec in specs]
+        for tool, table, chain, specs in pbr.firewall_rules(CFG, active)}
 
 
 class SelfTest(unittest.TestCase):
+    def test_firewall_rejects_duplicates_late_and_inverted_rules(self):
+        snapshot = firewall()
+        key = ("iptables", "filter", "FORWARD")
+        chain = snapshot[key]
+        chain[1][chain[1].index("--ctstate") + 1] = "ESTABLISHED,RELATED"
+        self.assertTrue(all(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot).values()))
+        chain.append(chain[-1])
+        self.assertFalse(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)["forward_ipv4"])
+        chain.pop()
+        chain.insert(0, ["-j", "ACCEPT"])
+        self.assertFalse(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)["guard_ipv4"])
+        chain.pop(0)
+        chain[-1].insert(chain[-1].index("--mark"), "!")
+        self.assertFalse(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)["guard_ipv4"])
+
+    def test_tcp_mss_can_follow_dns_guards_and_nat_is_checked_independently(self):
+        snapshot = firewall()
+        key = ("iptables", "mangle", "FORWARD")
+        snapshot[key].insert(0, ["-m", "comment", "--comment", "udr-vless-dns.0." + "a" * 16, "-j", "DROP"])
+        snapshot[("iptables", "nat", "POSTROUTING")].pop()
+        checks = selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)
+        self.assertTrue(checks["tcp_mss"])
+        self.assertFalse(checks["masquerade"])
+        self.assertTrue(checks["guard_ipv4"])
+
     @patch.object(pbr, "_run")
-    def test_guard_rejects_late_or_inverted_drop(self, read):
-        read.return_value = rule("iptables")
-        self.assertTrue(selftest.guards(CFG, "iptables", ".block"))
-        read.return_value = rule("iptables").replace("--mark", "! --mark")
-        self.assertFalse(selftest.guards(CFG, "iptables", ".block"))
-        read.return_value = "-A FORWARD -j ACCEPT\n" + rule("iptables")
-        self.assertFalse(selftest.guards(CFG, "iptables", ".block"))
+    def test_kernel_lookup_requires_our_default_in_expected_table(self, read):
+        selected = {"dev": "vlmain", "dst": "default", "table": "178", "protocol": "196", "metric": 5}
+        read.return_value = json.dumps([selected])
+        self.assertTrue(selftest._lookup(CFG, "vlmain"))
+        read.assert_called_once_with("ip", "-j", "-4", "-N", "route", "get", "192.0.2.1",
+                                     "mark", "0x21660000", "fibmatch")
+        for wrong in ({"table": "254"}, {"dev": "eth3"}, {"protocol": "4"}, {"dst": "192.0.2.1"}):
+            read.return_value = json.dumps([dict(selected, **wrong)])
+            self.assertFalse(selftest._lookup(CFG, "vlmain"))
 
     def test_failed_or_stale_route_is_reported_without_creds(self):
         with tempfile.TemporaryDirectory() as work:
@@ -35,20 +63,29 @@ class SelfTest(unittest.TestCase):
             config.save(primary, dict(CFG, main="vless://secret-token@private.example"))
             config.save(root / "state.json", dict(generation=primary.stat().st_mtime_ns,
                                                   active="vlmain", stamp=20))
-            iplines = lambda tool, *_: rule(tool)
             shell = lambda *args: "Xray 26.11.9 hidden-build-host" if args[-1] == "version" else "active"
             with patch.object(selftest, "command", side_effect=shell), \
                     patch.object(selftest.time, "monotonic", return_value=25), \
-                    patch.object(pbr, "detect", return_value=CFG), \
+                    patch.object(pbr, "detect", return_value=CFG) as detect, \
                     patch.object(pbr, "inspect_defaults", return_value=(True, ["vlmain"])) as defaults, \
-                    patch.object(pbr, "_run", side_effect=iplines):
+                    patch.object(selftest, "_lookup", return_value=True) as lookup, \
+                    patch.object(selftest, "_firewall_snapshot", return_value=firewall()):
                 result = selftest.report(root, root)
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["profiles"]["primary"]["active"], "main")
+                lookup.side_effect = RuntimeError("private.example failed")
+                detect.side_effect = RuntimeError("private.example failed")
+                drift = selftest.report(root, root)["profiles"]["primary"]
+                self.assertEqual(drift["issues"], ["binding", "effective_route"])
+                self.assertTrue(drift["guard_ipv4"])
+                self.assertNotIn("private.example", json.dumps(drift))
                 defaults.return_value = (False, ["vlmain"])
                 self.assertFalse(selftest.report(root, root)["ok"])
                 (root / "state.json").unlink()
-                self.assertFalse(selftest.report(root, root)["profiles"]["primary"]["monitor"])
+                stale = selftest.report(root, root)["profiles"]["primary"]
+                self.assertFalse(stale["monitor"])
+                self.assertIsNone(stale["effective_route"])
+                self.assertIn("stale_monitor", stale["issues"])
         rendered = json.dumps(result)
         for secret in ("secret-token", "private.example", "hidden-build-host", CFG["mark"], CFG["wan"]):
             self.assertNotIn(secret, rendered)

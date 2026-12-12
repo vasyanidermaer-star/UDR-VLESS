@@ -9,7 +9,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, priority, profile_control, profiles
+from vless import config, monitor, pbr, priority, profile_control, profiles, selftest
 
 ROUTE = dict(rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000", wan="wanlab")
 
@@ -91,6 +91,9 @@ def scenario():
                         assert status["history"][-1]["reason"] == reason, status["history"]
                     if expected is not None:
                         assert f"default dev {expected} " in cmd("ip", "-4", "route", "show", "table", "179")
+                        assert selftest._lookup(ROUTE, expected)
+                        snapshot = selftest._firewall_snapshot()
+                        assert all(selftest._firewall_checks(ROUTE, expected, names, snapshot).values())
                     return
                 time.sleep(0.1)
             raise RuntimeError(f"No observable route to {expected!r}")
