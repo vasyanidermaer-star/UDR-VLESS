@@ -113,7 +113,7 @@ class _Auth:
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
     result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred",
-                                      "latency_limit_ms", "telemetry", "history", "dns", "dns_status",
+                                      "latency_limit_ms", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in ("main", "backup"):
         item = data.get(role) or {}

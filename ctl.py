@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions, selftest, metrics
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
 from vless.config import BASE, read, save
 
 
@@ -345,6 +345,10 @@ def main():
         sub.add_parser(name)
     sub.add_parser("selftest", help="Проверить службу, маршруты и kill switch")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    temporary = sub.add_parser("priority", help="Временный приоритет канала")
+    temporary.add_argument("role", choices=("main", "backup", "auto"))
+    temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
+    temporary.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
     export = sub.add_parser("metrics", help="Вывести метрики работоспособности")
     export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
     access = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
@@ -424,6 +428,15 @@ def main():
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "priority":
+        entry = (profiles.read_registry().get(args.profile, {}) if args.profile
+                 else read(BASE / "config.json", {}))
+        if not entry.get("rail"):
+            raise ValueError("Сначала настройте профиль.")
+        duration = args.seconds if args.seconds is not None else (0 if args.role == "auto" else 300)
+        profile_control.request("priority", {"id": args.profile or "primary", "rail": entry["rail"],
+                                             "role": args.role, "seconds": duration})
+        print("Временный приоритет отменён." if args.role == "auto" else "Команда принята. Дождитесь следующей пробы.")
     elif args.cmd == "metrics":
         data = metrics.snapshot()
         if args.format == "json":

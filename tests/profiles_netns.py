@@ -9,7 +9,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, profile_control, profiles
+from vless import config, monitor, pbr, priority, profile_control, profiles
 
 ROUTE = dict(rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000", wan="wanlab")
 
@@ -28,7 +28,7 @@ def worker(root):
 
     def probe(name):
         if name != "vlr1m":
-            return 500
+            return None if (root / "fail-backup").exists() else 500
         if (root / "fail-main").exists():
             return None
         return 1400 if (root / "slow-main").exists() else 700
@@ -98,6 +98,24 @@ def scenario():
         try:
             wait_active(names[0])
             assert all((Path("/sys/class/net") / name).exists() for name in names)
+            saved_registry = registry.read_bytes()
+            action("priority", role="backup", seconds=60)
+            wait_active(names[1], "temporary")
+            temporary_file = state.parent / priority.FILENAME
+            assert priority.public(config.read(temporary_file))["role"] == "backup"
+            (root / "fail-backup").touch()
+            wait_active(names[0], "unavailable")
+            (root / "fail-backup").unlink()
+            wait_active(names[1], "preferred")
+            config.save(temporary_file, dict(config.read(temporary_file), until=time.monotonic() - 1))
+            wait_active(names[0], "preferred")
+            assert profiles.status()["1"]["temporary_priority"] is None
+            assert registry.read_bytes() == saved_registry
+            action("priority", role="backup", seconds=60)
+            wait_active(names[1], "temporary")
+            action("priority", role="auto", seconds=0)
+            wait_active(names[0], "preferred")
+            assert not temporary_file.exists()
             (root / "slow-main").touch()
             wait_active(names[1], "quality")
             (root / "slow-main").unlink()
@@ -129,7 +147,7 @@ def scenario():
         stop.set()
         controller.join(timeout=3)
         assert not controller.is_alive()
-    print("Profile socket verified creation, tuning, failover, shutdown and guarded removal with Xray.")
+    print("Profile socket verified expiring priority, guarded failover, and profile lifecycle with Xray.")
 
 
 if __name__ == "__main__":

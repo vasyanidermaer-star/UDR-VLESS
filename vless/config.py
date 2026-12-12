@@ -322,6 +322,8 @@ def refresh_lists(directory=BASE):
 
 
 def status(directory=BASE, runtime=RUN):
+    from . import priority
+
     path = directory / "config.json"
     try:
         version = path.stat().st_mtime_ns
@@ -338,6 +340,7 @@ def status(directory=BASE, runtime=RUN):
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
                running=fresh, active=state.get("active") if fresh else None,
                preferred=preference(cfg), latency_limit_ms=latency_limit(cfg),
+               temporary_priority=priority.public(priority.current(runtime, current, time.monotonic())) if fresh else None,
                telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),
