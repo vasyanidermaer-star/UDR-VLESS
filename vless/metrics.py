@@ -19,6 +19,8 @@ _CHANNEL = (
     ("active", "channel_active", "Channel selected for routing."),
     ("up", "channel_up", "Channel passed the latest health probe."),
     ("latency_seconds", "channel_latency_seconds", "Health probe latency in seconds."),
+    ("probe_loss_ratio", "channel_probe_loss_ratio", "Fraction of failed HTTPS checks in the current window."),
+    ("probe_samples", "channel_probe_samples", "Actual HTTPS checks in the current window."),
     ("mtu_bytes", "channel_mtu_bytes", "Current tunnel MTU in bytes."),
     ("rx_bytes", "channel_receive_bytes_total", "Bytes received by the current tunnel interface.", "counter"),
     ("tx_bytes", "channel_transmit_bytes_total", "Bytes sent by the current tunnel interface.", "counter"),
@@ -94,7 +96,10 @@ def _profile(enabled, state, names):
     for role, name in zip(config.ROLES, names):
         row = _row(_row(telemetry.get("channels")).get(name))
         latency = _number(_row(state.get("latency")).get(name), 1000)
+        quality = _row(_row(state.get("quality")).get(name))
         channels[role] = {
+            "probe_loss_ratio": _number(quality.get("loss_pct"), 100),
+            "probe_samples": _number(quality.get("samples")),
             "active": active == name,
             "up": latency is not None,
             "latency_seconds": latency,

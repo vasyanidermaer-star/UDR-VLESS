@@ -347,6 +347,7 @@ def main():
         sub.add_parser(name)
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
@@ -403,9 +404,10 @@ def main():
     add.add_argument("--rail", required=True)
     for action in ("disable", "remove", "swap"):
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
-    quality = actions.add_parser("quality", help="Задать порог задержки HTTPS для профиля")
+    quality = actions.add_parser("quality", help="Задать пороги качества HTTPS для профиля")
     quality.add_argument("id", choices=profiles.IDS)
-    quality.add_argument("--latency-limit-ms", type=int, required=True, help="0 отключает порог")
+    quality.add_argument("--latency-limit-ms", type=int, help="0 отключает порог")
+    quality.add_argument("--loss-limit-pct", type=int, help="Доля неудачных проб HTTPS в процентах, 0 отключает")
     feeds = sub.add_parser("subscriptions", help="Подписки и выбор узлов VLESS")
     feed_actions = feeds.add_subparsers(dest="action", required=True)
     feed_set = feed_actions.add_parser("set")
@@ -469,6 +471,7 @@ def main():
     p.add_argument("--mtu-main", type=int)
     p.add_argument("--mtu-backup", type=int)
     p.add_argument("--preferred", choices=("auto", "main", "backup"))
+    p.add_argument("--loss-limit-pct", type=int, help="Доля неудачных проб HTTPS в процентах, 0 отключает")
     p.add_argument("--latency-limit-ms", type=int, help="Порог задержки HTTPS; 0 отключает")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -568,8 +571,8 @@ def main():
             profiles.swap_roles(args.id)
             print("Основной и резервный каналы профиля поменялись ролями.")
         elif args.action == "quality":
-            profiles.set_latency_limit(args.id, args.latency_limit_ms)
-            print("Порог задержки сохранён.")
+            profiles.set_quality(args.id, args.latency_limit_ms, args.loss_limit_pct)
+            print("Пороги качества сохранены.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
             result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path)
@@ -616,7 +619,7 @@ def main():
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred,
-                                  latency_limit_ms=args.latency_limit_ms))
+                                  latency_limit_ms=args.latency_limit_ms, loss_limit_pct=args.loss_limit_pct))
     elif args.cmd == "domain":
         print(json.dumps(routecheck.check(args.domain, args.mac, args.source), indent=2, ensure_ascii=False))
     elif args.cmd == "routing":
@@ -653,6 +656,11 @@ def main():
             print(json.dumps({"dns": view["dns"], "dns_status": view["dns_status"]}, indent=2, ensure_ascii=False))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
+    elif args.cmd == "dedup":
+        result = selftest.dedup()
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.cmd in ("selftest", "report"):
         diagnostics = selftest.report()
         if args.cmd == "selftest" and args.explain:

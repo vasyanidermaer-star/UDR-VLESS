@@ -10,17 +10,62 @@ import ssl
 import subprocess
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
 FAILS = 3
 TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
+
+
+class ProbeWindow:
+    """Bounded history of actual HTTPS checks for a single endpoint."""
+    def __init__(self):
+        self.samples = deque(maxlen=20)
+        self.failed = 0
+        self.retry_at = 0
+        self.failures = []
+
+    def observe(self, now, ms, failures):
+        self.failures = failures
+        self.samples.append((now, ms is None))
+        self.failed = self.failed + 1 if ms is None else 0
+        # Only a persistently down standby may be skipped. Never cache success.
+        delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
+        self.retry_at = now + delay
+
+    def stats(self, now):
+        while self.samples and now - self.samples[0][0] > 120:
+            self.samples.popleft()
+        count = len(self.samples)
+        errors = sum(failed for _, failed in self.samples)
+        return {"samples": count, "failed": errors,
+                "loss_pct": round(errors * 100 / count, 1) if count else None,
+                "retry_in": max(0, round(self.retry_at - now))}
+
+
+def measure_pair(pool, tunnels, configs, windows, active, now, force=False):
+    latency = dict.fromkeys(tunnels)
+    failures = {name: window.failures for name, window in windows.items()}
+    jobs = {name: pool.submit(tunnel.measure, configs[name]) for name, tunnel in tunnels.items()
+            if force or not active or name == active or windows[name].retry_at <= now}
+    for name in tunnels:
+        if name in jobs:
+            latency[name], failures[name] = jobs[name].result()
+    # Do not let a backoff postpone a hard failover, even for one cycle.
+    if active and latency[active] is None:
+        for name in tunnels.keys() - jobs.keys():
+            jobs[name] = pool.submit(tunnels[name].measure, configs[name])
+            latency[name], failures[name] = jobs[name].result()
+    for name in jobs:
+        windows[name].observe(now, latency[name], failures[name])
+    return latency, failures, set(jobs)
 
 
 class Failover:
@@ -36,14 +81,25 @@ class Failover:
         self.degraded = 0
         self.healthy_since = None
 
-    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, trial=False):
+    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False):
         main, backup = self.names
         first, second = (backup, main) if preferred == backup else (main, backup)
         first_ok = latency[first] is not None
         second_ok = latency[second] is not None
         # A separate recovery threshold keeps a borderline channel from flapping.
         recovery_limit = limit * 4 // 5
-        first_good = first_ok and (not limit or (not trial and latency[first] <= recovery_limit))
+        def loss_state(name):
+            if not loss:
+                return False, True
+            stats = (quality or {}).get(name, {})
+            n = stats.get("samples", 0)
+            if n < 6:
+                return False, False
+            errors = stats["failed"] * 100
+            return errors >= loss * n, errors <= loss * n * 4 // 5
+
+        first_good = (first_ok and not trial and (not limit or latency[first] <= recovery_limit)
+                      and loss_state(first)[1])
         if not first_good:
             self.healthy_since = None
         elif self.healthy_since is None:
@@ -58,21 +114,66 @@ class Failover:
         other = second if self.active == first else first
         current_ms, other_ms = latency[self.active], latency[other]
         self.failed = self.failed + 1 if current_ms is None else 0
-        quality_bad = (limit and not trial and other_ms is not None and other_ms <= recovery_limit
-                       and (current_ms is None or current_ms > limit))
+        losing = loss_state(self.active)[0]
+        slow = limit and (current_ms is None or current_ms > limit)
+        quality_bad = (not trial and other_ms is not None and (not limit or other_ms <= recovery_limit)
+                       and loss_state(other)[1] and (slow or losing))
         self.degraded = self.degraded + 1 if quality_bad else 0
         if self.failed >= FAILS:
             self.active = other if other_ms is not None else None
             self.reason = "unavailable"
         elif self.degraded >= FAILS:
             self.active = other
-            self.reason = "quality"
+            self.reason = "loss" if losing else "quality"
         elif self.active == second and first_good and now - self.healthy_since >= recover:
             self.active = first
             self.reason = "preferred"
         if self.reason:
             self.failed = self.degraded = 0
         return self.active
+
+
+def repair_token(runtime):
+    try:
+        job = read(runtime / "repair.json", {})
+        token = job.get("token")
+        if isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token):
+            return token
+    except (OSError, ValueError, RecursionError, AttributeError):
+        pass
+    return None
+
+
+def apply_route(cfg, policy, latency):
+    """Confirm the real FIB before publishing a switch. Never try an untested alternative."""
+    wanted = policy.active
+    candidates = [wanted]
+    if wanted:
+        candidates.extend(n for n in policy.names if n != wanted and latency[n] is not None)
+    problem = None
+    for name in candidates:
+        try:
+            pbr.reconcile(cfg, name, policy.names)
+            if name and not pbr.effective_route(cfg, name):
+                raise RuntimeError("Ядро не подтвердило маршрут через " + name)
+        except RuntimeError as exc:
+            problem = str(exc)
+            continue
+        if name != wanted:
+            policy.active = name
+            policy.reason = "routing"
+            policy.failed = 0
+            policy.reset_quality()
+        return name, True, problem
+    policy.active = None
+    policy.failed = 0
+    policy.reset_quality()
+    if wanted:
+        try:
+            pbr.reconcile(cfg, None, policy.names)
+        except RuntimeError:
+            pass
+    return None, False, problem
 
 
 @functools.lru_cache(maxsize=1)
@@ -306,7 +407,8 @@ def run(profile=None):
         threading.Thread(target=dns_manager.warm_doh, args=(stop,), daemon=True).start()
     history = []
     ips = []
-    failed = dict.fromkeys(names, 0)
+    windows = {name: ProbeWindow() for name in names}
+    last_trial = None
     worker_error = None
     with ThreadPoolExecutor(max_workers=3) as pool:
         try:
@@ -335,7 +437,8 @@ def run(profile=None):
                                    if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
                         if preference(cfg) != preference(candidate):
                             policy = Failover(names)
-                        elif changed or latency_limit(cfg) != latency_limit(candidate):
+                        elif (changed or latency_limit(cfg) != latency_limit(candidate)
+                              or loss_limit(cfg) != loss_limit(candidate)):
                             policy.reset_quality()
                             if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
                                 policy = Failover(names)
@@ -350,7 +453,7 @@ def run(profile=None):
                     if cfg.get("main"):
                         servers = settings(cfg)
                     dns, pending = start + 300, None
-                    failed = dict.fromkeys(names, 0)
+                    windows = {name: ProbeWindow() for name in names}
                     if last_active is None:
                         try:
                             pbr.reconcile(cfg, None, names)
@@ -362,9 +465,14 @@ def run(profile=None):
                 latency = dict.fromkeys(names)
                 probe_failures = {}
                 test_token = None
+                requested = priority.current(runtime, generation, start)
                 if cfg.get("main") and (primary or cfg.get("enabled")):
                     if pending is not None and pending.done():
-                        ips, pending = pending.result(), None
+                        fresh_ips, pending = pending.result(), None
+                        if fresh_ips != ips:
+                            windows = {name: ProbeWindow() for name in names}
+                            policy.reset_quality()
+                        ips = fresh_ips
                         if dns_manager:
                             dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
@@ -374,18 +482,21 @@ def run(profile=None):
                         dns_manager.protect_endpoints(ips)
                     effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)
                     configs = render(effective, ips, names)
-                    jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in names}
-                    for name, job in jobs.items():
-                        latency[name], probe_failures[name] = job.result()
-                    for n in names:
-                        failed[n] = failed[n] + 1 if latency[n] is None else 0
-                        if failed[n] >= 12:
+                    if test_token != last_trial:
+                        windows = {name: ProbeWindow() for name in names}
+                        policy.reset_quality()
+                        last_trial = test_token
+                    latency, probe_failures, measured = measure_pair(
+                        pool, tunnels, configs, windows, last_active, start,
+                        force=test_token is not None or requested != previous_priority)
+                    for n in measured:
+                        if windows[n].failed and windows[n].failed % 12 == 0:
                             tunnels[n].close()
-                            failed[n] = 0
                             dns = 0
                 if stop.is_set():
                     break
                 now = time.monotonic()
+                quality = {name: window.stats(now) for name, window in windows.items()}
                 temporary = priority.current(runtime, generation, now)
                 if test_token is not None and temporary != previous_priority:
                     temporary = None
@@ -398,26 +509,18 @@ def run(profile=None):
                 preferred_name = backup if role == "backup" else main
                 apply_now = (temporary is not None and not priority_applied and test_token is None
                              and latency[preferred_name] is not None)
-                active = policy.choose(latency, now, 0 if apply_now else cfg["recover"], preferred_name,
-                                       limit=0 if temporary else latency_limit(cfg), trial=test_token is not None)
+                policy.choose(latency, now, 0 if apply_now else cfg["recover"], preferred_name,
+                              limit=0 if temporary else latency_limit(cfg),
+                              loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
+                repair = repair_token(runtime)
+                active, pbr_ok, problem = apply_route(cfg, policy, latency)
+                if problem and last_error != problem:
+                    print("Ошибка PBR.", problem, flush=True)
+                last_error = problem
                 if apply_now and active == preferred_name:
                     priority_applied = True
                     if policy.reason in ("preferred", "available"):
                         policy.reason = "temporary"
-                pbr_ok = True
-                try:
-                    pbr.reconcile(cfg, active, names)
-                    last_error = None
-                except RuntimeError as exc:
-                    active = None
-                    pbr_ok = False
-                    if last_error != str(exc):
-                        print("Ошибка PBR.", exc, flush=True)
-                        last_error = str(exc)
-                    try:
-                        pbr.reconcile(cfg, None, names)
-                    except RuntimeError:
-                        pass
                 if primary:
                     route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
                     dns_manager.reconcile(cfg, active, ips)
@@ -438,6 +541,7 @@ def run(profile=None):
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok,
+                                         "quality": quality, "repaired": repair if pbr_ok else None,
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": sampler.sample(pids), "mtu_test": test_token,

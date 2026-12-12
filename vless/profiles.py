@@ -130,14 +130,21 @@ def swap_roles(profile, *, rail=None):
         config.save(base / REGISTRY, registry)
 
 
-def set_latency_limit(profile, value, *, rail=None):
+def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=None):
+    if latency_limit_ms is None and loss_limit_pct is None:
+        raise ValueError("Укажите хотя бы один порог качества.")
     layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
-        entry = dict(_entry(registry, profile, rail), latency_limit_ms=value)
+        entry = _entry(registry, profile, rail).copy()
+        if latency_limit_ms is not None:
+            entry["latency_limit_ms"] = latency_limit_ms
+        if loss_limit_pct is not None:
+            entry["loss_limit_pct"] = loss_limit_pct
         config.latency_limit(entry)
+        config.loss_limit(entry)
         if entry != registry[profile]:
             registry[profile] = entry
             config.save(base / REGISTRY, registry)
@@ -178,6 +185,10 @@ def status(directory=None, runtime=None):
         result[profile]["active"] = (config.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
+        result[profile]["loss_limit_pct"] = config.loss_limit(entry)
+        result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
+                                        for role, name in zip(config.ROLES, names)}
+                                       if fresh and entry["enabled"] else {})
         request = priority.current(worker, generation, time.monotonic()) if fresh and entry["enabled"] else None
         result[profile]["temporary_priority"] = priority.public(request)
     return result

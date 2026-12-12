@@ -104,6 +104,7 @@ def validate(base, stage):
     pbr._validate(cfg)
     config.preference(cfg)
     config.latency_limit(cfg)
+    config.loss_limit(cfg)
     for role in config.ROLES:
         config.mtu_for(cfg, role)
     config.integer(cfg.get("recover", 60), 0, 86400, "Время возврата")
@@ -120,6 +121,7 @@ def validate(base, stage):
         profiles.require_available(entry, registry, profile)
         config.integer(entry.get("recover", 60), 0, 86400, "Время возврата")
         config.latency_limit(entry)
+        config.loss_limit(entry)
         config.check(stage, config.render(entry, entry["ips"], names), names)
     auth = base / "web.auth"
     if auth.exists() and len(auth.read_bytes()) != 48:

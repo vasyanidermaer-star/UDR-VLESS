@@ -172,6 +172,21 @@ class PBRTest(unittest.TestCase):
         pbr.cleanup(CFG)
         self.assertFalse(self.r.changes)
 
+    def test_repairs_changed_body_with_same_comment_and_duplicates(self):
+        pbr.reconcile(CFG, "vlmain")
+        chain = self.r.chains[FILTER]
+        expected = [r[4:] for r in chain]
+        chain[2] = chain[2][:-1] + ("ACCEPT",)
+        chain.insert(0, chain[0])
+        pbr.reconcile(CFG, "vlmain")
+        self.assertEqual([r[4:] for r in chain], expected)
+        chain[2] = chain[2][:-1] + ("ACCEPT",)
+        pbr.reconcile(CFG, "vlmain")
+        self.assertTrue(self.r.guarded())
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        self.assertEqual(self.r.changes, [])
+
     def test_unifi_rebuild(self):
         self.r.block = "blackhole"
         pbr.reconcile(CFG, "vlmain")

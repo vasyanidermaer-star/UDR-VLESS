@@ -128,7 +128,8 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/profiles")[0], 401)
         self.assertEqual(self.call("/api/profiles/quality", fields)[0], 401)
         csrf = self.login()
-        with patch("vless.pbr.rails", return_value=["wgclt1", "wgclt2", "wgclt3"]):
+        with patch.object(config, "RUN", self.dir / "run"), \
+                patch("vless.pbr.rails", return_value=["wgclt1", "wgclt2", "wgclt3"]):
             code, body = self.call("/api/profiles")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)["rails"], ["wgclt3"])
@@ -142,6 +143,10 @@ class TestHTTPS(unittest.TestCase):
             request.assert_not_called()
             self.assertEqual(self.call("/api/profiles/quality", fields)[0], 200)
             request.assert_called_once_with("quality", fields)
+            loss = dict(fields, loss_limit_pct=30)
+            self.assertEqual(self.call("/api/profiles/quality", loss)[0], 200)
+            request.assert_called_with("quality", loss)
+        self.assertEqual(self.call("/api/profiles/quality", dict(loss, loss_limit_pct=True))[0], 400)
 
     def test_security_and_update(self):
         for path in web._ASSETS:
@@ -224,13 +229,14 @@ class TestHTTPS(unittest.TestCase):
 
     def test_tuning_api_validation_and_lock(self):
         data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup",
-                "latency_limit_ms": 1000}
+                "latency_limit_ms": 1000, "loss_limit_pct": 20}
         self.assertEqual(self.call("/api/tuning", data)[0], 401)
         csrf = self.login()
         self.assertEqual(self.call("/api/tuning", data)[0], 403)
         self.headers["X-CSRF"] = csrf
         for bad in ({}, {"mtu_main": True}, {"mtu_backup": 1501}, {"mtu_main": "1400"},
                     {"recover": -1}, {"preferred": "direct"}, {"main": "vless://secret"},
+                    {"loss_limit_pct": True}, {"loss_limit_pct": 101}, {"loss_limit_pct": -1},
                     {"latency_limit_ms": 2001}, {"latency_limit_ms": False}):
             self.assertEqual(self.call("/api/tuning", bad)[0], 400)
         self.configure.assert_not_called()

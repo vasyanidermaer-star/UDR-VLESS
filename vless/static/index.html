@@ -45,11 +45,13 @@
             <label>Основная ссылка VLESS<input id="profile-main" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
             <label>Резервная ссылка VLESS<input id="profile-backup" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
             <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="profile-latency" type="number" min="0" max="2000" step="1" value="0" required></label>
+            <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="profile-loss" type="number" min="0" max="100" step="1" value="0" required></label>
           </fieldset>
           <p id="profile-status"></p>
+          <p id="profile-samples"></p>
           <div class="row actions tuning-actions">
             <button type="button" class="quiet" id="profile-refresh">Обновить список</button>
-            <button type="button" class="quiet" id="profile-quality" disabled>Сохранить порог</button>
+            <button type="button" class="quiet" id="profile-quality" disabled>Сохранить пороги</button>
             <button type="button" class="quiet" id="profile-swap" disabled>Поменять роли</button>
             <button type="button" class="quiet" id="profile-disable" disabled>Отключить</button>
             <button type="button" class="quiet" id="profile-remove" disabled>Удалить</button>
@@ -108,11 +110,13 @@
       <form id="tuning" class="box tuning" method="post" hidden>
         <h2>Параметры туннелей</h2>
         <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch. Для ранее доступного изменённого канала проверим фактический MTU и HTTPS; если подтверждения нет, вернём прежние параметры.</p>
+        <p>Порог ошибок учитывает до 20 последних проб HTTPS за две минуты. Переключение возможно с шестой пробы, когда второй канал устойчиво лучше. Три отказа подряд всегда запускают аварийное переключение.</p>
         <fieldset id="tuning-fields" class="tuning-grid">
           <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
           <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
           <label>Возврат на приоритетный, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
           <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+          <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="loss-limit" type="number" min="0" max="100" step="1" required></label>
           <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="latency-limit" type="number" min="0" max="2000" step="1" required></label>
         </fieldset>
         <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="button" class="quiet" id="tuning-swap" disabled>Поменять роли</button><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
@@ -337,6 +341,7 @@
       <div class="address"></div>
       <div class="row details"><span class="transport"></span><span class="ms"></span></div>
       <div class="mtu-details"></div>
+      <div class="probe-details"></div>
     </article>
   </template>
 </body>

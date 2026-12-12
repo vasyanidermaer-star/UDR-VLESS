@@ -39,7 +39,7 @@ class ProfileTest(unittest.TestCase):
             with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]
-        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms",
+        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms", "loss_limit_pct", "quality",
                                       "temporary_priority"})
         self.assertEqual(result["active"], "backup")
         self.assertEqual(result["latency_limit_ms"], 0)
@@ -49,13 +49,17 @@ class ProfileTest(unittest.TestCase):
             root = Path(work)
             config.save(root / profiles.REGISTRY, {"1": {"enabled": True}, "2": {"enabled": False}})
             with patch.object(config, "BASE", root):
-                profiles.set_latency_limit("1", 900)
+                profiles.set_quality("1", 900)
+                profiles.set_quality("1", loss_limit_pct=30)
+                for bad in (True, 101, -1, "10", None):
+                    with self.assertRaises(ValueError):
+                        profiles.set_quality("1", loss_limit_pct=bad)
                 with self.assertRaises(ValueError):
-                    profiles.set_latency_limit("1", 2001)
+                    profiles.set_quality("1", 2001)
                 with self.assertRaises(ValueError):
-                    profiles.set_latency_limit("3", 900)
+                    profiles.set_quality("3", 900)
             self.assertEqual(profiles.read_registry(root),
-                             {"1": {"enabled": True, "latency_limit_ms": 900}, "2": {"enabled": False}})
+                             {"1": {"enabled": True, "latency_limit_ms": 900, "loss_limit_pct": 30}, "2": {"enabled": False}})
 
     def test_detach_keeps_config_when_native_rule_is_present(self):
         with tempfile.TemporaryDirectory() as work:
