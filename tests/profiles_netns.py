@@ -10,7 +10,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, priority, profile_control, profiles, selftest
+from vless import config, monitor, pbr, priority, profile_control, profiles, roles, selftest
 
 ROUTE = dict(rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000", wan="wanlab")
 
@@ -114,6 +114,14 @@ def scenario():
             wait_active(names[0], "preferred")
             after = config.read(state)["pids"]
             assert previous[names[0]] != after[names[0]] and previous[names[1]] == after[names[1]]
+            original = profiles.read_registry(root)["1"]
+            roles.swap("1", roles.revision(original), root, run, timeout=15)
+            changed = profiles.read_registry(root)["1"]
+            assert changed["main"] == original["backup"]
+            wait_active(names[0])
+            roles.swap("1", roles.revision(changed), root, run, timeout=15)
+            assert profiles.read_registry(root)["1"]["main"] == original["main"]
+            wait_active(names[0])
             # A higher-priority policy can override a correctly installed default.
             cmd("ip", "-4", "rule", "add", "priority", "998", "fwmark", ROUTE["mark"], "lookup", "main")
             wait_active(None, "routing")

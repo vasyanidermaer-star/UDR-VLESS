@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -348,7 +348,9 @@ def main():
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
-    sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    summary = sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    summary.add_argument("--days", type=int, choices=reports.PERIODS, help="Сводка работы профилей за период")
+    sub.add_parser("router", help="Ресурсы, службы и диагностика UDR")
     watch = sub.add_parser("dashboard", help="Интерактивная SSH-панель состояния")
     watch.add_argument("--once", action="store_true", help="Показать один снимок и завершить")
     log = sub.add_parser("events", help="События панели, CLI и переключений")
@@ -417,6 +419,21 @@ def main():
     export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
     metric_token = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
     metric_token.add_argument("--revoke", action="store_true")
+    alerts = sub.add_parser("notify", help="Уведомления Telegram, ntfy и HTTPS-вебхуки")
+    alert_actions = alerts.add_subparsers(dest="action", required=True)
+    alert_actions.add_parser("status")
+    chat_commands = alert_actions.add_parser("bot", help="Команды в личном чате Telegram")
+    chat_commands.add_argument("mode", choices=("off", *bot.MODES))
+    chat_commands.add_argument("--viewers", action="store_true", help="Запросить ID дополнительных читателей")
+    pause = alert_actions.add_parser("mute", help="Пауза обычных уведомлений в минутах. 0 для отмены")
+    pause.add_argument("minutes", type=int)
+    for name in ("set", "off", "test"):
+        target = alert_actions.add_parser(name)
+        target.add_argument("kind", choices=notify.KINDS)
+        if name == "set":
+            target.add_argument("--allow-wan", action="store_true", help="Разрешить запасную доставку через WAN")
+            target.add_argument("--daily", action="store_true", help="Суточная сводка")
+            target.add_argument("--weekly", action="store_true", help="Недельная сводка")
     home = sub.add_parser("mqtt", help="Интеграция Home Assistant через MQTT")
     mqtt_actions = home.add_subparsers(dest="action", required=True)
     mqtt_actions.add_parser("status")
@@ -625,6 +642,35 @@ def dispatch(args):
             print(json.dumps(data, ensure_ascii=False))
         else:
             print(metrics.prometheus(data), end="")
+    elif args.cmd == "notify":
+        if args.action == "status":
+            print(json.dumps(dict(notify.status(), bot=bot.public()), indent=2))
+        elif args.action == "bot":
+            viewers = secret("ID личных чатов для просмотра через пробел   ") if args.viewers else ""
+            bot.configure(args.mode, viewers)
+            print("Настройки команд Telegram сохранены.")
+        elif args.action == "set":
+            fields = dict(wan=args.allow_wan, daily=args.daily, weekly=args.weekly)
+            if args.kind == "telegram":
+                fields.update(token=secret("Токен Telegram   "), chat=secret("Числовой ID чата   "))
+            elif args.kind == "ntfy":
+                fields.update(url=secret("HTTPS-адрес темы ntfy   "), token=secret("Токен, если нужен   "))
+            else:
+                fields["url"] = secret("HTTPS-адрес вебхука   ")
+                fields["header"] = secret("Authorization или X-…, если нужен   ")
+                fields["value"] = secret("Значение заголовка   ") if fields["header"] else ""
+            notify.configure(args.kind, fields)
+            print("Получатель уведомлений сохранён.")
+        elif args.action == "mute":
+            notify.mute(args.minutes * 60)
+            print("Режим уведомлений изменён.")
+        elif args.action == "test":
+            if not notify.enqueue("info", "test", "Проверка уведомлений", target=args.kind):
+                raise ValueError("Получатель выключен или действует пауза.")
+            print("Проверка поставлена в очередь.")
+        else:
+            notify.configure(args.kind, None)
+            print("Получатель отключён, его очередь очищена.")
     elif args.cmd == "mqtt":
         if args.action == "status":
             print(json.dumps(mqtt.public(), indent=2))
@@ -700,7 +746,8 @@ def dispatch(args):
     elif args.cmd == "vps":
         setup_vps(args.role)
     elif args.cmd == "bench":
-        bench.run(args.role, args.streams, args.mib, profile=args.profile)
+        measured = bench.run(args.role, args.streams, args.mib, profile=args.profile)
+        reports.record_speed(args.profile or "primary", args.role, measured)
     elif args.cmd == "trace":
         result = wantrace.trace(args.role, args.profile, args.max_hops, args.show_addresses)
         print(json.dumps(result, indent=2))
@@ -782,6 +829,10 @@ def dispatch(args):
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if not result["ok"]:
             raise SystemExit(1)
+    elif args.cmd == "report" and args.days:
+        print(json.dumps(reports.report(args.days), indent=2))
+    elif args.cmd == "router":
+        print(json.dumps(dict(reports.report(1), processes=reports.processes()), indent=2))
     elif args.cmd in ("selftest", "report"):
         diagnostics = selftest.report()
         if args.cmd == "selftest" and args.explain:
