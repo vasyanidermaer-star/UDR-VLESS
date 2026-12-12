@@ -24,7 +24,15 @@ def worker(root):
     # This namespace has no UniFi route-table aliases or network uplink.
     # Keep the actual firewall, route, Xray and tunnel lifecycle.
     pbr.detect = lambda _: ROUTE.copy()
-    monitor.probe = lambda name: None if name == "vlr1m" and (root / "fail-main").exists() else 1
+
+    def probe(name):
+        if name != "vlr1m":
+            return 500
+        if (root / "fail-main").exists():
+            return None
+        return 1400 if (root / "slow-main").exists() else 700
+
+    monitor.probe = probe
     with profiles.worker_lock("1"):
         monitor.run("1")
 
@@ -40,7 +48,8 @@ def scenario():
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         (root / "xray").symlink_to(Path(os.environ["XRAY_BIN"]).resolve(strict=True))
-        record = dict(ROUTE, enabled=True, recover=2, mtu=1400, ips=["10.7.0.41", "10.7.0.42"])
+        record = dict(ROUTE, enabled=True, recover=2, mtu=1400, latency_limit_ms=1000,
+                      ips=["10.7.0.41", "10.7.0.42"])
         for role, address in zip(config.ROLES, record["ips"]):
             record[role] = ("vless://12345678-1234-1234-1234-123456789abc@" + address
                             + ":443?security=none&type=tcp")
@@ -50,11 +59,15 @@ def scenario():
         state = root / "run/profile-1/state.json"
         names, _ = profiles.layout("1")
 
-        def wait_active(expected):
+        def wait_active(expected, reason=None):
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and process.poll() is None:
                 status = config.read(state, {})
                 if status and status["active"] == expected:
+                    if reason is not None:
+                        assert status["history"][-1]["reason"] == reason, status["history"]
+                    if expected is not None:
+                        assert f"default dev {expected} " in cmd("ip", "-4", "route", "show", "table", "179")
                     return
                 time.sleep(0.1)
             raise RuntimeError(f"No observable route to {expected!r}")
@@ -62,8 +75,12 @@ def scenario():
         try:
             wait_active(names[0])
             assert all((Path("/sys/class/net") / name).exists() for name in names)
+            (root / "slow-main").touch()
+            wait_active(names[1], "quality")
+            (root / "slow-main").unlink()
+            wait_active(names[0], "preferred")
             (root / "fail-main").touch()
-            wait_active(names[1])
+            wait_active(names[1], "unavailable")
             record["enabled"] = False
             config.save(registry, {"1": record})
             wait_active(None)
@@ -78,7 +95,7 @@ def scenario():
                     process.kill()
                     process.wait()
         assert process.returncode == 0
-    print("Additional PBR profile brought up two Xray TUNs, failed over and stopped fail-closed.")
+    print("Two Xray TUNs verified quality failover, recovery, outage and fail-closed shutdown.")
 
 
 if __name__ == "__main__":
