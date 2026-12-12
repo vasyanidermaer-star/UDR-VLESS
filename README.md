@@ -8,6 +8,28 @@
 
 Самостоятельный форк [stebasha/UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с историей оригинальной ветки [main до df19455](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). Взяты за основу импорт VLESS и настройка Xray, обработка интерфейсов TUN, обнаружение таблицы и метки UniFi, схема переключения и защиты. Служба поддерживает отдельную пару VLESS на каждый настроенный профиль UniFi PBR. Серверный мастер разворачивает VLESS TCP с REALITY и XTLS Vision.
 
+## 1.6.0-rc.12 · зашифрованные резервные копии
+
+`udr-vless backup export` сохраняет профили, настройки, сертификат и пароль панели, ключи SSH и подписки в аутентифицированном архиве CMS с AES-256-GCM. На роутере при экспорте нужен только публичный сертификат получателя.
+
+Создайте отдельный сертификат резервного копирования и защищённый паролем ключ на доверенном компьютере. Для экспорта перенесите на UDR файл `backup.crt`.
+
+```bash
+openssl req -new -x509 -newkey rsa:3072 -days 3650 -subj '/CN=UDR-VLESS backup recipient' \
+  -keyout backup.key -out backup.crt
+udr-vless backup export /root/router.cms --recipient /root/backup.crt
+```
+
+Для проверки и восстановления нужны архив, тот же сертификат и закрытый ключ. Опция `--ask-key-passphrase` читает пароль в терминале. Проверьте копию перед применением.
+
+```bash
+udr-vless backup inspect router.cms --recipient backup.crt --key backup.key --ask-key-passphrase
+udr-vless backup unpack router.cms /data/udr-import --recipient backup.crt --key backup.key --ask-key-passphrase
+udr-vless backup restore router.cms --recipient backup.crt --key backup.key --ask-key-passphrase
+```
+
+`inspect` проверяет шифрование, структуру и конфигурацию Xray, выводя количество файлов и профилей. `unpack` создаёт закрытый каталог для переноса или сверки. `restore` применяет копию на действующей установке с теми же привязками PBR и адресом панели, кратковременно перезапускает активные службы и сохраняет прежние настройки для отката. При несовпадении привязок используйте отдельную распаковку. Храните закрытый ключ отдельно от архива.
+
 ## 1.6.0-rc.11 · первый запрос DoH после простоя
 
 При включённом DNS через DoH контроллер заранее открывает TLS-соединение с основным резолвером через активный туннель. В простое он готовит замену без DNS-запроса и закрывает предыдущий сокет после успешного рукопожатия. Клиентский запрос может использовать уже готовое соединение. Счётчик `dns_status.doh_preconnected` в `udr-vless status` показывает число подготовленных соединений с последнего сброса.

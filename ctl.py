@@ -6,6 +6,7 @@ import fcntl
 import getpass
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -16,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
+from vless import backup
 from vless.config import BASE, read, save
 
 
@@ -345,6 +347,17 @@ def main():
         sub.add_parser(name)
     sub.add_parser("selftest", help="Проверить службу, маршруты и kill switch")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
+    actions_backup = backups.add_subparsers(dest="backup_action", required=True)
+    for action in ("export", "inspect", "unpack", "restore"):
+        command = actions_backup.add_parser(action)
+        command.add_argument("archive", type=Path)
+        command.add_argument("--recipient", type=Path, required=True)
+        if action != "export":
+            command.add_argument("--key", type=Path, required=True)
+            command.add_argument("--ask-key-passphrase", action="store_true")
+        if action == "unpack":
+            command.add_argument("destination", type=Path)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=("main", "backup", "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
@@ -428,6 +441,25 @@ def main():
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "backup":
+        if args.backup_action == "export":
+            backup.export(args.archive, args.recipient)
+            print("Зашифрованная копия сохранена.")
+        else:
+            passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
+            if args.backup_action == "inspect":
+                print(json.dumps(backup.inspect(args.archive, args.recipient, args.key, passphrase)))
+            elif args.backup_action == "unpack":
+                backup.unpack(args.archive, args.destination, args.recipient, args.key, passphrase)
+                print("Настройки распакованы в отдельный каталог.")
+            else:
+                def interrupt(*_):
+                    raise KeyboardInterrupt
+
+                for sig in (signal.SIGHUP, signal.SIGTERM):
+                    signal.signal(sig, interrupt)
+                original = backup.restore(args.archive, args.recipient, args.key, passphrase)
+                print("Настройки восстановлены. Прежняя конфигурация сохранена в " + str(original))
     elif args.cmd == "priority":
         entry = (profiles.read_registry().get(args.profile, {}) if args.profile
                  else read(BASE / "config.json", {}))
