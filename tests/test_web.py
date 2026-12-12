@@ -359,6 +359,26 @@ class TestHTTPS(unittest.TestCase):
                 self.assertEqual(self.call(url, dict(args, hostname="", mode="local"))[0], 200)
                 self.assertEqual(self.panel.host, original_host)
 
+    def test_xray_jobs_are_confirmed_and_have_no_arbitrary_paths(self):
+        path = "/api/xray"
+        fields = {"operation": "update", "expected": "a" * 64, "version": "27.1.1"}
+        self.assertEqual(self.call(path)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        with patch("vless.profile_control.request") as request:
+            self.assertEqual(self.call(path, fields)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, archive="/etc/passwd"))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, operation="recover"))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, version="--unsafe"))[0], 400)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, dict(fields, password=self.login_data["password"]))[0], 202)
+            request.assert_called_once_with("xray", fields, timeout=20)
+            request.reset_mock()
+            self.assertEqual(self.call(path, dict(fields, operation="latest", version=None))[0], 202)
+        with patch("vless.core_jobs.status", return_value={"pending": True}):
+            self.assertTrue(json.loads(self.call(path)[1])["pending"])
+
     def test_https_roles_and_session_revocation(self):
         admin_csrf = self.login()
         admin_cookie = self.cookie
@@ -376,6 +396,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(status["role"], role)
             self.headers["X-CSRF"] = status["csrf"]
             self.assertEqual(self.call("/api/history")[0], 403)
+            self.assertEqual(self.call("/api/xray")[0], 403)
+            self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)
             self.assertEqual(self.call("/api/profiles/swap", {"id": "1", "rail": "wgclt2"})[0], 403)

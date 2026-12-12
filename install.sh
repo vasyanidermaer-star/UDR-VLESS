@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.27
-MANIFEST=ec2b2e743159dcd43a32ee4fe0f5030fa9c8392ef66b8d37d163956f582a1ec9
+VERSION=1.6.0-rc.28
+MANIFEST=ef43095a1ddb98c03ed9525f562b0fcb3de50e01aa3f5544989454d5e45d7493
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -141,6 +141,9 @@ esac
 install -d -m 700 "$BASE"
 exec 9>"$BASE/install.lock"
 flock -n 9 || die "Установщик уже работает."
+if [[ -e "$BASE/xray-pending.json" || -L "$BASE/xray-pending.json" ]]; then
+    die "Прервано обновление Xray. Сначала выполните $BASE/udr-vless xray recover."
+fi
 case "${1:-}" in
     --update)
         [[ $# == 1 ]] || die "Для обновления используйте только --update (и необязательный прокси)."
@@ -176,7 +179,11 @@ if [[ "${1:-}" == --rail-file ]]; then
     exit 0
 fi
 [[ $(df -Pm "$BASE" | awk 'NR==2 {print $4}') -ge 85 ]] || die "Освободите 85 МБ в /data."
-get_core
+if [[ "${1:-}" == --update && ( -e "$BASE/xray-selected.json" || -L "$BASE/xray-selected.json" ) ]]; then
+    /usr/bin/python3 -X utf8 -IB "$KIT/vless/core.py" "$BASE" "$TMP"
+else
+    get_core
+fi
 mkdir -p "$TMP/app/vless/static" "$TMP/app/systemd"
 while read -r _ file; do
     install -m 600 "$KIT/$file" "$TMP/app/$file"
@@ -189,14 +196,14 @@ cat > "$TMP/udr-vless" <<'CMD'
 #!/bin/bash
 set -eu
 BASE=/data/udr-vless
-if [[ "${1:-}" != "backup" ]]; then cd "$BASE"; fi
+if [[ "${1:-}" != "backup" && "${1:-}" != "xray" ]]; then cd "$BASE"; fi
 case "${1:-}" in
     restore|uninstall) exec bash ./app/install.sh "--$1" ;;
     *)
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
-        # backup restore acquires the exclusive installer lock in Python.
-        if [[ "${1:-} ${2:-}" != "backup restore" ]]; then
+        # Restore and Xray maintenance acquire their own installer lock.
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" ]]; then
             exec 8>"$BASE/install.lock"
             flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
         fi

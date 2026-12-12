@@ -99,6 +99,23 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="core-panel">
+        <summary>Версия и обновление Xray</summary>
+        <p id="core-view"></p>
+        <p>Панель загружает официальную сборку через VLESS. Сверка версии и проверка конфигураций оставляют туннели включёнными.</p>
+        <div class="row actions">
+          <button type="button" class="quiet" id="core-refresh">Обновить состояние</button>
+          <button type="button" class="quiet" id="core-latest" disabled>Сверить с GitHub</button>
+          <button type="button" class="quiet" id="core-check" disabled>Проверить сборку</button>
+        </div>
+        <label>Пароль администратора для замены Xray<input id="core-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        <div class="row actions">
+          <button type="button" id="core-update" disabled>Обновить Xray</button>
+          <button type="button" class="quiet" id="core-rollback" disabled>Откатить</button>
+          <button type="button" class="quiet" id="core-pinned" disabled>Вернуть версию из комплекта</button>
+        </div>
+        <p id="core-result" role="status"></p>
+      </details>
       <details class="box tuning" id="notify-panel">
         <summary>Уведомления и отчёты</summary>
         <p>Подключайте Telegram, ntfy и HTTPS-вебхук по отдельности. Если все туннели недоступны, уведомления остаются в очереди. Резервный выход через WAN задаётся для каждого получателя.</p>
