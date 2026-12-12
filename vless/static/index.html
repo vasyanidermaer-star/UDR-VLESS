@@ -243,8 +243,8 @@
         <h2>Диагностика и тестирование</h2>
         <p>Все сетевые тесты идут через указанный TUN, без прямого выхода в WAN. Тест скорости использует Cloudflare и расходует трафик.</p>
         <fieldset id="tools-fields" class="tuning-grid">
-          <label>Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-          <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / внешний IPv4</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
+          <label id="tool-role-label">Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+          <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / внешний IPv4</option><option value="bulk">Полная загрузка по всем профилям</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
           <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
           <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
           <label class="speed-field" hidden>Алгоритм (проверен вами на VPS)<select id="tool-mode"><option value="">Не сравнивать</option><option value="bbr">BBR</option><option value="cubic">Cubic</option></select></label>
