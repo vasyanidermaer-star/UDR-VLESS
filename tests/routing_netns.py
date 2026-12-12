@@ -58,6 +58,10 @@ def router(lan,extra,base):
                           tunnel_domains="tunnel.example",direct_subnets="4.2.2.2",
                           extra_subnets="10.88.0.0/24",extra_mode="policy"))
     p=Path(base)
+    config.save(p/"config.json", cfg)
+    assert routing.discover_vpn_subnets(p) == [
+        {"cidr":"10.88.0.0/24","interface":"tlprt0","configured":True,"kind":"teleport"}
+    ]
     mgr=routing.Manager(p,p)
     cmd("iptables","-t","mangle","-N","UBIOS_PREROUTING_PBR")
     cmd("iptables","-t","mangle","-A","PREROUTING","-j","UBIOS_PREROUTING_PBR")
@@ -227,7 +231,7 @@ def run():
         link(1,r,"br7","10.77.0.1/24",c,"eth0","10.77.0.10/24")
         ip(c,"link","set","eth0","address","02:00:00:00:00:10")
         ip(c,"addr","add","10.77.0.11/24","dev","eth0")
-        link(2,r,"wgsrv1","10.88.0.1/24",x,"eth0","10.88.0.2/24")
+        link(2,r,"tlprt0","10.88.0.1/24",x,"eth0","10.88.0.2/24")
         link(3,r,"vlmain","198.18.253.1/32",m,"eth0","203.0.113.1/32")
         link(4,r,"vlbackup","198.18.253.2/32",b,"eth0","203.0.113.1/32")
         link(5,r,"wan0","192.0.2.1/24",w,"eth0","192.0.2.2/24")

@@ -122,6 +122,20 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/status")[0], 401)
 
+    def test_vpn_discovery_requires_a_session_and_only_reads(self):
+        path = "/api/routing/vpn-subnets"
+        rows = [{"cidr": "10.9.0.2/32", "interface": "tlprt0", "kind": "teleport",
+                 "configured": False}]
+        with patch.object(web.routing, "discover_vpn_subnets", return_value=rows) as discovery:
+            self.assertEqual(self.call(path)[0], 401)
+            discovery.assert_not_called()
+            self.login()
+            code, body = self.call(path)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"subnets": rows})
+            discovery.assert_called_once_with(self.dir)
+            self.configure.assert_not_called()
+
     def test_tuning_api_validation_and_lock(self):
         data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup"}
         self.assertEqual(self.call("/api/tuning", data)[0], 401)

@@ -25,6 +25,35 @@ def answer(msg, address):
 
 
 class Policy(unittest.TestCase):
+    def test_discovered_vpn_routes_exclude_ambiguous_networks(self):
+        routes = [
+            {"dst": "10.8.0.0/24", "dev": "wgsrv1"},
+            {"dst": "10.8.0.2", "dev": "wgsrv1"},
+            {"dst": "10.9.0.2", "dev": "tlprt0"},
+            {"dst": "10.0.0.0/24", "dev": "br0"},
+            {"dst": "10.0.0.3", "dev": "tlprt1"},
+            {"dst": "10.7.0.0/24", "dev": "wgsrv2"},
+            {"dst": "10.7.0.2", "dev": "tlprt2"},
+            {"dst": "10.6.0.0/24", "dev": "wgsrv1", "gateway": "10.8.0.2"},
+            {"dst": "10.5.0.0/24", "dev": "tun9"},
+            {"dst": "10.4.0.0/24", "dev": "wgclt2"},
+            {"dst": "default", "dev": "wgsrv2"},
+        ]
+        cfg = {"wan": "eth3", "rail": "wgclt1", "routing": {"extra_subnets": "10.8.0.0/24"}}
+        with patch.object(routing.config, "read", return_value=cfg), \
+                patch.object(routing.socket, "if_nameindex", return_value=[(1, "br0")]), \
+                patch.object(routing.pbr, "_run", return_value=json.dumps(routes)):
+            self.assertEqual(routing.discover_vpn_subnets(Path("/unused")), [
+                {"cidr": "10.8.0.0/24", "interface": "wgsrv1", "configured": True, "kind": "wireguard"},
+                {"cidr": "10.9.0.2/32", "interface": "tlprt0", "configured": False, "kind": "teleport"},
+            ])
+            settings = policy.normalize({"extra_subnets": "10.9.0.2 10.5.0.0/24"})
+            _, extras, local, missing = routing.local_routes(cfg, settings)
+        self.assertIn(("tlprt0", "10.9.0.2/32"), extras)
+        self.assertIn(("tun9", "10.5.0.0/24"), extras)
+        self.assertIn("10.9.0.2/32", local)
+        self.assertEqual(missing, [])
+
     def test_validation(self):
         self.assertFalse(policy.enabled(policy.normalize()))
         d = policy.normalize(dict(mode="geoip", countries="HK CN,CN", direct_domains="Example.com.",

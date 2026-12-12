@@ -241,12 +241,12 @@ def read_keep(cfg, sets):
     return read_keep_detail(cfg, sets)[0]
 
 
-def local_routes(cfg, d):
-    """Use only connected/explicit non-WAN routes, never a default route."""
+def _client_routes(cfg):
+    """Return candidate IPv4 routes from the main table and their interfaces."""
     bridges = {name for _, name in socket.if_nameindex()
                if name != cfg["wan"] and re.fullmatch(r"br[0-9]{1,10}", name)}
     rows = json.loads(pbr._run("ip", "-j", "-4", "route", "show", "table", "main"))
-    candidates, local = [], set(str(n) for n in policy.LOCAL4)
+    candidates = []
     for row in rows:
         try:
             net = ipaddress.IPv4Network(row["dst"], strict=False)
@@ -259,14 +259,40 @@ def local_routes(cfg, d):
             continue
         if row.get("type", "unicast") != "unicast":
             continue
-        if iface in bridges or iface.startswith(("wgsrv", "tun", "ppp", "wgserver")):
-            candidates.append((net, iface))
-            if not row.get("gateway"):
-                local.add(str(net))
+        if iface in bridges or iface.startswith(("wgsrv", "tun", "ppp", "wgserver", "tlprt")):
+            candidates.append((net, iface, not row.get("gateway")))
+    return bridges, candidates
+
+
+def discover_vpn_subnets(directory=config.BASE):
+    """Suggest observed UniFi VPN routes without editing the saved policy."""
+    cfg = config.read(directory / "config.json")
+    saved = set(policy.normalize(cfg.get("routing"))["extra_subnets"].split())
+    bridges, candidates = _client_routes(cfg)
+    lan_nets = [net for net, iface, connected in candidates if connected and iface in bridges]
+    vpn = {(net, iface) for net, iface, connected in candidates if connected and
+           re.fullmatch(r"(?:wgsrv|wgserver|tlprt)[0-9]+", iface)}
+    suggestions = []
+    for net, iface in sorted(vpn):
+        if (any(net.overlaps(local) for local in lan_nets)
+                or any(iface != peer and net.overlaps(other) for other, peer in vpn)
+                or any(iface == peer and net != other and net.subnet_of(other) for other, peer in vpn)):
+            continue
+        cidr = str(net)
+        suggestions.append({"cidr": cidr, "interface": iface, "configured": cidr in saved,
+                            "kind": "teleport" if iface.startswith("tlprt") else "wireguard"})
+    return suggestions
+
+
+def local_routes(cfg, d):
+    """Use only connected/explicit non-WAN routes, never a default route."""
+    bridges, candidates = _client_routes(cfg)
+    local = {str(n) for n in policy.LOCAL4}
+    local.update(str(net) for net, _, connected in candidates if connected)
     extras, missing = [], []
     for s in d["extra_subnets"].split():
         net = ipaddress.IPv4Network(s)
-        matches = [(n.prefixlen, iface) for n, iface in candidates if net.subnet_of(n)]
+        matches = [(n.prefixlen, iface) for n, iface, _ in candidates if net.subnet_of(n)]
         if matches:
             iface = max(matches)[1]
             extras.append((iface, s))

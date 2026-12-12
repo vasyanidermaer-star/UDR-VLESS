@@ -81,6 +81,8 @@ function rtButtons() {
   if (!rtDirty) el("rt-reload").hidden=true;
   el("rt-refresh").disabled=disabled||rtDirty||rtSaved?.mode==="all"||Boolean(latest?.routing_status?.lists?.downloading||latest?.routing_status?.geourl?.downloading);
   el("rt-check").disabled=disabled;
+  el("rt-find-vpn").disabled=disabled;
+  el("rt-add-vpn").disabled=disabled||!el("rt-vpn-subnet").value;
 }
 function showRouting(data) {
   const d=data.routing, s=data.routing_status, l=s?.lists;
@@ -406,6 +408,7 @@ function signedOut() {
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
+  el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
   rtTag = dnsTag = null;
   filterCountries();
   resetEditors();
@@ -618,7 +621,7 @@ async function reloadSection(section) {
 el("rt-reload").onclick = () => reloadSection("routing");
 el("dns-reload").onclick = () => reloadSection("dns");
 el("routing-fields").oninput = e => {
-  if (e.target.id==="rt-country-search"||e.target.id==="rt-device"||e.target.id==="rt-device-mode") return;
+  if (["rt-country-search","rt-device","rt-device-mode","rt-vpn-subnet"].includes(e.target.id)) return;
   editRouting();
 };
 el("routing-config").onsubmit=async event=>{
@@ -644,6 +647,31 @@ el("rt-discover").onclick=async()=>{
   try{const d=await api("routing/devices");if(!d)return;const sel=el("rt-device");sel.replaceChildren(new Option("Выберите устройство",""));for(const row of d.devices)sel.add(new Option(row.ip+" · "+row.mac+" · "+row.interface,row.mac));}
   catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();}
+};
+el("rt-vpn-subnet").onchange=rtButtons;
+el("rt-find-vpn").onclick=async()=>{
+  if(el("rt-find-vpn").disabled)return;
+  rtBusy=true;buttons();
+  try{
+    const data=await api("routing/vpn-subnets");
+    if(!data)return;
+    const select=el("rt-vpn-subnet");
+    select.replaceChildren(new Option(data.subnets.length?"Выберите подсеть":"VPN-подсети не найдены",""));
+    for(const subnet of data.subnets){
+      const kind=subnet.kind==="teleport"?"Teleport":"WireGuard Server";
+      select.add(new Option(subnet.cidr+" · "+kind+" · "+subnet.interface,subnet.cidr));
+    }
+  }catch(e){rtResult(e.message,false);}
+  finally{rtBusy=false;buttons();}
+};
+el("rt-add-vpn").onclick=()=>{
+  if(el("rt-add-vpn").disabled)return;
+  const field=el("rt-extra_subnets"), cidr=el("rt-vpn-subnet").value;
+  const entries=new Set(field.value.split(/[\s,]+/).filter(Boolean));
+  if(entries.has(cidr)){rtResult("Подсеть уже добавлена.",true);return;}
+  if(entries.size>=32){rtResult("Можно добавить до 32 подсетей.",false);return;}
+  field.value=[field.value.trim(),cidr].filter(Boolean).join("\n");
+  editRouting();
 };
 el("rt-add-device").onclick=()=>{
   const mac=el("rt-device").value;if(!mac)return;

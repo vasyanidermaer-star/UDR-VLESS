@@ -115,6 +115,8 @@
             <summary>Клиенты VPN-сервера UDR</summary>
             <div class="routing-pair">
               <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="192.168.3.0/24"></textarea></label>
+              <label>Найденная подсеть<select id="rt-vpn-subnet"><option value="">Выберите подсеть</option></select></label>
+              <div class="row"><button id="rt-find-vpn" type="button" class="quiet">Найти VPN-подсети</button><button id="rt-add-vpn" type="button" class="quiet" disabled>Добавить</button></div>
               <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через VLESS</option><option value="policy">По спискам и исключениям</option></select></label>
             </div>
             <p class="dns-note">Интерфейс ищется по существующему маршруту в main. Не создаёт VPN-сервер и не изменяет его настройки. Нераспознанные подсети показываются в статусе.</p>
