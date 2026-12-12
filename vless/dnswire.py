@@ -16,6 +16,7 @@ MAX_DNS = 65535
 PORT = 1053
 DOH_IDLE = 60
 DOH_WARM_INTERVAL = 5
+DOH_REFRESH = 7
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
@@ -381,9 +382,9 @@ class DoHPool:
                 conn.close()
                 del self.idle[old]
 
-    def _keep(self, key, conn, *, warmed=False):
+    def _keep(self, key, conn, *, warmed=False, expected=None):
         with self.lock:
-            if self.closed or (warmed and (key in self.idle or self.in_flight[key])):
+            if self.closed or (warmed and (self.idle.get(key) != expected or self.in_flight[key])):
                 return False
             previous = self.idle.pop(key, None)
             if previous:
@@ -404,14 +405,17 @@ class DoHPool:
                 return
             now = time.monotonic()
             self._prune(key, now)
-            if key in self.idle or self.in_flight[key] or now < self.next_warm:
+            previous = self.idle.get(key)
+            if self.in_flight[key] or now < self.next_warm:
+                return
+            if previous and now < previous[0] - DOH_IDLE + DOH_REFRESH:
                 return
             self.next_warm = now + DOH_WARM_INTERVAL
         try:
             conn = _doh_connect(key, time.monotonic() + 2.5)
         except OSError:
             return
-        if not self._keep(key, conn, warmed=True):
+        if not self._keep(key, conn, warmed=True, expected=previous):
             conn.close()
 
     def _exchange(self, key, conn, msg, deadline):
