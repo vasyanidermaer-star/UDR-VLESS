@@ -35,6 +35,29 @@
         <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
+      <details class="box tuning" id="profiles-panel" hidden>
+        <summary>Дополнительные профили UniFi PBR</summary>
+        <p>Для нового профиля сначала создайте отдельный VPN Client и правило PBR в UniFi. Для существующего профиля пустые поля ссылок сохраняют текущие серверы.</p>
+        <form id="profiles-form" method="post" autocomplete="off">
+          <fieldset id="profile-fields" class="tuning-grid" disabled>
+            <label>Профиль<select id="profile-id" required></select></label>
+            <label>UniFi VPN Client<select id="profile-rail" required></select></label>
+            <label>Основная ссылка VLESS<input id="profile-main" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
+            <label>Резервная ссылка VLESS<input id="profile-backup" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
+            <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="profile-latency" type="number" min="0" max="2000" step="1" value="0" required></label>
+          </fieldset>
+          <p id="profile-status"></p>
+          <div class="row actions tuning-actions">
+            <button type="button" class="quiet" id="profile-refresh">Обновить список</button>
+            <button type="button" class="quiet" id="profile-quality" disabled>Сохранить порог</button>
+            <button type="button" class="quiet" id="profile-swap" disabled>Поменять роли</button>
+            <button type="button" class="quiet" id="profile-disable" disabled>Отключить</button>
+            <button type="button" class="quiet" id="profile-remove" disabled>Удалить</button>
+            <button type="submit" id="profile-save" disabled>Сохранить профиль</button>
+          </div>
+          <p id="profile-result" role="status"></p>
+        </form>
+      </details>
       <details class="box tuning">
         <summary>Подписки VLESS</summary>
         <form id="sub-create" method="post">

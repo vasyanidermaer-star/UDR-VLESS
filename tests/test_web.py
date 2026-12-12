@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from vless import config, web
+from vless import config, profiles, web
 
 
 class WebPolicy(unittest.TestCase):
@@ -118,6 +118,30 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/metrics", Authorization=f"Bearer {new_token}")[0], 401)
         self.login()
         self.assertEqual(self.call("/api/metrics")[0], 401)
+
+    def test_profile_panel_requires_session_and_csrf_and_hides_links(self):
+        config.save(self.dir / "config.json", {"rail": "wgclt1"})
+        config.save(self.dir / profiles.REGISTRY,
+                    {"1": {"enabled": True, "rail": "wgclt2", "table": 179, "mark": "0x21680000",
+                           "main": "private-link", "backup": "private-link"}})
+        fields = {"id": "1", "rail": "wgclt2", "latency_limit_ms": 1000}
+        self.assertEqual(self.call("/api/profiles")[0], 401)
+        self.assertEqual(self.call("/api/profiles/quality", fields)[0], 401)
+        csrf = self.login()
+        with patch("vless.pbr.rails", return_value=["wgclt1", "wgclt2", "wgclt3"]):
+            code, body = self.call("/api/profiles")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["rails"], ["wgclt3"])
+        self.assertEqual(json.loads(body)["profiles"]["1"]["rail"], "wgclt2")
+        self.assertNotIn(b"private-link", body)
+        with patch("vless.profile_control.request") as request:
+            self.assertEqual(self.call("/api/profiles/quality", fields)[0], 403)
+            self.headers["X-CSRF"] = csrf
+            with self.panel.updating:
+                self.assertEqual(self.call("/api/profiles/quality", fields)[0], 409)
+            request.assert_not_called()
+            self.assertEqual(self.call("/api/profiles/quality", fields)[0], 200)
+            request.assert_called_once_with("quality", fields)
 
     def test_security_and_update(self):
         for path in web._ASSETS:

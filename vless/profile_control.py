@@ -1,0 +1,141 @@
+"""Local control socket for panel operations that need the PBR service."""
+
+import json
+import os
+import socket
+from socketserver import StreamRequestHandler, UnixStreamServer
+import stat
+import struct
+import time
+
+from . import config, pbr, profiles
+
+SOCKET = "profiles.sock"
+LIMIT = 32768
+ACTIONS = {
+    "set": {"id", "rail", "main", "backup", "existing"},
+    "quality": {"id", "rail", "latency_limit_ms"},
+    "swap": {"id", "rail"},
+    "disable": {"id", "rail"},
+    "remove": {"id", "rail"},
+}
+
+
+def validate(action, fields):
+    if not isinstance(action, str) or not isinstance(fields, dict) or set(fields) != ACTIONS.get(action):
+        raise ValueError("Неверные параметры профиля.")
+    if fields["id"] not in profiles.IDS:
+        raise ValueError("Выберите ID профиля от 1 до 8.")
+    if not isinstance(fields["rail"], str) or not pbr.RAIL.fullmatch(fields["rail"]):
+        raise ValueError("Выберите профиль UniFi вида wgcltN.")
+    if action == "set":
+        if type(fields["existing"]) is not bool:
+            raise ValueError("Обновите список профилей.")
+        if any(not isinstance(fields[key], str) or len(fields[key]) > 8192 for key in config.ROLES):
+            raise ValueError("Проверьте длину ссылок VLESS.")
+        if not fields["existing"] and not all(fields[key].strip() for key in config.ROLES):
+            raise ValueError("Вставьте обе ссылки VLESS.")
+    elif action == "quality":
+        config.latency_limit(fields)
+
+
+def _apply(action, fields):
+    validate(action, fields)
+    slot, rail = fields["id"], fields["rail"]
+    if action == "set":
+        profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],
+                             existing=fields["existing"])
+    elif action == "quality":
+        profiles.set_latency_limit(slot, fields["latency_limit_ms"], rail=rail)
+    else:
+        methods = {"swap": profiles.swap_roles, "disable": profiles.disable, "remove": profiles.remove}
+        methods[action](slot, rail=rail)
+
+
+def _line(data):
+    return json.dumps(data, ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def _read(stream):
+    data = stream.readline(LIMIT + 1)
+    if not data or len(data) > LIMIT or not data.endswith(b"\n"):
+        raise ValueError("Неверный размер команды профиля.")
+    return json.loads(data)
+
+
+def request(action, fields, runtime=config.RUN, timeout=75):
+    validate(action, fields)
+    data = _line({"action": action, "fields": fields, "created": time.monotonic()})
+    if len(data) > LIMIT:
+        raise ValueError("Ссылки VLESS слишком длинные.")
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(runtime / SOCKET))
+            sock.sendall(data)
+            with sock.makefile("rb") as stream:
+                reply = _read(stream)
+    except (OSError, ValueError, RecursionError):
+        raise ConnectionError("Контроллер не подтвердил операцию. Перечитайте список профилей.") from None
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise ValueError(reply["error"])
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        raise ConnectionError("Контроллер не подтвердил операцию. Перечитайте список профилей.")
+
+
+class _Handler(StreamRequestHandler):
+    timeout = 2
+
+    def handle(self):
+        peer = struct.Struct("3i")
+        _, uid, _ = peer.unpack(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, peer.size))
+        if uid != os.geteuid():
+            return
+        try:
+            job = _read(self.rfile)
+            if not isinstance(job, dict) or set(job) != {"action", "fields", "created"}:
+                raise ValueError("Неверная команда профиля.")
+            now = time.monotonic()
+            if type(job["created"]) not in (int, float) or not now - 5 < job["created"] <= now:
+                raise ValueError("Команда устарела. Обновите список и повторите.")
+            _apply(job["action"], job["fields"])
+            reply = {"ok": True}
+        except BlockingIOError:
+            reply = {"error": "Профиль ещё останавливается. Обновите список и повторите."}
+        except json.JSONDecodeError:
+            reply = {"error": "Неверная команда профиля."}
+        except ValueError as exc:
+            reply = {"error": str(exc)}
+        except (OSError, RuntimeError, TypeError, RecursionError):
+            reply = {"error": "Сетевые проверки профиля не прошли. Проверьте правило PBR в UniFi."}
+        try:
+            self.wfile.write(_line(reply))
+        except OSError:
+            pass
+
+
+def serve(stop, runtime=config.RUN):
+    path = runtime / SOCKET
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(mode):
+            raise ValueError("Некорректный путь сокета профилей.")
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(.2)
+            try:
+                probe.connect(str(path))
+            except ConnectionRefusedError:
+                path.unlink()
+            else:
+                return
+    with UnixStreamServer(str(path), _Handler) as server:
+        try:
+            path.chmod(0o600)
+            server.timeout = .2
+            while not stop.is_set():
+                server.handle_request()
+        finally:
+            path.unlink(missing_ok=True)

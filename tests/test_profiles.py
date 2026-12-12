@@ -34,7 +34,8 @@ class ProfileTest(unittest.TestCase):
             config.save(root / profiles.REGISTRY, {"1": cfg})
             state = root / "profile-1"
             state.mkdir()
-            config.save(state / "state.json", {"active": "vlr1b", "stamp": 20})
+            generation = (root / profiles.REGISTRY).stat().st_mtime_ns
+            config.save(state / "state.json", {"active": "vlr1b", "stamp": 20, "generation": generation})
             with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]

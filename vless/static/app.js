@@ -5,6 +5,7 @@ const channels = {}, sources = {};
 let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
 let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
+let profileView = null, profileLoading = false;
 const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input",
   preferred:"preferred-input", latency_limit_ms:"latency-limit"};
 const tuningDirty = new Set();
@@ -398,6 +399,7 @@ function clearSecrets() {
     source.fields.password.value = source.link.value = "";
   }
   el("confirm").checked = false;
+  el("profile-main").value = el("profile-backup").value = "";
 }
 
 function resetEditors() {
@@ -419,6 +421,12 @@ function signedOut() {
   el("sub-create").reset();
   showSubscriptions({});
   el("sub-result").textContent="";
+  profileView = null;
+  el("profiles-form").reset();
+  el("profiles-panel").open = false;
+  el("profile-id").replaceChildren();
+  el("profile-rail").replaceChildren();
+  profileResult("");
   rtTag = dnsTag = null;
   filterCountries();
   resetEditors();
@@ -442,8 +450,120 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons();
 }
+
+const selectedProfile = () => profileView?.profiles[el("profile-id").value];
+
+function profileResult(text, ok = null) {
+  const result = el("profile-result");
+  result.textContent = text;
+  result.dataset.ok = ok;
+}
+
+function profileButtons() {
+  const row = selectedProfile(), locked = occupied() || profileLoading;
+  const disabled = locked || !profileView;
+  const fields = el("profile-fields");
+  fields.disabled = disabled;
+  el("profile-refresh").disabled = locked;
+  el("profile-rail").disabled = Boolean(row);
+  el("profile-latency").disabled = !row;
+  for (const role of ["main", "backup"]) el("profile-" + role).required = !row;
+  const hasLinks = ["main", "backup"].some(role => el("profile-" + role).value.trim());
+  el("profile-save").disabled = disabled || !el("profile-rail").value || (row?.enabled && !hasLinks);
+  el("profile-save").textContent = row && !row.enabled ? "Включить профиль" : "Сохранить профиль";
+  el("profile-quality").disabled = disabled || !row || !el("profile-latency").validity.valid ||
+    el("profile-latency").valueAsNumber === row.latency_limit_ms;
+  el("profile-swap").disabled = disabled || !row;
+  el("profile-disable").disabled = disabled || !row?.enabled;
+  el("profile-remove").disabled = disabled || !row || row.enabled;
+}
+
+function showProfileSelection() {
+  const row = selectedProfile();
+  const rails = row ? [row.rail] : profileView.rails;
+  el("profile-rail").replaceChildren(...rails.map(rail => new Option(rail, rail)));
+  el("profile-latency").value = row?.latency_limit_ms ?? 0;
+  el("profile-main").value = el("profile-backup").value = "";
+  el("profile-status").textContent = row
+    ? (row.enabled ? "Включён · " + (row.active ? "Канал: " + names[row.active] : "Ожидает туннель") :
+      "Отключён. Для удаления сначала снимите связанное правило PBR в UniFi.")
+    : rails.length ? "Свободный ID" : "Создайте отдельное правило PBR в UniFi и обновите список.";
+  profileButtons();
+}
+
+async function loadProfiles() {
+  const data = await api("profiles");
+  if (!data) return;
+  const select = el("profile-id");
+  const id = select.value || Object.keys(data.profiles)[0] || "1";
+  profileView = data;
+  select.replaceChildren(...Array.from({length:8}, (_, index) => {
+    const number = String(index + 1), row = data.profiles[number];
+    return new Option(row ? number + " · " + row.rail : number + " · свободен", number);
+  }));
+  select.value = id;
+  showProfileSelection();
+}
+
+async function refreshProfiles() {
+  if (occupied() || profileLoading) return;
+  profileLoading = true;
+  profileResult("");
+  profileButtons();
+  try { await loadProfiles(); }
+  catch (error) { profileResult(error.message, false); }
+  finally { profileLoading = false; profileButtons(); }
+}
+
+async function changeProfile(action, fields, success) {
+  if (occupied() || profileLoading) return;
+  const id = el("profile-id").value, rail = el("profile-rail").value;
+  busy = true;
+  profileResult("Применяем…");
+  buttons();
+  try {
+    if (!await api("profiles/" + action, {id, rail, ...fields})) return;
+    el("profile-main").value = el("profile-backup").value = "";
+    profileResult(success, true);
+    await loadProfiles();
+  } catch (error) {
+    profileResult(error.message, false);
+  } finally {
+    busy = false;
+    buttons();
+  }
+}
+
+el("profiles-panel").ontoggle = () => {
+  if (el("profiles-panel").open && !profileView) refreshProfiles();
+};
+el("profile-refresh").onclick = refreshProfiles;
+el("profile-id").onchange = showProfileSelection;
+el("profile-fields").oninput = profileButtons;
+el("profiles-form").onsubmit = event => {
+  event.preventDefault();
+  const row = selectedProfile();
+  if (el("profile-save").disabled || !event.target.reportValidity()) return;
+  const main = el("profile-main").value.trim(), backup = el("profile-backup").value.trim();
+  if (row?.enabled && !confirm("Изменить серверы профиля? Соединения могут прерваться.")) return;
+  changeProfile("set", {main, backup, existing:Boolean(row)}, "Профиль сохранён.");
+};
+el("profile-quality").onclick = () => changeProfile("quality",
+  {latency_limit_ms:el("profile-latency").valueAsNumber}, "Порог задержки сохранён.");
+el("profile-swap").onclick = () => {
+  if (confirm("Поменять основной и резервный серверы? Соединения могут прерваться."))
+    changeProfile("swap", {}, "Роли каналов поменялись.");
+};
+el("profile-disable").onclick = () => {
+  if (confirm("Отключить профиль? Его трафик будет заблокирован, пока правило PBR действует."))
+    changeProfile("disable", {}, "Профиль отключён.");
+};
+el("profile-remove").onclick = () => {
+  if (confirm("Удалить сохранённую пару VLESS для этого профиля? Убедитесь, что правило PBR снято в UniFi."))
+    changeProfile("remove", {}, "Профиль удалён.");
+};
 
 function subscriptionButtons() {
   const disabled=occupied();
@@ -522,6 +642,7 @@ function display(data) {
   const current = data.running && {vlmain:"main", vlbackup:"backup"}[data.active];
   const setup = !data.main.host || !data.backup.host;
   el("channels").hidden = setup;
+  el("profiles-panel").hidden = setup;
   latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
   showRouting(data);
