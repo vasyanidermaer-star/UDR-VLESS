@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions, backup_schedule
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit
 
 MAIN, BACKUP = NAMES
@@ -263,6 +263,7 @@ def run(profile=None):
         inspector.start()
         threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
         threading.Thread(target=subscriptions.run_refreshes, args=(stop,), daemon=True).start()
+        threading.Thread(target=backup_schedule.run_scheduled, args=(stop, BASE, RUN), daemon=True).start()
     path = BASE / ("config.json" if primary else profiles.REGISTRY)
     tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}
     generation = cfg = last_active = last_error = None
