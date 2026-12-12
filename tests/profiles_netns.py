@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -59,9 +60,15 @@ def scenario():
         controller = threading.Thread(target=profile_control.serve, args=(stop, run), daemon=True)
         controller.start()
         for _ in range(50):
-            if (run / profile_control.SOCKET).exists():
+            with socket.socket(socket.AF_UNIX) as ready:
+                try:
+                    ready.connect(str(run / profile_control.SOCKET))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.05)
+                    continue
                 break
-            time.sleep(.05)
+        else:
+            raise RuntimeError("The profile controller did not begin accepting connections.")
         fields = {"id": "1", "rail": ROUTE["rail"]}
 
         def action(name, **changes):
