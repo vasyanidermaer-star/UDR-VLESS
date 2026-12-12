@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
-from vless import backup, backup_remote, backup_schedule
+from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
 
@@ -419,6 +419,12 @@ def main():
     p.add_argument("role", choices=config.ROLES)
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
     p.add_argument("--mib", type=int, choices=bench.SIZES, default=16, help="МиБ для каждого из двух замеров (16)")
+    p.add_argument("--profile", choices=profiles.IDS)
+    p = sub.add_parser("bulk-check", help="Проверить полную загрузку через каналы VLESS")
+    p.add_argument("--profile", choices=("all", "primary", *profiles.IDS), default="all")
+    p.add_argument("--mib", choices=bulkcheck.SIZES, type=int, default=3)
+    p.add_argument("--samples", type=int, default=2)
+    p.add_argument("--timeout", type=int, default=12)
     for name in ("setup", "rebind"):
         p = sub.add_parser(name)
         p.add_argument("--rail")
@@ -570,7 +576,12 @@ def main():
     elif args.cmd == "vps":
         setup_vps(args.role)
     elif args.cmd == "bench":
-        bench.run(args.role, args.streams, args.mib)
+        bench.run(args.role, args.streams, args.mib, profile=args.profile)
+    elif args.cmd == "bulk-check":
+        result = bulkcheck.run(args.profile, args.mib, args.samples, args.timeout)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.cmd == "rollback":
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
