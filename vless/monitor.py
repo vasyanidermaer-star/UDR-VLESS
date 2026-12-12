@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import pbr, telemetry, dns as dns_control, routing, routecheck, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -28,32 +28,50 @@ class Failover:
         self.names = names
         self.active = None
         self.failed = 0
+        self.degraded = 0
+        self.healthy_since = None
+        self.reason = None
+
+    def reset_quality(self):
+        self.degraded = 0
         self.healthy_since = None
 
-    def choose(self, main_ok, backup_ok, now, recover, preferred=MAIN):
-        # The manual preference changes priority, not the kill switch.
+    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, trial=False):
         main, backup = self.names
         first, second = (backup, main) if preferred == backup else (main, backup)
-        first_ok, second_ok = (backup_ok, main_ok) if first == backup else (main_ok, backup_ok)
-        if not first_ok:
+        first_ok = latency[first] is not None
+        second_ok = latency[second] is not None
+        # A separate recovery threshold keeps a borderline channel from flapping.
+        recovery_limit = limit * 4 // 5
+        first_good = first_ok and (not limit or (not trial and latency[first] <= recovery_limit))
+        if not first_good:
             self.healthy_since = None
         elif self.healthy_since is None:
             self.healthy_since = now
+
+        self.reason = None
         if self.active is None:
             self.active = first if first_ok else second if second_ok else None
-        elif self.active == first:
-            self.failed = 0 if first_ok else self.failed + 1
-            if self.failed >= FAILS:
-                self.active = second if second_ok else None
-        else:
-            self.failed = 0 if second_ok else self.failed + 1
-            if self.failed >= FAILS:
-                self.active = first if first_ok else None
-            elif first_ok and now - self.healthy_since >= recover:
-                self.active = first
-                self.failed = 0
-        if self.failed >= FAILS or (self.active == first and first_ok):
-            self.failed = 0
+            self.reason = "available"
+            return self.active
+
+        other = second if self.active == first else first
+        current_ms, other_ms = latency[self.active], latency[other]
+        self.failed = self.failed + 1 if current_ms is None else 0
+        quality_bad = (limit and not trial and other_ms is not None and other_ms <= recovery_limit
+                       and (current_ms is None or current_ms > limit))
+        self.degraded = self.degraded + 1 if quality_bad else 0
+        if self.failed >= FAILS:
+            self.active = other if other_ms is not None else None
+            self.reason = "unavailable"
+        elif self.degraded >= FAILS:
+            self.active = other
+            self.reason = "quality"
+        elif self.active == second and first_good and now - self.healthy_since >= recover:
+            self.active = first
+            self.reason = "preferred"
+        if self.reason:
+            self.failed = self.degraded = 0
         return self.active
 
 
@@ -284,8 +302,8 @@ def run(profile=None):
                                    if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
                         if preference(cfg) != preference(candidate):
                             policy = Failover(names)
-                        elif changed:
-                            policy.healthy_since = None
+                        elif changed or latency_limit(cfg) != latency_limit(candidate):
+                            policy.reset_quality()
                             if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
                                 policy = Failover(names)
                         ips = updated_ips(cfg, candidate, ips)
@@ -332,9 +350,9 @@ def run(profile=None):
                             dns = 0
                 if stop.is_set():
                     break
-                active = policy.choose(latency[main] is not None, latency[backup] is not None,
-                                       time.monotonic(), cfg["recover"],
-                                       backup if preference(cfg) == "backup" else main)
+                active = policy.choose(latency, time.monotonic(), cfg["recover"],
+                                       backup if preference(cfg) == "backup" else main,
+                                       limit=latency_limit(cfg), trial=test_token is not None)
                 pbr_ok = True
                 try:
                     pbr.reconcile(cfg, active, names)
@@ -362,7 +380,8 @@ def run(profile=None):
                             pass
                     print("Активный канал", active or "отсутствует", flush=True)
                     history.append({"time": int(time.time()), "from": last_active, "to": active,
-                                    "preferred": preference(cfg)})
+                                    "preferred": preference(cfg),
+                                    "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}

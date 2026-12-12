@@ -375,6 +375,9 @@ def main():
     add.add_argument("--rail", required=True)
     for action in ("disable", "remove", "swap"):
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
+    quality = actions.add_parser("quality", help="Задать порог задержки HTTPS для профиля")
+    quality.add_argument("id", choices=profiles.IDS)
+    quality.add_argument("--latency-limit-ms", type=int, required=True, help="0 отключает порог")
     feeds = sub.add_parser("subscriptions", help="Подписки и выбор узлов VLESS")
     feed_actions = feeds.add_subparsers(dest="action", required=True)
     feed_set = feed_actions.add_parser("set")
@@ -427,6 +430,7 @@ def main():
     p.add_argument("--mtu-main", type=int)
     p.add_argument("--mtu-backup", type=int)
     p.add_argument("--preferred", choices=("auto", "main", "backup"))
+    p.add_argument("--latency-limit-ms", type=int, help="Порог задержки HTTPS; 0 отключает")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
@@ -465,6 +469,9 @@ def main():
         elif args.action == "swap":
             profiles.swap_roles(args.id)
             print("Основной и резервный каналы профиля поменялись ролями.")
+        elif args.action == "quality":
+            profiles.set_latency_limit(args.id, args.latency_limit_ms)
+            print("Порог задержки сохранён.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
             result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path)
@@ -500,7 +507,8 @@ def main():
         print("Основной и резервный каналы поменялись ролями.")
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
-                                  mtu_backup=args.mtu_backup, preferred=args.preferred))
+                                  mtu_backup=args.mtu_backup, preferred=args.preferred,
+                                  latency_limit_ms=args.latency_limit_ms))
     elif args.cmd == "domain":
         print(json.dumps(routecheck.check(args.domain, args.mac, args.source), indent=2, ensure_ascii=False))
     elif args.cmd == "routing":

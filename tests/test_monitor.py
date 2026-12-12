@@ -14,7 +14,8 @@ class FailoverTest(unittest.TestCase):
         self.policy = Failover()
 
     def select(self, now, main, backup, expected, recover=60):
-        active = self.policy.choose(main, backup, now, recover)
+        latency = {MAIN: 50 if main else None, BACKUP: 50 if backup else None}
+        active = self.policy.choose(latency, now, recover)
         self.assertEqual(active, expected, "момент %d" % now)
         self.assertEqual(self.policy.active, expected)
 
@@ -69,16 +70,64 @@ class FailoverTest(unittest.TestCase):
 class PreferenceTest(unittest.TestCase):
     def test_backup_priority_failover_and_return(self):
         policy = Failover()
-        self.assertEqual(policy.choose(True, True, 0, 60, BACKUP), BACKUP)
+        both = {MAIN: 50, BACKUP: 50}
+        main_only = {MAIN: 50, BACKUP: None}
+        none = {MAIN: None, BACKUP: None}
+        self.assertEqual(policy.choose(both, 0, 60, BACKUP), BACKUP)
         for now in (5, 10):
-            self.assertEqual(policy.choose(True, False, now, 60, BACKUP), BACKUP)
-        self.assertEqual(policy.choose(True, False, 15, 60, BACKUP), MAIN)
-        self.assertEqual(policy.choose(True, True, 20, 60, BACKUP), MAIN)
-        self.assertEqual(policy.choose(True, True, 79, 60, BACKUP), MAIN)
-        self.assertEqual(policy.choose(True, True, 80, 60, BACKUP), BACKUP)
+            self.assertEqual(policy.choose(main_only, now, 60, BACKUP), BACKUP)
+        self.assertEqual(policy.choose(main_only, 15, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(both, 20, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(both, 79, 60, BACKUP), MAIN)
+        self.assertEqual(policy.choose(both, 80, 60, BACKUP), BACKUP)
         for now in (85, 90):
-            policy.choose(False, False, now, 60, BACKUP)
-        self.assertIsNone(policy.choose(False, False, 95, 60, BACKUP))
+            policy.choose(none, now, 60, BACKUP)
+        self.assertIsNone(policy.choose(none, 95, 60, BACKUP))
+
+
+class LatencyFailoverTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = Failover()
+
+    def choose(self, main, backup, now, **options):
+        return self.policy.choose({MAIN: main, BACKUP: backup}, now, 30, **options)
+
+    def test_quality_failover_requires_sustained_improvement_and_recovery(self):
+        self.assertEqual(self.choose(600, 500, 0, limit=900), MAIN)
+        cases = [
+            (1200, 700, 5, MAIN), (1300, 750, 10, MAIN),
+            (1200, 700, 15, MAIN), (None, 700, 20, MAIN), (1200, 700, 25, BACKUP),
+            (710, 700, 30, BACKUP), (750, 700, 50, BACKUP),
+            (700, 700, 55, BACKUP), (700, 700, 84, BACKUP), (700, 700, 85, MAIN),
+        ]
+        for main, backup, now, selected in cases:
+            with self.subTest(now=now):
+                self.assertEqual(self.choose(main, backup, now, limit=900), selected)
+                if now == 25:
+                    self.assertEqual(self.policy.reason, "quality")
+        self.assertEqual(self.policy.reason, "preferred")
+
+    def test_slow_channels_stay_available_and_hard_failover_still_works(self):
+        self.assertEqual(self.choose(600, 600, 0, limit=900), MAIN)
+        for now in (5, 10, 15, 20):
+            self.assertEqual(self.choose(1300, 1100, now, limit=900), MAIN)
+        for now in (25, 30, 35):
+            selected = self.choose(None, 1100, now, limit=900)
+        self.assertEqual(selected, BACKUP)
+        self.assertEqual(self.policy.reason, "unavailable")
+        for now in (40, 45, 50):
+            selected = self.choose(None, None, now, limit=900)
+        self.assertIsNone(selected)
+
+    def test_quality_disabled_and_temporary_mtu_probe(self):
+        for now in (0, 5, 10, 15):
+            self.assertEqual(self.choose(1700, 100, now), MAIN)
+        for now in (20, 25, 30, 35):
+            self.assertEqual(self.choose(1700, 100, now, limit=900, trial=True), MAIN)
+        for now in (40, 45):
+            self.assertEqual(self.choose(1700, 100, now, limit=900), MAIN)
+        self.policy.reset_quality()
+        self.assertEqual(self.choose(1700, 100, 50, limit=900), MAIN)
 
 
 class UpdatedIPsTest(unittest.TestCase):

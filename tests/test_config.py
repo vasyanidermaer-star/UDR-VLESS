@@ -53,6 +53,19 @@ class Configuration(unittest.TestCase):
         self.update(rollback=True)
         self.assertEqual(config.read(self.path)["backup"], BACKUP)
 
+    def test_quality_limit_defaults_to_off_and_survives_role_swap(self):
+        self.update(MAIN, BACKUP)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+        self.update(latency_limit_ms=1000)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.update(latency_limit_ms=-1)
+        self.assertEqual(before, self.path.read_bytes())
+        config.swap_roles(self.base)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 1000)
+        self.update(latency_limit_ms=0)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+
     def test_role_swap_follows_server_mtu_and_rollback_restores_role_settings(self):
         self.update(MAIN, BACKUP, mtu_main=1330, preferred="backup")
         before = config.read(self.path)
