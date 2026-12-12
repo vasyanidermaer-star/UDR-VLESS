@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import backup, config, upgrade
+from . import backup, backup_remote, config, upgrade
 
 SCHEDULE = config.BACKUP_SCHEDULE
 ERROR = "backup-schedule-error.json"
@@ -157,10 +157,12 @@ def _create(base, directory, plan):
     return destination
 
 
-def _rotate(directory, plan, newest):
+def _rotate(base, directory, plan, newest):
     older = [path for _, path in _archives(directory, plan["fingerprint"]) if path != newest]
+    pending = backup_remote.pending_names(base, directory)
     for path in older[plan["keep"] - 1:]:
-        path.unlink(missing_ok=True)
+        if path.name not in pending:
+            path.unlink(missing_ok=True)
     upgrade._sync_dir(directory)
 
 
@@ -173,10 +175,13 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True):
             return None
         try:
             directory = _directory(base)
+            archives = _archives(directory, plan["fingerprint"])
             if not force:
-                archives = _archives(directory, plan["fingerprint"])
                 if archives and time.time() < archives[0][0] / 1e9 + plan["hours"] * 3600:
                     return None
+            pending = backup_remote.pending_names(base, directory)
+            if sum(path.name in pending for _, path in archives) >= plan["keep"]:
+                raise ValueError("Очередь SFTP достигла числа хранимых копий. Сначала завершите отправку.")
             destination = _create(base, _directory(base, create=True), plan)
         except OSError:
             error = RuntimeError("Не удалось записать копию. Проверьте свободное место и права каталога.")
@@ -186,7 +191,7 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True):
             _record_error(runtime, error)
             raise
         try:
-            _rotate(directory, plan, destination)
+            _rotate(base, directory, plan, destination)
         except OSError:
             _record_error(runtime, RuntimeError("Копия сохранена. Не удалось завершить ротацию."))
         else:

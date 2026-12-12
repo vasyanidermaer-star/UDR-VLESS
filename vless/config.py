@@ -16,6 +16,7 @@ from . import dnswire, routeconfig
 BASE = Path("/data/udr-vless")
 RUN = Path("/run/udr-vless")
 BACKUP_SCHEDULE = "backup-schedule.json"
+BACKUP_REMOTE = "backup-remote.json"
 NAMES = ("vlmain", "vlbackup")
 ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}

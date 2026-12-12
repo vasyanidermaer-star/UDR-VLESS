@@ -112,13 +112,16 @@ def _execute(cmd, work, data=b"", password=b"", timeout=300):
             proc.stdout.close()
 
 
-def _args(port, file):
-    return ["ssh", "-F", "/dev/null", "-4", "-T", "-p", _port(port),
-            "-oConnectTimeout=12", "-oServerAliveInterval=20", "-oServerAliveCountMax=3",
+def _options(file):
+    return ["-oConnectTimeout=12", "-oServerAliveInterval=20", "-oServerAliveCountMax=3",
             "-oGlobalKnownHostsFile=/dev/null", "-oUserKnownHostsFile=" + str(file),
             "-oUpdateHostKeys=no", "-oVerifyHostKeyDNS=no", "-oHashKnownHosts=no",
             "-oIdentityAgent=none", "-oIdentitiesOnly=yes", "-oClearAllForwardings=yes",
             "-oForwardAgent=no", "-oKbdInteractiveAuthentication=no"]
+
+
+def _args(port, file):
+    return ["ssh", "-F", "/dev/null", "-4", "-T", "-p", _port(port), *_options(file)]
 
 
 def _anonymous_probe(ip, port, work):
@@ -140,7 +143,11 @@ def _discover(ip, port, work):
         _, record = _execute(["ssh-keyscan", "-4", "-T", "8", "-t", "ed25519", "-p", str(port), ip],
                              work, timeout=12)
         record = b"\n".join(line for line in record.splitlines() if not line.startswith(b"#"))
-    fields = (record or _anonymous_probe(ip, port, work)).split()
+    return _key_record(ip, port, record or _anonymous_probe(ip, port, work))
+
+
+def _key_record(ip, port, record):
+    fields = record.split()
     if len(fields) != 3 or fields[0] != _endpoint(ip, port).encode():
         raise _Failure(_SCAN)
     kind, blob = fields[1:]
