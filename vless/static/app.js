@@ -161,9 +161,11 @@ function tuningValue(key) { const field = el(tuningIds[key]); return key === "pr
 function tuningResult(text, ok = null) { el("tuning-result").textContent = text; el("tuning-result").dataset.ok = ok; }
 function tuningButtons() {
   const disabled = occupied() || !tuningSaved;
+  const edited = [...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]);
   el("tuning-fields").disabled = disabled;
-  el("tuning-apply").disabled = disabled || ![...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]) ||
+  el("tuning-apply").disabled = disabled || !edited ||
     [...tuningDirty].some(k => !el(tuningIds[k]).validity.valid);
+  el("tuning-swap").disabled = disabled || edited || !latest?.main?.host || !latest?.backup?.host;
 }
 function showTuning(data) {
   el("tuning").hidden = !data.rail;
@@ -651,6 +653,18 @@ el("tuning").oninput = event => {
   if (!key || !tuningSaved) return;
   if (tuningValue(key) === tuningSaved[key]) tuningDirty.delete(key); else tuningDirty.add(key);
   tuningResult(""); tuningButtons();
+};
+el("tuning-swap").onclick=async()=>{
+  if(el("tuning-swap").disabled||!confirm("Поменять основной и резервный серверы? Оба туннеля могут ненадолго прерваться."))return;
+  sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();
+  tuningResult("Меняю роли…");
+  try{
+    if(await api("channels/swap",{})){
+      tuningDirty.clear();
+      tuningResult("Роли поменялись.",true);
+    }
+  }catch(e){tuningResult(e.message,false);}
+  finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
 };
 el("tuning").onsubmit = async event => {
   event.preventDefault(); tuningButtons(); if (el("tuning-apply").disabled) return;

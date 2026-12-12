@@ -102,6 +102,20 @@ def disable(profile):
         config.save(base / REGISTRY, registry)
 
 
+def swap_roles(profile):
+    names, _ = layout(profile)
+    base = config.BASE
+    with (base / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = read_registry(base)
+        if profile not in registry:
+            raise ValueError("Такого профиля нет.")
+        swapped = config.reversed_roles(registry[profile])
+        config.check(base, config.render(swapped, swapped["ips"], names), names)
+        registry[profile] = swapped
+        config.save(base / REGISTRY, registry)
+
+
 def remove(profile):
     names, _ = layout(profile)
     base = config.BASE

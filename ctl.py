@@ -357,7 +357,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "panel", "configure", "rollback", "status", "rail", "cleanup", "web-off"):
+    for name in ("run", "panel", "configure", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
@@ -367,7 +367,7 @@ def main():
     add = actions.add_parser("set")
     add.add_argument("id", choices=profiles.IDS)
     add.add_argument("--rail", required=True)
-    for action in ("disable", "remove"):
+    for action in ("disable", "remove", "swap"):
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
     feeds = sub.add_parser("subscriptions", help="Подписки и выбор узлов VLESS")
     feed_actions = feeds.add_subparsers(dest="action", required=True)
@@ -445,6 +445,9 @@ def main():
             profiles.disable(args.id)
         elif args.action == "remove":
             profiles.remove(args.id)
+        elif args.action == "swap":
+            profiles.swap_roles(args.id)
+            print("Основной и резервный каналы профиля поменялись ролями.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
             result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path)
@@ -475,6 +478,9 @@ def main():
     elif args.cmd == "rollback":
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
+    elif args.cmd == "swap":
+        config.swap_roles()
+        print("Основной и резервный каналы поменялись ролями.")
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred))

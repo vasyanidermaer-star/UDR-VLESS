@@ -53,6 +53,30 @@ class Configuration(unittest.TestCase):
         self.update(rollback=True)
         self.assertEqual(config.read(self.path)["backup"], BACKUP)
 
+    def test_role_swap_follows_server_mtu_and_rollback_restores_role_settings(self):
+        self.update(MAIN, BACKUP, mtu_main=1330, preferred="backup")
+        before = config.read(self.path)
+        config.swap_roles(self.base)
+        after = config.read(self.path)
+        self.assertEqual((after["main"], after["backup"]), (BACKUP, MAIN))
+        self.assertEqual(after["ips"], before["ips"][::-1])
+        self.assertNotIn("mtu_main", after)
+        self.assertEqual(after["mtu_backup"], 1330)
+        self.assertEqual(after["preferred"], "auto")
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), before)
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), after)
+
+    def test_rejected_role_swap_leaves_old_pair_and_rollback_snapshot(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        with patch("vless.config.check", side_effect=ValueError("Xray")):
+            with self.assertRaises(ValueError):
+                config.swap_roles(self.base)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.base / "previous.json").exists())
+
     def test_bad_or_colliding_resolved_pair_preserves_known_good(self):
         self.update(MAIN, BACKUP)
         before = self.path.read_bytes()

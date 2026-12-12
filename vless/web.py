@@ -218,6 +218,18 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh",
                                       "/api/subscriptions/remove", "/api/subscriptions/apply"):
                 return self.subscription_action(data)
+            if post and self.path == "/api/channels/swap":
+                if data:
+                    return self.reply(400, {"error": "Для смены ролей параметры не нужны."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    config.swap_roles(server.directory)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+                return self.reply(200, {})
             if post and self.path == "/api/vps/scan":
                 if not server.scanning.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
