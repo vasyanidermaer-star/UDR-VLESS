@@ -42,9 +42,9 @@ jobs:
         run: |
           # Keep the loopback fixture in the packaged broker's configuration root.
           broker_root=$(sudo -n mktemp -d /etc/mosquitto/conf.d/udr-test.XXXXXXXX)
+          trap 'sudo -n rmdir -- "$broker_root"' EXIT
           sudo -n chown "$(id -u):$(id -g)" "$broker_root"
           MQTT_TEST_ROOT="$broker_root" python3 -B tests/mqtt_broker.py
-          rmdir "$broker_root"
 
       - name: Routing and failover packet path
         run: |
