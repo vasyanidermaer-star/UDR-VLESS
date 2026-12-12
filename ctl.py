@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions, selftest
 from vless.config import BASE, read, save
 
 
@@ -359,6 +359,8 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "panel", "configure", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
+    sub.add_parser("selftest", help="Проверить службу, маршруты и kill switch")
+    sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
     profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
@@ -520,6 +522,11 @@ def main():
             print(json.dumps({"dns": view["dns"], "dns_status": view["dns_status"]}, indent=2, ensure_ascii=False))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
+    elif args.cmd in ("selftest", "report"):
+        diagnostics = selftest.report()
+        print(json.dumps(diagnostics, indent=2, ensure_ascii=False))
+        if args.cmd == "selftest" and not diagnostics["ok"]:
+            raise SystemExit(1)
     elif args.cmd == "cleanup":
         routing.cleanup()
         dns.cleanup()

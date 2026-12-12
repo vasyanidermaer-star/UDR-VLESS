@@ -136,9 +136,13 @@ def _sync_chain(cmd, table, chain, tag, rules):
         _run(*base, "-D", chain, *args)
 
 
+def firewall_tag(cfg):
+    return "udr-vless.%d.%s." % (cfg["table"], cfg["mark"].replace("/", "-"))
+
+
 def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
     mark = cfg["mark"]
-    tag = "udr-vless.%d.%s." % (cfg["table"], mark.replace("/", "-"))
+    tag = firewall_tag(cfg)
     marked = "-m mark --mark " + mark
     forward = []
     if active:
@@ -165,8 +169,7 @@ def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
         _sync_chain(cmd, table, chain, tag, [] if remove else rules)
 
 
-def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False):
-    """Меняем только свои два default. Никогда не заменяем чужой маршрут."""
+def _owned_defaults(cfg, tunnels, ignore_foreign=False):
     table = str(cfg["table"])
     raw = _run("ip", "-4", "-N", "route", "show", "table", table)
     block, current = False, []
@@ -184,9 +187,20 @@ def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False):
             block = True
         elif own and metric == METRIC and fields[:2] == ["default", "dev"] and fields[2] in tunnels:
             current.append(fields[2])
-        elif not remove and metric <= BLOCK_METRIC:
+        elif not ignore_foreign and metric <= BLOCK_METRIC:
             raise RuntimeError("Посторонний default с метрикой ≤ %d в таблице %s. "
                                "Нужен отдельный профиль PBR." % (BLOCK_METRIC, table))
+    return block, current
+
+
+def inspect_defaults(cfg, tunnels):
+    return _owned_defaults(_validate(cfg), tunnels)
+
+
+def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False):
+    """Меняем только свои два default. Никогда не заменяем чужой маршрут."""
+    table = str(cfg["table"])
+    block, current = _owned_defaults(cfg, tunnels, ignore_foreign=remove)
 
     if check_only:
         return
