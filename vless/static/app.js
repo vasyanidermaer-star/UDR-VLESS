@@ -409,6 +409,9 @@ function signedOut() {
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
+  el("sub-create").reset();
+  showSubscriptions({});
+  el("sub-result").textContent="";
   rtTag = dnsTag = null;
   filterCountries();
   resetEditors();
@@ -432,8 +435,78 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons(); rtButtons();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons();
 }
+
+function subscriptionButtons() {
+  const disabled=occupied();
+  const source=el("sub-source").value;
+  const main=el("sub-main").value, backup=el("sub-backup").value;
+  el("sub-save").disabled=el("sub-list").disabled=disabled;
+  el("sub-refresh").disabled=el("sub-remove").disabled=disabled||!source;
+  el("sub-apply").disabled=disabled||!main||!backup||main===backup;
+}
+
+function showSubscriptions(sources) {
+  const source=el("sub-source");
+  const previous=source.value;
+  source.replaceChildren(new Option("Выберите подписку",""));
+  for(const [name, feed] of Object.entries(sources)){
+    source.add(new Option(name+" · "+feed.nodes.length+" узлов",name));
+  }
+  if(sources[previous])source.value=previous;
+  for(const role of ["main","backup"]){
+    const select=el("sub-"+role), selected=select.value;
+    select.replaceChildren(new Option("Выберите узел",""));
+    for(const [name, feed] of Object.entries(sources)){
+      const group=document.createElement("optgroup");
+      group.label=name;
+      for(const row of feed.nodes){
+        const address=row.host+":"+row.port;
+        group.append(new Option(row.name?row.name+" · "+address:address,name+"/"+row.id));
+      }
+      select.append(group);
+    }
+    if([...select.options].some(option=>option.value===selected))select.value=selected;
+  }
+}
+
+async function subscriptionRequest(action, data, message) {
+  if(occupied())return;
+  sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();
+  const result=el("sub-result");
+  result.dataset.ok="";result.textContent="Загрузка…";
+  try{
+    if(action&&!(await api("subscriptions/"+action,data)))return;
+    const current=await api("subscriptions");
+    if(!current)return;
+    showSubscriptions(current.sources);
+    result.dataset.ok="true";
+    result.textContent=Object.keys(current.sources).length?message:"Подписок пока нет.";
+  }catch(e){result.dataset.ok="false";result.textContent=e.message;}
+  finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
+}
+
+el("sub-create").onsubmit=event=>{
+  event.preventDefault();
+  if(el("sub-save").disabled)return;
+  const input=el("sub-url"), url=input.value.trim();
+  input.value="";
+  subscriptionRequest("set",{name:el("sub-name").value,url,path:el("sub-path").value},"Подписка сохранена.");
+};
+el("sub-source").onchange=el("sub-main").onchange=el("sub-backup").onchange=subscriptionButtons;
+el("sub-list").onclick=()=>subscriptionRequest("",null,"Списки загружены.");
+el("sub-refresh").onclick=()=>subscriptionRequest("refresh",{name:el("sub-source").value},"Подписка обновлена.");
+el("sub-remove").onclick=()=>{
+  if(!el("sub-remove").disabled&&confirm("Удалить подписку из списка?")){
+    subscriptionRequest("remove",{name:el("sub-source").value},"Подписка удалена.");
+  }
+};
+el("sub-apply").onclick=()=>{
+  if(!el("sub-apply").disabled&&confirm("Применить выбранные серверы к основному профилю? Соединения могут прерваться.")){
+    subscriptionRequest("apply",{main:el("sub-main").value,backup:el("sub-backup").value},"Выбранные узлы сохранены.");
+  }
+};
 
 function display(data) {
   token = data.csrf;

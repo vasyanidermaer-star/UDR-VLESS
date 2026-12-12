@@ -136,6 +136,29 @@ class TestHTTPS(unittest.TestCase):
             discovery.assert_called_once_with(self.dir)
             self.configure.assert_not_called()
 
+    def test_subscriptions_require_csrf_and_explicit_apply(self):
+        source = {"name": "example", "path": "tunnel", "url": "https://feed.example/?token=private"}
+        path = "/api/subscriptions/set"
+        with patch.object(web.subscriptions, "set_source") as save, \
+                patch.object(web.subscriptions, "list_nodes", return_value={"example": {"nodes": []}}), \
+                patch.object(web.subscriptions, "pair", return_value=("private-main", "private-backup")) as pair:
+            self.assertEqual(self.call("/api/subscriptions")[0], 401)
+            csrf = self.login()
+            self.assertEqual(self.call(path, source)[0], 403)
+            save.assert_not_called()
+            self.headers["X-CSRF"] = csrf
+            code, body = self.call(path, source)
+            self.assertEqual((code, json.loads(body)), (200, {}))
+            self.assertNotIn(b"token=private", body)
+            save.assert_called_once_with("example", source["url"], "tunnel", self.dir)
+            self.configure.assert_not_called()
+            self.assertEqual(json.loads(self.call("/api/subscriptions")[1]),
+                             {"sources": {"example": {"nodes": []}}})
+            selected = {"main": "example/1", "backup": "example/2"}
+            self.assertEqual(self.call("/api/subscriptions/apply", selected)[0], 200)
+            pair.assert_called_once_with("example/1", "example/2", self.dir)
+            self.configure.assert_called_once_with("private-main", "private-backup")
+
     def test_tuning_api_validation_and_lock(self):
         data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup"}
         self.assertEqual(self.call("/api/tuning", data)[0], 401)
