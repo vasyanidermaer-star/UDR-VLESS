@@ -6,6 +6,7 @@ import fcntl
 import getpass
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -452,6 +453,11 @@ def main():
                 backup.unpack(args.archive, args.destination, args.recipient, args.key, passphrase)
                 print("Настройки распакованы в отдельный каталог.")
             else:
+                def interrupt(*_):
+                    raise KeyboardInterrupt
+
+                for sig in (signal.SIGHUP, signal.SIGTERM):
+                    signal.signal(sig, interrupt)
                 original = backup.restore(args.archive, args.recipient, args.key, passphrase)
                 print("Настройки восстановлены. Прежняя конфигурация сохранена в " + str(original))
     elif args.cmd == "priority":
