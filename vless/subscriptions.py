@@ -1,4 +1,4 @@
-"""Private subscription cache and explicit selection of VLESS servers."""
+"""Private VLESS subscriptions with optional verified, same-country replacement."""
 
 import base64
 import binascii
@@ -11,7 +11,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from . import config, links, routeconfig, routelists
+from . import config, countries, links, profiles, routeconfig, routelists, versions
 
 REGISTRY = "subscriptions.json"
 PATHS = ("auto", "tunnel", "direct")
@@ -23,6 +23,26 @@ RETRY = 30 * 60
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 NODE = re.compile(r"[0-9a-f]{24}")
 FLAG = re.compile(r"[\U0001f1e6-\U0001f1ff]{2}")
+
+
+ALIASES = {"usa": "US", "uk": "GB", "великобритания": "GB", "голландия": "NL",
+           "турция": "TR", "turkey": "TR", "россия": "RU", "russia": "RU"}
+LABELS = {label.casefold(): code for code, labels in countries.NAMES.items() for label in labels}
+LABELS.update(ALIASES)
+COUNTRY_NAME = re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(s) for s in sorted(LABELS, key=len, reverse=True))
+                          + r")(?![^\W_])")
+
+
+def country_for(label):
+    flag = FLAG.search(label)
+    if flag:
+        code = "".join(chr(ord(c) - 0x1f1e6 + 65) for c in flag[0])
+        return code if code in countries.NAMES else None
+    match = COUNTRY_NAME.search(label.casefold())
+    if match:
+        return LABELS[match[0]]
+    code = re.match(r"^[\[( ]*([A-Z]{2})(?=$|[\W_\d])", label)
+    return code[1] if code and code[1] in countries.NAMES else None
 
 
 def _name(value):
@@ -82,8 +102,7 @@ def parse(raw):
             skipped += 1
             continue
         remark = values.pop("remark")
-        flag = FLAG.search(remark)
-        country = "".join(chr(ord(c) - 0x1f1e6 + 65) for c in flag[0]) if flag else None
+        country = country_for(remark)
         identity = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:24]
         result.setdefault(identity, {"url": url, "host": values["host"], "port": values["port"],
                                      "type": values["type"], "security": values["security"],
@@ -193,8 +212,111 @@ def pair(main, backup, directory=config.BASE):
     return tuple(selected)
 
 
+def _source_id(record):
+    return hashlib.sha256(record["url"].encode()).hexdigest()
+
+
+def apply(main, backup, slot="primary", follow=False, directory=config.BASE):
+    """Attach the opt-in to a concrete source URL and to the selected node IDs."""
+    with _locked(directory) as data:
+        links_pair = pair(main, backup, directory)
+        tracking = {}
+        if follow:
+            for role, selector in zip(config.ROLES, (main, backup)):
+                source, identity = selector.split("/")
+                record = data[source]
+                row = record["nodes"][identity]
+                country = row["country"] or country_for(row["name"])
+                if not country or row["security"] not in ("tls", "reality"):
+                    raise ValueError("Для автозамены у обоих узлов нужны страна и TLS или REALITY.")
+                tracking[role] = {"source": source, "feed": _source_id(record), "id": identity,
+                                  "country": country}
+        if slot == "primary":
+            config.update(*links_pair, directory=directory, follow=tracking)
+        else:
+            old = versions.current(directory, slot)
+            versions.replace(directory, slot, old, dict(old, **dict(zip(config.ROLES, links_pair))), tracking)
+
+
+def stop_following(slot, directory=config.BASE):
+    old = versions.current(directory, slot)
+    if old.get("follow"):
+        versions.replace(directory, slot, old, old, ips=old["ips"])
+
+
+def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
+    from . import vps
+
+    before = links.parse_vless(entry[role])
+    if before["security"] not in ("tls", "reality") or not rule.get("country"):
+        return None
+    candidates = [(key, row) for key, row in source["nodes"].items()
+                  if (row["country"] or country_for(row["name"])) == rule["country"]
+                  and row["security"] == before["security"] and row["type"] == before["type"]]
+    if not candidates:
+        return None
+    start = offset % len(candidates)
+    results = []
+    # Bound CPU, connection attempts and memory on the router. A later retry
+    # rotates through the next part of a large same-country inventory.
+    for key, node in (candidates[start:] + candidates[:start])[:4]:
+        if stop.is_set():
+            return None
+        try:
+            server = links.parse_vless(node["url"])
+            if (server["security"] != before["security"] or server["type"] != before["type"]
+                    or server["flow"] != before["flow"] or bool(before["pcs"]) and not server["pcs"]
+                    or before["encryption"] != "none" and server["encryption"] == "none"):
+                continue
+            address = routelists.resolve_public(server["host"])
+            if not address or address in avoid or not routeconfig.public4(address):
+                continue
+            duration = vps.verify_link(directory, node["url"], entry["wan"], address=address)
+            results.append((duration, key, node["url"], address))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+    return min(results) if results else None
+
+
+def reconcile_followed(directory, stop, attempts):
+    data = _read(directory)
+    if not data:
+        return
+    entries = {"primary": config.read(directory / "config.json", {}), **profiles.read_registry(directory)}
+    for slot, old in entries.items():
+        tracking = old.get("follow")
+        if not tracking or not old.get("enabled", True):
+            continue
+        next_pair, next_tracking, ips = old.copy(), tracking.copy(), list(old["ips"])
+        for index, role in enumerate(config.ROLES):
+            rule = tracking.get(role)
+            source = data.get(rule["source"]) if rule else None
+            if (not source or _source_id(source) != rule["feed"] or rule["id"] in source["nodes"]
+                    or stop.is_set()):
+                continue
+            previous_nodes, _ = parse(old[role].encode("utf-8"))
+            if rule["id"] not in previous_nodes:
+                continue
+            last, stamp, offset = attempts.get((slot, role), (-RETRY, None, 0))
+            now = time.monotonic()
+            if now - last < RETRY and source["updated"] == stamp:
+                continue
+            attempts[slot, role] = (now, source["updated"], offset + 4)
+            best = _replacement(directory, old, role, rule, source, {ips[1 - index]}, offset, stop)
+            if best:
+                _, node, next_pair[role], ips[index] = best
+                next_tracking[role] = dict(rule, id=node)
+        if next_pair == old or stop.is_set():
+            continue
+        with _locked(directory) as latest:
+            if latest != data:
+                continue
+            if versions.replace(directory, slot, old, next_pair, next_tracking, ips=ips):
+                print("Узел подписки заменён после проверки VLESS. Профиль", slot, flush=True)
+
+
 def run_refreshes(stop, directory=config.BASE):
-    attempted = {}
+    attempted, replacements = {}, {}
     while not stop.is_set():
         try:
             data = _read(directory)
@@ -209,6 +331,8 @@ def run_refreshes(stop, directory=config.BASE):
                     _download(directory, name, record, record["url"], record["path"])
                 except (OSError, ValueError):
                     print("Не удалось обновить подписку " + name, flush=True)
-        except (OSError, ValueError, KeyError, TypeError):
-            print("Не удалось прочитать реестр подписок.", flush=True)
+            if not stop.is_set():
+                reconcile_followed(directory, stop, replacements)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            print("Не удалось обновить подписки или выбрать проверенную замену.", flush=True)
         stop.wait(60)

@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -349,6 +349,17 @@ def main():
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
+    history = sub.add_parser("history", help="Версии настроек пары VLESS")
+    revisions = history.add_subparsers(dest="action", required=True)
+    revisions.add_parser("list")
+    for action in ("restore", "export"):
+        revision = revisions.add_parser(action)
+        revision.add_argument("version", help="Идентификатор из history list")
+        revision.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+        if action == "export":
+            revision.add_argument("destination", type=Path, help="Новый файл с секретными ссылками VLESS")
+        else:
+            revision.add_argument("--current", required=True, help="Версия, которую нужно заменить")
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
 
@@ -422,6 +433,9 @@ def main():
     feed_apply.add_argument("--main", required=True, metavar="NAME/ID")
     feed_apply.add_argument("--backup", required=True, metavar="NAME/ID")
     feed_apply.add_argument("--profile", choices=profiles.IDS)
+    feed_apply.add_argument("--follow", action="store_true", help="Заменять исчезнувшие узлы проверенными узлами той же страны")
+    feed_stop = feed_actions.add_parser("unfollow")
+    feed_stop.add_argument("--profile", choices=profiles.IDS)
     p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
@@ -583,16 +597,12 @@ def main():
         elif args.action == "remove":
             subscriptions.remove(args.name)
             result = {"removed": args.name}
+        elif args.action == "unfollow":
+            subscriptions.stop_following(args.profile or "primary")
+            result = {"profile": args.profile or "primary", "following": False}
         else:
-            main_link, backup_link = subscriptions.pair(args.main, args.backup)
-            if args.profile:
-                entry = profiles.read_registry().get(args.profile)
-                if not entry:
-                    raise ValueError("Сначала создайте профиль UniFi PBR.")
-                profiles.set_profile(args.profile, choose_rail(entry["rail"]), main_link, backup_link)
-            else:
-                config.update(main_link, backup_link)
-            result = {"profile": args.profile or "primary", "updated": True}
+            subscriptions.apply(args.main, args.backup, args.profile or "primary", args.follow)
+            result = {"profile": args.profile or "primary", "updated": True, "following": args.follow}
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.cmd == "configure":
         change_links()
@@ -656,6 +666,15 @@ def main():
             print(json.dumps({"dns": view["dns"], "dns_status": view["dns_status"]}, indent=2, ensure_ascii=False))
     elif args.cmd == "status":
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
+    elif args.cmd == "history":
+        if args.action == "list":
+            print(json.dumps(versions.listing(), indent=2, ensure_ascii=False))
+        elif args.action == "export":
+            versions.export(args.profile, args.version, args.destination)
+            print("Секретные ссылки записаны в новый файл с правами 0600.")
+        else:
+            versions.restore(args.profile, args.version, args.current)
+            print("Пара VLESS восстановлена. Проверьте каналы командой selftest --explain.")
     elif args.cmd == "dedup":
         result = selftest.dedup()
         print(json.dumps(result, indent=2, ensure_ascii=False))

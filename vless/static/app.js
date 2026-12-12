@@ -458,11 +458,16 @@ function signedOut() {
   running = false;
   previousJob = null;
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
+  revisions = [];
+  el("history-list").replaceChildren(); el("history-form").reset();
+  el("history-result").textContent = ""; el("history-panel").open = false;
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
-  el("sub-create").reset();
+  el("sub-create").reset(); el("sub-follow").checked = false;
+  el("sub-profile").replaceChildren(new Option("Основной профиль","primary"));
+  el("subscriptions-panel").open = false;
   showSubscriptions({});
   el("sub-result").textContent="";
   profileView = null;
@@ -495,7 +500,7 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons();
 }
 
 const selectedProfile = () => profileView?.profiles[el("profile-id").value];
@@ -593,6 +598,12 @@ async function loadProfiles() {
     return new Option(row ? number + " · " + row.rail : number + " · свободен", number);
   }));
   select.value = id;
+  const sub = el("sub-profile"), subId = sub.value;
+  sub.replaceChildren(new Option("Основной профиль", "primary"),
+    ...Object.entries(data.profiles).filter(([, row]) => row.enabled)
+      .map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
+  if (Array.from(sub.options).some(option => option.value === subId)) sub.value = subId;
+  subscriptionButtons();
   const traceProfile = el("tool-profile"), selected = traceProfile.value;
   traceProfile.replaceChildren(new Option("Основной профиль", "primary"),
     ...Object.entries(data.profiles).filter(([, row]) => row.enabled)
@@ -667,16 +678,78 @@ el("profile-remove").onclick = () => {
     changeProfile("remove", {}, "Профиль удалён.");
 };
 
+let revisions = [];
+function historyButtons() {
+  const row = revisions[el("history-list").selectedIndex];
+  el("history-refresh").disabled = occupied();
+  el("history-list").disabled = occupied() || !revisions.length;
+  el("history-restore").disabled = occupied() || !row?.time;
+  el("history-export").disabled = occupied() || !row;
+}
+async function historyRequest(action) {
+  if (occupied()) return;
+  const row = revisions[el("history-list").selectedIndex];
+  const result = el("history-result");
+  const password = el("history-password").value;
+  el("history-password").value = "";
+  if (action && !row) return;
+  if (action === "restore" && !confirm("Восстановить пару VLESS для " + row.rail + "? Туннели могут перезапуститься.")) return;
+  busy = true; buttons(); result.textContent = "Проверяем…";
+  try {
+    if (action === "export") {
+      const pair = await api("history/export", {profile:row.profile, version:row.version, password});
+      if (!pair) return;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(pair, null, 2)], {type:"application/json"}));
+      link.download = "vless-" + row.rail + "-" + row.version + ".json";
+      link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+      result.textContent = "Файл подготовлен. Он содержит секретные ссылки.";
+      return;
+    }
+    if (action === "restore") {
+      const current = revisions.find(r => r.profile === row.profile && r.time === null)?.version;
+      if (!await api("history/restore", {profile:row.profile, version:row.version, current})) return;
+    }
+    const data = await api("history");
+    if (!data) return;
+    revisions = data.versions;
+    el("history-list").replaceChildren(...revisions.map(item => {
+      const stamp = item.time ? new Date(item.time * 1000).toLocaleString("ru-RU") : "текущая";
+      return new Option([item.rail, stamp, item.main.host, item.backup.host].join(" · "), item.version);
+    }));
+    result.textContent = action ? "Пара восстановлена." : revisions.length ? "" : "Пока нет сохранённых пар.";
+  } catch (error) { result.textContent = error.message; }
+  finally { busy = false; buttons(); }
+}
+el("history-panel").ontoggle = () => { if (el("history-panel").open) historyRequest(""); };
+el("history-refresh").onclick = () => historyRequest("");
+el("history-list").onchange = historyButtons;
+el("history-restore").onclick = () => historyRequest("restore");
+el("history-form").onsubmit = event => { event.preventDefault(); historyRequest("export"); };
+
+let latestSources = {};
 function subscriptionButtons() {
   const disabled=occupied();
   const source=el("sub-source").value;
   const main=el("sub-main").value, backup=el("sub-backup").value;
+  const slot = el("sub-profile").value;
+  const following = slot === "primary" ? latest?.following : profileView?.profiles?.[slot]?.following;
+  el("sub-mode").textContent = following ? "Автозамена включена." : "Автозамена выключена.";
+  el("sub-unfollow").disabled = disabled || !following;
+  el("sub-profile").disabled = disabled;
   el("sub-save").disabled=el("sub-list").disabled=disabled;
   el("sub-refresh").disabled=el("sub-remove").disabled=disabled||!source;
   el("sub-apply").disabled=disabled||!main||!backup||main===backup;
 }
 
 function showSubscriptions(sources) {
+  latestSources = sources;
+  const country = el("sub-country"), selectedCountry = country.value;
+  const countries = [...new Set(Object.values(sources).flatMap(feed => feed.nodes.map(row => row.country))
+    .filter(code => /^[A-Z]{2}$/.test(code)))].sort();
+  country.replaceChildren(new Option("Все страны", ""),
+    ...countries.map(code => new Option(countryName(code), code)));
+  if (countries.includes(selectedCountry)) country.value = selectedCountry;
   const source=el("sub-source");
   const previous=source.value;
   source.replaceChildren(new Option("Выберите подписку",""));
@@ -691,6 +764,7 @@ function showSubscriptions(sources) {
       const group=document.createElement("optgroup");
       group.label=name;
       for(const row of feed.nodes){
+        if (country.value && row.country !== country.value) continue;
         const address=row.host+":"+row.port;
         group.append(new Option(row.name?row.name+" · "+address:address,name+"/"+row.id));
       }
@@ -710,6 +784,7 @@ async function subscriptionRequest(action, data, message) {
     const current=await api("subscriptions");
     if(!current)return;
     showSubscriptions(current.sources);
+    if (action === "apply" || action === "unfollow") await loadProfiles();
     result.dataset.ok="true";
     result.textContent=Object.keys(current.sources).length?message:"Подписок пока нет.";
   }catch(e){result.dataset.ok="false";result.textContent=e.message;}
@@ -723,6 +798,12 @@ el("sub-create").onsubmit=event=>{
   input.value="";
   subscriptionRequest("set",{name:el("sub-name").value,url,path:el("sub-path").value},"Подписка сохранена.");
 };
+el("subscriptions-panel").ontoggle = () => {
+  if (el("subscriptions-panel").open && !profileView) refreshProfiles();
+};
+el("sub-profile").onchange = () => { el("sub-follow").checked = false; subscriptionButtons(); };
+el("sub-country").onchange = () => { showSubscriptions(latestSources); subscriptionButtons(); };
+el("sub-unfollow").onclick = () => subscriptionRequest("unfollow", {profile:el("sub-profile").value}, "Автозамена отключена.");
 el("sub-source").onchange=el("sub-main").onchange=el("sub-backup").onchange=subscriptionButtons;
 el("sub-list").onclick=()=>subscriptionRequest("",null,"Списки загружены.");
 el("sub-refresh").onclick=()=>subscriptionRequest("refresh",{name:el("sub-source").value},"Подписка обновлена.");
@@ -732,8 +813,10 @@ el("sub-remove").onclick=()=>{
   }
 };
 el("sub-apply").onclick=()=>{
-  if(!el("sub-apply").disabled&&confirm("Применить выбранные серверы к основному профилю? Соединения могут прерваться.")){
-    subscriptionRequest("apply",{main:el("sub-main").value,backup:el("sub-backup").value},"Выбранные узлы сохранены.");
+  const slot = el("sub-profile");
+  if(!el("sub-apply").disabled&&confirm("Применить выбранные серверы к профилю «" + slot.selectedOptions[0].text + "»? Соединения могут прерваться.")){
+    subscriptionRequest("apply",{main:el("sub-main").value,backup:el("sub-backup").value,
+      profile:slot.value,follow:el("sub-follow").checked},"Выбранные узлы сохранены.");
   }
 };
 

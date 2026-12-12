@@ -320,12 +320,15 @@ class Tunnel:
         return probe_result(self.name)
 
 
-def refresh(servers, ips):
+def refresh(servers, ips, followed=False):
     # A DNS outage shouldn't take down either already configured tunnel.
     result = list(ips)
     for i, srv in enumerate(servers):
         try:
-            result[i] = resolve(srv["host"])
+            candidate = resolve(srv["host"])
+            if not followed or (ipaddress.IPv4Address(candidate).is_global
+                                and not ipaddress.IPv4Address(candidate).is_multicast):
+                result[i] = candidate
         except ValueError:
             continue
     if result[0] == result[1]:
@@ -476,7 +479,7 @@ def run(profile=None):
                         if dns_manager:
                             dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
-                        pending = pool.submit(refresh, servers, ips)
+                        pending = pool.submit(refresh, servers, ips, bool(cfg.get("follow")))
                         dns = start + 300
                     if dns_manager:
                         dns_manager.protect_endpoints(ips)
