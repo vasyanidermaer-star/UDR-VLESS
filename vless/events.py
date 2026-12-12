@@ -1,0 +1,94 @@
+"""Small local operation journal. No URLs, IPs, user input, or command lines."""
+import fcntl
+import json
+import os
+import re
+import stat
+import time
+
+from . import config
+
+JOURNAL = "events.jsonl"
+MAX_BYTES = 192 * 1024
+ORIGINS = ("cli", "panel", "monitor", "api", "bot", "installer")
+OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
+WEB = frozenset("""
+login logout configure tuning channels/swap routing routing/refresh dns vps/setup
+profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
+subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
+history/export history/restore tools/start routing/check traffic/settings
+""".split())
+
+
+def _valid(item):
+    return (isinstance(item, dict) and set(item) == {"time", "origin", "operation", "ok", "profile"}
+            and type(item["time"]) is int and 0 <= item["time"] < 2**35
+            and item["origin"] in ORIGINS and type(item["ok"]) is bool
+            and isinstance(item["operation"], str) and OPERATION.fullmatch(item["operation"])
+            and item["profile"] in ("primary", *tuple("12345678"), None))
+
+
+def _open(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        os.close(fd)
+        raise ValueError("Небезопасный файл журнала.")
+    return fd
+
+
+def record(origin, operation, ok, profile=None, directory=config.BASE):
+    item = dict(time=int(time.time()), origin=origin, operation=operation, ok=ok, profile=profile)
+    if not _valid(item):
+        return False
+    try:
+        # Keep audit failures from affecting an otherwise healthy data plane.
+        with os.fdopen(_open(directory / ".events.lock", os.O_CREAT | os.O_WRONLY), "wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = directory / JOURNAL
+            if path.exists() and path.lstat().st_size >= MAX_BYTES:
+                os.replace(path, directory / (JOURNAL + ".1"))
+            with os.fdopen(_open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND), "ab") as out:
+                out.write(json.dumps(item, separators=(",", ":")).encode("ascii") + b"\n")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def recent(limit=50, directory=config.BASE):
+    config.integer(limit, 1, 200, "Число событий")
+    result = []
+    for path in (directory / JOURNAL, directory / (JOURNAL + ".1")):
+        try:
+            with os.fdopen(_open(path, os.O_RDONLY), "rb") as stream:
+                lines = stream.read(MAX_BYTES + 1024).splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in reversed(lines):
+            try:
+                item = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if _valid(item):
+                result.append(item)
+                if len(result) == limit:
+                    return result
+    return result
+
+
+def web_action(path):
+    name = path.removeprefix("/api/")
+    return name.replace("/", ".") if name in WEB else None
+
+
+def cli_action(args):
+    command = args.cmd
+    if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
+                   "domain", "trace", "bench", "bulk-check", "dashboard", "events"):
+        return None
+    if command in ("routing", "dns") and not (args.off or args.config):
+        return None
+    sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "schedule_action")]
+    if "list" in sub or "status" in sub or "traffic" in sub:
+        return None
+    return ".".join([command, *(value for value in sub if isinstance(value, str))])

@@ -110,6 +110,7 @@
       <section id="metrics" class="box tuning" hidden>
         <h2>Трафик и ресурсы UDR</h2>
         <p id="resource-summary">Нет данных.</p>
+        <p id="storage-summary" class="small"></p>
         <div class="grid">
           <div class="metric">
             <h3>Основной · vlmain</h3><div id="vlmain-rates"></div>
@@ -125,6 +126,22 @@
           </div>
         </div>
         <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
+        <details id="traffic-panel">
+          <summary>Трафик устройств через VLESS</summary>
+          <p>Учёт выключен по умолчанию. При включении сохраняются объёмы IPv4 по MAC-адресам за 30 дней. Границы суток по UTC. Адреса посещённых сайтов в отчёт не попадают.</p>
+          <div class="row actions">
+            <label>Период<select id="traffic-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
+            <button type="button" class="quiet" id="traffic-refresh">Обновить</button>
+            <button type="button" id="traffic-toggle" disabled>Включить учёт</button>
+          </div>
+          <p id="traffic-status" role="status"></p>
+          <div class="traffic-wrap"><table id="traffic-table"><thead><tr><th>Устройство</th><th>Принято</th><th>Передано</th></tr></thead><tbody id="traffic-rows"></tbody></table></div>
+        </details>
+        <details id="events-panel">
+          <summary>Журнал действий</summary>
+          <div class="row"><button id="events-refresh" type="button" class="quiet">Обновить журнал</button></div>
+          <pre id="events-list"></pre>
+        </details>
         <details><summary>Последние переключения (до 50, за текущий запуск)</summary><pre id="switch-history"></pre></details>
       </section>
       <form id="tuning" class="box tuning" method="post" hidden>
@@ -188,10 +205,19 @@
           <details>
             <summary>Маршруты устройств (MAC)</summary>
             <p class="dns-note">Ручные правила выше списков и GeoIP, но не перезаписывают метки других VPN-профилей UniFi. LAN остаётся доступной.</p>
-            <div class="tuning-grid">
-              <label>Обнаруженное устройство<select id="rt-device"><option value="">Загрузить соседей LAN</option></select></label>
-              <label>Режим<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option></select></label>
-              <div class="row"><button id="rt-discover" type="button" class="quiet">Найти устройства</button><button id="rt-add-device" type="button" class="quiet">Добавить</button></div>
+            <div id="lan-picker">
+              <div class="tuning-grid">
+                <label>Поиск по имени, IP и MAC<input type="search" id="rt-device-search" autocomplete="off"></label>
+                <label>Маршрут для выбранных<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option><option value="auto">Общая политика</option></select></label>
+              </div>
+              <div class="row actions">
+                <button id="rt-discover" type="button" class="quiet">Найти устройства</button>
+                <button id="rt-select-devices" type="button" class="quiet" disabled>Выбрать найденные</button>
+                <button id="rt-add-device" type="button" class="quiet" disabled>Добавить в правила</button>
+              </div>
+              <p class="small" id="rt-device-count" role="status"></p>
+              <div id="rt-device" class="country-picker" role="group" aria-label="Устройства LAN" hidden></div>
+              <p class="small">Имена взяты из локальных записей DHCP и DNS UniFi. Изменения вступят в силу после сохранения политики.</p>
             </div>
             <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
           </details>

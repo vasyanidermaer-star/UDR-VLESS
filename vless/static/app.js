@@ -181,6 +181,12 @@ const mibText = v => typeof v === "number" ? (v/1048576).toFixed(1) + " МиБ" 
 function showMetrics(data) {
   const t = data.telemetry, history = data.history || [];
   el("metrics").hidden = !data.rail;
+  const stats = [];
+  if (t?.disk?.total) stats.push("Диск /data · свободно " + mibText(t.disk.free) + " из " + mibText(t.disk.total));
+  if (t?.temperature_c != null) stats.push(t.temperature_c + " °C");
+  if (t?.uptime_seconds != null) stats.push("В работе " + Math.floor(t.uptime_seconds / 86400) + " д " +
+    Math.floor(t.uptime_seconds / 3600 % 24) + " ч " + Math.floor(t.uptime_seconds / 60 % 60) + " мин");
+  el("storage-summary").textContent = stats.join(" · ");
   el("resource-summary").textContent = t ? "CPU UDR: " + (t.cpu ?? "—") + "% · RAM: " + mibText(t.memory?.used) + " / " + mibText(t.memory?.total) : "Нет свежих данных.";
   for (const name of ["vlmain","vlbackup"]) {
     const row = t?.channels?.[name] || {}, points = t?.series || [];
@@ -460,10 +466,13 @@ function signedOut() {
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   revisions = [];
   el("history-list").replaceChildren(); el("history-form").reset();
+  el("traffic-panel").open = false; el("traffic-rows").replaceChildren();
+  el("traffic-status").textContent = ""; counting = null;
+  el("events-panel").open = false; el("events-list").textContent = "";
   el("history-result").textContent = ""; el("history-panel").open = false;
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
-  rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";el("rt-device").replaceChildren(new Option("Загрузить соседей LAN",""));
+  rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
   el("sub-create").reset(); el("sub-follow").checked = false;
   el("sub-profile").replaceChildren(new Option("Основной профиль","primary"));
@@ -678,6 +687,51 @@ el("profile-remove").onclick = () => {
     changeProfile("remove", {}, "Профиль удалён.");
 };
 
+let counting = null;
+async function showTraffic(toggle = false) {
+  const button = el("traffic-toggle"), status = el("traffic-status"), days = el("traffic-days");
+  const refresh = el("traffic-refresh");
+  if (refresh.disabled || (toggle && counting === null)) return;
+  if (toggle && !confirm(counting ? "Остановить сбор новых счётчиков?" :
+    "Включить учёт объёмов IPv4 по MAC на этом роутере? История будет храниться до 30 дней.")) return;
+  button.disabled = refresh.disabled = days.disabled = true;
+  try {
+    if (toggle && !await api("traffic/settings", {enabled:!counting})) return;
+    const data = await api("traffic/" + days.value);
+    if (!data) return;
+    counting = data.enabled;
+    button.textContent = counting ? "Выключить учёт" : "Включить учёт";
+    const state = data.running ? "Учёт работает" : counting ? "Ожидаем счётчики" : "Учёт выключен";
+    status.textContent = state + " · принято " + mibText(data.rx) + " · передано " + mibText(data.tx);
+    const rows = el("traffic-rows");
+    rows.replaceChildren();
+    for (const row of data.clients) {
+      const tr = rows.insertRow();
+      for (const value of [row.mac, mibText(row.rx), mibText(row.tx)]) tr.insertCell().textContent = value;
+    }
+  } catch (error) { status.textContent = error.message; }
+  finally { refresh.disabled = days.disabled = false; button.disabled = counting === null; }
+}
+el("traffic-panel").ontoggle = () => { if (el("traffic-panel").open) showTraffic(); };
+el("traffic-days").onchange = el("traffic-refresh").onclick = () => showTraffic();
+el("traffic-toggle").onclick = () => showTraffic(true);
+
+async function showEvents() {
+  const box = el("events-list"), button = el("events-refresh");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const data = await api("events");
+    if (!data) return;
+    box.textContent = data.events.map(row =>
+      new Date(row.time * 1000).toLocaleString("ru-RU") + " · " + row.origin + " · " +
+      row.operation + (row.profile ? " · " + (row.profile === "primary" ? "основной" : row.profile) : "") +
+      (row.ok ? " · выполнено" : " · ошибка")).join("\n") || "Пока нет событий.";
+  } catch (error) { box.textContent = error.message; }
+  finally { button.disabled = false; }
+}
+el("events-panel").ontoggle = () => { if (el("events-panel").open) showEvents(); };
+el("events-refresh").onclick = showEvents;
 let revisions = [];
 function historyButtons() {
   const row = revisions[el("history-list").selectedIndex];
@@ -1020,7 +1074,7 @@ async function reloadSection(section) {
 el("rt-reload").onclick = () => reloadSection("routing");
 el("dns-reload").onclick = () => reloadSection("dns");
 el("routing-fields").oninput = e => {
-  if (["rt-country-search","rt-device","rt-device-mode","rt-vpn-subnet"].includes(e.target.id)) return;
+  if (e.target.closest("#lan-picker") || ["rt-country-search","rt-vpn-subnet"].includes(e.target.id)) return;
   editRouting();
 };
 el("routing-config").onsubmit=async event=>{
@@ -1040,10 +1094,49 @@ el("rt-refresh").onclick=async()=>{
   catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();if(token)refresh();}
 };
+let devicesLAN = [];
+function filterDevices() {
+  const pattern = el("rt-device-search").value.toLocaleLowerCase().trim();
+  let visible = 0, selected = 0;
+  for (const item of devicesLAN) {
+    item.label.hidden = !item.search.includes(pattern);
+    if (!item.label.hidden) visible++;
+    if (item.input.checked) selected++;
+  }
+  el("rt-device-count").textContent = devicesLAN.length ?
+    "Найдено " + visible + " из " + devicesLAN.length + " · выбрано " + selected : "Список пуст";
+  el("rt-select-devices").disabled = !visible;
+  el("rt-add-device").disabled = !selected;
+  el("rt-select-devices").textContent = visible && devicesLAN.every(item => item.label.hidden || item.input.checked)
+    ? "Снять выбор найденных" : "Выбрать найденные";
+}
+function showDevices(rows) {
+  const list = el("rt-device");
+  list.replaceChildren(); list.hidden = !rows.length;
+  devicesLAN = rows.map(row => {
+    const label = document.createElement("label"), input = document.createElement("input");
+    const text = document.createElement("span");
+    input.type = "checkbox"; input.value = row.mac;
+    const mode = {vpn:"VLESS",direct:"напрямую",auto:"общая политика"}[row.mode] || "общая политика";
+    text.textContent = [row.name || row.ip || "Сохранённое правило", mode].join(" · ") +
+      "\n" + [row.name && row.ip, row.mac, row.interface].filter(Boolean).join(" · ");
+    label.append(input, text); list.append(label);
+    input.onchange = filterDevices;
+    return {input, label, search:text.textContent.toLocaleLowerCase()};
+  });
+  filterDevices();
+}
+el("rt-device-search").oninput = filterDevices;
+el("rt-select-devices").onclick = () => {
+  const visible = devicesLAN.filter(item => !item.label.hidden);
+  const select = visible.some(item => !item.input.checked);
+  for (const {input} of visible) input.checked = select;
+  filterDevices();
+};
 el("rt-discover").onclick=async()=>{
   if(occupied()||rtBusy)return;
   rtBusy=true;buttons();
-  try{const d=await api("routing/devices");if(!d)return;const sel=el("rt-device");sel.replaceChildren(new Option("Выберите устройство",""));for(const row of d.devices)sel.add(new Option(row.ip+" · "+row.mac+" · "+row.interface,row.mac));}
+  try{const d=await api("routing/devices");if(d)showDevices(d.devices);}
   catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();}
 };
@@ -1072,11 +1165,18 @@ el("rt-add-vpn").onclick=()=>{
   field.value=[field.value.trim(),cidr].filter(Boolean).join("\n");
   editRouting();
 };
-el("rt-add-device").onclick=()=>{
-  const mac=el("rt-device").value;if(!mac)return;
-  const lines=el("rt-devices").value.split("\n").filter(l=>l.trim().split(/[ ,]+/)[0]?.toLowerCase()!==mac);
-  lines.push(mac+" "+el("rt-device-mode").value);
-  el("rt-devices").value=lines.filter(Boolean).join("\n");editRouting();
+el("rt-add-device").onclick = () => {
+  const selected = new Set(devicesLAN.filter(item => item.input.checked).map(item => item.input.value));
+  if (!selected.size) return;
+  const mode = el("rt-device-mode").value, field = el("rt-devices");
+  const lines = field.value.split("\n").filter(l => l.trim() && !selected.has(l.trim().split(/[\s,]+/)[0].toLowerCase()));
+  if (mode !== "auto") for (const mac of selected) lines.push(mac + " " + mode);
+  if (lines.length > 64) {rtResult("Допускается до 64 правил по MAC.", false); return;}
+  field.value = lines.join("\n");
+  editRouting();
+  for (const {input} of devicesLAN) input.checked = false;
+  filterDevices();
+  el("rt-device-count").textContent = "Обновлено в черновике · " + selected.size + ". Сохраните политику.";
 };
 el("rt-check").onclick=async()=>{
   if(occupied()||rtBusy)return;

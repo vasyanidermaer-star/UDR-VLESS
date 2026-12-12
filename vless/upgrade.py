@@ -15,11 +15,12 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
+from vless import accounting, config, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
-         profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
+         profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE,
+         accounting.SETTINGS, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
 CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
@@ -98,6 +99,7 @@ def validate(base, stage):
     """Check existing config and auth without changing anything."""
     from vless import backup_remote, backup_schedule
 
+    accounting.settings(base)
     backup_schedule.settings(base)
     backup_remote.settings(base)
     cfg = config.read(base / "config.json")

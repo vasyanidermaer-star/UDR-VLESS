@@ -156,6 +156,17 @@ details p {padding-left:16px}
 .country-picker input {flex:none;width:16px;height:16px;accent-color:var(--blue)}
 #rt-result[data-ok="false"],#rt-status[data-ok="false"] {color:var(--alert)}
 #rt-result[data-ok="true"] {color:var(--ok)}
+#lan-picker .row {flex-wrap:wrap;margin:10px 0}
+#rt-device {margin:8px 0;max-height:300px;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))}
+#rt-device label {padding:8px;align-items:flex-start;overflow-wrap:anywhere;border-radius:6px}
+#rt-device label:has(input:checked) {background:color-mix(in srgb,var(--blue) 10%,transparent)}
+#rt-device span {white-space:pre-line}
+.traffic-wrap {overflow:auto;max-height:350px;margin-top:12px}
+#traffic-table {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}
+#traffic-table td,#traffic-table th {text-align:right;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}
+#traffic-table td:first-child,#traffic-table th:first-child {text-align:left}
+#traffic-table th {position:sticky;top:0;background:var(--panel)}
+#events-list {max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 #rt-check-result {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 @media (max-width:720px) {.routing-pair,.country-picker {grid-template-columns:1fr}}
 

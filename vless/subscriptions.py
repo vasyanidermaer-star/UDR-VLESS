@@ -11,7 +11,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from . import config, countries, links, profiles, routeconfig, routelists, versions
+from . import config, countries, events, links, profiles, routeconfig, routelists, versions
 
 REGISTRY = "subscriptions.json"
 PATHS = ("auto", "tunnel", "direct")
@@ -312,6 +312,7 @@ def reconcile_followed(directory, stop, attempts):
             if latest != data:
                 continue
             if versions.replace(directory, slot, old, next_pair, next_tracking, ips=ips):
+                events.record("monitor", "subscriptions.replaced", True, slot, directory)
                 print("Узел подписки заменён после проверки VLESS. Профиль", slot, flush=True)
 
 

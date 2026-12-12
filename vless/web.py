@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -134,6 +134,10 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # URL или текст ошибки не должны передаваться в журналы.
 
     def reply(self, code, data, ctype="application/json", cookie=None, etag=None):
+        action = getattr(self, "event", None)
+        if action and code != 429:
+            events.record("panel", action, 200 <= code < 300, directory=self.server.directory)
+            self.event = None
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(code)
@@ -173,6 +177,7 @@ class _Handler(BaseHTTPRequestHandler):
         return obj
 
     def dispatch(self):
+        self.event = None
         server, ip = self.server, self.client_address[0]
         post = self.command == "POST"
         try:
@@ -198,6 +203,7 @@ class _Handler(BaseHTTPRequestHandler):
                                       "text/plain; version=0.0.4")
                 return self.reply(200, snapshot)
             if post and self.path == "/api/login":
+                self.event = "login"
                 code, token = server.auth.login(ip, data.get("user"), data.get("password"))
                 if code == 429:
                     return self.reply(429, {"error": "Слишком много попыток. Повторите через 15 минут."})
@@ -215,9 +221,14 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
             if not post and self.path == "/api/routing/devices":
-                return self.reply(200, {"devices": routecheck.devices()})
+                rows = clients.inventory(routecheck.devices(), directory=server.directory)
+                return self.reply(200, {"devices": rows})
             if not post and self.path == "/api/routing/vpn-subnets":
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
+            if not post and self.path in ("/api/traffic/1", "/api/traffic/7", "/api/traffic/30"):
+                return self.reply(200, accounting.report(int(self.path.rsplit("/", 1)[1]), server.directory))
+            if not post and self.path == "/api/events":
+                return self.reply(200, {"events": events.recent(100, server.directory)})
             if not post and self.path == "/api/history":
                 return self.reply(200, {"versions": versions.listing(server.directory)})
             if not post and self.path == "/api/subscriptions":
@@ -231,6 +242,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
+            if post:
+                self.event = events.web_action(self.path)
+            if post and self.path == "/api/traffic/settings":
+                if set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+                    return self.reply(400, {"error": "Выберите режим учёта."})
+                accounting.configure(data["enabled"], server.directory)
+                return self.reply(200, {"enabled": data["enabled"]})
             if post and self.path == "/api/logout":
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")

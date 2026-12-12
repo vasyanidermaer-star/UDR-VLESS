@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import time
 
-from . import config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
+from . import clients, config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
 
 TRACE_HOPS = 24
 
@@ -19,14 +19,15 @@ def devices():
     for r in rows:
         try:
             mac, ip, iface = r["lladdr"].lower(), str(ipaddress.IPv4Address(r["dst"])), r["dev"]
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError, AttributeError):
             continue
-        if not policy.MAC.fullmatch(mac) or not re.fullmatch(r"br[0-9]{1,10}", iface):
+        if not isinstance(iface, str) or not policy.MAC.fullmatch(mac) or not re.fullmatch(r"br[0-9]{1,10}", iface):
             continue
         out[mac] = dict(mac=mac, ip=ip, interface=iface)
         if len(out) >= 256:
             break
-    return sorted(out.values(), key=lambda row: (row["interface"], ipaddress.IPv4Address(row["ip"])))
+    ordered = sorted(out.values(), key=lambda row: (row["interface"], ipaddress.IPv4Address(row["ip"])))
+    return clients.attach_names(ordered)
 
 
 def contains(name, addr, depth=0):
