@@ -19,8 +19,9 @@
     <p id="notice" role="alert" hidden></p>
     <form id="login" class="box" method="post" hidden>
       <h1>Вход в панель</h1>
-      <label>Имя пользователя<input id="user" value="admin" autocomplete="username" readonly></label>
+      <label>Имя пользователя<input id="user" value="admin" autocomplete="username" required maxlength="31" autocapitalize="none" spellcheck="false"></label>
       <label>Пароль<input id="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+      <label>Код TOTP, если включён<input id="login-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></label>
       <button type="submit">Войти</button>
     </form>
     <section id="dashboard" hidden>
@@ -35,6 +36,55 @@
         <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
+      <section id="limited-profiles" class="box tuning" hidden>
+        <h2>Профили UniFi</h2>
+        <p id="limited-state"></p>
+        <div id="operator-controls" hidden>
+          <div class="tuning-grid">
+            <label>Профиль<select id="operator-profile"></select></label>
+            <label>Приоритет<select id="operator-role"><option value="main">Основной на 5 минут</option><option value="backup">Резервный на 5 минут</option><option value="auto">Отменить приоритет</option></select></label>
+          </div>
+          <div class="row actions"><button type="button" id="operator-submit">Применить приоритет</button><span id="operator-result" role="status"></span></div>
+        </div>
+      </section>
+      <details class="box tuning" id="access-panel">
+        <summary>Пользователи, TOTP, сеансы и HTTPS</summary>
+        <p id="account-status"></p>
+        <label>Ваш текущий пароль для изменения доступа<input type="password" id="access-password" autocomplete="current-password" maxlength="256"></label>
+        <div class="row actions">
+          <button type="button" id="factor-begin" class="quiet">Подключить TOTP</button>
+          <button type="button" id="factor-disable" class="quiet" hidden>Отключить TOTP</button>
+        </div>
+        <div id="factor-secret" hidden>
+          <p>Добавьте этот секрет в приложение-аутентификатор. Не передавайте его другим людям. Подтвердите код в течение пяти минут.</p>
+          <code id="factor-key"></code>
+        </div>
+        <label id="factor-code-wrap" hidden>Одноразовый код<input id="factor-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
+        <button type="button" id="factor-finish" hidden>Подтвердить код</button>
+        <section id="user-controls" hidden>
+          <h3>Дополнительные пользователи</h3>
+          <div id="user-list"></div>
+          <div class="tuning-grid">
+            <label>Имя<input id="access-name" maxlength="31" autocomplete="off" autocapitalize="none"></label>
+            <label>Роль<select id="access-role"><option value="viewer">Просмотр</option><option value="operator">Оператор</option></select></label>
+            <label>Новый пароль<input type="password" id="access-new" maxlength="256" autocomplete="new-password"></label>
+            <label>Повтор пароля<input type="password" id="access-repeat" maxlength="256" autocomplete="new-password"></label>
+          </div>
+          <p>Оператор может временно переключать каналы. Сохранение существующего имени заменяет его пароль и роль.</p>
+          <button type="button" id="access-save" class="quiet">Сохранить пользователя</button>
+          <h3>Сертификат HTTPS</h3>
+          <p>Для UniFi укажите имя в сертификате, которое в вашей сети ведёт на этот роутер. Проверьте доверие к сертификату на клиенте. После смены адреса потребуется войти заново.</p>
+          <div class="tuning-grid">
+            <label>Сертификат<select id="cert-mode"><option value="local">Локальный по IP</option><option value="unifi">UniFi Core</option><option value="unifi-direct">UniFi Direct</option></select></label>
+            <label id="cert-host-wrap" hidden>Имя панели<input id="cert-host" placeholder="unifi.local" autocomplete="off" maxlength="253"></label>
+          </div>
+          <button type="button" id="cert-apply" class="quiet">Проверить и применить</button>
+        </section>
+        <h3>Активные сеансы</h3>
+        <p>Сеанс завершается через 15 минут бездействия или через 30 минут после входа.</p>
+        <div id="session-list"></div>
+        <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
+      </details>
       <details class="box tuning" id="profiles-panel" hidden>
         <summary>Дополнительные профили UniFi PBR</summary>
         <p>Для нового профиля сначала создайте отдельный VPN Client и правило PBR в UniFi. Для существующего профиля пустые поля ссылок сохраняют текущие серверы.</p>

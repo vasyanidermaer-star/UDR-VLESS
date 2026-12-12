@@ -190,6 +190,107 @@ class TestHTTPS(unittest.TestCase):
             discovery.assert_called_once_with(self.dir)
             self.configure.assert_not_called()
 
+    def test_totp_enrollment_replay_and_new_session(self):
+        from vless import access
+        self.headers["X-CSRF"] = self.login()
+        password = {"password": self.login_data["password"]}
+        with patch.object(access.time, "time", return_value=2000000000) as now:
+            self.assertEqual(self.call("/api/totp/begin", {})[0], 400)
+            status, response = self.call("/api/totp/begin", password)
+            self.assertEqual(status, 200)
+            secret = json.loads(response)["secret"]
+            def fresh():
+                return access.totp(secret, int(now.return_value) // 30)
+            code = fresh()
+            self.assertEqual(self.call("/api/totp/finish", {"code": "none"})[0], 400)
+            self.assertEqual(self.call("/api/totp/finish", {"code": code})[0], 200)
+            self.assertEqual(self.call("/api/access")[0], 401)
+            self.assertEqual(self.call("/api/login", self.login_data)[0], 401)
+            self.assertEqual(self.call("/api/login", dict(self.login_data, code=code))[0], 401)
+            now.return_value += 30
+            self.login_data["code"] = fresh()
+            self.headers["X-CSRF"] = self.login()
+            self.assertNotIn(secret.encode(), self.call("/api/access")[1])
+            self.assertEqual(self.call("/api/totp/disable", dict(password, code=fresh()))[0], 400)
+            now.return_value += 30
+            self.assertEqual(self.call("/api/totp/disable", dict(password, code=fresh()))[0], 200)
+            self.assertEqual(self.call("/api/status")[0], 401)
+            self.assertNotIn(secret.encode(), (self.dir / access.USERS).read_bytes())
+            self.login_data.pop("code")
+            self.login()
+            self.assertNotIn(secret.encode(), self.call("/api/events")[1])
+
+    def test_switch_certificates_and_fallback(self):
+        import socket
+        from vless import certificates
+        root = self.dir / "core"
+        root.mkdir()
+        subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-x509", "-nodes", "-days", "1",
+                        "-subj", "/CN=router.example", "-addext", "subjectAltName=DNS:router.example",
+                        "-keyout", "unifi-core.key", "-out", "unifi-core.crt"], cwd=root,
+                       check=True, capture_output=True)
+        local_key = (self.dir / "web.key").read_bytes()
+        original_host = self.panel.host
+        self.headers["X-CSRF"] = self.login()
+        url = "/api/certificate"
+        args = dict(mode="unifi", hostname="router.example", password=self.login_data["password"])
+        with patch.object(certificates, "DIRECTORY", root):
+            self.assertEqual(self.call(url, dict(args, password="wrong"))[0], 403)
+            for bad in ("", "evil.example", "127.0.0.1", "https://router.example", [], "a:b"):
+                self.assertEqual(self.call(url, dict(args, hostname=bad))[0], 400)
+            self.assertEqual(self.call(url, dict(args, mode="unifi-direct"))[0], 400)
+            self.assertEqual(self.panel.host, original_host)
+            self.assertFalse((self.dir / certificates.FILE).exists())
+            response, data = self.call(url, args)
+            self.assertEqual(response, 200)
+            self.assertEqual(json.loads(data)["host"], "router.example:" + str(self.panel.server_port))
+            self.assertEqual(local_key, (self.dir / "web.key").read_bytes())
+            self.headers["Origin"] = "https://" + self.panel.host
+            self.tls = ssl.create_default_context(cafile=str(root / "unifi-core.crt"))
+            local = socket.getaddrinfo("127.0.0.1", self.panel.server_port, type=socket.SOCK_STREAM)
+            with patch.object(socket, "getaddrinfo", return_value=local):
+                self.assertEqual(self.call("/api/status")[0], 401)
+                self.headers["X-CSRF"] = self.login()
+                self.assertEqual(self.call("/api/status", Host=original_host)[0], 421)
+                with patch.object(certificates, "DIRECTORY", self.dir / "missing"):
+                    with web._Panel("127.0.0.1", 0, self.dir, self.status, self.configure) as second:
+                        self.assertEqual(second.certificate["mode"], "local")
+                self.assertEqual(self.call(url, dict(args, hostname="", mode="local"))[0], 200)
+                self.assertEqual(self.panel.host, original_host)
+
+    def test_https_roles_and_session_revocation(self):
+        admin_csrf = self.login()
+        admin_cookie = self.cookie
+        self.headers["X-CSRF"] = admin_csrf
+        pwd = "subscriber-test-01"
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.call("/api/users/set", dict(name=role, role=role, new_password=pwd,
+                             password=self.login_data["password"]))[0], 200)
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.call("/api/login", dict(user=role, password=pwd))[0], 200)
+            self.cookie = self.received["Set-Cookie"].split(";")[0]
+            status = json.loads(self.call("/api/status")[1])
+            self.assertIsNone(status["main"]["host"])
+            self.assertNotIn("routing", status)
+            self.assertEqual(status["role"], role)
+            self.headers["X-CSRF"] = status["csrf"]
+            self.assertEqual(self.call("/api/history")[0], 403)
+            self.assertEqual(self.call("/api/events")[0], 403)
+            self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)
+            self.assertEqual(self.call("/api/profiles/swap", {"id": "1", "rail": "wgclt2"})[0], 403)
+            fields = {"id": "1", "rail": "wgclt2", "role": "main", "seconds": 300}
+            with patch("vless.profile_control.request") as request:
+                self.assertEqual(self.call("/api/profiles/priority", fields)[0], 200 if role == "operator" else 403)
+                self.assertEqual(request.called, role == "operator")
+        operator_cookie = self.cookie
+        self.cookie = admin_cookie
+        self.headers["X-CSRF"] = admin_csrf
+        view = json.loads(self.call("/api/access")[1])
+        session = next(row for row in view["sessions"] if row["user"] == "operator")
+        self.assertEqual(self.call("/api/session/revoke", {"id": session["id"]})[0], 200)
+        self.cookie = operator_cookie
+        self.assertEqual(self.call("/api/status")[0], 401)
+
     def test_accounting_and_event_view_require_authentication(self):
         for path in ("/api/events", "/api/traffic/7"):
             self.assertEqual(self.call(path)[0], 401)

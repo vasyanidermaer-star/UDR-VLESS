@@ -6,20 +6,18 @@ import ipaddress
 import json
 import os
 import secrets
-import ssl
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
-_LIFETIME = 1800
+_LIFETIME = access.LIFETIME
 
 
 def _local(address):
@@ -27,14 +25,13 @@ def _local(address):
     return any(ip in net for net in _LOCAL)
 
 
-def _digest(password, salt):
-    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
+_digest = access.digest
+_Auth = access.Auth
 
 
 def set_password(directory, password):
     """Смена пароля атомарно отзывает прежние сеансы, даже без перезапуска."""
-    if not isinstance(password, str) or not 12 <= len(password) <= 256 or not password.strip():
-        raise ValueError("Пароль должен содержать от 12 до 256 символов.")
+    access.valid_password(password)
     salt = secrets.token_bytes(16)
     record = salt + _digest(password, salt)
     fd, name = tempfile.mkstemp(dir=directory)
@@ -59,57 +56,6 @@ def verify_password(directory, password):
     if len(record) != 48:
         raise ValueError("Повреждён web.auth. Задайте пароль командой passwd.")
     return hmac.compare_digest(_digest(password, record[:16]), record[16:])
-
-
-class _Auth:
-    def __init__(self, directory):
-        self.file = Path(directory) / "web.auth"
-        self.lock = threading.Lock()
-        self.failures = {}
-        self.sessions = {}
-        self.record = None
-        self.refresh()
-
-    def refresh(self):
-        record = self.file.read_bytes()
-        if len(record) != 48:
-            raise ValueError("Повреждён web.auth. Задайте пароль заново.")
-        if record != self.record:
-            self.sessions.clear()
-            self.failures.clear()
-            self.record = record
-
-    def login(self, ip, user, password, *, check_only=False):
-        with self.lock:
-            self.refresh()
-            now = time.monotonic()
-            self.failures = {k: v for k, v in self.failures.items() if v[1] > now}
-            count = self.failures.get(ip, (0, 0))[0]
-            if count >= 5 or len(self.failures) >= 128:
-                return 429, ""
-            valid = isinstance(password, str) and len(password) <= 256 and hmac.compare_digest(
-                _digest(password, self.record[:16]), self.record[16:])
-            if not valid or user != "admin":
-                self.failures[ip] = count + 1, now + 900
-                return 401, ""
-            self.failures.pop(ip, None)
-            if check_only:
-                return 200, ""
-            if len(self.sessions) >= 16:
-                self.sessions.pop(next(iter(self.sessions)))
-            token = secrets.token_hex(32)
-            self.sessions[token] = ip, secrets.token_hex(32), now + _LIFETIME
-            return 200, token
-
-    def session(self, ip, token):
-        with self.lock:
-            self.refresh()
-            owner, csrf, expiry = self.sessions.get(token, (None, "", 0))
-            return csrf if owner == ip and expiry > time.monotonic() else ""
-
-    def logout(self, token):
-        with self.lock:
-            self.sessions.pop(token, None)
 
 
 def _public(data):
@@ -144,6 +90,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if code == 429:
+            self.send_header("Retry-After", "900" if getattr(self, "event", None) == "login" else "60")
         if etag is not None:
             self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -180,6 +128,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.event = None
         server, ip = self.server, self.client_address[0]
         post = self.command == "POST"
+        if not server.auth.rate(ip, post):
+            self.close_connection = True
+            return self.reply(429, {"error": "Слишком много запросов. Повторите через минуту."})
         try:
             data = self.body() if post else {}
         except OverflowError:
@@ -187,7 +138,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.reply(400, {"error": "Неверный запрос."})
         if self.headers.get_all("Host") != [server.host]:
-            return self.reply(421, {"error": "Откройте панель по IP-адресу роутера."})
+            return self.reply(421, {"error": "Используйте настроенный адрес панели."})
         if post and self.headers.get_all("Origin") != ["https://" + server.host]:
             return self.reply(403, {"error": "Неверный источник запроса."})
         if not post and self.path in _ASSETS:
@@ -204,20 +155,36 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, snapshot)
             if post and self.path == "/api/login":
                 self.event = "login"
-                code, token = server.auth.login(ip, data.get("user"), data.get("password"))
+                code, token = server.auth.login(ip, data.get("user"), data.get("password"), data.get("code"))
                 if code == 429:
                     return self.reply(429, {"error": "Слишком много попыток. Повторите через 15 минут."})
                 if not token:
-                    return self.reply(401, {"error": "Проверьте имя пользователя и пароль."})
+                    return self.reply(401, {"error": "Проверьте имя пользователя, пароль и код TOTP."})
                 return self.reply(200, {}, cookie=token)
             token = next((part.strip().split("=", 1)[1] for part in self.headers.get("Cookie", "").split(";")
                           if part.strip().startswith(_COOKIE + "=")), "")
-            csrf = server.auth.session(ip, token)
-            if not csrf:
+            identity = server.auth.get(ip, token)
+            if not identity:
                 return self.reply(401, {"error": "Войдите в панель."})
+            csrf, role = identity["csrf"], identity["role"]
+            if not access.permitted(role, post, self.path):
+                return self.reply(403, {"error": "Для этой операции нужен другой уровень доступа."})
             if not post and self.path == "/api/status":
                 status = _public(server.status())
-                return self.reply(200, dict(status, csrf=csrf), etag=config.policy_etag(status))
+                if role != "admin":
+                    for key in ("dns", "routing", "dns_status", "routing_status"):
+                        status.pop(key, None)
+                    for key in config.ROLES:
+                        status[key].update(host=None, port=None)
+                return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
+                                  etag=config.policy_etag(status) if role == "admin" else None)
+            if not post and self.path == "/api/access":
+                view = server.auth.access(token)
+                if role == "admin":
+                    view["certificate"] = server.certificate
+                return self.reply(200, view)
+            if role != "admin" and self.path in ("/api/vps/job", "/api/tools/job"):
+                return self.reply(200, {"running": False})
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
             if not post and self.path == "/api/routing/devices":
@@ -235,6 +202,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"sources": subscriptions.list_nodes(directory=server.directory)})
             if not post and self.path == "/api/profiles":
                 current = profiles.status(server.directory)
+                if role != "admin":
+                    return self.reply(200, {"profiles": current, "rails": []})
                 primary_rail = config.read(server.directory / "config.json", {}).get("rail")
                 used = {row["rail"] for row in current.values()} | {primary_rail}
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
@@ -244,6 +213,30 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
                 self.event = events.web_action(self.path)
+            if post and self.path in ("/api/session/touch", "/api/session/revoke",
+                                       "/api/totp/begin", "/api/totp/finish", "/api/totp/disable",
+                                       "/api/users/set", "/api/users/remove"):
+                try:
+                    result = server.auth.change(token, self.path.removeprefix("/api/"), data)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(200, result)
+            if post and self.path == "/api/certificate":
+                if set(data) != {"mode", "hostname", "password"}:
+                    return self.reply(400, {"error": "Выберите сертификат."})
+                code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    selected = certificates.choice(data["mode"], data["hostname"])
+                    server.change_certificate(selected)
+                    return self.reply(200, {"host": server.host})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/traffic/settings":
                 if set(data) != {"enabled"} or type(data["enabled"]) is not bool:
                     return self.reply(400, {"error": "Выберите режим учёта."})
@@ -550,11 +543,23 @@ class _Panel(ThreadingHTTPServer):
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
         self.workers = threading.BoundedSemaphore(12)
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
-        self.tls.load_cert_chain(Path(directory) / "web.crt", Path(directory) / "web.key")
+        self.bind = bind
+        try:
+            self.certificate = certificates.read(self.directory)
+            self.tls = certificates.context(self.directory, self.certificate)
+        except (ValueError, OSError):
+            self.certificate = certificates.choice("local")
+            self.tls = certificates.context(self.directory, self.certificate)
+            print("Сертификат UniFi недоступен. Используется локальная TLS-пара.", flush=True)
         super().__init__((bind, port), _Handler)
-        self.host = bind if self.server_port == 443 else f"{bind}:{self.server_port}"
+        hostname = self.certificate["hostname"] or bind
+        self.host = hostname if self.server_port == 443 else f"{hostname}:{self.server_port}"
+
+    def change_certificate(self, selected):
+        tls, host = certificates.activate(self.directory, self.bind, self.server_port, selected)
+        with self.auth.lock:
+            self.tls, self.host, self.certificate = tls, host, selected
+            self.auth.sessions.clear()
 
     def verify_request(self, request, client_address):
         return _local(client_address[0]) and self.workers.acquire(blocking=False)

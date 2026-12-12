@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates
 from vless import backup, backup_remote, backup_schedule, bulkcheck
 from vless.config import BASE, read, save
 
@@ -415,8 +415,8 @@ def main():
     temporary.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
     export = sub.add_parser("metrics", help="Вывести метрики работоспособности")
     export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
-    access = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
-    access.add_argument("--revoke", action="store_true")
+    metric_token = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
+    metric_token.add_argument("--revoke", action="store_true")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
     profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
@@ -448,6 +448,18 @@ def main():
     feed_apply.add_argument("--follow", action="store_true", help="Заменять исчезнувшие узлы проверенными узлами той же страны")
     feed_stop = feed_actions.add_parser("unfollow")
     feed_stop.add_argument("--profile", choices=profiles.IDS)
+    cert = sub.add_parser("certificate", help="Проверка и выбор TLS-сертификата панели")
+    cert.add_argument("mode", choices=("status", "local", *certificates.SOURCES))
+    cert.add_argument("--hostname", default="")
+    cert.add_argument("--check", action="store_true", help="Проверить без изменения настроек")
+    local_users = sub.add_parser("users", help="Доступ к панели и второй фактор")
+    user_actions = local_users.add_subparsers(dest="action", required=True)
+    user_actions.add_parser("list")
+    for action in ("set", "remove", "totp", "totp-off"):
+        operation = user_actions.add_parser(action)
+        operation.add_argument("name")
+        if action == "set":
+            operation.add_argument("--role", choices=access.ROLES, required=True)
     p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
@@ -736,6 +748,44 @@ def dispatch(args):
             pbr.cleanup(read(BASE / "config.json"))
         for profile_id, entry in profiles.read_registry(BASE).items():
             pbr.cleanup(entry, profiles.layout(profile_id)[0])
+    elif args.cmd == "certificate":
+        selected = certificates.read() if args.mode == "status" else certificates.choice(args.mode, args.hostname)
+        if args.check or args.mode == "status":
+            certificates.context(BASE, selected)
+            print(json.dumps(selected))
+        else:
+            panel = read(BASE / "web.json", {})
+            if not panel:
+                raise ValueError("Сначала включите панель командой web.")
+            _, host = certificates.activate(BASE, panel["bind"], panel["port"], selected)
+            service("try-restart", "udr-vless-web")
+            print("Адрес панели https://" + host + "/")
+    elif args.cmd == "users":
+        if args.action == "list":
+            print(json.dumps(access.public(access.identities()), indent=2))
+        elif args.action == "set":
+            first = secret("Новый пароль пользователя   ")
+            if first != secret("Повторите пароль   "):
+                raise ValueError("Пароли не совпадают.")
+            access.set_user(args.name, args.role, first)
+            print("Пользователь сохранён.")
+        elif args.action == "remove":
+            access.remove_user(args.name)
+            print("Дополнительный пользователь удалён.")
+        elif args.action == "totp-off":
+            access.factor(args.name, None, recovery=True)
+            print("TOTP отключён для выбранной учётной записи.")
+        else:
+            if not sys.stdout.isatty():
+                raise ValueError("Для подключения TOTP нужен интерактивный терминал.")
+            user = access.identities().get(args.name)
+            if not user or "totp" in user:
+                raise ValueError("Нужна учётная запись без включённого TOTP.")
+            key = access.new_secret()
+            print("Ключ TOTP для приложения-аутентификатора. Храните в секрете.")
+            print(key)
+            access.factor(args.name, key, secret("Шестизначный код   "), expected=user)
+            print("TOTP подключён. Для входа дождитесь следующего кода.")
     elif args.cmd == "passwd":
         if args.check:
             if not web.verify_password(BASE, secret("Текущий пароль admin   ")):
