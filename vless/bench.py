@@ -1,28 +1,34 @@
 """Opt-in download comparison through one running Xray TUN. No speed test in the monitor."""
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config
+from . import config, profiles
 
 HOST = "speed.cloudflare.com"
 MIB = 1024 * 1024
 STREAMS = (2, 4, 8)
 SIZES = (4, 8, 16, 32, 64)
+PROFILE_TUN = re.compile(r"vlr([1-8])[mb]")
+
+
+def _download_command(name, ip, size, timeout, fields):
+    # A separate curl process for each connection prevents HTTP/2 pooling.
+    # Pin the IPv4 address across all samples and require certificate verification.
+    if name not in config.NAMES and not PROFILE_TUN.fullmatch(name):
+        raise ValueError("Неизвестный туннель.")
+    return ["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
+           "--resolve", "%s:443:%s" % (HOST, ip), "--http1.1", "--silent",
+           "--max-time", str(timeout), "--connect-timeout", str(min(10, timeout)), "--max-filesize", str(size),
+           "--output", "/dev/null", "--write-out", fields,
+           "https://%s/__down?bytes=%d" % (HOST, size)]
 
 
 def download(name, ip, size):
-    # A separate curl process for each connection prevents HTTP/2 pooling.
-    # Pin the IPv4 address across all samples and require certificate verification.
-    if name not in config.NAMES:
-        raise ValueError("Неизвестный туннель.")
-    cmd = ["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
-           "--resolve", "%s:443:%s" % (HOST, ip), "--http1.1", "--silent",
-           "--max-time", "90", "--connect-timeout", "10", "--max-filesize", str(size),
-           "--output", "/dev/null", "--write-out", "%{http_code} %{size_download}",
-           "https://%s/__down?bytes=%d" % (HOST, size)]
+    cmd = _download_command(name, ip, size, 90, "%{http_code} %{size_download}")
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=95)
     except (OSError, subprocess.TimeoutExpired):
@@ -34,9 +40,17 @@ def download(name, ip, size):
 
 def snapshot(name):
     """Associate process CPU time with the same Xray process and settings throughout."""
-    state = config.read(config.RUN / "state.json", {})
+    if name in config.NAMES:
+        runtime = config.RUN
+        path = config.BASE / "config.json"
+    elif match := PROFILE_TUN.fullmatch(name):
+        runtime = config.RUN / ("profile-" + match[1])
+        path = config.BASE / profiles.REGISTRY
+    else:
+        raise ValueError("Неизвестный туннель.")
+    state = config.read(runtime / "state.json", {})
     pid = state.get("pids", {}).get(name)
-    generation = (config.BASE / "config.json").stat().st_mtime_ns
+    generation = path.stat().st_mtime_ns
     if (not pid or state.get("generation") != generation
             or not 0 <= time.monotonic() - state.get("stamp", -100) <= 25):
         raise ValueError("Нет свежих данных о %s. Проверьте status и повторите тест." % name)
@@ -50,10 +64,15 @@ def snapshot(name):
         raise ValueError("Не удалось прочитать счётчики CPU Xray для " + name) from None
 
 
-def run(role, streams=4, mib=16):
+def run(role, streams=4, mib=16, profile=None):
     if role not in config.ROLES or streams not in STREAMS or mib not in SIZES:
         raise ValueError("Проверьте канал, число соединений и объём теста.")
-    name = config.NAMES[config.ROLES.index(role)]
+    names = config.NAMES
+    if profile is not None:
+        names, _ = profiles.layout(profile)
+        if not profiles.read_registry().get(profile, {}).get("enabled"):
+            raise ValueError("Профиль VLESS не включён.")
+    name = names[config.ROLES.index(role)]
     identity, _ = snapshot(name)
     ip = config.resolve(HOST)
     print("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %
