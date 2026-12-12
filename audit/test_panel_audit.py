@@ -32,7 +32,8 @@ class PanelAudit(unittest.TestCase):
         self.server = SimpleNamespace(
             directory=self.root, host="127.0.0.1:4443",
             status=lambda: config.status(self.root, self.root),
-            auth=SimpleNamespace(session=lambda ip, token: "local-test"),
+            auth=SimpleNamespace(rate=lambda ip, post: True,
+                                 get=lambda ip, token: {"user": "admin", "role": "admin", "csrf": "local-test"}),
             updating=threading.Lock(),
         )
         # The controller is never started. The save-time check for ipset is
