@@ -113,3 +113,16 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(tree["causes"], ["no_active_channel", "pbr_reconcile", "both_channels_failed"])
         self.assertEqual(tree["channels"]["main"]["failed_stages"], ["tunnel_setup"])
         self.assertEqual(tree["channels"]["backup"]["failed_stages"], ["tcp_connect", "http_status"])
+
+    def test_selected_channel_failure_is_visible_during_failover_hold(self):
+        state = {"generation": 10, "stamp": 20, "active": "vlmain", "pbr_ok": True,
+                 "latency": {"vlmain": None, "vlbackup": 85},
+                 "probe_failures": {"vlmain": ["tcp_connect"]}}
+        with patch.object(selftest.time, "monotonic", return_value=25), \
+                patch.object(pbr, "detect", return_value=CFG), \
+                patch.object(pbr, "inspect_defaults", return_value=(True, ["vlmain"])), \
+                patch.object(selftest, "_lookup", return_value=True):
+            view = selftest._profile(CFG, config.NAMES, state, True, 10, firewall())
+        self.assertTrue(view["ok"])
+        self.assertEqual(view["diagnosis"]["status"], "degraded")
+        self.assertEqual(view["diagnosis"]["causes"], ["active_probe_failed"])

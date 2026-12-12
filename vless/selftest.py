@@ -42,6 +42,7 @@ CAUSES = {
     "stale_monitor": "нет свежего снимка монитора для текущих настроек",
     "no_active_channel": "монитор не выбрал активный канал",
     "both_channels_failed": "проверки обоих каналов завершились сбоем",
+    "active_probe_failed": "последняя проверка выбранного канала завершилась сбоем",
     "standby_failed": "проверка второго канала завершилась сбоем",
     "pbr_reconcile": "последняя сверка правил в мониторе завершилась сбоем",
     "binding": "привязка PBR не подтверждена",
@@ -205,7 +206,9 @@ def _profile(cfg, names, state, enabled, generation, snapshot):
     failed = [role for role, channel in channels.items() if channel["status"] == "failed"]
     if len(failed) == len(channels):
         causes.append("both_channels_failed")
-    elif view["active"] and failed and view["active"] not in failed:
+    elif view["active"] in failed:
+        causes.append("active_probe_failed")
+    elif view["active"] and failed:
         causes.append("standby_failed")
     if not view["ok"]:
         status = "unavailable"
