@@ -72,6 +72,20 @@
           </div>
           <p>Оператор может временно переключать каналы. Сохранение существующего имени заменяет его пароль и роль.</p>
           <button type="button" id="access-save" class="quiet">Сохранить пользователя</button>
+          <h3>Токены REST API</h3>
+          <div id="api-token-list"></div>
+          <div class="tuning-grid">
+            <label>Имя токена<input id="api-token-name" maxlength="31" autocomplete="off" placeholder="homeassistant"></label>
+            <label>Права<select id="api-token-scope"><option value="read">Чтение</option><option value="control">Чтение и управление</option></select></label>
+            <label>Срок в днях<input id="api-token-days" type="number" min="1" max="3650" value="90"></label>
+          </div>
+          <p>Управление позволяет задать временный приоритет и перезапустить канал. Для выпуска и отзыва введите текущий пароль выше.</p>
+          <button type="button" class="quiet" id="api-token-issue">Выпустить токен</button>
+          <div id="api-token-output" hidden>
+            <p>Скопируйте токен сейчас. После закрытия он будет недоступен.</p>
+            <code id="api-token-secret"></code>
+            <button type="button" id="api-token-hide" class="quiet">Скрыть</button>
+          </div>
           <h3>Сертификат HTTPS</h3>
           <p>Для UniFi укажите имя в сертификате, которое в вашей сети ведёт на этот роутер. Проверьте доверие к сертификату на клиенте. После смены адреса потребуется войти заново.</p>
           <div class="tuning-grid">
@@ -84,6 +98,29 @@
         <p>Сеанс завершается через 15 минут бездействия или через 30 минут после входа.</p>
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
+      </details>
+      <details class="box tuning" id="mqtt-panel">
+        <summary>Home Assistant и MQTT</summary>
+        <p id="mqtt-state" role="status"></p>
+        <p>Публикация датчиков роутера и каналов через MQTT discovery. Для управления укажите брокер с TLS и отдельного пользователя. Ограничьте доступ к топикам управления на брокере.</p>
+        <div class="tuning-grid">
+          <label>IPv4 брокера<input id="mqtt-address" inputmode="decimal" maxlength="15" placeholder="192.168.10.5"></label>
+          <label>Порт<input id="mqtt-port" type="number" min="1" max="65535" value="8883"></label>
+          <label>ID устройства<input id="mqtt-node" maxlength="23" value="udrvless" autocomplete="off"></label>
+          <label>Имя в сертификате<input id="mqtt-hostname" maxlength="253" placeholder="mqtt.example.org"></label>
+          <label>SHA-256 для своего сертификата<input id="mqtt-fingerprint" maxlength="95" autocomplete="off"></label>
+          <label>Пользователь MQTT<input id="mqtt-username" maxlength="256" autocomplete="off"></label>
+          <label>Пароль MQTT<input id="mqtt-password" type="password" maxlength="256" autocomplete="new-password"></label>
+        </div>
+        <label><input type="checkbox" id="mqtt-tls" checked> TLS с проверкой сертификата</label>
+        <label><input type="checkbox" id="mqtt-control"> Разрешить временный приоритет и перезапуск каналов</label>
+        <p>При сохранении заново введите пароль брокера. Управление без TLS недоступно. Разрешение на перезагрузку самого UDR можно задать только по SSH, сохранение из панели его снимает.</p>
+        <label>Пароль администратора панели<input id="mqtt-confirm" type="password" maxlength="256" autocomplete="current-password"></label>
+        <div class="row actions">
+          <button type="button" class="quiet" id="mqtt-refresh">Обновить</button>
+          <button type="button" id="mqtt-save">Сохранить</button>
+          <button type="button" class="quiet" id="mqtt-off">Выключить</button>
+        </div>
       </details>
       <details class="box tuning" id="profiles-panel" hidden>
         <summary>Дополнительные профили UniFi PBR</summary>
@@ -115,6 +152,7 @@
             <span id="profile-priority-status" role="status"></span>
             <button type="button" class="quiet" id="profile-priority-clear" disabled>Отменить временный приоритет</button>
             <button type="button" class="quiet" id="profile-priority-set" disabled>Задать временный приоритет</button>
+            <button type="button" class="quiet" id="profile-priority-restart" disabled>Перезапустить выбранный канал</button>
           </div>
           <p id="profile-result" role="status"></p>
         </form>
@@ -215,6 +253,7 @@
           <span id="primary-priority-status" role="status"></span>
           <button type="button" class="quiet" id="primary-priority-clear" disabled>Отменить временный приоритет</button>
           <button type="button" class="quiet" id="primary-priority-set" disabled>Задать временный приоритет</button>
+          <button type="button" class="quiet" id="primary-priority-restart" disabled>Перезапустить выбранный канал</button>
         </div>
       </form>
       <form id="routing-config" class="box tuning" method="post" hidden>

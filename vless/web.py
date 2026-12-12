@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -139,14 +139,18 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "Неверный запрос."})
         if self.headers.get_all("Host") != [server.host]:
             return self.reply(421, {"error": "Используйте настроенный адрес панели."})
-        if post and self.headers.get_all("Origin") != ["https://" + server.host]:
+        machine = self.path.startswith("/api/v1/")
+        if post and (not machine or "Origin" in self.headers) and self.headers.get_all("Origin") != ["https://" + server.host]:
             return self.reply(403, {"error": "Неверный источник запроса."})
         if not post and self.path in _ASSETS:
             filename, mime = _ASSETS[self.path]
             return self.reply(200, (Path(__file__).parent / "static" / filename).read_bytes(), mime)
         try:
+            if machine:
+                return self.machine_request(post, data)
             if not post and self.path in ("/metrics", "/api/metrics"):
-                if not metrics.authorized(self.headers.get_all("Authorization", ()), server.directory):
+                headers = self.headers.get_all("Authorization", ())
+                if not metrics.authorized(headers, server.directory) and not integrations.scope(headers, server.directory):
                     return self.reply(401, {"error": "Требуется токен метрик."})
                 snapshot = metrics.snapshot(server.directory)
                 if self.path == "/metrics":
@@ -178,10 +182,13 @@ class _Handler(BaseHTTPRequestHandler):
                         status[key].update(host=None, port=None)
                 return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
                                   etag=config.policy_etag(status) if role == "admin" else None)
+            if not post and self.path == "/api/mqtt":
+                return self.reply(200, mqtt.public(server.directory))
             if not post and self.path == "/api/access":
                 view = server.auth.access(token)
                 if role == "admin":
                     view["certificate"] = server.certificate
+                    view["tokens"] = integrations.listing(server.directory)
                 return self.reply(200, view)
             if role != "admin" and self.path in ("/api/vps/job", "/api/tools/job"):
                 return self.reply(200, {"running": False})
@@ -221,6 +228,39 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path in ("/api/mqtt/set", "/api/mqtt/off"):
+                expected = {"password", "settings"} if self.path.endswith("/set") else {"password"}
+                if set(data) != expected:
+                    return self.reply(400, {"error": "Проверьте параметры MQTT."})
+                code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                settings = data.get("settings")
+                if self.path.endswith("/set"):
+                    if not isinstance(settings, dict) or set(settings) != mqtt.KEYS - {"reboot"}:
+                        return self.reply(400, {"error": "Проверьте поля настройки MQTT."})
+                    settings = dict(settings, reboot=False)
+                try:
+                    mqtt.configure(settings, server.directory)
+                    return self.reply(200, {"saved": True})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+            if post and self.path in ("/api/tokens/issue", "/api/tokens/revoke"):
+                issue = self.path.endswith("/issue")
+                required = {"password", "name", "scope", "days"} if issue else {"password", "name"}
+                if set(data) != required:
+                    return self.reply(400, {"error": "Проверьте параметры токена."})
+                code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                try:
+                    if issue:
+                        key = integrations.issue(data["name"], data["scope"], data["days"], server.directory)
+                        return self.reply(201, {"token": key})
+                    integrations.revoke(data["name"], server.directory)
+                    return self.reply(200, {})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if post and self.path == "/api/certificate":
                 if set(data) != {"mode", "hostname", "password"}:
                     return self.reply(400, {"error": "Выберите сертификат."})
@@ -386,6 +426,27 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "Страница не найдена."})
         except Exception:
             return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
+
+    def machine_request(self, post, data):
+        directory = self.server.directory
+        scope = integrations.scope(self.headers.get_all("Authorization", ()), directory)
+        if not scope or "Cookie" in self.headers:
+            return self.reply(401, {"error": "Требуется отдельный токен API без cookie."})
+        if not post and self.path == "/api/v1/status":
+            return self.reply(200, integrations.snapshot(directory))
+        if not post and self.path == "/api/v1/events":
+            return self.reply(200, {"events": events.recent(100, directory)})
+        if post and self.path in ("/api/v1/priority", "/api/v1/restart"):
+            if scope != "control":
+                return self.reply(403, {"error": "Требуется право управления."})
+            try:
+                result = integrations.operate("api", self.path.split("/")[-1], data, directory)
+            except ValueError as exc:
+                return self.reply(400, {"error": str(exc)})
+            except ConnectionError as exc:
+                return self.reply(503, {"error": str(exc)})
+            return self.reply(202, result)
+        return self.reply(404, {"error": "Операция API не найдена."})
 
     def history_action(self, data):
         export = self.path.endswith("/export")

@@ -8,7 +8,7 @@ import stat
 import struct
 import time
 
-from . import config, pbr, priority, profiles
+from . import config, pbr, priority, profiles, restart
 
 SOCKET = "profiles.sock"
 LIMIT = 32768
@@ -16,6 +16,7 @@ ACTIONS = {
     "set": {"id", "rail", "main", "backup", "existing"},
     "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct"},
     "priority": {"id", "rail", "role", "seconds"},
+    "restart": {"id", "rail", "role"},
     "swap": {"id", "rail"},
     "disable": {"id", "rail"},
     "remove": {"id", "rail"},
@@ -30,7 +31,7 @@ def validate(action, fields):
             raise ValueError("Укажите пороги качества профиля.")
     elif set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
-    allowed = (*profiles.IDS, "primary") if action == "priority" else profiles.IDS
+    allowed = (*profiles.IDS, "primary") if action in ("priority", "restart") else profiles.IDS
     if fields["id"] not in allowed:
         raise ValueError("Выберите ID профиля от 1 до 8.")
     if not isinstance(fields["rail"], str) or not pbr.RAIL.fullmatch(fields["rail"]):
@@ -47,6 +48,8 @@ def validate(action, fields):
         config.loss_limit(fields)
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"])
+    elif action == "restart" and fields["role"] not in config.ROLES:
+        raise ValueError("Выберите канал.")
 
 
 def _apply(action, fields):
@@ -59,6 +62,8 @@ def _apply(action, fields):
         profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail)
     elif action == "priority":
         priority.set_priority(slot, rail, fields["role"], fields["seconds"])
+    elif action == "restart":
+        restart.request(slot, rail, fields["role"], config.BASE, config.RUN)
     else:
         methods = {"swap": profiles.swap_roles, "disable": profiles.disable, "remove": profiles.remove}
         methods[action](slot, rail=rail)

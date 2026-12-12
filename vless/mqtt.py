@@ -1,0 +1,247 @@
+"""Opt-in Home Assistant MQTT discovery, telemetry and guarded channel controls."""
+import fcntl
+import ipaddress
+import json
+import re
+import ssl
+import subprocess
+import time
+
+from . import config, dnswire, events, integrations, mqttwire
+
+FILE = "mqtt.json"
+STATUS = "mqtt-status.json"
+KEYS = {"address", "port", "node", "tls", "hostname", "fingerprint", "username", "password",
+        "control", "reboot"}
+PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8"))
+DEFAULTS = dict(address="", port=8883, node="udrvless", tls=True, hostname="", fingerprint="",
+                username="", password="", control=False, reboot=False)
+
+
+def validate(cfg):
+    if (not isinstance(cfg, dict) or set(cfg) != KEYS
+            or any(type(cfg[k]) is not type(v) for k, v in DEFAULTS.items())):
+        raise ValueError("Проверьте поля настройки MQTT.")
+    cfg = dict(cfg)
+    try:
+        address = ipaddress.IPv4Address(cfg["address"])
+    except ValueError:
+        raise ValueError("Укажите IPv4 брокера MQTT.") from None
+    private = any(address in net for net in PRIVATE)
+    if not private and (not address.is_global or address.is_multicast):
+        raise ValueError("Укажите индивидуальный адрес брокера MQTT.")
+    config.integer(cfg["port"], 1, 65535, "Порт MQTT")
+    if not re.fullmatch(r"[a-z][a-z0-9]{2,22}", cfg["node"]):
+        raise ValueError("ID устройства MQTT должен начинаться с буквы, 3–23 знака a–z и 0–9.")
+    if cfg["hostname"]:
+        cfg["hostname"] = dnswire.hostname(cfg["hostname"])
+    pin = cfg["fingerprint"].replace(":", "").lower()
+    if cfg["fingerprint"] and not re.fullmatch("[a-f0-9]{64}", pin):
+        raise ValueError("Проверьте SHA-256 отпечаток сертификата брокера.")
+    cfg["fingerprint"] = pin
+    for value in (cfg["username"], cfg["password"]):
+        if len(value) > 256 or any(not c.isprintable() for c in value):
+            raise ValueError("Проверьте длину и формат учётных данных MQTT.")
+    if bool(cfg["username"]) != bool(cfg["password"]):
+        raise ValueError("Укажите имя и пароль MQTT вместе.")
+    if not cfg["tls"] and (not private or cfg["hostname"] or pin or cfg["username"] or cfg["control"]):
+        raise ValueError("Без TLS допускается только анонимная телеметрия в локальной сети.")
+    if (cfg["control"] and not cfg["username"]) or (cfg["reboot"] and not cfg["control"]):
+        raise ValueError("Для управления MQTT нужны TLS и учётная запись. Для перезагрузки включите управление.")
+    return cfg
+
+
+def settings(directory=config.BASE):
+    path = directory / FILE
+    return validate(config.read(path)) if path.exists() else None
+
+
+def configure(fields, directory=config.BASE):
+    cfg = validate(fields) if fields is not None else None
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cfg is None:
+            (directory / FILE).unlink(missing_ok=True)
+        else:
+            config.save(directory / FILE, cfg)
+
+
+def public(directory=config.BASE, runtime=config.RUN):
+    cfg = settings(directory)
+    try:
+        status = config.read(runtime / STATUS, {}) if cfg else {}
+    except (OSError, ValueError):
+        status = {}
+    result = {k: v for k, v in (cfg or DEFAULTS).items() if k != "password"}
+    fresh = status.get("node") == result["node"] and 0 <= time.time() - status.get("when", 0) <= 45
+    state = status.get("state") if fresh else None
+    return {"enabled": bool(cfg), "settings": result,
+            "state": state if state in ("online", "tls", "unavailable") else "pending" if cfg else "disabled"}
+
+
+def topics(node):
+    return "udrvless/" + node, "homeassistant/device/" + node + "/config"
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def message(cfg, snapshot):
+    """Use one device discovery document and one small flat state payload."""
+    node = cfg["node"]
+    topic, _ = topics(node)
+    components, values, commands = {}, {}, {}
+
+    def add(key, name, platform, value=None, **extra):
+        spec = dict(platform=platform, name=name, unique_id=node + "_" + key, **extra)
+        if platform != "button":
+            spec.update(state_topic=topic + "/state", value_template="{{ value_json." + key + " }}")
+            values[key] = value
+        components[key] = spec
+
+    def sensor(key, label, value, unit, factor=1):
+        scaled = round(factor * value, 2) if value is not None else None
+        add(key, label, "sensor", scaled, unit_of_measurement=unit, state_class="measurement")
+
+    host = snapshot["host"]
+    for key, label, unit, scale in (("cpu_ratio", "CPU", "%", 100), ("temperature_c", "Temperature", "°C", 1),
+                                    ("memory_used_bytes", "Memory used", "MiB", 1 / 2**20),
+                                    ("disk_free_bytes", "Disk free", "GiB", 1 / 2**30),
+                                    ("uptime_seconds", "Uptime", "s", 1)):
+        sensor(key, label, host.get(key), unit, scale)
+    for slot, profile in snapshot["profiles"].items():
+        if not profile["enabled"] or not profile["rail"]:
+            continue
+        rail = profile["rail"]
+        prefix = "p" + slot + "_"
+        cmd = f"{topic}/cmd/{slot}/{rail}/"
+        add(prefix + "active", rail + " active", "sensor", profile["active"] or "none")
+        add(prefix + "up", rail + " online", "binary_sensor", "ON" if profile["active"] else "OFF",
+            device_class="connectivity")
+        if cfg["control"]:
+            choice = (profile["temporary_priority"] or {}).get("role", "auto")
+            add(prefix + "priority", rail + " priority 5 min", "select", choice,
+                options=["auto", *config.ROLES], command_topic=cmd + "priority", retain=False)
+            for role in (*config.ROLES, "auto"):
+                commands[cmd + "priority", role] = ("priority", dict(id=slot, rail=rail, role=role,
+                                                                      seconds=0 if role == "auto" else 300))
+        for role, row in profile["channels"].items():
+            key, label = prefix + role + "_", rail + " " + role + " "
+            add(key + "up", label + "online", "binary_sensor", "ON" if row["up"] else "OFF",
+                device_class="connectivity")
+            sensor(key + "latency", label + "HTTPS", row.get("latency_seconds"), "ms", 1000)
+            sensor(key + "loss", label + "failed probes", row.get("probe_loss_ratio"), "%", 100)
+            for direction in ("rx", "tx"):
+                sensor(key + direction, label + direction.upper(), row.get(direction + "_bps"), "bit/s")
+            if cfg["control"]:
+                command = cmd + "restart/" + role
+                add(key + "restart", label + "restart", "button", command_topic=command,
+                    device_class="restart", payload_press="RESTART", retain=False)
+                commands[command, "RESTART"] = ("restart", dict(id=slot, rail=rail, role=role))
+    if cfg["reboot"]:
+        command = topic + "/cmd/reboot"
+        add("reboot", "Reboot UDR", "button", command_topic=command, device_class="restart",
+            payload_press="REBOOT_UDR", enabled_by_default=False, retain=False)
+        commands[command, "REBOOT_UDR"] = ("reboot", {})
+    discovery = dict(device={"identifiers": [node], "name": "UDR-VLESS " + node},
+                     origin={"name": "UDR-VLESS"}, components=components,
+                     availability_topic=topic + "/availability")
+    return discovery, values, commands
+
+
+def handle(action, fields, directory, runtime):
+    if action != "reboot":
+        return integrations.operate("mqtt", action, fields, directory, runtime)
+    # This permission can only be granted in the SSH CLI.
+    if not (settings(directory) or {}).get("reboot"):
+        raise ValueError("Перезагрузка через MQTT запрещена.")
+    if open_uptime() < 600:
+        raise ValueError("Слишком рано после запуска.")
+    events.record("mqtt", "reboot.request", True, None, directory)
+    subprocess.run(["systemctl", "--no-block", "reboot"], timeout=8, check=True)
+
+
+def open_uptime():
+    with open("/proc/uptime", encoding="ascii") as stream:
+        return float(stream.read().split()[0])
+
+
+def _status(runtime, cfg, state):
+    config.save(runtime / STATUS, dict(node=cfg.get("node"), state=state, when=int(time.time())))
+
+
+def session(stop, directory, runtime, cfg):
+    topic, discovery_topic = topics(cfg["node"])
+    commands, previous = {}, {}
+    next_update = next_command = 0
+    ping = time.monotonic() + 20
+    waiting = False
+    with mqttwire.connect(cfg, topic) as sock:
+        while not stop.is_set() and settings(directory) == cfg:
+            now = time.monotonic()
+            if now >= next_update:
+                data = integrations.snapshot(directory, runtime)
+                discovery, values, commands = message(cfg, data)
+                if previous != discovery:
+                    components = discovery["components"].copy()
+                    for key, spec in previous.get("components", {}).items():
+                        components.setdefault(key, {"platform": spec["platform"]})
+                    mqttwire.publish(sock, discovery_topic, encode(dict(discovery, components=components)), True)
+                    previous = discovery
+                mqttwire.publish(sock, topic + "/state", encode(values))
+                mqttwire.publish(sock, topic + "/availability", b"online", True)
+                _status(runtime, cfg, "online")
+                next_update = now + 15
+            if now >= ping:
+                if waiting:
+                    raise TimeoutError("MQTT ping")
+                sock.sendall(mqttwire.packet(0xC0))
+                ping, waiting = now + 20, True
+            incoming = mqttwire.poll(sock, 1)
+            if incoming == "pong":
+                waiting = False
+            elif (cfg["control"] and incoming in commands and time.monotonic() >= next_command
+                  and not stop.is_set() and settings(directory) == cfg):
+                next_command = time.monotonic() + 5
+                action, fields = commands[incoming]
+                try:
+                    handle(action, fields, directory, runtime)
+                    outcome = b"accepted"
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    outcome = b"rejected"
+                mqttwire.publish(sock, topic + "/result", outcome)
+                next_update = time.monotonic() + 6
+        mqttwire.publish(sock, topic + "/availability", b"offline", True)
+        if not stop.is_set():
+            mqttwire.publish(sock, discovery_topic, b"", True)
+        sock.sendall(mqttwire.packet(0xE0))
+
+
+def run(stop, directory, runtime):
+    delay = 5
+    while not stop.is_set():
+        cfg = {}
+        try:
+            cfg = settings(directory)
+            if cfg is None:
+                stop.wait(5)
+                delay = 5
+                continue
+            session(stop, directory, runtime, cfg)
+            delay = 5
+        except (OSError, ValueError, TypeError, RecursionError, KeyError) as exc:
+            try:
+                _status(runtime, cfg or {}, "tls" if isinstance(exc, ssl.SSLError) else "unavailable")
+            except OSError:
+                pass
+            # Reconfiguration and shutdown should interrupt the backoff.
+            for _ in range(delay):
+                if stop.wait(1):
+                    return
+                try:
+                    if settings(directory) != cfg:
+                        break
+                except (OSError, ValueError, RecursionError):
+                    break
+            delay = min(300, delay * 2)

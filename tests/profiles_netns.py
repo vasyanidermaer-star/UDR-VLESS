@@ -108,6 +108,12 @@ def scenario():
         try:
             wait_active(names[0])
             assert all((Path("/sys/class/net") / name).exists() for name in names)
+            previous = config.read(state)["pids"]
+            action("restart", role="main")
+            wait_active(names[1], "restart")
+            wait_active(names[0], "preferred")
+            after = config.read(state)["pids"]
+            assert previous[names[0]] != after[names[0]] and previous[names[1]] == after[names[1]]
             # A higher-priority policy can override a correctly installed default.
             cmd("ip", "-4", "rule", "add", "priority", "998", "fwmark", ROUTE["mark"], "lookup", "main")
             wait_active(None, "routing")
