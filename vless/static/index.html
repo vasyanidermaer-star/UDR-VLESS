@@ -99,6 +99,45 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="notify-panel">
+        <summary>Уведомления и отчёты</summary>
+        <p>Подключайте Telegram, ntfy и HTTPS-вебхук по отдельности. Если все туннели недоступны, уведомления остаются в очереди. Резервный выход через WAN задаётся для каждого получателя.</p>
+        <div id="notify-list"></div>
+        <div class="tuning-grid">
+          <label>Получатель<select id="notify-kind"><option value="telegram">Telegram</option><option value="ntfy">ntfy</option><option value="webhook">Вебхук</option></select></label>
+          <label id="notify-chat-label">Числовой ID чата<input type="password" id="notify-chat" maxlength="19" autocomplete="off"></label>
+          <label id="notify-url-label" hidden>Полный HTTPS-адрес<input type="password" id="notify-url" maxlength="1024" autocomplete="off"></label>
+          <label id="notify-token-label">Токен<input type="password" id="notify-token" maxlength="512" autocomplete="off"></label>
+          <label id="notify-header-label" hidden>Заголовок, если нужен<input id="notify-header" placeholder="Authorization" autocomplete="off" maxlength="48"></label>
+          <label id="notify-value-label" hidden>Значение заголовка<input type="password" id="notify-value" autocomplete="off" maxlength="512"></label>
+        </div>
+        <div class="notify-options">
+          <label><input id="notify-daily" type="checkbox"> Суточная сводка в 08:00 UTC</label>
+          <label><input id="notify-weekly" type="checkbox"> Недельная сводка по понедельникам</label>
+          <label><input id="notify-wan" type="checkbox"> Разрешить отправку через WAN при отказе VLESS</label>
+        </div>
+        <p>Требуется заново указать секреты при замене получателя. Замена и отключение очищают его прежнюю очередь. Проверка отправляет одно сообщение.</p>
+        <label>Пароль администратора панели<input id="notify-confirm" type="password" autocomplete="current-password" maxlength="256"></label>
+        <div class="row actions">
+          <button type="button" class="quiet" id="notify-refresh">Обновить</button>
+          <button type="button" class="quiet" id="notify-mute">Пауза на час</button>
+          <button type="button" class="quiet" id="notify-test" disabled>Отправить проверку</button>
+          <button type="button" class="quiet" id="notify-off" disabled>Отключить</button>
+          <button type="button" id="notify-set">Сохранить</button>
+        </div>
+        <details id="bot-panel">
+          <summary>Команды личного бота Telegram</summary>
+          <p>Нужен отдельный бот без вебхука и других клиентов. При включении он пропускает старые сообщения. Владельцем станет личный чат из настроек Telegram. Контроль позволяет менять приоритет, перезапускать канал и постоянно менять роли серверов после подтверждения.</p>
+          <p id="bot-status"></p>
+          <div class="tuning-grid">
+            <label>Доступ владельца<select id="bot-mode"><option value="off">Выключен</option><option value="read">Чтение</option><option value="control">Чтение и управление</option></select></label>
+            <label>ID читателей через пробел<input type="password" id="bot-viewers" maxlength="512" autocomplete="off"></label>
+          </div>
+          <p>Список читателей заменяется целиком. Пустое поле оставляет только владельца. Введите пароль панели выше.</p>
+          <button type="button" class="quiet" id="notify-bot">Применить права бота</button>
+        </details>
+        <p id="notify-result" role="status"></p>
+      </details>
       <details class="box tuning" id="mqtt-panel">
         <summary>Home Assistant и MQTT</summary>
         <p id="mqtt-state" role="status"></p>
@@ -214,6 +253,34 @@
           </div>
         </div>
         <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
+        <details id="report-panel">
+          <summary>Состояние роутера и отчёты</summary>
+          <div class="row actions">
+            <label>Период отчёта<select id="report-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
+            <button type="button" class="quiet" id="report-refresh">Обновить</button>
+          </div>
+          <p id="report-status" role="status"></p>
+          <div id="report-warning" role="status"></div>
+          <div class="traffic-wrap">
+            <table id="report-table">
+              <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
+              <tbody id="report-rows"></tbody>
+            </table>
+          </div>
+          <p class="small">Один отсчёт в минуту. Доступность рассчитана по отсчётам с известным маршрутом. Короткие переключения видны в журнале. Сутки по UTC.</p>
+          <h3>Последние 24 часа</h3>
+          <div class="chart-key"><span class="rx-key">CPU</span><span class="tx-key">Память</span> · от 0 до 100%</div>
+          <svg viewBox="0 0 640 120" class="traffic-chart" role="img" aria-label="Загрузка процессора и памяти по часам">
+            <path class="axis" d="M1 0 V118 H639 M1 60 H639"/>
+            <path class="rx-line" id="report-cpu"/><path class="tx-line" id="report-memory"/>
+            <path class="axis" id="report-marker"/>
+          </svg>
+          <label>Час на графике<input id="report-hour" type="range" min="0" max="23" value="23"></label>
+          <p id="report-reading"></p>
+          <p id="report-checks"></p>
+          <details><summary>Память системных процессов</summary><pre id="report-processes"></pre></details>
+          <details><summary>Последние тесты скорости</summary><pre id="report-speed"></pre></details>
+        </details>
         <details id="traffic-panel">
           <summary>Трафик устройств через VLESS</summary>
           <p>Учёт выключен по умолчанию. При включении сохраняются объёмы IPv4 по MAC-адресам за 30 дней. Границы суток по UTC. Адреса посещённых сайтов в отчёт не попадают.</p>

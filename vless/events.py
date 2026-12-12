@@ -18,6 +18,7 @@ profiles/set profiles/priority profiles/quality profiles/swap profiles/disable p
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 history/export history/restore tools/start routing/check traffic/settings
 users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
+notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 
 
@@ -51,6 +52,13 @@ def record(origin, operation, ok, profile=None, directory=config.BASE):
                 os.replace(path, directory / (JOURNAL + ".1"))
             with os.fdopen(_open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND), "ab") as out:
                 out.write(json.dumps(item, separators=(",", ":")).encode("ascii") + b"\n")
+        if origin == "monitor" or operation in ("swap", "channels.swap", "profiles.swap"):
+            try:
+                from . import notify
+                if (directory / notify.FILE).is_file():
+                    notify.on_event(item, directory)
+            except (OSError, ValueError, TypeError, RecursionError, KeyError, AttributeError):
+                pass
         return True
     except (OSError, ValueError):
         return False
@@ -85,7 +93,7 @@ def web_action(path):
 def cli_action(args):
     command = args.cmd
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
-                   "domain", "trace", "bench", "bulk-check", "dashboard", "events"):
+                   "domain", "trace", "bench", "bulk-check", "dashboard", "events", "router"):
         return None
     if command == "certificate" and (args.mode == "status" or args.check):
         return None

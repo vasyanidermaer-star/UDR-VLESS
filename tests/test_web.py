@@ -94,6 +94,40 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_notification_secrets_and_report_permissions(self):
+        from vless import integrations, notify
+        self.assertEqual(self.call("/api/notify")[0], 401)
+        self.assertEqual(self.call("/api/report/7")[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        settings = dict(url="https://notify.example/a-private-path", token="hidden_token", daily=False,
+                        weekly=True, wan=False)
+        request = dict(kind="ntfy", password=self.login_data["password"])
+        self.assertEqual(self.call("/api/notify/set", dict(request, password="wrong", settings=settings))[0], 403)
+        self.assertEqual(self.call("/api/notify/set", dict(request, settings=settings))[0], 200)
+        self.assertNotIn(settings["url"].encode(), self.call("/api/notify")[1])
+        self.assertEqual(self.call("/api/notify/test", request)[0], 200)
+        self.assertEqual(notify.status(self.dir)["targets"]["ntfy"]["pending"], 1)
+        self.assertNotIn(settings["token"].encode(), self.call("/api/notify")[1])
+        self.assertNotIn(settings["token"].encode(), self.call("/api/events")[1])
+        self.assertEqual(self.call("/api/notify/off", request)[0], 200)
+        self.assertEqual(notify.status(self.dir)["targets"], {})
+        telegram = dict(token="123456789:" + "a"*36, chat="123456789", wan=False, daily=False, weekly=False)
+        notify.configure("telegram", telegram, self.dir)
+        args = dict(mode="control", viewers="987654321", password=request["password"])
+        status, content = self.call("/api/notify/bot", args)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content)["bot"], {"mode": "control", "viewers": 1})
+        self.assertNotIn(args["viewers"].encode(), content)
+        self.assertNotIn(telegram["token"].encode(), content)
+        self.assertEqual(self.call("/api/notify/bot", dict(args, mode="off"))[0], 200)
+        self.assertIn("processes", json.loads(self.call("/api/report/7")[1]))
+        self.cookie = ""
+        token = integrations.issue("reader", "read", 1, self.dir)
+        headers = {"Authorization": "Bearer " + token}
+        self.assertNotIn("processes", json.loads(self.call("/api/v1/report/7", **headers)[1]))
+        self.assertEqual(self.call("/api/v1/report/365", **headers)[0], 404)
+        self.assertEqual(self.call("/api/notify", **headers)[0], 401)
+
     def test_mqtt_requires_admin_password_and_blocks_reboot(self):
         from vless import mqtt
         self.assertEqual(self.call("/api/mqtt")[0], 401)

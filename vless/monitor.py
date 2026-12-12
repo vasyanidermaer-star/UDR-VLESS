@@ -386,9 +386,14 @@ def run(profile=None):
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     workers = profiles.Workers() if primary else None
-    counter = mqtt_worker = None
+    counter = mqtt_worker = report_worker = None
     if primary:
-        from . import accounting, backup_remote, backup_schedule, mqtt
+        from . import accounting, backup_remote, backup_schedule, mqtt, reports, notify, bot
+
+        report_worker = threading.Thread(target=reports.run, args=(stop, BASE, RUN), daemon=True)
+        report_worker.start()
+        threading.Thread(target=notify.run, args=(stop, BASE, RUN), daemon=True).start()
+        threading.Thread(target=bot.run, args=(stop, BASE, RUN), daemon=True).start()
 
         mqtt_worker = threading.Thread(target=mqtt.run, args=(stop, BASE, RUN), daemon=True)
         mqtt_worker.start()
@@ -566,6 +571,7 @@ def run(profile=None):
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok,
+                                         "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
@@ -581,6 +587,8 @@ def run(profile=None):
                 counter.join(timeout=8)
             if mqtt_worker:
                 mqtt_worker.join(timeout=2)
+            if report_worker:
+                report_worker.join(timeout=3)
             if workers:
                 workers.close()
             if dns_manager:

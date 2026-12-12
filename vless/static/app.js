@@ -469,6 +469,7 @@ function signedOut() {
   el("traffic-panel").open = false; el("traffic-rows").replaceChildren();
   el("traffic-status").textContent = ""; counting = null;
   el("events-panel").open = false; el("events-list").textContent = "";
+  resetReport();
   el("history-result").textContent = ""; el("history-panel").open = false;
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
@@ -493,7 +494,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt();
+  resetMqtt(); resetNotifications();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -725,6 +726,90 @@ async function showTraffic(toggle = false) {
 el("traffic-panel").ontoggle = () => { if (el("traffic-panel").open) showTraffic(); };
 el("traffic-days").onchange = el("traffic-refresh").onclick = () => showTraffic();
 el("traffic-toggle").onclick = () => showTraffic(true);
+
+let hourly = [];
+const warningText = {
+  cpu_pct:"Высокая загрузка CPU. Проверьте активные процессы и скорость туннелей.",
+  memory_pct:"Мало доступной памяти. Проверьте расход памяти процессами.",
+  temperature_c:"Высокая температура. Проверьте охлаждение UDR.",
+  conntrack_pct:"Таблица соединений близка к заполнению. Проверьте число соединений устройств.",
+  space:"На /data осталось менее 512 МиБ. Проверьте место перед обновлением.",
+  forecast:"При текущей скорости записи место на /data может закончиться в течение двух недель.",
+  clock:"Часы не синхронизированы. Проверьте NTP для работы TLS и TOTP.",
+  "udr-vless":"Служба маршрутизации остановлена. Проверьте журнал udr-vless.",
+  "udr-vless-web":"Служба панели неактивна. Проверьте журнал udr-vless-web.",
+  oom:"В журнале ядра есть сообщения о нехватке памяти.",
+  io:"В журнале ядра есть ошибки ввода-вывода. Проверьте диск и резервные копии.",
+  stale:"Ожидаем свежую сводку. Первый отсчёт появится после запуска службы."
+};
+const readableProfile = slot => slot === "primary" ? "Основной" : "Профиль " + slot;
+const percent = value => value == null ? "—" : value.toFixed(1) + "%";
+const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + " ч " + minutes % 60 + " мин" : minutes + " мин";
+function resetReport() {
+  hourly = [];
+  el("report-panel").open = false;
+  for (const id of ["rows","status","warning","reading","checks","processes","speed"]) el("report-" + id).replaceChildren();
+  for (const id of ["cpu","memory","marker"]) el("report-" + id).setAttribute("d","");
+}
+function readHour() {
+  const idx = Number(el("report-hour").value), row = hourly[idx];
+  if (!row) return;
+  const stamp = new Date(row.hour * 1000).toLocaleString("ru-RU",{day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
+  el("report-marker").setAttribute("d","M" + (2 + 636 * idx / 23).toFixed(1) + " 0 V118");
+  el("report-reading").textContent = stamp + " · " + (row.samples ?
+    ["CPU " + percent(row.cpu_pct), "RAM " + percent(row.memory_pct), "conntrack " + percent(row.conntrack_pct),
+     (row.temperature_c ?? "—") + " °C", "свободно " + mibText(row.disk_free_bytes)].join(" · ") : "нет данных");
+}
+el("report-hour").oninput = readHour;
+function renderReport(data) {
+  el("report-status").textContent = "Отсчётов за период · " + data.samples +
+    (data.last_sample ? " · последний " + new Date(data.last_sample * 1000).toLocaleString("ru-RU") : "");
+  el("report-warning").textContent = data.warnings.map(key => warningText[key] || key).join("\n");
+  const rows = el("report-rows");
+  rows.replaceChildren();
+  for (const [slot,row] of Object.entries(data.profiles).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))) {
+    const tr = rows.insertRow();
+    for (const value of [readableProfile(slot),percent(row.up_pct),duration(row.main),duration(row.backup),duration(row.blocked),
+                         duration(row.unknown),row.switches,mibText(row.rx),mibText(row.tx)]) tr.insertCell().textContent = value;
+  }
+  hourly = data.hours;
+  for (const [name,key] of [["cpu","cpu_pct"],["memory","memory_pct"]]) {
+    let path = "", last = false;
+    hourly.forEach((point,i) => {
+      const v = point[key];
+      if (!Number.isFinite(v)) { last = false; return; }
+      const x = (2 + 636 * i / 23).toFixed(1), y = (118 - 116 * Math.min(v,100) / 100).toFixed(1);
+      path += (last ? "L" : "M") + x + " " + y + " h0.8 ";
+      last = true;
+    });
+    el("report-" + name).setAttribute("d",path);
+  }
+  el("report-hour").value = 23; readHour();
+  const c = data.checks, status = v => v == null ? "—" : v ? "да" : "нет";
+  el("report-checks").textContent = [
+    "Синхронизация часов · " + status(c.clock), "Служба активна · " + status(c["udr-vless"]),
+    "Панель активна · " + status(c["udr-vless-web"]),
+    "Соединения · " + (data.conntrack?.count ?? "—") + " / " + (data.conntrack?.max ?? "—"),
+    "Сообщения OOM за сутки · " + (c.oom ?? "—"), "Ошибки диска · " + (c.io ?? "—"),
+    data.disk_days_left != null ? "До заполнения /data около " + data.disk_days_left + " д" : "Нет прогноза заполнения /data"
+  ].join(" · ");
+  el("report-processes").textContent = data.processes.map(p => p.name + " × " + p.count + " · RSS " + mibText(p.rss_bytes)).join("\n") || "Нет данных.";
+  el("report-speed").textContent = data.speeds.slice().reverse().map(s =>
+    [new Date(s.time*1000).toLocaleString("ru-RU"),readableProfile(s.profile),names[s.role],
+     s.streams + " потоков",s.download_mbps + " ↓", (s.upload_mbps ?? "—") + " ↑ Мбит/с"].join(" · ")).join("\n") || "Нет замеров за период.";
+}
+async function showReport() {
+  const select = el("report-days"), refresh = el("report-refresh"), session = token;
+  if (refresh.disabled) return;
+  select.disabled = refresh.disabled = true;
+  try {
+    const data = await api("report/" + select.value);
+    if (data && session === token && el("report-panel").open) renderReport(data);
+  } catch (error) { el("report-status").textContent = error.message; }
+  finally {select.disabled = refresh.disabled = false;}
+}
+el("report-days").onchange = el("report-refresh").onclick = showReport;
+el("report-panel").ontoggle = () => { if (el("report-panel").open) showReport(); };
 
 async function showEvents() {
   const box = el("events-list"), button = el("events-refresh");
@@ -965,6 +1050,87 @@ async function refresh() {
 }
 
 let accessBusy = false, touchTime = 0, operatorEntries = {};
+let notificationState, notificationBusy = false;
+const notificationNames = {telegram:"Telegram",ntfy:"ntfy",webhook:"Вебхук"};
+function clearNotifications() {
+  for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
+  el("bot-viewers").value = "";
+}
+function resetNotifications() {
+  notificationState = null;
+  clearNotifications();
+  el("notify-panel").open = el("bot-panel").open = false;
+  el("bot-status").textContent = "";
+  el("bot-mode").value = "off";
+  el("notify-kind").value = "telegram";
+  el("notify-list").textContent = el("notify-result").textContent = "";
+  notificationTarget();
+}
+function notificationTarget() {
+  const kind = el("notify-kind").value;
+  const row = notificationState?.targets[kind];
+  el("notify-url-label").hidden = kind === "telegram";
+  el("notify-chat-label").hidden = kind !== "telegram";
+  el("notify-token-label").hidden = kind === "webhook";
+  el("notify-header-label").hidden = el("notify-value-label").hidden = kind !== "webhook";
+  el("notify-test").disabled = el("notify-off").disabled = !row;
+  for (const key of ["daily","weekly","wan"]) el("notify-" + key).checked = !!row?.[key];
+}
+function showNotifications(data) {
+  notificationState = data;
+  el("bot-mode").value = data.bot?.mode || "off";
+  el("bot-status").textContent = data.bot?.mode && data.bot.mode !== "off" ? "Дополнительных читателей · " + data.bot.viewers : "Команды выключены";
+  const lines = Object.entries(notificationNames).map(([kind,label]) => {
+    const row = data.targets[kind];
+    if (!row) return label + " · выключено";
+    const path = row.wan ? "VLESS и резерв WAN" : "только VLESS";
+    const last = row.last ? " · " + new Date(row.last*1000).toLocaleString("ru-RU") + " · " + row.outcome : "";
+    return label + " · " + path + " · в очереди " + row.pending + last;
+  });
+  if (data.dropped) lines.push("Истекло или вытеснено сообщений · " + data.dropped);
+  if (data.muted_until) lines.push("Пауза до " + new Date(data.muted_until*1000).toLocaleString("ru-RU") + " кроме критических событий");
+  el("notify-list").textContent = lines.join("\n");
+  el("notify-mute").textContent = data.muted_until ? "Снять паузу" : "Пауза на час";
+  notificationTarget();
+}
+async function notifications(action = "") {
+  if (notificationBusy) return;
+  const session = token, output = el("notify-result"), kind = el("notify-kind").value;
+  const data = action ? {password:el("notify-confirm").value} : null;
+  if (action === "bot") {
+    data.mode = el("bot-mode").value; data.viewers = el("bot-viewers").value;
+    if (!confirm("Заменить права бота и список читателей? Режим " + data.mode)) return;
+  } else if (action === "mute") data.seconds = notificationState?.muted_until ? 0 : 3600;
+  else if (action) data.kind = kind;
+  if (action === "set") {
+    const settings = {};
+    for (const key of ["daily","weekly","wan"]) settings[key] = el("notify-" + key).checked;
+    for (const key of ({telegram:["chat","token"],ntfy:["url","token"],webhook:["url","header","value"]})[kind])
+      settings[key] = el("notify-" + key).value.trim();
+    data.settings = settings;
+  }
+  if (action && action !== "mute" && action !== "bot") {
+    const prompt = {test:"Отправить проверочное сообщение", off:"Отключить и очистить очередь", set:"Сохранить настройки и очистить прежнюю очередь"};
+    if (!confirm(prompt[action] + " · " + notificationNames[kind] + "?")) return;
+  }
+  clearNotifications();
+  notificationBusy = true; output.textContent = "";
+  try {
+    const result = await api(action ? "notify/" + action : "notify", data);
+    if (!result || session !== token || !el("notify-panel").open) return;
+    showNotifications(result);
+    if (action) output.textContent = action === "test" ? "Проверка поставлена в очередь." : "Сохранено.";
+  } catch (error) { output.textContent = error.message; }
+  finally { notificationBusy = false; }
+}
+el("notify-panel").ontoggle = () => {
+  if (el("notify-panel").open) notifications();
+  else clearNotifications();
+};
+el("notify-kind").onchange = () => {clearNotifications();notificationTarget();};
+el("notify-refresh").onclick = () => notifications();
+for (const action of ["set","off","test","mute","bot"]) el("notify-" + action).onclick = () => notifications(action);
+
 const mqttInputs = ["address", "port", "node", "hostname", "fingerprint", "username"];
 let mqttBusy = false;
 function clearMqttPasswords() {

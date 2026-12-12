@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -82,7 +82,7 @@ class _Handler(BaseHTTPRequestHandler):
     def reply(self, code, data, ctype="application/json", cookie=None, etag=None):
         action = getattr(self, "event", None)
         if action and code != 429:
-            events.record("panel", action, 200 <= code < 300, directory=self.server.directory)
+            events.record("panel", action, 200 <= code < 300, getattr(self, "event_profile", None), self.server.directory)
             self.event = None
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
@@ -125,7 +125,7 @@ class _Handler(BaseHTTPRequestHandler):
         return obj
 
     def dispatch(self):
-        self.event = None
+        self.event = self.event_profile = None
         server, ip = self.server, self.client_address[0]
         post = self.command == "POST"
         if not server.auth.rate(ip, post):
@@ -182,6 +182,11 @@ class _Handler(BaseHTTPRequestHandler):
                         status[key].update(host=None, port=None)
                 return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
                                   etag=config.policy_etag(status) if role == "admin" else None)
+            if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
+                summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
+                return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/notify":
+                return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
             if not post and self.path == "/api/mqtt":
                 return self.reply(200, mqtt.public(server.directory))
             if not post and self.path == "/api/access":
@@ -220,6 +225,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
                 self.event = events.web_action(self.path)
+                slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
+                if slot in bot.SLOTS:
+                    self.event_profile = slot
             if post and self.path in ("/api/session/touch", "/api/session/revoke",
                                        "/api/totp/begin", "/api/totp/finish", "/api/totp/disable",
                                        "/api/users/set", "/api/users/remove"):
@@ -228,6 +236,33 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path in ("/api/notify/set", "/api/notify/off", "/api/notify/test", "/api/notify/mute", "/api/notify/bot"):
+                action = self.path.rsplit("/", 1)[1]
+                expected = {"password", "seconds"} if action == "mute" else {"password", "kind"}
+                if action == "bot":
+                    expected = {"password", "mode", "viewers"}
+                if action == "set":
+                    expected.add("settings")
+                if (set(data) != expected or (action not in ("mute", "bot") and data.get("kind") not in notify.KINDS)
+                        or (action == "set" and not isinstance(data["settings"], dict))):
+                    return self.reply(400, {"error": "Проверьте параметры уведомлений."})
+                code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                try:
+                    if action == "bot":
+                        bot.configure(data["mode"], data["viewers"], server.directory)
+                    elif action == "mute":
+                        notify.mute(data["seconds"], server.directory)
+                    elif action == "test":
+                        if not notify.enqueue("info", "test", "Проверка уведомлений", base=server.directory,
+                                              target=data["kind"]):
+                            raise ValueError("Получатель выключен или действует пауза.")
+                    else:
+                        notify.configure(data["kind"], data.get("settings"), server.directory)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
             if post and self.path in ("/api/mqtt/set", "/api/mqtt/off"):
                 expected = {"password", "settings"} if self.path.endswith("/set") else {"password"}
                 if set(data) != expected:
@@ -434,6 +469,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(401, {"error": "Требуется отдельный токен API без cookie."})
         if not post and self.path == "/api/v1/status":
             return self.reply(200, integrations.snapshot(directory))
+        if not post and self.path in ("/api/v1/report/1", "/api/v1/report/7", "/api/v1/report/30"):
+            return self.reply(200, reports.report(int(self.path.rsplit("/", 1)[1]), directory))
         if not post and self.path == "/api/v1/events":
             return self.reply(200, {"events": events.recent(100, directory)})
         if post and self.path in ("/api/v1/priority", "/api/v1/restart"):
@@ -542,6 +579,7 @@ class _Panel(ThreadingHTTPServer):
                 result = diagnostics.speed(role, streams, mib)
                 if self.status().get(role, {}).get("mtu_actual") != mtu:
                     raise ValueError("MTU изменился во время замера.")
+                reports.record_speed("primary", role, result, self.directory)
                 result["mtu"] = mtu
                 result["mode"] = mode
                 if mode:

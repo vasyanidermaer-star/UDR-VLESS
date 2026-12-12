@@ -156,7 +156,12 @@ details p {padding-left:16px}
 .country-picker input {flex:none;width:16px;height:16px;accent-color:var(--blue)}
 #rt-result[data-ok="false"],#rt-status[data-ok="false"] {color:var(--alert)}
 #rt-result[data-ok="true"] {color:var(--ok)}
-#dashboard[data-limited] :is(#mqtt-panel,#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#dashboard[data-limited] :is(#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#notify-panel .row,#mqtt-panel .row {flex-wrap:wrap}
+#notify-list {white-space:pre-line;font-variant-numeric:tabular-nums;padding-bottom:14px}
+.notify-options {display:grid;gap:8px;margin:12px 0}
+.notify-options label,#mqtt-panel>label:has(input[type=checkbox]) {display:flex;align-items:center;gap:8px}
+.notify-options input,#mqtt-panel input[type=checkbox] {width:17px;height:17px;flex-shrink:0;accent-color:var(--blue)}
 #factor-key {display:block;letter-spacing:1px;padding:12px;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px}
 #access-panel .row {margin:8px 0;flex-wrap:wrap}
 #access-panel h3 {margin-top:20px}
@@ -173,6 +178,15 @@ details p {padding-left:16px}
 #traffic-table td,#traffic-table th {text-align:right;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}
 #traffic-table td:first-child,#traffic-table th:first-child {text-align:left}
 #traffic-table th {position:sticky;top:0;background:var(--panel)}
+#report-panel h3 {font-size:15px;margin-top:18px}
+#report-marker {stroke:var(--dim);stroke-dasharray:3 3}
+#report-hour {width:100%;margin-inline:0;accent-color:var(--blue)}
+#report-panel .row {flex-wrap:wrap}
+#report-table {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}
+#report-table :is(td,th) {text-align:right;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}
+#report-table :is(td,th):first-child {text-align:left}
+#report-warning:not(:empty) {padding:8px 12px;color:var(--alert);border-left:3px solid var(--alert);white-space:pre-line}
+#report-processes,#report-speed {max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 #events-list {max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 #rt-check-result {white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 @media (max-width:720px) {.routing-pair,.country-picker {grid-template-columns:1fr}}
