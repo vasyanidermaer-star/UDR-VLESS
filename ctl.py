@@ -396,6 +396,7 @@ def main():
     modes.add_argument("--off", action="store_true")
     modes.add_argument("--config", type=Path, metavar="JSON_FILE")
     modes.add_argument("--refresh", action="store_true")
+    modes.add_argument("--discover-vpn", action="store_true")
     p = sub.add_parser("dns", help="DNS settings and emergency disable")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
@@ -456,6 +457,8 @@ def main():
         elif args.refresh:
             config.refresh_lists()
             print("List refresh requested. Check routing status.")
+        elif args.discover_vpn:
+            print(json.dumps({"subnets": routing.discover_vpn_subnets(BASE)}, indent=2, ensure_ascii=False))
         else:
             view = config.status()
             print(json.dumps({"routing": view["routing"], "routing_status": view["routing_status"]},

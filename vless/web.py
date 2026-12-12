@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, routecheck
+from . import vps, config, diagnostics, bench, routecheck, routing
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -204,6 +204,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, server.job.copy())
             if not post and self.path == "/api/routing/devices":
                 return self.reply(200, {"devices": routecheck.devices()})
+            if not post and self.path == "/api/routing/vpn-subnets":
+                return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
             if not post and self.path == "/api/tools/job":
                 return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
