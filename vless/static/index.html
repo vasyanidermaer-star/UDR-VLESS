@@ -69,7 +69,7 @@
           <p id="profile-result" role="status"></p>
         </form>
       </details>
-      <details class="box tuning">
+      <details class="box tuning" id="subscriptions-panel">
         <summary>Подписки VLESS</summary>
         <form id="sub-create" method="post">
           <div class="tuning-grid">
@@ -82,10 +82,30 @@
         <label>Сохранённая подписка<select id="sub-source"><option value="">Выберите подписку</option></select></label>
         <div class="row"><button id="sub-list" type="button" class="quiet">Показать списки</button><button id="sub-refresh" type="button" class="quiet" disabled>Обновить подписку</button><button id="sub-remove" type="button" class="quiet" disabled>Удалить подписку</button></div>
         <div class="tuning-grid">
+          <label>Профиль для применения<select id="sub-profile"><option value="primary">Основной профиль</option></select></label>
+          <label>Страна<select id="sub-country"><option value="">Все страны</option></select></label>
           <label>Основной сервер<select id="sub-main"><option value="">Выберите узел</option></select></label>
           <label>Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
         </div>
-        <div class="row"><button id="sub-apply" type="button" disabled>Применить к основному профилю</button><span id="sub-result" role="status"></span></div>
+        <label><input type="checkbox" id="sub-follow"> Заменять исчезнувшие узлы после проверки HTTPS через VLESS</label>
+        <p>Автозамена действует только для TLS и REALITY. Страна, подписка и тип подключения должны совпадать.</p>
+        <p id="sub-mode"></p>
+        <div class="row"><button id="sub-apply" type="button" disabled>Применить к профилю</button><button type="button" class="quiet" id="sub-unfollow" disabled>Отключить автозамену</button><span id="sub-result" role="status"></span></div>
+      </details>
+      <details class="box tuning" id="history-panel">
+        <summary>Версии настроек VLESS</summary>
+        <p>Для каждого профиля сохраняются до десяти предыдущих пар серверов и параметров туннелей. Восстановление отключит автоматическую замену узлов. Правила UniFi, DNS и маршрутизация останутся прежними.</p>
+        <label>Профиль и версия<select id="history-list"><option value="">Загрузите список версий</option></select></label>
+        <div class="row actions tuning-actions">
+          <button type="button" class="quiet" id="history-refresh">Обновить список</button>
+          <button type="button" id="history-restore" disabled>Восстановить версию</button>
+        </div>
+        <p>Экспорт содержит секретные ссылки VLESS. Храните файл в защищённом месте.</p>
+        <form id="history-form" method="post">
+          <label>Пароль администратора для экспорта<input id="history-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+          <div class="row actions tuning-actions"><button type="submit" id="history-export" class="quiet" disabled>Скачать JSON</button></div>
+        </form>
+        <p id="history-result" role="status"></p>
       </details>
       <section id="metrics" class="box tuning" hidden>
         <h2>Трафик и ресурсы UDR</h2>

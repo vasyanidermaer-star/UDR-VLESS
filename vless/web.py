@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -79,7 +79,7 @@ class _Auth:
             self.failures.clear()
             self.record = record
 
-    def login(self, ip, user, password):
+    def login(self, ip, user, password, *, check_only=False):
         with self.lock:
             self.refresh()
             now = time.monotonic()
@@ -93,6 +93,8 @@ class _Auth:
                 self.failures[ip] = count + 1, now + 900
                 return 401, ""
             self.failures.pop(ip, None)
+            if check_only:
+                return 200, ""
             if len(self.sessions) >= 16:
                 self.sessions.pop(next(iter(self.sessions)))
             token = secrets.token_hex(32)
@@ -112,7 +114,7 @@ class _Auth:
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in ("main", "backup"):
@@ -216,6 +218,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"devices": routecheck.devices()})
             if not post and self.path == "/api/routing/vpn-subnets":
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
+            if not post and self.path == "/api/history":
+                return self.reply(200, {"versions": versions.listing(server.directory)})
             if not post and self.path == "/api/subscriptions":
                 return self.reply(200, {"sources": subscriptions.list_nodes(directory=server.directory)})
             if not post and self.path == "/api/profiles":
@@ -230,10 +234,12 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/logout":
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")
+            if post and self.path in ("/api/history/export", "/api/history/restore"):
+                return self.history_action(data)
             if post and self.path.startswith("/api/profiles/"):
                 return self.profile_action(self.path.removeprefix("/api/profiles/"), data)
             if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh",
-                                      "/api/subscriptions/remove", "/api/subscriptions/apply"):
+                                      "/api/subscriptions/remove", "/api/subscriptions/apply", "/api/subscriptions/unfollow"):
                 return self.subscription_action(data)
             if post and self.path == "/api/channels/swap":
                 if data:
@@ -280,12 +286,12 @@ class _Handler(BaseHTTPRequestHandler):
                         config.refresh_lists(directory=server.directory)
                         result = {"message": "Обновление запрошено."}
                     else:
-                        versions = self.headers.get_all("If-Match", [])
-                        if len(versions) != 1 or not versions[0]:
+                        etags = self.headers.get_all("If-Match", [])
+                        if len(etags) != 1 or not etags[0]:
                             return self.reply(428, {"error": "Нужна актуальная версия настроек. Обновите страницу."})
                         section = self.path.rsplit("/", 1)[1]
                         update = config.update_dns if section == "dns" else config.update_routing
-                        result = {section: update(data, directory=server.directory, expected=versions[0])}
+                        result = {section: update(data, directory=server.directory, expected=etags[0])}
                 except config.PolicyChanged as exc:
                     return self.reply(412, {"error": str(exc)})
                 except ValueError as exc:
@@ -370,6 +376,28 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
 
+    def history_action(self, data):
+        export = self.path.endswith("/export")
+        fields = {"profile", "version", "password" if export else "current"}
+        if set(data) != fields or not all(isinstance(v, str) for v in data.values()):
+            return self.reply(400, {"error": "Выберите версию VLESS."})
+        server = self.server
+        if not server.updating.acquire(blocking=False):
+            return self.reply(409, {"error": "Дождитесь завершения операции."})
+        try:
+            if export:
+                code, _ = server.auth.login(self.client_address[0], "admin", data["password"], check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                _, pair = versions.selection(server.directory, data["profile"], data["version"])
+                return self.reply(200, pair)
+            versions.restore(data["profile"], data["version"], data["current"], server.directory)
+            return self.reply(200, {})
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        finally:
+            server.updating.release()
+
     def profile_action(self, action, data):
         if not self.server.updating.acquire(blocking=False):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
@@ -388,8 +416,12 @@ class _Handler(BaseHTTPRequestHandler):
         directory = server.directory
         action = self.path.rsplit("/", 1)[1]
         fields = {"set": {"name", "url", "path"}, "refresh": {"name"}, "remove": {"name"},
-                  "apply": {"main", "backup"}}[action]
-        if set(data) != fields or not all(isinstance(value, str) for value in data.values()):
+                  "apply": {"main", "backup"}, "unfollow": {"profile"}}[action]
+        params = dict(data)
+        slot = params.pop("profile", "primary") if action == "apply" else params.get("profile", "primary")
+        follow = params.pop("follow", False) if action == "apply" else False
+        if (set(params) != fields or not all(isinstance(value, str) for value in params.values())
+                or type(follow) is not bool or slot not in ("primary", *profiles.IDS)):
             return self.reply(400, {"error": "Проверьте параметры подписки."})
         if not server.updating.acquire(blocking=False):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
@@ -400,6 +432,10 @@ class _Handler(BaseHTTPRequestHandler):
                 subscriptions.refresh(data["name"], directory)
             elif action == "remove":
                 subscriptions.remove(data["name"], directory)
+            elif action == "unfollow":
+                subscriptions.stop_following(slot, directory)
+            elif follow or slot != "primary":
+                subscriptions.apply(data["main"], data["backup"], slot, follow, directory)
             else:
                 server.configure(*subscriptions.pair(data["main"], data["backup"], directory))
         except ValueError as exc:

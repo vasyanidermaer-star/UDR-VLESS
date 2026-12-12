@@ -39,7 +39,7 @@ class ProfileTest(unittest.TestCase):
             with patch.object(config, "BASE", root), patch.object(config, "RUN", root), \
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]
-        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms", "loss_limit_pct", "quality",
+        self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms", "loss_limit_pct", "quality", "following",
                                       "temporary_priority"})
         self.assertEqual(result["active"], "backup")
         self.assertEqual(result["latency_limit_ms"], 0)

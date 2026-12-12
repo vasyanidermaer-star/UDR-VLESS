@@ -15,11 +15,11 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, web
+from vless import config, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
-         profiles.REGISTRY, subscriptions.REGISTRY, metrics.TOKEN_FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
+         profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
 CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")

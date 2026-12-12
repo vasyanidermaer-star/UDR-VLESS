@@ -101,14 +101,14 @@ def make_link(spec, reply):
     return "vless://%s@%s:%d?%s" % (uid, spec["ip"], spec["port"], urlencode(params))
 
 
-def verify_link(directory, link, wan):
-    """Test REALITY from the router with a short-lived private SOCKS listener.
+def verify_link(directory, link, wan, *, address=None):
+    """Test VLESS from the router with a short-lived private SOCKS listener.
 
     No TUN or routing changes. A successful TCP connect to the VPS or a working
     REALITY target alone does not prove the UUID and the keys are correct.
     """
     srv = links.parse_vless(link)
-    cfg = links.xray_conf("probe", srv, srv["host"], 1400, wan)
+    cfg = links.xray_conf("probe", srv, address or srv["host"], 1400, wan)
     token = secrets.token_hex(24)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -134,6 +134,7 @@ def verify_link(directory, link, wan):
                 else:
                     raise ValueError("Проверка Xray на UDR не запустилась вовремя.")
                 for url in monitor.TARGETS:
+                    start = time.monotonic()
                     try:
                         result = subprocess.run(
                             ["curl", "-q", "--noproxy", "", "--proxy", "socks5h://127.0.0.1:%d" % port,
@@ -141,7 +142,7 @@ def verify_link(directory, link, wan):
                              "-w", "%{http_code}", url],
                             input=('proxy-user = "check:%s"\n' % token).encode(), capture_output=True, timeout=10)
                         if not result.returncode and result.stdout[:1] in (b"2", b"3", b"4"):
-                            return
+                            return max(1, round(1000 * (time.monotonic() - start)))
                     except subprocess.TimeoutExpired:
                         pass
             finally:

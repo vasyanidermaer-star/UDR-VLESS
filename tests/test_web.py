@@ -190,6 +190,28 @@ class TestHTTPS(unittest.TestCase):
             discovery.assert_called_once_with(self.dir)
             self.configure.assert_not_called()
 
+    def test_history_masks_links_rechecks_export_password_and_guards_restore(self):
+        path = "/api/history"
+        self.assertEqual(self.call(path)[0], 401)
+        link = "vless://12345678-1234-1234-1234-123456789abc@192.0.2.15:443?security=tls"
+        config.save(self.dir / "config.json", {"rail": "wgclt1", "main": link,
+                                                "backup": link.replace(".15:", ".20:")})
+        csrf = self.login()
+        code, body = self.call(path)
+        self.assertEqual(code, 200)
+        self.assertNotIn(b"vless://", body)
+        version = json.loads(body)["versions"][0]["version"]
+        data = {"profile": "primary", "version": version}
+        self.assertEqual(self.call(path + "/export", dict(data, password="no"))[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call(path + "/export", dict(data, password="no"))[0], 403)
+        code, body = self.call(path + "/export", dict(data, password="some-test-pass"))
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["main"], link)
+        self.assertIn("no-store", self.received["Cache-Control"])
+        self.assertEqual(self.call(path + "/restore", dict(data, current="stale"))[0], 400)
+        self.assertEqual(self.call(path + "/restore", dict(data, current=version))[0], 400)
+
     def test_subscriptions_require_csrf_and_explicit_apply(self):
         source = {"name": "example", "path": "tunnel", "url": "https://feed.example/?token=private"}
         path = "/api/subscriptions/set"
@@ -212,6 +234,11 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/subscriptions/apply", selected)[0], 200)
             pair.assert_called_once_with("example/1", "example/2", self.dir)
             self.configure.assert_called_once_with("private-main", "private-backup")
+            with patch.object(web.subscriptions, "apply") as apply:
+                for bad in (dict(selected, follow=1), dict(selected, profile="9")):
+                    self.assertEqual(self.call("/api/subscriptions/apply", bad)[0], 400)
+                self.assertEqual(self.call("/api/subscriptions/apply", dict(selected, profile="1", follow=True))[0], 200)
+                apply.assert_called_once_with("example/1", "example/2", "1", True, self.dir)
 
     def test_role_swap_requires_csrf_and_serializes_settings_changes(self):
         path = "/api/channels/swap"

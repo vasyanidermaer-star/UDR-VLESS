@@ -60,6 +60,8 @@ def worker_lock(profile):
 
 
 def set_profile(profile, route, main, backup, *, existing=None):
+    from . import versions
+
     names, _ = layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
@@ -88,6 +90,9 @@ def set_profile(profile, route, main, backup, *, existing=None):
                           for role, server in zip(config.ROLES, config.settings(current))]
         config.check(base, config.render(current, current["ips"], names), names)
         pbr.check_routes(route, names)
+        if main.strip() or backup.strip():
+            current.pop("follow", None)
+        versions.remember(base, profile, previous, current)
         if not previous or not previous.get("enabled"):
             registry[profile] = dict(current, enabled=False)
             config.save(base / REGISTRY, registry)
@@ -119,6 +124,8 @@ def disable(profile, *, rail=None):
 
 
 def swap_roles(profile, *, rail=None):
+    from . import versions
+
     names, _ = layout(profile)
     base = config.BASE
     with (base / ".config.lock").open("a") as lock:
@@ -126,11 +133,14 @@ def swap_roles(profile, *, rail=None):
         registry = read_registry(base)
         swapped = config.reversed_roles(_entry(registry, profile, rail))
         config.check(base, config.render(swapped, swapped["ips"], names), names)
+        versions.remember(base, profile, registry[profile], swapped)
         registry[profile] = swapped
         config.save(base / REGISTRY, registry)
 
 
 def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=None):
+    from . import versions
+
     if latency_limit_ms is None and loss_limit_pct is None:
         raise ValueError("Укажите хотя бы один порог качества.")
     layout(profile)
@@ -146,11 +156,14 @@ def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=Non
         config.latency_limit(entry)
         config.loss_limit(entry)
         if entry != registry[profile]:
+            versions.remember(base, profile, registry[profile], entry)
             registry[profile] = entry
             config.save(base / REGISTRY, registry)
 
 
 def remove(profile, *, rail=None):
+    from . import versions
+
     names, _ = layout(profile)
     base = config.BASE
     with worker_lock(profile), (base / ".config.lock").open("a") as lock:
@@ -160,6 +173,7 @@ def remove(profile, *, rail=None):
         if route["enabled"] or pbr.rail_in_use(route):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
         pbr.cleanup(route, names)
+        versions.forget(base, profile)
         del registry[profile]
         config.save(base / REGISTRY, registry)
 
@@ -186,6 +200,7 @@ def status(directory=None, runtime=None):
                                      if fresh and entry["enabled"] and active in names else None)
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
+        result[profile]["following"] = bool(entry.get("follow"))
         result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
                                         for role, name in zip(config.ROLES, names)}
                                        if fresh and entry["enabled"] else {})

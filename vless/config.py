@@ -161,6 +161,9 @@ def reversed_roles(cfg):
     if not cfg.get("main") or not cfg.get("backup") or not isinstance(ips, list) or len(ips) != 2:
         raise ValueError("Сначала настройте оба канала VLESS.")
     swapped = dict(cfg, main=cfg["backup"], backup=cfg["main"], ips=ips[::-1], preferred="auto")
+    if cfg.get("follow"):
+        swapped["follow"] = {role: cfg["follow"][other] for role, other in zip(ROLES, reversed(ROLES))
+                             if other in cfg["follow"]}
     for role, other in (("mtu_main", "mtu_backup"), ("mtu_backup", "mtu_main")):
         if other in cfg:
             swapped[role] = cfg[other]
@@ -170,19 +173,23 @@ def reversed_roles(cfg):
 
 
 def swap_roles(directory=BASE):
+    from . import versions
+
     target = directory / "config.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = read(target)
         swapped = reversed_roles(old)
         check(directory, render(swapped, swapped["ips"]))
+        versions.remember(directory, "primary", old, swapped)
         save(directory / "previous.json", dict(old, restore_roles=True))
         save(target, swapped)
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
            mtu_backup=None, preferred=None, latency_limit_ms=None, loss_limit_pct=None, rollback=False,
-           directory=BASE, expected=None, planned_ips=None):
+           directory=BASE, expected=None, planned_ips=None, follow=None):
+    from . import versions
     from .profiles import check_primary_endpoints, read_registry, require_available
 
     target = directory / "config.json"
@@ -252,11 +259,18 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
             else:
                 ips = [link_ip(key, cfg[key], server["host"], snapshot)
                        for key, server in zip(ROLES, servers)]
+            if follow and not all(routeconfig.public4(ip) for ip in ips):
+                raise ValueError("Для автозамены нужны серверы с публичными адресами IPv4.")
             cfg["ips"] = ips
             if registry:
                 check_primary_endpoints(ips)
             check(directory, render(cfg, ips))
+        if rollback or main or backup:
+            cfg.pop("follow", None)
+        if follow:
+            cfg["follow"] = follow
         if cfg != old:
+            versions.remember(directory, "primary", old, cfg)
             if old.get("main") and any(cfg[k] != old[k] for k in ROLES):
                 save(previous, dict(old, restore_roles=True) if restore_roles else old)
             save(target, cfg)
@@ -349,7 +363,7 @@ def status(directory=BASE, runtime=RUN):
     fresh = (bool(cfg) and version == current == state.get("generation")
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
-               running=fresh, active=state.get("active") if fresh else None,
+               following=bool(cfg.get("follow")), running=fresh, active=state.get("active") if fresh else None,
                preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
                temporary_priority=priority.public(priority.current(runtime, current, time.monotonic())) if fresh else None,
                telemetry=state.get("telemetry") if fresh else None,
