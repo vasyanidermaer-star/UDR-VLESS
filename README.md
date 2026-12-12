@@ -8,6 +8,21 @@
 
 Самостоятельный форк [stebasha/UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с историей оригинальной ветки [main до df19455](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). Взяты за основу импорт VLESS и настройка Xray, обработка интерфейсов TUN, обнаружение таблицы и метки UniFi, схема переключения и защиты. Установщик, служба и панель рассчитаны на одну пару VLESS. Серверный мастер этого форка разворачивает VLESS TCP с REALITY и XTLS Vision. Компоненты AmneziaWG, подписки и дополнительные сервисы оригинала исключены.
 
+## 1.6.0-rc.3 · подписки VLESS
+
+Подписка может содержать обычный список ссылок `vless://` или тот же список в Base64. Управлять источниками и выбирать серверы для основного профиля можно в панели «Подписки VLESS». URL HTTPS на порту 443 вводится скрыто. По умолчанию загрузка идёт через активный основной профиль с резервным запросом через WAN. Используйте `--path tunnel`, если WAN для подписки использовать нельзя.
+
+```bash
+udr-vless subscriptions set provider --path auto
+udr-vless subscriptions list provider
+udr-vless subscriptions list provider --country NL
+udr-vless subscriptions refresh provider
+udr-vless subscriptions apply --main provider/ID1 --backup provider/ID2
+udr-vless subscriptions apply --profile 1 --main provider/ID1 --backup provider/ID2
+```
+
+Для выбора узлов подставьте ID из списка. `--profile` указывает существующий дополнительный профиль, без него меняется основная пара. Загрузки обновляются раз в сутки, а при сбое сохраняется предыдущий список. Действующие каналы меняются только командой `apply`. Удаление источника через `subscriptions remove provider` сохраняет ранее выбранные каналы. Ссылки и URL с токенами хранятся в закрытом `subscriptions.json` и входят в резервную копию установщика.
+
 ## 1.6.0-rc.2 · обнаружение клиентов VPN-сервера
 
 В настройках маршрутизации теперь можно найти IPv4-подсети WireGuard Server и Teleport и добавить выбранные в форму. Команда `udr-vless routing --discover-vpn` выводит те же предложения в JSON. Сканирование читает таблицу маршрутов и не применяет настройки. Если Teleport объявил только маршрут отдельного клиента, в списке будет его адрес с маской `/32`.

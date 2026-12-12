@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, routecheck, routing
+from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -206,6 +206,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"devices": routecheck.devices()})
             if not post and self.path == "/api/routing/vpn-subnets":
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
+            if not post and self.path == "/api/subscriptions":
+                return self.reply(200, {"sources": subscriptions.list_nodes(directory=server.directory)})
             if not post and self.path == "/api/tools/job":
                 return self.reply(200, server.tool_job.copy())
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
@@ -213,6 +215,9 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/logout":
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")
+            if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh",
+                                      "/api/subscriptions/remove", "/api/subscriptions/apply"):
+                return self.subscription_action(data)
             if post and self.path == "/api/vps/scan":
                 if not server.scanning.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
@@ -326,6 +331,31 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "Страница не найдена."})
         except Exception:
             return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
+
+    def subscription_action(self, data):
+        server = self.server
+        directory = server.directory
+        action = self.path.rsplit("/", 1)[1]
+        fields = {"set": {"name", "url", "path"}, "refresh": {"name"}, "remove": {"name"},
+                  "apply": {"main", "backup"}}[action]
+        if set(data) != fields or not all(isinstance(value, str) for value in data.values()):
+            return self.reply(400, {"error": "Проверьте параметры подписки."})
+        if not server.updating.acquire(blocking=False):
+            return self.reply(409, {"error": "Дождитесь завершения операции."})
+        try:
+            if action == "set":
+                subscriptions.set_source(data["name"], data["url"], data["path"], directory)
+            elif action == "refresh":
+                subscriptions.refresh(data["name"], directory)
+            elif action == "remove":
+                subscriptions.remove(data["name"], directory)
+            else:
+                server.configure(*subscriptions.pair(data["main"], data["backup"], directory))
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        finally:
+            server.updating.release()
+        return self.reply(200, {})
 
 
 class _Panel(ThreadingHTTPServer):

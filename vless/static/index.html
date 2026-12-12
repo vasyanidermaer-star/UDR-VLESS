@@ -35,6 +35,24 @@
         <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
       </div>
       <div id="channels" class="grid"></div>
+      <details class="box tuning">
+        <summary>Подписки VLESS</summary>
+        <form id="sub-create" method="post">
+          <div class="tuning-grid">
+            <label>Имя подписки<input id="sub-name" required pattern="[a-z0-9][a-z0-9_\-]{0,23}" maxlength="24"></label>
+            <label>HTTPS URL<input id="sub-url" type="password" autocomplete="off" required maxlength="1024"></label>
+            <label>Загрузка<select id="sub-path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+          </div>
+          <div class="row"><button id="sub-save" type="submit">Загрузить и сохранить</button></div>
+        </form>
+        <label>Сохранённая подписка<select id="sub-source"><option value="">Выберите подписку</option></select></label>
+        <div class="row"><button id="sub-list" type="button" class="quiet">Показать списки</button><button id="sub-refresh" type="button" class="quiet" disabled>Обновить подписку</button><button id="sub-remove" type="button" class="quiet" disabled>Удалить подписку</button></div>
+        <div class="tuning-grid">
+          <label>Основной сервер<select id="sub-main"><option value="">Выберите узел</option></select></label>
+          <label>Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
+        </div>
+        <div class="row"><button id="sub-apply" type="button" disabled>Применить к основному профилю</button><span id="sub-result" role="status"></span></div>
+      </details>
       <section id="metrics" class="box tuning" hidden>
         <h2>Трафик и ресурсы UDR</h2>
         <p id="resource-summary">Нет данных.</p>

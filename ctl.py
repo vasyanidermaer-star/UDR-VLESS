@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles
+from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profiles, subscriptions
 from vless.config import BASE, read, save
 
 
@@ -369,6 +369,20 @@ def main():
     add.add_argument("--rail", required=True)
     for action in ("disable", "remove"):
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
+    feeds = sub.add_parser("subscriptions", help="Подписки и выбор узлов VLESS")
+    feed_actions = feeds.add_subparsers(dest="action", required=True)
+    feed_set = feed_actions.add_parser("set")
+    feed_set.add_argument("name")
+    feed_set.add_argument("--path", choices=subscriptions.PATHS, default="auto")
+    feed_list = feed_actions.add_parser("list")
+    feed_list.add_argument("name", nargs="?")
+    feed_list.add_argument("--country", metavar="CC", type=str.upper)
+    for action in ("refresh", "remove"):
+        feed_actions.add_parser(action).add_argument("name")
+    feed_apply = feed_actions.add_parser("apply")
+    feed_apply.add_argument("--main", required=True, metavar="NAME/ID")
+    feed_apply.add_argument("--backup", required=True, metavar="NAME/ID")
+    feed_apply.add_argument("--profile", choices=profiles.IDS)
     p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
@@ -431,6 +445,27 @@ def main():
             profiles.disable(args.id)
         elif args.action == "remove":
             profiles.remove(args.id)
+    elif args.cmd == "subscriptions":
+        if args.action == "set":
+            result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path)
+        elif args.action == "refresh":
+            result = subscriptions.refresh(args.name)
+        elif args.action == "list":
+            result = subscriptions.list_nodes(args.name, args.country)
+        elif args.action == "remove":
+            subscriptions.remove(args.name)
+            result = {"removed": args.name}
+        else:
+            main_link, backup_link = subscriptions.pair(args.main, args.backup)
+            if args.profile:
+                entry = profiles.read_registry().get(args.profile)
+                if not entry:
+                    raise ValueError("Сначала создайте профиль UniFi PBR.")
+                profiles.set_profile(args.profile, choose_rail(entry["rail"]), main_link, backup_link)
+            else:
+                config.update(main_link, backup_link)
+            result = {"profile": args.profile or "primary", "updated": True}
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.cmd == "configure":
         change_links()
     elif args.cmd == "vps":
