@@ -159,6 +159,20 @@ class TestHTTPS(unittest.TestCase):
             pair.assert_called_once_with("example/1", "example/2", self.dir)
             self.configure.assert_called_once_with("private-main", "private-backup")
 
+    def test_role_swap_requires_csrf_and_serializes_settings_changes(self):
+        path = "/api/channels/swap"
+        with patch.object(web.config, "swap_roles") as swap:
+            self.assertEqual(self.call(path, {})[0], 401)
+            csrf = self.login()
+            self.assertEqual(self.call(path, {})[0], 403)
+            self.headers["X-CSRF"] = csrf
+            self.assertEqual(self.call(path, {"unexpected": True})[0], 400)
+            with self.panel.updating:
+                self.assertEqual(self.call(path, {})[0], 409)
+            swap.assert_not_called()
+            self.assertEqual(self.call(path, {})[0], 200)
+            swap.assert_called_once_with(self.dir)
+
     def test_tuning_api_validation_and_lock(self):
         data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup"}
         self.assertEqual(self.call("/api/tuning", data)[0], 401)

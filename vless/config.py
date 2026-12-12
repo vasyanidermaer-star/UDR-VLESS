@@ -19,6 +19,7 @@ NAMES = ("vlmain", "vlbackup")
 ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
 TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/27")
+ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred")
 
 
 def read(path, default=None):
@@ -143,6 +144,30 @@ def check(directory, configs, names=NAMES):
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
+def reversed_roles(cfg):
+    ips = cfg.get("ips")
+    if not cfg.get("main") or not cfg.get("backup") or not isinstance(ips, list) or len(ips) != 2:
+        raise ValueError("Сначала настройте оба канала VLESS.")
+    swapped = dict(cfg, main=cfg["backup"], backup=cfg["main"], ips=ips[::-1], preferred="auto")
+    for role, other in (("mtu_main", "mtu_backup"), ("mtu_backup", "mtu_main")):
+        if other in cfg:
+            swapped[role] = cfg[other]
+        else:
+            swapped.pop(role, None)
+    return swapped
+
+
+def swap_roles(directory=BASE):
+    target = directory / "config.json"
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = read(target)
+        swapped = reversed_roles(old)
+        check(directory, render(swapped, swapped["ips"]))
+        save(directory / "previous.json", dict(old, restore_roles=True))
+        save(target, swapped)
+
+
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
            mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None,
            planned_ips=None):
@@ -179,12 +204,21 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         preference(cfg)
         tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred))
         snapshot = old
+        restore_roles = False
         if rollback:
             snapshot = read(previous, {})
             if not isinstance(snapshot, dict) or not all(
                     isinstance(snapshot.get(k), str) and snapshot[k].strip() for k in ROLES):
                 raise ValueError("Нет предыдущей пары серверов.")
             main, backup = snapshot["main"], snapshot["backup"]
+            restore_roles = snapshot.get("restore_roles") is True
+            if restore_roles:
+                for key in ROLE_SETTINGS:
+                    if key in snapshot:
+                        cfg[key] = snapshot[key]
+                    else:
+                        cfg.pop(key, None)
+                preference(cfg)
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
         if cfg["main"] or cfg["backup"] or (route is None and (not tuning or main or backup or rollback)):
             servers = settings(cfg)
@@ -205,7 +239,7 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
             check(directory, render(cfg, ips))
         if cfg != old:
             if old.get("main") and any(cfg[k] != old[k] for k in ROLES):
-                save(previous, old)
+                save(previous, dict(old, restore_roles=True) if restore_roles else old)
             save(target, cfg)
         return cfg
 

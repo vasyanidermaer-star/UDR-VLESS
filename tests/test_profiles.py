@@ -53,3 +53,25 @@ class ProfileTest(unittest.TestCase):
                     profiles.remove("1")
                 cleanup.assert_not_called()
                 self.assertIn("1", profiles.read_registry(root))
+
+    def test_swap_keeps_disabled_profile_and_main_configuration(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            primary = {"main": "unrelated-profile"}
+            config.save(root / "config.json", primary)
+            entry = {"rail": "wgclt2", "wan": "eth3", "table": 179, "enabled": False,
+                     "mark": "0x21680000/0x3ffe0000", "ips": ["192.0.2.10", "192.0.2.20"],
+                     "mtu_backup": 1320, "preferred": "backup"}
+            for role, address in zip(config.ROLES, entry["ips"]):
+                entry[role] = "vless://12345678-1234-1234-1234-123456789abc@" + address + ":443?security=tls"
+            config.save(root / profiles.REGISTRY, {"1": entry})
+            with patch.object(config, "BASE", root), patch.object(config, "check") as check:
+                profiles.swap_roles("1")
+                check.assert_called_once()
+            after = profiles.read_registry(root)["1"]
+            self.assertEqual(config.read(root / "config.json"), primary)
+            self.assertFalse(after["enabled"])
+            self.assertEqual(after["mark"], entry["mark"])
+            self.assertEqual(after["main"], entry["backup"])
+            self.assertEqual(after["mtu_main"], 1320)
+            self.assertEqual(after["preferred"], "auto")

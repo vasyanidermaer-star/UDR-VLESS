@@ -82,7 +82,7 @@
           <label>Возврат на приоритетный, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
           <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
         </fieldset>
-        <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
+        <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="button" class="quiet" id="tuning-swap" disabled>Поменять роли</button><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
       </form>
       <form id="routing-config" class="box tuning" method="post" hidden>
         <h2>Маршрутизация · списки, GeoIP и исключения</h2>
