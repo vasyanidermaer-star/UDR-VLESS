@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control
+from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -328,7 +328,9 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/tools/start":
                 kind, role = data.get("kind"), data.get("role")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
-                if (kind not in ("diagnose", "speed", "mtu") or role not in config.ROLES
+                if (kind not in ("diagnose", "speed", "mtu", "bulk")
+                        or (kind == "bulk" and set(data) != {"kind"})
+                        or (kind != "bulk" and role not in config.ROLES)
                         or type(streams) is not int or streams not in bench.STREAMS
                         or type(mib) is not int or mib not in bench.SIZES
                         or mode not in ("", "bbr", "cubic")
@@ -409,6 +411,9 @@ class _Panel(ThreadingHTTPServer):
             if kind == "diagnose":
                 progress("Проверяю HTTPS, DNS через UDP и внешний IPv4…")
                 result = diagnostics.diagnose(role)
+            elif kind == "bulk":
+                progress("Проверяю полную загрузку через каналы всех включённых профилей…")
+                result = bulkcheck.run(mib=3, samples=1, timeout=12)
             elif kind == "speed":
                 progress("Замер загрузки и отдачи через выбранный TUN…")
                 cfg = config.read(self.directory / "config.json")
@@ -435,8 +440,10 @@ class _Panel(ThreadingHTTPServer):
                                                 for m, row in pair.items()}
             else:
                 result = diagnostics.tune(role, progress)
-            self.tool_job = dict(running=False, ok=True, kind=kind, role=role,
-                                 message="Тест завершён.", result=result)
+            ok = result["ok"] if kind == "bulk" else True
+            message = "Тест завершён." if ok else "Часть загрузок завершилась с ошибкой."
+            self.tool_job = dict(running=False, ok=ok, kind=kind, role=role,
+                                 message=message, result=result)
         except ValueError as exc:
             self.tool_job = dict(running=False, ok=False, kind=kind, role=role, message=str(exc))
         except Exception:

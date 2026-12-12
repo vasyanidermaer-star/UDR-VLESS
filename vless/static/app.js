@@ -210,14 +210,16 @@ function showMetrics(data) {
 }
 function toolButtons() {
   const kind = el("tool-kind").value, role = el("tool-role").value;
+  el("tool-role-label").hidden = kind === "bulk";
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
   const inactive = latest?.active && latest.active !== (role === "main" ? "vlmain" : "vlbackup");
-  el("tool-start").disabled = occupied() || !latest?.running || !latest?.[role]?.host ||
+  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !latest?.[role]?.host) ||
     (kind === "mtu" && (!inactive || !latest?.[role === "main" ? "backup" : "main"]?.ok));
   el("tool-hint").textContent = kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
+    kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый основной и резервный канал." :
     "UDP DNS проверяется запросом к 1.1.1.1:53, отдельно от HTTPS и внешнего IP.";
 }
 function showTool(job) {
@@ -234,6 +236,24 @@ function showTool(job) {
     r.samples.forEach(s => lines.push(s.streams + " соедин. · " + s.mbps + " Мбит/с · " + s.seconds + " с · CPU " + s.cpu + "%"));
     lines.push("Отдача (1 соединение): " + (r.upload_mbps == null ? "нет подтверждения" : r.upload_mbps + " Мбит/с"), "Ускорение: " + r.ratio + "×");
     if (r.comparison) for (const [mode,row] of Object.entries(r.comparison)) lines.push(mode.toUpperCase()+" (метка оператора): "+row.download_mbps+" / "+(row.upload_mbps ?? "—")+" Мбит/с");
+  }
+  if (r && job.kind === "bulk") {
+    const errors = {timeout:"таймаут", incomplete:"неполная загрузка", no_fresh_state:"нет свежих данных",
+      tunnel_changed:"туннель изменился", curl_unavailable:"curl недоступен",
+      curl_failed:"ошибка запроса", invalid_result:"нет результата"};
+    for (const [id, channels] of Object.entries(r.profiles)) {
+      lines.push("", id === "primary" ? "Основной профиль" : "Профиль " + id);
+      for (const [role, samples] of Object.entries(channels)) {
+        for (const sample of samples) {
+          const parts = [names[role], mibText(sample.received) + " из " + mibText(r.bytes)];
+          if (sample.seconds != null) parts.push(sample.seconds + " с");
+          if (sample.first_byte_seconds != null) parts.push("первый байт " + sample.first_byte_seconds + " с");
+          if (sample.http) parts.push("HTTP " + sample.http);
+          if (!sample.ok) parts.push(errors[sample.error] || "сбой");
+          lines.push(parts.join(" · "));
+        }
+      }
+    }
   }
   if (r && job.kind === "mtu") {
     r.samples.forEach(s => lines.push("MTU " + s.mtu + ": " + (s.mbps == null ? "нет результата" : s.mbps + " Мбит/с · HTTPS " + s.https_ms + " мс · DNS " + s.udp_dns_ok + "/3")));
@@ -966,7 +986,8 @@ el("tools").oninput = toolButtons;
 el("tools").onsubmit = async event => {
   event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
   const kind = el("tool-kind").value, role = el("tool-role").value;
-  const request = {kind,role,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
+  const request = kind === "bulk" ? {kind} :
+    {kind,role,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
   if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   el("tool-result").textContent="Запускаю…";

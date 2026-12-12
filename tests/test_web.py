@@ -385,6 +385,20 @@ class TestHTTPS(unittest.TestCase):
             code, body = self.call("/api/tools/job")
             self.assertEqual(code, 200)
             self.assertTrue(json.loads(body)["result"]["udp_dns"])
+        self.assertEqual(self.call("/api/tools/start", {"kind": "bulk", "url": "https://example.com"})[0], 400)
+        sample = {"ok": False, "http": 200, "received": 2000000, "seconds": 12,
+                  "first_byte_seconds": 1.1, "error": "timeout"}
+        report = {"ok": False, "bytes": 3145728, "profiles": {"1": {"backup": [sample]}}}
+        with patch("vless.web.bulkcheck.run", return_value=report) as run:
+            self.assertEqual(self.call("/api/tools/start", {"kind": "bulk"})[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            result = json.loads(body)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["result"], report)
+            run.assert_called_once_with(mib=3, samples=1, timeout=12)
 
     def test_vps_access_control_and_scan(self):
         host = {"host": "192.0.2.20", "ssh_port": 2222}
