@@ -1,8 +1,8 @@
 """Read-only, shareable checks for the running UDR-VLESS installation."""
 
-import json
 import platform
 import re
+import secrets
 import shlex
 import subprocess
 import time
@@ -58,16 +58,7 @@ CAUSES = {
 
 
 def _lookup(cfg, active):
-    # fibmatch returns the actual route selected by the kernel without sending traffic.
-    raw = pbr._run("ip", "-j", "-4", "-N", "route", "get", "192.0.2.1",
-                   "mark", cfg["mark"].split("/", 1)[0], "fibmatch")
-    routes = json.loads(raw)
-    if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
-        return False
-    entry = routes[0]
-    return (entry.get("dev") == active and entry.get("dst") == "default"
-            and str(entry.get("table")) == str(cfg["table"])
-            and str(entry.get("protocol")) == pbr.PROTO and entry.get("metric") == pbr.METRIC)
+    return pbr.effective_route(cfg, active)
 
 
 def _firewall_snapshot():
@@ -82,38 +73,16 @@ def _firewall_snapshot():
     return snapshot
 
 
-def _comment(args):
-    for at in range(len(args) - 3):
-        if args[at:at + 3] == ["-m", "comment", "--comment"]:
-            return args[at + 3], args[:at] + args[at + 4:]
-    return "", args
-
-
-def _normalize(args):
-    args = list(args)
-    try:
-        if "--mark" in args:
-            index = args.index("--mark") + 1
-            args[index] = pbr._mark(args[index])
-        for option in ("--ctstate", "--tcp-flags"):
-            if option in args:
-                index = args.index(option) + 1
-                args[index] = ",".join(sorted(args[index].split(",")))
-    except (IndexError, RuntimeError):
-        return None
-    return args
-
-
 def _firewall_checks(cfg, active, names, snapshot):
     result = {"guard_ipv4": False}
     tag = pbr.firewall_tag(cfg)
     for tool, table, chain, specs in pbr.firewall_rules(cfg, active, names):
         key = (tool, table, chain)
-        expected = [(label, _normalize(spec.split())) for label, spec in specs]
+        expected = [(label, pbr.normalize_rule(spec.split())) for label, spec in specs]
         found, head = [], True
         at_dns = table == "mangle"
         for args in snapshot[key]:
-            label, rule = _comment(args)
+            label, rule = pbr.split_comment(args)
             if at_dns and pbr.DNS_GUARD_LABEL.fullmatch(label) and rule[-2:] == ["-j", "DROP"]:
                 continue
             at_dns = False
@@ -121,11 +90,56 @@ def _firewall_checks(cfg, active, names, snapshot):
                 head = False
             if label.startswith(tag):
                 name = label.removeprefix(tag).partition(".")[2]
-                found.append((head, name, _normalize(rule)))
+                found.append((head, name, pbr.normalize_rule(rule)))
         result[CHAINS[key]] = found == [(True, name, args) for name, args in expected]
         if CHAINS[key] == "forward_ipv4":
             result["guard_ipv4"] = (True, *expected[-1]) in found
     return result
+
+
+def duplicate_rules(cfg, snapshot):
+    """Count repeated managed actions, ignoring the generation of replaced rules."""
+    tag = pbr.firewall_tag(cfg)
+    counts = {}
+    for key, entries in snapshot.items():
+        labels = []
+        for args in entries:
+            label, _ = pbr.split_comment(args)
+            if label.startswith(tag) and pbr.FIREWALL_LABEL.fullmatch(label):
+                labels.append(label[len(tag):].partition(".")[2])
+        counts[CHAINS[key]] = len(labels) - len(set(labels))
+    return counts
+
+
+def dedup(directory=config.BASE, runtime=config.RUN, timeout=25):
+    """Run repairs through the worker that owns each mark. Never write a stale route from CLI."""
+    before = report(directory, runtime)
+    if not before["service_active"] or "primary" not in before["profiles"]:
+        raise ValueError("Для исправления запустите службу UDR-VLESS.")
+    pending = {}
+    token = secrets.token_hex(16)
+    for slot, profile in before["profiles"].items():
+        if profile.get("detached"):
+            continue
+        base = runtime if slot == "primary" else runtime / ("profile-" + slot)
+        if not base.is_dir():
+            raise ValueError("Нет рабочего каталога монитора для профиля " + slot)
+        config.save(base / "repair.json", {"token": token})
+        pending[slot] = base
+    deadline = time.monotonic() + timeout
+    while pending and time.monotonic() < deadline:
+        for slot, base in list(pending.items()):
+            if config.read(base / "state.json", {}).get("repaired") == token:
+                del pending[slot]
+        if pending:
+            time.sleep(.25)
+    after = report(directory, runtime)
+    unchanged = before["profiles"].keys() == after["profiles"].keys()
+    def summary(result):
+        return {key: view.get("duplicates", {}) for key, view in result["profiles"].items()}
+    return {"ok": unchanged and not pending and after["ok"], "unconfirmed": sorted(pending),
+            "before": summary(before), "after": summary(after),
+            "issues": {slot: view["issues"] for slot, view in after["profiles"].items() if view["issues"]}}
 
 
 def _route(cfg, names, state, enabled, generation, snapshot):
@@ -163,6 +177,7 @@ def _route(cfg, names, state, enabled, generation, snapshot):
             result["effective_route"] = _lookup(route, active)
         except (RuntimeError, ValueError):
             result["effective_route"] = False
+    result["duplicates"] = duplicate_rules(route, snapshot)
     result.update(_firewall_checks(route, active if active in names else None, names, snapshot))
     if enabled and not result["active"]:
         result["issues"].append("no_active_channel" if fresh else "stale_monitor")

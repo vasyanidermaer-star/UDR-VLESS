@@ -7,7 +7,7 @@ let previousJob = null;
 let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
 let profileView = null, profileLoading = false;
 const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input",
-  preferred:"preferred-input", latency_limit_ms:"latency-limit"};
+  preferred:"preferred-input", latency_limit_ms:"latency-limit", loss_limit_pct:"loss-limit"};
 const tuningDirty = new Set();
 const occupied = () => busy || running || toolRunning;
 const dnsBools = ["intercept","router","block_dot","cloud"];
@@ -173,7 +173,7 @@ function tuningButtons() {
 function showTuning(data) {
   el("tuning").hidden = !data.rail;
   tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover,
-    preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0} : null;
+    preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0, loss_limit_pct:data.loss_limit_pct ?? 0} : null;
   if (tuningSaved) for (const [k,id] of Object.entries(tuningIds)) if (!tuningDirty.has(k)) el(id).value = tuningSaved[k];
 }
 const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : "—";
@@ -200,7 +200,7 @@ function showMetrics(data) {
     }
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
-  const reason = {quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
+  const reason = {loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
     temporary:"временный приоритет",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
@@ -513,13 +513,14 @@ function profileButtons() {
   fields.disabled = disabled;
   el("profile-refresh").disabled = locked;
   el("profile-rail").disabled = Boolean(row);
-  el("profile-latency").disabled = !row;
+  el("profile-loss").disabled = el("profile-latency").disabled = !row;
   for (const role of ["main", "backup"]) el("profile-" + role).required = !row;
   const hasLinks = ["main", "backup"].some(role => el("profile-" + role).value.trim());
   el("profile-save").disabled = disabled || !el("profile-rail").value || (row?.enabled && !hasLinks);
   el("profile-save").textContent = row && !row.enabled ? "Включить профиль" : "Сохранить профиль";
   el("profile-quality").disabled = disabled || !row || !el("profile-latency").validity.valid ||
-    el("profile-latency").valueAsNumber === row.latency_limit_ms;
+    !el("profile-loss").validity.valid || (el("profile-latency").valueAsNumber === (row.latency_limit_ms ?? 0) &&
+      el("profile-loss").valueAsNumber === (row.loss_limit_pct ?? 0));
   el("profile-swap").disabled = disabled || !row;
   el("profile-disable").disabled = disabled || !row?.enabled;
   el("profile-remove").disabled = disabled || !row || row.enabled;
@@ -559,11 +560,20 @@ async function changePrimaryPriority(clear) {
   }
 }
 
+function probeSummary(sample) {
+  if (!sample?.samples) return "";
+  return "Ошибки HTTPS " + sample.failed + " из " + sample.samples + " (" + sample.loss_pct + "%)" +
+    (sample.retry_in ? " · повтор через " + sample.retry_in + " с" : "");
+}
+
 function showProfileSelection() {
   const row = selectedProfile();
   const rails = row ? [row.rail] : profileView.rails;
   el("profile-rail").replaceChildren(...rails.map(rail => new Option(rail, rail)));
   el("profile-latency").value = row?.latency_limit_ms ?? 0;
+  el("profile-loss").value = row?.loss_limit_pct ?? 0;
+  el("profile-samples").textContent = ["main", "backup"].filter(role => row?.quality?.[role]?.samples)
+    .map(role => names[role] + " · " + probeSummary(row.quality[role])).join(" / ");
   el("profile-main").value = el("profile-backup").value = "";
   el("profile-status").textContent = row
     ? (row.enabled ? "Включён · " + (row.active ? "Канал: " + names[row.active] : "Ожидает туннель") :
@@ -636,7 +646,8 @@ el("profiles-form").onsubmit = event => {
   changeProfile("set", {main, backup, existing:Boolean(row)}, "Профиль сохранён.");
 };
 el("profile-quality").onclick = () => changeProfile("quality",
-  {latency_limit_ms:el("profile-latency").valueAsNumber}, "Порог задержки сохранён.");
+  {latency_limit_ms:el("profile-latency").valueAsNumber,
+    loss_limit_pct:el("profile-loss").valueAsNumber}, "Пороги качества сохранены.");
 el("profile-priority-set").onclick = () => changeProfile("priority", priorityFields("profile", false),
   "Команда принята. Дождитесь следующей пробы.");
 el("profile-priority-clear").onclick = () => changeProfile("priority", priorityFields("profile", true),
@@ -757,6 +768,7 @@ function display(data) {
     card.querySelector(".address").textContent = item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
     card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
+    card.querySelector(".probe-details").textContent = probeSummary(item.quality);
     const mtu = card.querySelector(".mtu-details");
     mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
     mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;

@@ -111,6 +111,10 @@ def preference(cfg):
     return value
 
 
+def loss_limit(cfg):
+    return integer(cfg.get("loss_limit_pct", 0), 0, 100, "Порог неудачных проб HTTPS, %")
+
+
 def latency_limit(cfg):
     return integer(cfg.get("latency_limit_ms", 0), 0, MAX_LATENCY_MS, "Порог задержки, мс")
 
@@ -177,8 +181,8 @@ def swap_roles(directory=BASE):
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
-           mtu_backup=None, preferred=None, latency_limit_ms=None, rollback=False, directory=BASE, expected=None,
-           planned_ips=None):
+           mtu_backup=None, preferred=None, latency_limit_ms=None, loss_limit_pct=None, rollback=False,
+           directory=BASE, expected=None, planned_ips=None):
     from .profiles import check_primary_endpoints, read_registry, require_available
 
     target = directory / "config.json"
@@ -212,8 +216,12 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         preference(cfg)
         if latency_limit_ms is not None:
             cfg["latency_limit_ms"] = latency_limit_ms
+        if loss_limit_pct is not None:
+            cfg["loss_limit_pct"] = loss_limit_pct
         latency_limit(cfg)
-        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred, latency_limit_ms))
+        loss_limit(cfg)
+        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred,
+                                              latency_limit_ms, loss_limit_pct))
         snapshot = old
         restore_roles = False
         if rollback:
@@ -342,7 +350,7 @@ def status(directory=BASE, runtime=RUN):
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
     out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
                running=fresh, active=state.get("active") if fresh else None,
-               preferred=preference(cfg), latency_limit_ms=latency_limit(cfg),
+               preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
                temporary_priority=priority.public(priority.current(runtime, current, time.monotonic())) if fresh else None,
                telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
@@ -355,6 +363,7 @@ def status(directory=BASE, runtime=RUN):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
         ms = state.get("latency", {}).get(name) if fresh else None
         view.update(ok=(ms is not None) if fresh and server else None, ms=ms,
+                    quality=state.get("quality", {}).get(name) if fresh and server else None,
                     mtu=mtu_for(cfg, role),
                     mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view

@@ -108,6 +108,14 @@ def scenario():
         try:
             wait_active(names[0])
             assert all((Path("/sys/class/net") / name).exists() for name in names)
+            # A higher-priority policy can override a correctly installed default.
+            cmd("ip", "-4", "rule", "add", "priority", "998", "fwmark", ROUTE["mark"], "lookup", "main")
+            wait_active(None, "routing")
+            assert config.read(state)["pbr_ok"] is False
+            assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+            assert "-j DROP" in cmd("iptables", "-S", "FORWARD")
+            cmd("ip", "-4", "rule", "del", "priority", "998")
+            wait_active(names[0])
             saved_registry = registry.read_bytes()
             action("priority", role="backup", seconds=60)
             wait_active(names[1], "temporary")

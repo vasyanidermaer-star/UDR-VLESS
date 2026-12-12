@@ -24,6 +24,7 @@ class SelfTest(unittest.TestCase):
         chain[1][chain[1].index("--ctstate") + 1] = "ESTABLISHED,RELATED"
         self.assertTrue(all(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot).values()))
         chain.append(chain[-1])
+        self.assertEqual(selftest.duplicate_rules(CFG, snapshot)["forward_ipv4"], 1)
         self.assertFalse(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)["forward_ipv4"])
         chain.pop()
         chain.insert(0, ["-j", "ACCEPT"])
@@ -31,6 +32,22 @@ class SelfTest(unittest.TestCase):
         chain.pop(0)
         chain[-1].insert(chain[-1].index("--mark"), "!")
         self.assertFalse(selftest._firewall_checks(CFG, "vlmain", config.NAMES, snapshot)["guard_ipv4"])
+
+    def test_dedup_needs_fresh_acknowledgement_from_all_monitors(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "profile-1").mkdir()
+            status = {"service_active": True, "ok": True, "profiles": {
+                "primary": {"duplicates": {}, "issues": []},
+                "1": {"duplicates": {}, "issues": []}, "2": {"detached": True, "issues": []}}}
+            with patch.object(selftest, "report", return_value=status), \
+                    patch.object(selftest.secrets, "token_hex", return_value="a" * 32):
+                self.assertFalse(selftest.dedup(root, root, timeout=0)["ok"])
+                for base in (root, root / "profile-1"):
+                    token = config.read(base / "repair.json")["token"]
+                    config.save(base / "state.json", {"repaired": token})
+                self.assertTrue(selftest.dedup(root, root)["ok"])
+                self.assertFalse((root / "profile-2").exists())
 
     def test_tcp_mss_can_follow_dns_guards_and_nat_is_checked_independently(self):
         snapshot = firewall()

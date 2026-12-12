@@ -3,7 +3,7 @@ import os
 import socket
 import ssl
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from vless import monitor
 from vless.monitor import BACKUP, MAIN, Failover
@@ -128,6 +128,98 @@ class LatencyFailoverTest(unittest.TestCase):
             self.assertEqual(self.choose(1700, 100, now, limit=900), MAIN)
         self.policy.reset_quality()
         self.assertEqual(self.choose(1700, 100, 50, limit=900), MAIN)
+
+
+class QualityWindowTest(unittest.TestCase):
+    def test_only_real_samples_and_short_lived_history(self):
+        window = monitor.ProbeWindow()
+        for i in range(22):
+            window.observe(i * 5, None if i % 3 == 0 else 10, [])
+        self.assertEqual(window.stats(106), {"failed": 7, "samples": 20, "loss_pct": 35, "retry_in": 0})
+        self.assertEqual(window.stats(227)["samples"], 0)
+
+    def test_backoff_skips_only_down_standby_and_wakes_immediately(self):
+        windows = {name: monitor.ProbeWindow() for name in (MAIN, BACKUP)}
+        tunnels = {name: Mock() for name in windows}
+        for tunnel in tunnels.values():
+            tunnel.measure.return_value = (40, [])
+        for i in range(24):
+            windows[BACKUP].observe(i * 5, None, ["tcp_connect"])
+            if i + 1 in (12, 18, 24):
+                self.assertEqual(windows[BACKUP].stats(i * 5)["retry_in"], {12: 15, 18: 30, 24: 60}[i+1])
+        with monitor.ThreadPoolExecutor(max_workers=2) as pool:
+            def check(now, **kw):
+                return monitor.measure_pair(pool, tunnels, dict.fromkeys(windows), windows, MAIN, now, **kw)
+            latencies, stages, checked = check(120)
+            self.assertEqual(checked, {MAIN})
+            self.assertEqual(stages[BACKUP], ["tcp_connect"])
+            self.assertIsNone(latencies[BACKUP])
+            self.assertEqual(windows[BACKUP].failed, 24)
+            tunnels[BACKUP].measure.assert_not_called()
+            tunnels[MAIN].measure.return_value = (None, ["tls_handshake"])
+            self.assertEqual(check(125)[0][BACKUP], 40)
+            self.assertEqual(windows[BACKUP].failed, 0)
+            tunnels[MAIN].measure.return_value = (40, [])
+            windows[BACKUP].retry_at = 200
+            self.assertEqual(check(130, force=True)[2], {MAIN, BACKUP})
+
+    def test_partial_failures_require_evidence_and_an_improvement(self):
+        policy = Failover()
+        def choose(now, errors, standby=0, size=10, trial=False):
+            stats = {MAIN: dict(samples=size, failed=errors), BACKUP: dict(samples=size, failed=standby)}
+            return policy.choose({MAIN: 50, BACKUP: 70}, now, 10, loss=25, quality=stats, trial=trial)
+        for t in (0, 5, 10, 15):
+            self.assertEqual(choose(t, 3, size=5), MAIN)
+        for t in (20, 25, 30):
+            self.assertEqual(choose(t, 4, standby=3), MAIN)
+        for t in (35, 40, 45):
+            self.assertEqual(choose(t, 4, trial=True), MAIN)
+        self.assertEqual(choose(50, 3), MAIN)
+        self.assertEqual(choose(55, 3), MAIN)
+        self.assertEqual(choose(60, 3), BACKUP)
+        self.assertEqual(policy.reason, "loss")
+        self.assertEqual(choose(65, 2), BACKUP)
+        self.assertEqual(choose(70, 2), BACKUP)
+        self.assertEqual(choose(75, 2), MAIN)
+
+    def test_unavailable_bypasses_missing_history(self):
+        policy = Failover()
+        policy.active = BACKUP
+        for now in (5, 10, 15):
+            policy.choose({MAIN: 800, BACKUP: None}, now, 90, limit=500, loss=10, quality={})
+        self.assertEqual((policy.active, policy.reason), (MAIN, "unavailable"))
+
+
+class VerifiedRouteTest(unittest.TestCase):
+    @patch("vless.monitor.pbr.reconcile")
+    @patch("vless.monitor.pbr.effective_route", side_effect=[False, True])
+    def test_wrong_fib_uses_other_healthy_path(self, lookup, reconcile):
+        policy = Failover()
+        policy.active = BACKUP
+        active, ok, reason = monitor.apply_route({}, policy, {MAIN: 30, BACKUP: 40})
+        self.assertTrue(ok)
+        self.assertEqual((active, policy.active, policy.reason), (MAIN, MAIN, "routing"))
+        self.assertIn(BACKUP, reason)
+        self.assertEqual(lookup.call_args_list, [call({}, BACKUP), call({}, MAIN)])
+        self.assertEqual(reconcile.call_count, 2)
+
+    @patch("vless.monitor.pbr.reconcile")
+    @patch("vless.monitor.pbr.effective_route", return_value=False)
+    def test_failure_falls_closed_and_forgets_phantom_active(self, lookup, reconcile):
+        policy = Failover()
+        policy.active = MAIN
+        active, ok, _ = monitor.apply_route({}, policy, {MAIN: 30, BACKUP: None})
+        self.assertIsNone(active)
+        self.assertFalse(ok)
+        self.assertIsNone(policy.active)
+        self.assertEqual(reconcile.call_args_list, [call({}, MAIN, policy.names), call({}, None, policy.names)])
+
+    @patch("vless.monitor.pbr.reconcile", side_effect=[RuntimeError("busy"), None])
+    @patch("vless.monitor.pbr.effective_route", return_value=True)
+    def test_kernel_refusal_falls_back_in_same_cycle(self, lookup, reconcile):
+        policy = Failover()
+        policy.active = MAIN
+        self.assertEqual(monitor.apply_route({}, policy, {MAIN: 1, BACKUP: 2}), (BACKUP, True, "busy"))
 
 
 class UpdatedIPsTest(unittest.TestCase):

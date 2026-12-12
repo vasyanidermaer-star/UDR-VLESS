@@ -1,6 +1,7 @@
 """Одно выделенное правило UniFi PBR. Основа: awg-detect.sh, failover.sh и
 guard.sh из stebasha/UDR-Amnezia. Таблицы main и правил ip rule не меняем.
 """
+import json
 import os
 import re
 import shlex
@@ -109,6 +110,28 @@ def marks_overlap(first, second):
     return not ((left ^ right) & left_mask & right_mask)
 
 
+def split_comment(args):
+    for at in range(len(args) - 3):
+        if args[at:at + 3] == ["-m", "comment", "--comment"]:
+            return args[at + 3], args[:at] + args[at + 4:]
+    return "", args
+
+
+def normalize_rule(args):
+    args = list(args)
+    try:
+        if "--mark" in args:
+            index = args.index("--mark") + 1
+            args[index] = _mark(args[index])
+        for option in ("--ctstate", "--tcp-flags"):
+            if option in args:
+                index = args.index(option) + 1
+                args[index] = ",".join(sorted(args[index].split(",")))
+    except (IndexError, RuntimeError):
+        return None
+    return args
+
+
 def _sync_chain(cmd, table, chain, tag, rules):
     """Держим свой блок в начале цепочки, в том числе после настройки UniFi.
 
@@ -141,12 +164,15 @@ def _sync_chain(cmd, table, chain, tag, rules):
         if label.startswith(tag):
             old.append((pos, label, args[2:]))
 
-    # Метка содержит номер поколения и сигнатуру правила. Не сравниваем
-    # вывод -S целиком: legacy и nft по-разному печатают маски и флаги.
-    labels = [rule[0] for rule in rules]
-    limit = max(head, offset + len(rules))
-    if len(old) == len(rules) and all(pos < limit and label.split(".")[-1] == labels[i]
-                                     for i, (pos, label, _) in enumerate(old)):
+    # Also compare the rule body. A restored label on a changed target must
+    # never make a missing DROP or an accidental ACCEPT look correct.
+    own = tag.startswith("udr-vless.")
+    limit = head if own else offset + len(rules)
+    if len(old) == len(rules) and all(
+            pos < limit and label.split(".")[-1] == key
+            and (not own or (FIREWALL_LABEL.fullmatch(label)
+                             and normalize_rule(split_comment(args)[1]) == normalize_rule(spec.split())))
+            for (pos, label, args), (key, spec) in zip(old, rules)):
         return
     used = {label[len(tag):].split(".")[0] for _, label, _ in old}
     generation = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
@@ -260,6 +286,22 @@ def reconcile(cfg, active, tunnels=TUNNELS):
         raise
     _firewall(cfg, active, tunnels=tunnels)
     _routes(cfg, active, tunnels=tunnels)
+
+
+def effective_route(cfg, active):
+    """Ask the kernel which route a marked packet would use, without sending it."""
+    raw = _run("ip", "-j", "-4", "-N", "route", "get", "192.0.2.1",
+               "mark", cfg["mark"].split("/", 1)[0], "fibmatch")
+    try:
+        routes = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
+        return False
+    entry = routes[0]
+    return (entry.get("dev") == active and entry.get("dst") == "default"
+            and str(entry.get("table")) == str(cfg["table"])
+            and str(entry.get("protocol")) == PROTO and entry.get("metric") == METRIC)
 
 
 def check_routes(cfg, tunnels):

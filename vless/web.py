@@ -113,11 +113,11 @@ class _Auth:
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
     result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred",
-                                      "latency_limit_ms", "temporary_priority", "telemetry", "history", "dns", "dns_status",
+                                      "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in ("main", "backup"):
         item = data.get(role) or {}
-        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual")}
+        result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual", "quality")}
     return result
 
 
@@ -306,7 +306,7 @@ class _Handler(BaseHTTPRequestHandler):
                     self.route_slot.release()
             if post and self.path == "/api/tuning":
                 bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400),
-                          "latency_limit_ms": (0, config.MAX_LATENCY_MS)}
+                          "latency_limit_ms": (0, config.MAX_LATENCY_MS), "loss_limit_pct": (0, 100)}
                 if not data:
                     return self.reply(400, {"error": "Нет настроек."})
                 for k, v in data.items():
@@ -315,7 +315,7 @@ class _Handler(BaseHTTPRequestHandler):
                     else:
                         valid = k in bounds and type(v) is int and bounds[k][0] <= v <= bounds[k][1]
                     if not valid:
-                        return self.reply(400, {"error": "Проверьте MTU, время возврата, порог задержки и приоритет."})
+                        return self.reply(400, {"error": "Проверьте MTU, время возврата, пороги качества и приоритет."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
                 try:

@@ -14,7 +14,7 @@ SOCKET = "profiles.sock"
 LIMIT = 32768
 ACTIONS = {
     "set": {"id", "rail", "main", "backup", "existing"},
-    "quality": {"id", "rail", "latency_limit_ms"},
+    "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct"},
     "priority": {"id", "rail", "role", "seconds"},
     "swap": {"id", "rail"},
     "disable": {"id", "rail"},
@@ -23,7 +23,12 @@ ACTIONS = {
 
 
 def validate(action, fields):
-    if not isinstance(action, str) or not isinstance(fields, dict) or set(fields) != ACTIONS.get(action):
+    if not isinstance(action, str) or not isinstance(fields, dict):
+        raise ValueError("Неверные параметры профиля.")
+    if action == "quality":
+        if not {"id", "rail"} < set(fields) <= ACTIONS[action]:
+            raise ValueError("Укажите пороги качества профиля.")
+    elif set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
     allowed = (*profiles.IDS, "primary") if action == "priority" else profiles.IDS
     if fields["id"] not in allowed:
@@ -39,6 +44,7 @@ def validate(action, fields):
             raise ValueError("Вставьте обе ссылки VLESS.")
     elif action == "quality":
         config.latency_limit(fields)
+        config.loss_limit(fields)
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"])
 
@@ -50,7 +56,7 @@ def _apply(action, fields):
         profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],
                              existing=fields["existing"])
     elif action == "quality":
-        profiles.set_latency_limit(slot, fields["latency_limit_ms"], rail=rail)
+        profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail)
     elif action == "priority":
         priority.set_priority(slot, rail, fields["role"], fields["seconds"])
     else:

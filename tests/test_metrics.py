@@ -29,6 +29,7 @@ class TestMetrics(unittest.TestCase):
             state = {
                 "generation": registry.stat().st_mtime_ns, "stamp": now,
                 "active": "vlr1b", "latency": {"vlr1m": float("inf"), "vlr1b": 125},
+                "quality": {"vlr1b": {"samples": 20, "failed": 3, "loss_pct": 15}},
                 "mtu_actual": {"vlr1b": 1300}, "url": "private-link",
                 "telemetry": {"cpu": 22.5, "memory": {"total": 1024, "used": 512},
                               "channels": {"vlr1b": {"rx_bytes": 1000, "cpu": 150, "rss": 1024},
@@ -44,6 +45,8 @@ class TestMetrics(unittest.TestCase):
             self.assertFalse(rows["2"]["ready"])
             self.assertFalse(rows["3"]["ready"])
             self.assertEqual(rows["1"]["active"], "backup")
+            self.assertEqual(rows["1"]["channels"]["backup"]["probe_loss_ratio"], 0.15)
+            self.assertEqual(rows["1"]["channels"]["backup"]["probe_samples"], 20)
             self.assertEqual(rows["1"]["channels"]["backup"]["latency_seconds"], 0.125)
             self.assertEqual(rows["1"]["channels"]["backup"]["cpu_ratio"], 1.5)
             self.assertIsNone(rows["1"]["channels"]["main"]["latency_seconds"])
