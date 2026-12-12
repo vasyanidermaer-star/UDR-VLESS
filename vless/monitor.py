@@ -249,7 +249,7 @@ def run(profile=None):
     generation = cfg = last_active = last_error = None
     dns = pending = None
     policy = Failover(names)
-    sampler = telemetry.Sampler()
+    sampler = telemetry.Sampler(names)
     route_manager = routing.Manager() if primary else None
     dns_manager = (dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
                    if primary else None)

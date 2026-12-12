@@ -6,7 +6,13 @@
 
 ![Мастер подключения VPS в панели UDR-VLESS на тестовых данных](docs/vps.png)
 
-Самостоятельный форк [stebasha/UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с историей оригинальной ветки [main до df19455](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). Взяты за основу импорт VLESS и настройка Xray, обработка интерфейсов TUN, обнаружение таблицы и метки UniFi, схема переключения и защиты. Установщик, служба и панель рассчитаны на одну пару VLESS. Серверный мастер этого форка разворачивает VLESS TCP с REALITY и XTLS Vision. Компоненты AmneziaWG, подписки и дополнительные сервисы оригинала исключены.
+Самостоятельный форк [stebasha/UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с историей оригинальной ветки [main до df19455](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). Взяты за основу импорт VLESS и настройка Xray, обработка интерфейсов TUN, обнаружение таблицы и метки UniFi, схема переключения и защиты. Служба поддерживает отдельную пару VLESS на каждый настроенный профиль UniFi PBR. Серверный мастер разворачивает VLESS TCP с REALITY и XTLS Vision.
+
+## 1.6.0-rc.6 · Prometheus и Home Assistant
+
+`udr-vless metrics` выводит метрики Prometheus, а `udr-vless metrics --format json` выдаёт тот же снимок в JSON. В экспорт входят состояние профилей, выбранный канал, задержка проб, MTU, трафик каждого туннеля, загрузка CPU и память. Устаревший снимок помечается как `ready: false`, а значения измерений скрываются до следующего актуального снимка.
+
+Для сбора по HTTPS через существующую панель выпустите токен командой `udr-vless metrics-token`. [Настройка Prometheus и Home Assistant](docs/metrics.md).
 
 ## 1.6.0-rc.5 · самопроверка маршрутов
 

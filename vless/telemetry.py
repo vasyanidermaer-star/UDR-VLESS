@@ -39,22 +39,23 @@ def safe(fn, *args):
 
 
 class Sampler:
-    def __init__(self):
+    def __init__(self, names=NAMES):
+        self.names = tuple(names)
         self.last = None
         self.series = []
 
     def sample(self, pids):
         now = time.monotonic()
         host = safe(cpu_total)
-        nets = {n: safe(interface, n) for n in NAMES}
-        procs = {n: safe(process, pids[n]) if n in pids else None for n in NAMES}
+        nets = {n: safe(interface, n) for n in self.names}
+        procs = {n: safe(process, pids[n]) if n in pids else None for n in self.names}
         output = {"time": int(time.time()), "cpu": None, "memory": safe(memory), "channels": {}}
         old = self.last
         elapsed = now - old[0] if old else 0
         if old and host and old[1] and host[0] > old[1][0]:
             total, idle = host[0] - old[1][0], host[1] - old[1][1]
             output["cpu"] = round(100 * max(0, min(1, (total - idle) / total)), 1)
-        for n in NAMES:
+        for n in self.names:
             net, proc = nets[n], procs[n]
             row = dict(rx_bps=None, tx_bps=None, rx_bytes=None, tx_bytes=None, cpu=None, rss=None)
             if net:
@@ -71,6 +72,6 @@ class Sampler:
             output["channels"][n] = row
         self.last = (now, host, nets, procs)
         self.series.append({"time": output["time"], "channels": {n: {k: output["channels"][n][k]
-                            for k in ("rx_bps", "tx_bps")} for n in NAMES}})
+                            for k in ("rx_bps", "tx_bps")} for n in self.names}})
         self.series = self.series[-120:]
         return dict(output, series=self.series[:])
