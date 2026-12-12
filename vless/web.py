@@ -327,21 +327,27 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"message": message if isinstance(message, str) else "Настройки сохранены."})
             if post and self.path == "/api/tools/start":
                 kind, role = data.get("kind"), data.get("role")
+                profile = data.get("profile")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
-                if (kind not in ("diagnose", "speed", "mtu", "bulk")
-                        or (kind == "bulk" and set(data) != {"kind"})
-                        or (kind != "bulk" and role not in config.ROLES)
-                        or type(streams) is not int or streams not in bench.STREAMS
-                        or type(mib) is not int or mib not in bench.SIZES
-                        or mode not in ("", "bbr", "cubic")
-                        or (kind == "mtu" and data.get("confirm") is not True)
-                        or any(k not in ("kind", "role", "streams", "mib", "mode", "confirm") for k in data)):
+                if kind == "trace":
+                    valid = (set(data) == {"kind", "profile", "role"} and role in config.ROLES
+                             and profile in ("primary", *profiles.IDS))
+                elif kind == "bulk":
+                    valid = set(data) == {"kind"}
+                else:
+                    valid = (kind in ("diagnose", "speed", "mtu") and role in config.ROLES
+                             and type(streams) is int and streams in bench.STREAMS
+                             and type(mib) is int and mib in bench.SIZES and mode in ("", "bbr", "cubic")
+                             and (kind != "mtu" or data.get("confirm") is True)
+                             and set(data) <= {"kind", "role", "streams", "mib", "mode", "confirm"})
+                if not valid:
                     return self.reply(400, {"error": "Неверные параметры теста или нет подтверждения."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
                 server.tool_job = dict(running=True, ok=None, kind=kind, role=role, message="Запускаю тест…")
                 try:
-                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode), daemon=True).start()
+                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile),
+                                     daemon=True).start()
                 except RuntimeError:
                     server.updating.release()
                     server.tool_job = dict(running=False, ok=False, message="Не удалось запустить тест.")
@@ -404,7 +410,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
-    def run_tool(self, kind, role, streams, mib, mode):
+    def run_tool(self, kind, role, streams, mib, mode, profile):
         def progress(message):
             self.tool_job = dict(running=True, ok=None, kind=kind, role=role, message=message)
         try:
@@ -414,6 +420,9 @@ class _Panel(ThreadingHTTPServer):
             elif kind == "bulk":
                 progress("Проверяю полную загрузку через каналы всех включённых профилей…")
                 result = bulkcheck.run(mib=3, samples=1, timeout=12)
+            elif kind == "trace":
+                progress("Выполняю TCP-трассировку по WAN…")
+                result = routecheck.request_trace(profile, role, directory=self.directory)
             elif kind == "speed":
                 progress("Замер загрузки и отдачи через выбранный TUN…")
                 cfg = config.read(self.directory / "config.json")
@@ -440,8 +449,13 @@ class _Panel(ThreadingHTTPServer):
                                                 for m, row in pair.items()}
             else:
                 result = diagnostics.tune(role, progress)
-            ok = result["ok"] if kind == "bulk" else True
-            message = "Тест завершён." if ok else "Часть загрузок завершилась с ошибкой."
+            ok, message = True, "Тест завершён."
+            if kind == "bulk" and not result["ok"]:
+                ok, message = False, "Часть загрузок завершилась с ошибкой."
+            elif kind == "trace":
+                ok = result["reached"]
+                if not ok:
+                    message = "Трассировка завершилась без подтверждения адреса назначения."
             self.tool_job = dict(running=False, ok=ok, kind=kind, role=role,
                                  message=message, result=result)
         except ValueError as exc:

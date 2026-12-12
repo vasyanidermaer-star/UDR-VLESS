@@ -260,7 +260,9 @@ class Diagnose(unittest.TestCase):
             self.assertFalse((runtime / "routes-refresh.json").exists())
             stop = threading.Event()
             expected = {"domain": "example.com", "rows": []}
-            with patch("vless.routecheck.check", return_value=expected) as check:
+            trace = {"profile": "1", "role": "backup", "reached": False, "hops": [{"hop": 1, "rtt_ms": None}]}
+            with patch("vless.routecheck.check", return_value=expected) as check, \
+                    patch("vless.routecheck.wantrace.trace", return_value=trace) as probe:
                 worker = threading.Thread(target=routecheck.serve_requests,
                                           args=(stop, directory, runtime), daemon=True)
                 worker.start()
@@ -271,6 +273,15 @@ class Diagnose(unittest.TestCase):
                     check.assert_called_once_with(directory=directory, runtime=runtime,
                                                   domain="example.com", mac="", source="")
                     self.assertFalse((directory / "route-check-request.json").exists())
+                    report = routecheck.request_trace("1", "backup", directory=directory,
+                                                      runtime=runtime, timeout=3)
+                    self.assertEqual(report, trace)
+                    probe.assert_called_once_with(profile="1", role="backup", max_hops=24,
+                                                  directory=directory)
+                    self.assertFalse((directory / "route-check-request.json").exists())
+                    with self.assertRaises(ValueError):
+                        routecheck._run_request({"kind": "trace", "args": {
+                            "profile": "1", "role": "backup", "show_addresses": True}}, directory, runtime)
                     with self.assertRaises(ValueError):
                         routecheck.request_check("evil;command", directory=directory, runtime=runtime, timeout=0)
                 finally:
