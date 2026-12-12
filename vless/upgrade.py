@@ -19,7 +19,7 @@ from vless import config, dnswire, metrics, pbr, profiles, routeconfig, subscrip
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
-         profiles.REGISTRY, subscriptions.REGISTRY, metrics.TOKEN_FILE)
+         profiles.REGISTRY, subscriptions.REGISTRY, metrics.TOKEN_FILE, config.BACKUP_SCHEDULE)
 CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
@@ -96,6 +96,9 @@ def backup_dir(base):
 
 def validate(base, stage):
     """Check existing config and auth without changing anything."""
+    from vless import backup_schedule
+
+    backup_schedule.settings(base)
     cfg = config.read(base / "config.json")
     pbr._validate(cfg)
     config.preference(cfg)

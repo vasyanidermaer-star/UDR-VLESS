@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics
-from vless import backup
+from vless import backup, backup_schedule
 from vless.config import BASE, read, save
 
 
@@ -358,6 +358,14 @@ def main():
             command.add_argument("--ask-key-passphrase", action="store_true")
         if action == "unpack":
             command.add_argument("destination", type=Path)
+    scheduled = actions_backup.add_parser("schedule", help="Локальные копии по расписанию")
+    schedule_actions = scheduled.add_subparsers(dest="schedule_action", required=True)
+    schedule_set = schedule_actions.add_parser("set")
+    schedule_set.add_argument("--recipient", type=Path, required=True)
+    schedule_set.add_argument("--hours", type=int, default=24)
+    schedule_set.add_argument("--keep", type=int, default=7)
+    for action in ("status", "run", "off"):
+        schedule_actions.add_parser(action)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=("main", "backup", "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
@@ -445,6 +453,17 @@ def main():
         if args.backup_action == "export":
             backup.export(args.archive, args.recipient)
             print("Зашифрованная копия сохранена.")
+        elif args.backup_action == "schedule":
+            if args.schedule_action == "set":
+                backup_schedule.configure(args.recipient, args.hours, args.keep)
+                print("Расписание резервного копирования сохранено.")
+            elif args.schedule_action == "status":
+                print(json.dumps(backup_schedule.status(), ensure_ascii=False))
+            elif args.schedule_action == "run":
+                print("Зашифрованная копия сохранена в " + str(backup_schedule.run_now()))
+            else:
+                backup_schedule.disable()
+                print("Расписание отключено.")
         else:
             passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
             if args.backup_action == "inspect":

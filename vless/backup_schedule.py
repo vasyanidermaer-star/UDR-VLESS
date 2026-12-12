@@ -1,0 +1,208 @@
+"""Local scheduled copies, scoped by the recipient certificate."""
+
+import fcntl
+import hashlib
+import os
+import re
+import secrets
+import ssl
+import stat
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from . import backup, config, upgrade
+
+SCHEDULE = config.BACKUP_SCHEDULE
+ERROR = "backup-schedule-error.json"
+CERT_LIMIT = 16384
+INTERVAL = 60
+
+
+def _fingerprint(pem):
+    try:
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except (TypeError, ValueError):
+        raise ValueError("Некорректен сертификат резервного копирования.") from None
+
+
+def settings(base=config.BASE):
+    data = config.read(base / SCHEDULE, {})
+    if data == {}:
+        return None
+    if not isinstance(data, dict) or set(data) != {"hours", "keep", "recipient"}:
+        raise ValueError("Некорректно расписание резервного копирования.")
+    config.integer(data["hours"], 1, 720, "Интервал, ч")
+    config.integer(data["keep"], 1, 90, "Количество копий")
+    pem = data["recipient"]
+    if not isinstance(pem, str) or len(pem) > CERT_LIMIT or not pem.startswith("-----BEGIN CERTIFICATE-----\n"):
+        raise ValueError("Некорректен сертификат резервного копирования.")
+    return dict(data, fingerprint=_fingerprint(pem))
+
+
+def _recipient(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Для расписания нужен обычный файл сертификата.")
+        data = stream.read(CERT_LIMIT + 1)
+    if len(data) > CERT_LIMIT:
+        raise ValueError("Слишком большой сертификат.")
+    try:
+        result = subprocess.run(["openssl", "x509", "-outform", "PEM"], input=data,
+                                capture_output=True, timeout=15, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Не удалось прочитать публичный сертификат.") from None
+    pem = result.stdout.decode("ascii")
+    with tempfile.TemporaryDirectory(prefix="udr-backup-recipient-") as work:
+        cert = Path(work) / "recipient.pem"
+        cert.write_text(pem, encoding="ascii")
+        # Reject certificates whose key cannot be used with the archive format.
+        sealed = backup._openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER",
+                                  "-recip", str(cert)], b"UDR-VLESS backup recipient check")
+        if not backup._auth_cms(sealed):
+            raise ValueError("Сертификат не поддерживает формат резервной копии.")
+    return pem
+
+
+def _schedule_lock(base):
+    return backup._lock(base / ".backup-schedule.lock", fcntl.LOCK_EX)
+
+
+def _clear_error(runtime):
+    (runtime / ERROR).unlink(missing_ok=True)
+
+
+def _record_error(runtime, error):
+    if runtime.is_dir():
+        config.save(runtime / ERROR, {"time": int(time.time()), "message": str(error)})
+
+
+def configure(recipient, hours, keep, *, base=config.BASE, runtime=config.RUN):
+    data = {"hours": config.integer(hours, 1, 720, "Интервал, ч"),
+            "keep": config.integer(keep, 1, 90, "Количество копий"), "recipient": _recipient(recipient)}
+    with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
+        with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            config.save(base / SCHEDULE, data)
+            upgrade._sync_dir(base)
+        _clear_error(runtime)
+
+
+def disable(*, base=config.BASE, runtime=config.RUN):
+    with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
+        with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            (base / SCHEDULE).unlink(missing_ok=True)
+            upgrade._sync_dir(base)
+        _clear_error(runtime)
+
+
+def _directory(base, create=False):
+    root = base / "backups"
+    directory = root / "scheduled"
+    for path in (root, directory):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if not create:
+                continue
+            path.mkdir(mode=0o700, exist_ok=True)
+            mode = path.lstat().st_mode
+        if not stat.S_ISDIR(mode):
+            raise ValueError("Каталог резервных копий должен быть обычным каталогом.")
+        if create:
+            path.chmod(0o700)
+    return directory
+
+
+def _archives(directory, fingerprint):
+    pattern = re.compile(r"udr-" + fingerprint + r"-\d{8}T\d{6}Z-[0-9a-f]{12}\.cms")
+    items = []
+    try:
+        candidates = list(directory.iterdir())
+    except FileNotFoundError:
+        return items
+    for path in candidates:
+        if pattern.fullmatch(path.name):
+            try:
+                item = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(item.st_mode):
+                items.append((item.st_mtime_ns, path))
+    return sorted(items, reverse=True)
+
+
+def status(*, base=config.BASE, runtime=config.RUN):
+    plan = settings(base)
+    if not plan:
+        return {"enabled": False}
+    directory = _directory(base)
+    archives = _archives(directory, plan["fingerprint"])
+    last = archives[0][0] / 1e9 if archives else None
+    return {"enabled": True, "hours": plan["hours"], "keep": plan["keep"],
+            "recipient_sha256": plan["fingerprint"], "directory": str(directory),
+            "copies": len(archives), "latest": int(last) if last is not None else None,
+            "next_due": int(last) + plan["hours"] * 3600 if last is not None else int(time.time()),
+            "last_error": config.read(runtime / ERROR, {}) or None}
+
+
+def _create(base, directory, plan):
+    date = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = directory / f"udr-{plan['fingerprint']}-{date}-{secrets.token_hex(6)}.cms"
+    with tempfile.TemporaryDirectory(prefix="udr-backup-recipient-") as work:
+        cert = Path(work) / "recipient.pem"
+        cert.write_text(plan["recipient"], encoding="ascii")
+        backup.export(destination, cert, base)
+    return destination
+
+
+def _rotate(directory, plan, newest):
+    older = [path for _, path in _archives(directory, plan["fingerprint"]) if path != newest]
+    for path in older[plan["keep"] - 1:]:
+        path.unlink(missing_ok=True)
+    upgrade._sync_dir(directory)
+
+
+def run_now(*, base=config.BASE, runtime=config.RUN, force=True):
+    with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
+        plan = settings(base)
+        if not plan:
+            if force:
+                raise ValueError("Сначала настройте расписание резервного копирования.")
+            return None
+        try:
+            directory = _directory(base)
+            if not force:
+                archives = _archives(directory, plan["fingerprint"])
+                if archives and time.time() < archives[0][0] / 1e9 + plan["hours"] * 3600:
+                    return None
+            destination = _create(base, _directory(base, create=True), plan)
+        except OSError:
+            error = RuntimeError("Не удалось записать копию. Проверьте свободное место и права каталога.")
+            _record_error(runtime, error)
+            raise error from None
+        except ValueError as error:
+            _record_error(runtime, error)
+            raise
+        try:
+            _rotate(directory, plan, destination)
+        except OSError:
+            _record_error(runtime, RuntimeError("Копия сохранена. Не удалось завершить ротацию."))
+        else:
+            _clear_error(runtime)
+        return destination
+
+
+def run_scheduled(stop, base=config.BASE, runtime=config.RUN):
+    last_error = None
+    while not stop.is_set():
+        if (base / SCHEDULE).is_file():
+            try:
+                run_now(base=base, runtime=runtime, force=False)
+                last_error = None
+            except (OSError, ValueError, RuntimeError) as error:
+                if str(error) != last_error:
+                    last_error = str(error)
+                    print("Scheduled backup:", last_error, flush=True)
+        stop.wait(INTERVAL)
