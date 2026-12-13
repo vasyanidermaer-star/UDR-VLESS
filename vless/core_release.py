@@ -85,8 +85,12 @@ def interfaces(via, base, runtime):
 
 
 def _fetch(url, dest, limit, devices):
-    if not (url.startswith(API) or url.startswith(DOWNLOAD)):
-        raise ValueError("Недопустимый источник Xray.")
+    return download(url, dest, limit, devices, (API, DOWNLOAD), "Xray")
+
+
+def download(url, dest, limit, devices, origins, project):
+    if not url.startswith(origins):
+        raise ValueError("Недопустимый источник обновления.")
     for device in devices:
         args = ["curl", "-q", "--silent", "--fail", "--location", "--max-redirs", "4", "-4",
                 "--proto", "=https", "--proto-redir", "=https", "--noproxy", "*",
@@ -102,7 +106,7 @@ def _fetch(url, dest, limit, devices):
                 return
         except (OSError, subprocess.SubprocessError):
             pass
-    raise ValueError("Официальный релиз Xray недоступен. Проверьте сеть и лимит GitHub.")
+    raise ValueError("Официальный релиз " + project + " недоступен. Проверьте сеть и лимит GitHub.")
 
 
 def parse_digest(data, filename):

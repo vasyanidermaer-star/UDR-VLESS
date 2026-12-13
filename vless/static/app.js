@@ -494,7 +494,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications(); resetCore();
+  resetMqtt(); resetNotifications(); resetCore(); resetUpdate();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -1076,6 +1076,86 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let updateState = null, updateTimer = null, updateBusy = false;
+const updateActions = ["channel","check","verify","apply","rollback"];
+function resetUpdate() {
+  clearTimeout(updateTimer);
+  updateState = null;
+  el("update-panel").open = false;
+  el("update-password").value = "";
+  for (const id of ["view","kit","result"]) el("update-" + id).textContent = "";
+  for (const action of updateActions) el("update-" + action).disabled = true;
+}
+function showUpdate(view, restoreChannel = false) {
+  updateState = view;
+  const job = view.job || {}, select = el("update-select");
+  el("update-result").textContent = job.message || "";
+  el("update-kit").textContent = "";
+  for (const action of updateActions) el("update-" + action).disabled = true;
+  select.disabled = Boolean(job.running);
+  if (job.running) {
+    el("update-view").textContent = "Ожидаем результат…";
+    updateTimer = setTimeout(() => updateAction(), 3000);
+    return;
+  }
+  if (restoreChannel) select.value = view.channel;
+  const chosen = select.value;
+  el("update-view").textContent = "Установлена " + view.current +
+    (view.previous ? " · для отката " + view.previous.version : " · нет комплекта для отката") +
+    (view.channel === "stable" ? " · сохранён стабильный канал" : " · включены релиз-кандидаты");
+  const valid = job.ok && job.expected === view.installed && job.channel === chosen &&
+    ["check","verify"].includes(job.operation);
+  if (valid) el("update-kit").textContent = "Версия " + job.version + " · SHA-256 " + job.sha256;
+  el("update-channel").disabled = chosen === view.channel;
+  el("update-check").disabled = false;
+  el("update-verify").disabled = !valid || !job.ready;
+  el("update-apply").disabled = !valid || !job.ready || job.operation !== "verify";
+  el("update-rollback").disabled = !view.previous;
+}
+async function updateAction(action, restoreChannel = false) {
+  if (updateBusy || !el("update-panel").open) return;
+  const session = token, output = el("update-result");
+  let body = null;
+  if (action) {
+    if (!updateState?.current || el("update-" + action).disabled) return;
+    const target = action === "rollback" ? updateState.previous :
+      ["verify","apply"].includes(action) ? updateState.job : null;
+    body = {operation:action, channel:el("update-select").value, expected:updateState.installed,
+      version:target?.version || null, sha256:target?.sha256 || null};
+    if (!["check","verify"].includes(action)) {
+      body.password = el("update-password").value;
+      el("update-password").value = "";
+      if (!body.password) { output.textContent = "Введите пароль администратора."; return; }
+      if (target && !confirm("Установить UDR-VLESS " + target.version + "?\nSHA-256 " + target.sha256 +
+          "\nТуннели перезапустятся. После этого войдите в панель заново.")) return;
+    }
+  }
+  clearTimeout(updateTimer);
+  updateBusy = true;
+  el("update-select").disabled = true;
+  for (const item of updateActions) el("update-" + item).disabled = true;
+  try {
+    let result = await api("update", body);
+    if (!result || session !== token || !el("update-panel").open) return;
+    if (action) result = await api("update");
+    if (result && session === token && el("update-panel").open) showUpdate(result, restoreChannel);
+  } catch (error) {
+    if (session !== token || !el("update-panel").open) return;
+    if (updateState) showUpdate(updateState);
+    output.textContent = error.status ? error.message : "Связь прервана. Сверьте состояние после перезапуска.";
+  } finally { updateBusy = false; }
+}
+el("update-panel").ontoggle = () => {
+  if (el("update-panel").open) updateAction(null,true);
+  else resetUpdate();
+};
+el("update-select").onchange = () => {
+  el("update-password").value = "";
+  if (updateState) showUpdate(updateState);
+};
+el("update-refresh").onclick = () => updateAction(null,true);
+for (const action of updateActions) el("update-" + action).onclick = () => updateAction(action);
+
 let coreState = null, coreTimer = null, coreBusy = false;
 const coreActions = ["latest","check","update","rollback","pinned"];
 function resetCore() {

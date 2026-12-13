@@ -193,12 +193,14 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(200, result)
                 except (ValueError, OSError):
                     return self.reply(503, {"error": "Контроллер недоступен. Выполните udr-vless drift по SSH."})
-            if not post and self.path == "/api/xray":
-                from . import core_jobs
+            if not post and self.path in ("/api/xray", "/api/update"):
+                from . import core_jobs, app_jobs
+                jobs = core_jobs if self.path == "/api/xray" else app_jobs
                 try:
-                    return self.reply(200, core_jobs.status(server.directory))
+                    return self.reply(200, jobs.status(server.directory))
                 except (ValueError, RuntimeError, OSError):
-                    return self.reply(409, {"error": "Проверьте udr-vless xray status по SSH."})
+                    command = "xray" if jobs is core_jobs else "update"
+                    return self.reply(409, {"error": "Проверьте udr-vless " + command + " status по SSH."})
             if not post and self.path == "/api/notify":
                 return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
             if not post and self.path == "/api/mqtt":
@@ -250,24 +252,26 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
-            if post and self.path == "/api/xray":
-                from . import core_jobs
+            if post and self.path in ("/api/xray", "/api/update"):
+                from . import core_jobs, app_jobs
+                xray = self.path == "/api/xray"
+                jobs = core_jobs if xray else app_jobs
                 fields = dict(data)
                 password = fields.pop("password", None)
                 try:
-                    core_jobs.validate(fields)
-                    if fields["operation"] not in ("latest", "check"):
+                    jobs.validate(fields)
+                    if fields["operation"] not in (("latest", "check") if xray else ("check", "verify")):
                         code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
                         if code != 200:
                             return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                     if server.updating.locked():
                         return self.reply(409, {"error": "Дождитесь завершения операции."})
-                    profile_control.request("xray", fields, timeout=20)
+                    profile_control.request("xray" if xray else "app-update", fields, timeout=20)
                     return self.reply(202, {"running": True})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
-                    return self.reply(503, {"error": "Не удалось подтвердить запуск. Проверьте состояние Xray."})
+                    return self.reply(503, {"error": "Не удалось подтвердить запуск. Проверьте состояние обновления."})
             if post and self.path in ("/api/notify/set", "/api/notify/off", "/api/notify/test", "/api/notify/mute", "/api/notify/bot"):
                 action = self.path.rsplit("/", 1)[1]
                 expected = {"password", "seconds"} if action == "mute" else {"password", "kind"}

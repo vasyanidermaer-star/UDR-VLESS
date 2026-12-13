@@ -26,6 +26,9 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "app-update":
+        from . import app_jobs
+        return app_jobs.validate(fields)
     if action == "drift" and fields == {}:
         return
     if action == "xray":
@@ -59,6 +62,9 @@ def validate(action, fields):
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "app-update":
+        from . import app_jobs
+        return app_jobs.launch(fields)
     if action == "drift":
         from . import boot
         return boot.drift()

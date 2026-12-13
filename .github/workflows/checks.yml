@@ -51,9 +51,9 @@ jobs:
           sudo -n python3 tests/routing_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
 
-      - name: Full upgrades from 1.5.2 and 1.5.3 with preserved admin credentials
+      - name: Full upgrades from 1.5.2, 1.5.3 and 1.6.0-rc.29 with preserved admin credentials
         run: |
-          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92; do
+          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d; do
             git fetch --depth=1 origin "$old"
             export OLD_KIT="$RUNNER_TEMP/old-$old"
             mkdir "$OLD_KIT"

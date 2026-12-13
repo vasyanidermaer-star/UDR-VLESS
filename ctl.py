@@ -387,6 +387,18 @@ def main():
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     summary = sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     summary.add_argument("--days", type=int, choices=reports.PERIODS, help="Сводка работы профилей за период")
+    app = sub.add_parser("update", help="Каналы обновления и проверка выпусков UDR-VLESS")
+    actions = app.add_subparsers(dest="action", required=True)
+    actions.add_parser("status")
+    actions.add_parser("channel").add_argument("channel", choices=("stable", "candidate"))
+    for name in ("check", "verify", "apply", "rollback"):
+        task = actions.add_parser(name, allow_abbrev=False)
+        if name != "rollback":
+            task.add_argument("--channel", choices=("stable", "candidate"))
+            task.add_argument("--version")
+            task.add_argument("--via", choices=("auto", "tunnel", "direct"), default="auto")
+        if name != "check":
+            task.add_argument("--sha256", required=name != "verify")
     xray = sub.add_parser("xray", help="Проверка, обновление и откат Xray")
     operations = xray.add_subparsers(dest="action", required=True)
     for action in ("status", "version", "latest", "check", "update", "rollback", "pinned", "recover"):
@@ -647,6 +659,13 @@ def dispatch(args):
         print(json.dumps(value, indent=2))
         if not value.get("ok", True):
             raise SystemExit(1)
+    elif args.cmd == "update":
+        from vless import core, updates
+        core.protect()
+        value = updates.run(args.action, selected=getattr(args, "channel", None),
+                            version=getattr(args, "version", None), sha256=getattr(args, "sha256", None),
+                            via=getattr(args, "via", "auto"))
+        print(json.dumps(value, indent=2))
     elif args.cmd == "xray":
         from vless import core
         core.protect()

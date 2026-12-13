@@ -15,7 +15,7 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import access, accounting, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
+from vless import access, accounting, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, certificates.FILE, "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
@@ -198,7 +198,7 @@ def _sync_dir(path):
         os.close(fd)
 
 
-def install_update(base, stage, units):
+def install_update(base, stage, units, *, health=False):
     """Replace only managed program artifacts and units; on failure restore old release.
     Services that were inactive/disabled are not enabled or started by an update.
     """
@@ -209,6 +209,12 @@ def install_update(base, stage, units):
             raise ValueError("Неполная установка: " + name + ". Используйте восстановление.")
     states = {name: service_state(name) for name in SERVICES}
     active = [name for name in SERVICES if states[name] == "active"]
+    baseline = None
+    if health and "udr-vless" in active:
+        from vless import core, selftest
+        before = selftest.report(base, config.RUN)
+        if before["ok"]:
+            baseline = {k: core._up(v) for k, v in before["profiles"].items() if v["enabled"]}
     backup = backup_dir(base)
     print("Резервная копия перед обновлением: " + str(backup), flush=True)
     release = backup / "release"
@@ -263,6 +269,12 @@ def install_update(base, stage, units):
                 for name in active:
                     if service_state(name) != "active":
                         raise RuntimeError("Не запустилась прежняя активная служба " + name)
+            if baseline:
+                deadline = time.monotonic() + 55
+                while not core._healthy(base, config.RUN, baseline):
+                    if time.monotonic() >= deadline or service_state("udr-vless") != "active":
+                        raise RuntimeError("После обновления не восстановились маршруты и каналы VLESS.")
+                    time.sleep(2)
             # List cache can legitimately be refreshed by the new monitor.
             if signature(base, CRITICAL) != critical:
                 raise RuntimeError("Критические настройки изменились после запуска.")
@@ -299,8 +311,13 @@ def install_update(base, stage, units):
                 print("Автооткат не завершён. Прежние файлы и настройки находятся в " + str(backup),
                       file=sys.stderr, flush=True)
             raise
-    # Successful upgrades retain the private settings backup only. Never
-    # delete another backup or any files in the live settings directory.
+    # Retain a verified reinstall kit, excluding the previous Xray, CLI and units.
+    # An unrecognized older layout is still upgradable and retains the settings snapshot.
+    if (release / "app/install.sh").is_file():
+        try:
+            app_restore.remember(base, release, backup)
+        except (OSError, ValueError, RecursionError):
+            print("Прежний комплект не прошёл проверку для ручного отката.", flush=True)
     try:
         shutil.rmtree(release)
     except OSError:
@@ -323,7 +340,7 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     try:
         os.umask(0o077)
-        install_update(args.base, args.stage, args.units)
+        install_update(args.base, args.stage, args.units, health=args.base == config.BASE)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, KeyboardInterrupt) as exc:
         # Never echo arbitrary JSON, credentials, or config contents.
         if isinstance(exc, (ValueError, RuntimeError)) and not isinstance(exc, (KeyError,)):
