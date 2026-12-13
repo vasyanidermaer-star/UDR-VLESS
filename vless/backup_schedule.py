@@ -12,10 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import backup, backup_remote, config, upgrade
+from . import backup, backup_check, backup_remote, config, events, upgrade
 
 SCHEDULE = config.BACKUP_SCHEDULE
 ERROR = "backup-schedule-error.json"
+INTEGRITY = "backup-integrity-error.json"
 CERT_LIMIT = 16384
 INTERVAL = 60
 
@@ -72,26 +73,44 @@ def _schedule_lock(base):
 
 def _clear_error(runtime):
     (runtime / ERROR).unlink(missing_ok=True)
+    (runtime / INTEGRITY).unlink(missing_ok=True)
 
 
-def _record_error(runtime, error):
+def _record_error(base, runtime, error):
+    if not (runtime / ERROR).exists():
+        events.record("monitor", "backup.local", False, directory=base)
     if runtime.is_dir():
         config.save(runtime / ERROR, {"time": int(time.time()), "message": str(error)})
 
 
-def configure(recipient, hours, keep, *, base=config.BASE, runtime=config.RUN):
+def revision(plan):
+    if not plan:
+        return "off"
+    return hashlib.sha256(f"{plan['fingerprint']}:{plan['hours']}:{plan['keep']}".encode("ascii")).hexdigest()
+
+
+def _unchanged(base, expected):
+    if expected is not None and revision(settings(base)) != expected:
+        raise ValueError("Расписание изменилось. Обновите сведения о копиях.")
+
+
+def configure(recipient, hours, keep, *, base=config.BASE, runtime=config.RUN, expected=None, fingerprint=None):
     data = {"hours": config.integer(hours, 1, 720, "Интервал, ч"),
             "keep": config.integer(keep, 1, 90, "Количество копий"), "recipient": _recipient(recipient)}
+    if fingerprint is not None and _fingerprint(data["recipient"]) != fingerprint:
+        raise ValueError("Отпечаток сертификата изменился. Повторите проверку.")
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            _unchanged(base, expected)
             config.save(base / SCHEDULE, data)
             upgrade._sync_dir(base)
         _clear_error(runtime)
 
 
-def disable(*, base=config.BASE, runtime=config.RUN):
+def disable(*, base=config.BASE, runtime=config.RUN, expected=None):
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            _unchanged(base, expected)
             (base / SCHEDULE).unlink(missing_ok=True)
             upgrade._sync_dir(base)
         _clear_error(runtime)
@@ -140,11 +159,16 @@ def status(*, base=config.BASE, runtime=config.RUN):
     directory = _directory(base)
     archives = _archives(directory, plan["fingerprint"])
     last = archives[0][0] / 1e9 if archives else None
+    try:
+        checked = bool(archives and backup_check.expected(archives[0][1]))
+    except (OSError, ValueError):
+        checked = False
     return {"enabled": True, "hours": plan["hours"], "keep": plan["keep"],
+            "revision": revision(plan), "verified_at_creation": checked,
             "recipient_sha256": plan["fingerprint"], "directory": str(directory),
             "copies": len(archives), "latest": int(last) if last is not None else None,
             "next_due": int(last) + plan["hours"] * 3600 if last is not None else int(time.time()),
-            "last_error": config.read(runtime / ERROR, {}) or None}
+            "last_error": config.read(runtime / INTEGRITY, {}) or config.read(runtime / ERROR, {}) or None}
 
 
 def _create(base, directory, plan):
@@ -153,7 +177,7 @@ def _create(base, directory, plan):
     with tempfile.TemporaryDirectory(prefix="udr-backup-recipient-") as work:
         cert = Path(work) / "recipient.pem"
         cert.write_text(plan["recipient"], encoding="ascii")
-        backup.export(destination, cert, base)
+        backup.export(destination, cert, base, verify=True)
     return destination
 
 
@@ -163,11 +187,13 @@ def _rotate(base, directory, plan, newest):
     for path in older[plan["keep"] - 1:]:
         if path.name not in pending:
             path.unlink(missing_ok=True)
+            backup_check.receipt(path).unlink(missing_ok=True)
     upgrade._sync_dir(directory)
 
 
-def run_now(*, base=config.BASE, runtime=config.RUN, force=True):
+def run_now(*, base=config.BASE, runtime=config.RUN, force=True, expected=None):
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
+        _unchanged(base, expected)
         plan = settings(base)
         if not plan:
             if force:
@@ -185,18 +211,42 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True):
             destination = _create(base, _directory(base, create=True), plan)
         except OSError:
             error = RuntimeError("Не удалось записать копию. Проверьте свободное место и права каталога.")
-            _record_error(runtime, error)
+            _record_error(base, runtime, error)
             raise error from None
         except ValueError as error:
-            _record_error(runtime, error)
+            _record_error(base, runtime, error)
             raise
         try:
             _rotate(base, directory, plan, destination)
         except OSError:
-            _record_error(runtime, RuntimeError("Копия сохранена. Не удалось завершить ротацию."))
+            _record_error(base, runtime, RuntimeError("Копия сохранена. Не удалось завершить ротацию."))
         else:
             _clear_error(runtime)
+            events.record("monitor", "backup.local", True, directory=base)
         return destination
+
+
+def verify(*, base=config.BASE, runtime=config.RUN, expected=None):
+    with _schedule_lock(base):
+        _unchanged(base, expected)
+        plan = settings(base)
+        archives = _archives(_directory(base), plan["fingerprint"]) if plan else []
+        if not archives:
+            raise ValueError("Сначала создайте резервную копию.")
+        timestamp, archive = archives[0]
+        record = backup_check.receipt(archive)
+        if not record.is_symlink() and not record.exists():
+            raise ValueError(backup_check.MISSING)
+        try:
+            blob, digest = backup_check.checked_data(archive)
+        except (OSError, ValueError):
+            if not (runtime / INTEGRITY).exists():
+                events.record("monitor", "backup.integrity", False, directory=base)
+            if runtime.is_dir():
+                config.save(runtime / INTEGRITY, {"time": int(time.time()), "message": backup_check.MISMATCH})
+            raise
+        (runtime / INTEGRITY).unlink(missing_ok=True)
+        return {"sha256": digest, "bytes": len(blob), "created": timestamp // 1_000_000_000}
 
 
 def run_scheduled(stop, base=config.BASE, runtime=config.RUN):

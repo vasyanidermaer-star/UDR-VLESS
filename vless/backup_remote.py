@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import backup, config, ssh, upgrade
+from . import backup, backup_check, config, events, ssh, upgrade
 
 PLAN = config.BACKUP_REMOTE
 KEY = config.BACKUP_SFTP_KEY
@@ -171,14 +171,7 @@ def restore(archive, recipient, key, passphrase=None, *, base=config.BASE):
 
 
 def _send(source, plan, identity):
-    fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("Можно отправить только обычный файл зашифрованной копии.")
-        data = stream.read(backup.MAX_ARCHIVE + 16385)
-    if len(data) > backup.MAX_ARCHIVE + 16384 or not backup._auth_cms(data):
-        raise ValueError("Локальная копия повреждена или не зашифрована.")
-    digest = hashlib.sha256(data).hexdigest()
+    data, digest = backup_check.checked_data(source, require_receipt=False)
     final = "udr-" + digest + ".cms"
     partial = "." + final + "-" + secrets.token_hex(8) + ".part"
     with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as tmp:
@@ -190,17 +183,23 @@ def _send(source, plan, identity):
         size = payload.stat().st_size
         cmd = _command(plan, identity, work)
         cd = "cd " + plan["directory"]
-        rc, _ = _batch(cmd, work, [cd, f"put {_sftp_quote(payload)} {partial}",
-                                  "chmod 600 " + partial, f"ln {partial} {final}", "-rm " + partial])
-        if rc == 0:
-            return final
-        if rc == 255:
-            raise ValueError("Не удалось подключиться к SFTP с сохранённым отпечатком.")
-        # A previous attempt can have published the file before its reply was lost.
         check = work / "received.cms"
         limited = ["prlimit", f"--fsize={size}:{size}", "--", *cmd]
-        rc, _ = _batch(limited, work, [cd, "-rm " + partial, f"get {final} {_sftp_quote(check)}"], timeout=90)
-        if rc == 0 and check.is_file() and check.stat().st_size == size and upgrade._hash(check) == digest:
+        # Verify bytes returned by the server before publishing the digest name.
+        rc, _ = _batch(limited, work, [cd, f"put {_sftp_quote(payload)} {partial}",
+                                      "chmod 600 " + partial, f"get {partial} {_sftp_quote(check)}"])
+        if rc == 255:
+            raise ValueError("Не удалось подключиться к SFTP с сохранённым отпечатком.")
+        if rc or not check.is_file() or check.stat().st_size != size or upgrade._hash(check) != digest:
+            _batch(cmd, work, [cd, "-rm " + partial])
+            raise ValueError("SFTP не подтвердил SHA-256 копии. Проверьте права на чтение и запись.")
+        rc, _ = _batch(cmd, work, [cd, f"ln {partial} {final}", "-rm " + partial])
+        if rc == 0:
+            return final
+        # A previous attempt can have published the file before its reply was lost.
+        existing = work / "existing.cms"
+        rc, _ = _batch(limited, work, [cd, "-rm " + partial, f"get {final} {_sftp_quote(existing)}"])
+        if rc == 0 and existing.is_file() and existing.stat().st_size == size and upgrade._hash(existing) == digest:
             return final
         raise ValueError("SFTP не подтвердил запись архива. Проверьте права и поддержку hardlink OpenSSH.")
 
@@ -279,10 +278,13 @@ def sync(*, base=config.BASE, runtime=config.RUN, background=False):
             upgrade._sync_dir(directory)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             message = str(error) if isinstance(error, ValueError) else "Не удалось завершить отправку по SFTP."
+            if not (runtime / ERROR).exists():
+                events.record("monitor", "backup.sftp", False, directory=base)
             if runtime.is_dir():
                 config.save(runtime / ERROR, {"time": int(time.time()), "message": message})
             raise ValueError(message) from None
         (runtime / ERROR).unlink(missing_ok=True)
+        events.record("monitor", "backup.sftp", True, directory=base)
         return result
 
 

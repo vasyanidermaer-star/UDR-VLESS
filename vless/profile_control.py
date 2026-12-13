@@ -26,6 +26,9 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "backup":
+        from . import backup_panel
+        return backup_panel.validate(fields)
     if action == "ipv6":
         from . import ipv6
         return ipv6.validate(fields)
@@ -77,6 +80,12 @@ def validate(action, fields):
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "backup":
+        from . import backup_panel
+        try:
+            return backup_panel.apply(fields, config.BASE, config.RUN)
+        except (OSError, RuntimeError):
+            raise ValueError("Проверьте резервные копии, свободное место и права по SSH.") from None
     if action in ("ipv6", "ipv6-status"):
         from . import ipv6
         if action == "ipv6":

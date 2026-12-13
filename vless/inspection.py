@@ -76,6 +76,13 @@ def checks(report):
             host[field] = not bool(state[field].get("error"))
     for (slot, role), row in results.items():
         report["profiles"][slot]["diagnosis"]["channels"][role]["live"] = row
+    if report.get("backups", {}).get("verified_at_creation"):
+        from . import backup_schedule
+        try:
+            backup_schedule.verify(base=config.BASE, runtime=config.RUN)
+            host["backup_digest"] = True
+        except (ValueError, OSError):
+            host["backup_digest"] = False
     report["system_checks"] = host
 
 
@@ -95,6 +102,9 @@ EXPLANATIONS = {
     "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),
     "udp_dns": ("нет ответа UDP DNS через канал", "udr-vless probe"),
     "external_ip": ("нет подтверждения внешнего IPv4", "udr-vless ip"),
+    "backup_digest": ("не удалось подтвердить SHA-256 копии", "udr-vless backup schedule check"),
+    "backup_local": ("проверьте создание резервных копий", "udr-vless backup schedule status"),
+    "backup_sftp": ("не подтверждена отправка копии", "udr-vless backup remote status"),
     "mtu_ok": ("фактический MTU отличается от заданного", "udr-vless mtu"),
 }
 COMMANDS = {"service": "systemctl status udr-vless", "manifest": "udr-vless drift",
@@ -125,6 +135,11 @@ def issues(report):
     for code, ok in report.get("system_checks", {}).items():
         if ok is False:
             yield _issue(code)
+    backup = report.get("backups", {})
+    if backup.get("local_error") or backup.get("invalid"):
+        yield _issue("backup_local")
+    if backup.get("remote_error"):
+        yield _issue("backup_sftp")
     for slot, data in report["profiles"].items():
         if any(data.get("duplicates", {}).values()):
             yield _issue("duplicates", slot)

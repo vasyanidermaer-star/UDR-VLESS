@@ -67,6 +67,59 @@ class OffsiteBackup(unittest.TestCase):
                 remote._send(plain, self.plan, self.base / "unused")
             transport.assert_not_called()
 
+    def test_sftp_readback_precedes_publication_and_retries_only_verified_content(self):
+        path = schedule.run_now(**self.options)
+        data = path.read_bytes()
+        final = "udr-" + hashlib.sha256(data).hexdigest() + ".cms"
+        calls = []
+
+        def exchange(command, work, lines):
+            calls.append(lines)
+            for line in lines:
+                if line.startswith("get "):
+                    self.assertIn(f"--fsize={len(data)}:{len(data)}", command)
+                    local = Path(line.split(" ", 2)[2].strip('"'))
+                    local.write_bytes(data if len(calls) != bad_read else data[:-1] + bytes([data[-1] ^ 1]))
+            if lines[1].startswith("ln ") and existing:
+                return 1, b""
+            return 0, b""
+
+        with patch.object(remote, "_batch", side_effect=exchange):
+            for existing, bad_read in [(False, 1), (False, None), (True, None), (True, 3)]:
+                with self.subTest(existing=existing, bad_read=bad_read):
+                    calls.clear()
+                    if bad_read:
+                        with self.assertRaises(ValueError):
+                            remote._send(path, self.plan, self.base / "unused")
+                    else:
+                        self.assertEqual(remote._send(path, self.plan, self.base / "unused"), final)
+                    self.assertIn("get ." + final, calls[0][-1])
+                    if bad_read == 1:
+                        self.assertFalse(any(row[1].startswith("ln ") for row in calls))
+                        self.assertTrue(calls[1][1].startswith("-rm ."))
+                    else:
+                        self.assertTrue(calls[1][1].endswith(" " + final))
+                    if existing:
+                        self.assertTrue(calls[2][-1].startswith("get " + final))
+
+    @unittest.skipUnless(Path("/usr/lib/openssh/sftp-server").is_file() and shutil.which("sftp")
+                         and shutil.which("prlimit"), "OpenSSH SFTP components required")
+    def test_real_openssh_file_roundtrip_without_network_or_credentials(self):
+        path = schedule.run_now(**self.options)
+        plan = dict(self.plan, directory=str(self.base / "incoming"))
+        target = Path(plan["directory"])
+        target.mkdir()
+        args = ["sftp", "-q", "-f", "-D", "/usr/lib/openssh/sftp-server", "-b", "-"]
+        with patch.object(remote, "_command", return_value=args):
+            final = remote._send(path, plan, self.base / "unused")
+            self.assertEqual((target / final).read_bytes(), path.read_bytes())
+            self.assertEqual(remote._send(path, plan, self.base / "unused"), final)
+            self.assertEqual([p.name for p in target.iterdir()], [final])
+            (target / final).write_bytes(b"existing file")
+            with self.assertRaises(ValueError):
+                remote._send(path, plan, self.base / "unused")
+            self.assertEqual((target / final).read_bytes(), b"existing file")
+
     def test_rejects_unpinned_key_and_unsafe_directory(self):
         fingerprint = self.plan["fingerprint"]
         other = "Q" if fingerprint.endswith("A") else "A"

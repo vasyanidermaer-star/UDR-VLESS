@@ -50,7 +50,7 @@ def _auth_cms(data):
     return start + length == len(data) and data.startswith(AUTH_ENVELOPED, start)
 
 
-def _openssl(args, data, passphrase=None):
+def _openssl(args, data, passphrase=None, *, extra_fds=()):
     fd = None
     try:
         if passphrase is not None:
@@ -62,7 +62,7 @@ def _openssl(args, data, passphrase=None):
                 stream.write(value + b"\n")
             args = [*args, "-passin", "fd:" + str(fd)]
         result = subprocess.run(["openssl", "cms", *args], input=data, capture_output=True,
-                                pass_fds=(fd,) if fd is not None else (), timeout=90)
+                                pass_fds=extra_fds + ((fd,) if fd is not None else ()), timeout=90)
         if result.returncode:
             raise ValueError("OpenSSL не обработал архив. Проверьте сертификат, ключ и его пароль.")
         return result.stdout
@@ -119,21 +119,30 @@ def _tar(base):
         return output.getvalue()
 
 
-def export(destination, recipient, base=config.BASE):
-    cipher = _openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER", "-recip", str(recipient)],
-                      _tar(base))
-    if not _auth_cms(cipher):
-        raise ValueError("OpenSSL не сформировал аутентифицированный архив.")
+def export(destination, recipient, base=config.BASE, *, verify=False):
+    from . import backup_check
+
     fd, temp = tempfile.mkstemp(prefix=".udr-backup-", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(cipher)
-            stream.flush()
-            os.fsync(stream.fileno())
+            if verify:
+                backup_check.seal(stream, Path(temp), destination, recipient, _tar(base))
+            else:
+                cipher = _openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER", "-recip", str(recipient)],
+                                  _tar(base))
+                if not _auth_cms(cipher):
+                    raise ValueError("OpenSSL не сформировал аутентифицированный архив.")
+                stream.write(cipher)
+                stream.flush()
+                os.fsync(stream.fileno())
         try:
             os.link(temp, destination)
-        except FileExistsError:
-            raise ValueError("Файл резервной копии уже существует.") from None
+        except OSError as exc:
+            if verify:
+                backup_check.receipt(destination).unlink(missing_ok=True)
+            if isinstance(exc, FileExistsError):
+                raise ValueError("Файл резервной копии уже существует.") from None
+            raise
         upgrade._sync_dir(destination.parent)
     finally:
         Path(temp).unlink(missing_ok=True)

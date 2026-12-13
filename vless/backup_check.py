@@ -1,0 +1,103 @@
+"""Read back and decrypt scheduled CMS archives without the owner's private key."""
+import hashlib
+import hmac
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import backup, upgrade
+
+MISSING = "Для этой копии нет отметки о проверке. Создайте новую копию."
+INVALID = "Не пройдена проверка зашифрованной копии. Предыдущие копии сохранены."
+MISMATCH = "Контрольная сумма резервной копии не совпадает. Проверьте носитель."
+
+
+def receipt(archive):
+    return archive.with_name("." + archive.name + ".sha256")
+
+
+def _read(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(MISMATCH)
+        return stream.read(limit + 1)
+
+
+def expected(archive):
+    try:
+        raw = _read(receipt(archive), 65)
+    except FileNotFoundError:
+        return None  # Older versions did not write a verification record.
+    if not re.fullmatch(rb"[0-9a-f]{64}\n", raw):
+        raise ValueError(MISMATCH)
+    return raw[:-1].decode("ascii")
+
+
+def checked_data(archive, *, require_receipt=True):
+    digest = expected(archive)
+    if require_receipt and not digest:
+        raise ValueError(MISSING)
+    data = _read(archive, backup.MAX_ARCHIVE + 16384)
+    if len(data) > backup.MAX_ARCHIVE + 16384 or not backup._auth_cms(data):
+        raise ValueError("Локальная копия повреждена или не зашифрована.")
+    actual = hashlib.sha256(data).hexdigest()
+    if digest and not hmac.compare_digest(digest, actual):
+        raise ValueError(MISMATCH)
+    return data, actual
+
+
+def _seal(stream, temporary, recipient, plain, key, certificate):
+    path = "/proc/self/fd/" + str(key)
+    try:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-days", "1", "-subj", "/CN=UDR-VLESS one-time check",
+                        "-keyout", path, "-out", str(certificate)], pass_fds=(key,), timeout=15,
+                       stdin=subprocess.DEVNULL, capture_output=True, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Не удалось создать одноразовый ключ для проверки копии.") from None
+
+    cipher = backup._openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER",
+                              "-recip", str(recipient), "-recip", str(certificate)], plain)
+    if not backup._auth_cms(cipher) or len(cipher) > backup.MAX_ARCHIVE + 16384:
+        raise ValueError(INVALID)
+    stream.write(cipher)
+    stream.flush()
+    os.fsync(stream.fileno())
+    digest = hashlib.sha256(cipher).digest()
+    del cipher
+    # Compare the complete envelope as well as the decrypted payload. The GCM
+    # tag does not authenticate every field of the recipient list.
+    written = _read(temporary, backup.MAX_ARCHIVE + 16384)
+    if not hmac.compare_digest(digest, hashlib.sha256(written).digest()):
+        raise ValueError(INVALID)
+    decoded = backup._openssl(["-decrypt", "-binary", "-inform", "DER", "-recip", str(certificate),
+                               "-inkey", path, "-passin", "pass:"], written, extra_fds=(key,))
+    if not hmac.compare_digest(plain, decoded):
+        raise ValueError(INVALID)
+    return digest.hex()
+
+
+def seal(stream, temporary, destination, recipient, plain):
+    # The key has no filesystem name, even if the worker is interrupted.
+    with tempfile.TemporaryDirectory(prefix="udr-backup-check-") as work:
+        key = os.memfd_create("udr-cms-check", os.MFD_CLOEXEC)
+        try:
+            digest = _seal(stream, temporary, recipient, plain, key, Path(work) / "check.pem")
+        finally:
+            os.close(key)
+    # Make the record durable before the corresponding archive becomes visible.
+    marker = receipt(destination)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as meta:
+            meta.write(digest.encode("ascii") + b"\n")
+            meta.flush()
+            os.fsync(meta.fileno())
+        upgrade._sync_dir(marker.parent)
+    except OSError:
+        marker.unlink(missing_ok=True)
+        raise
