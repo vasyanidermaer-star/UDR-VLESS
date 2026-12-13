@@ -19,10 +19,10 @@ scrape_configs:
     tls_config:
       ca_file: /etc/prometheus/udr-vless.crt
     static_configs:
-      - targets: ["192.168.84.1:8443"]
+      - targets: ["192.168.10.1:4443"]
 ```
 
-`udr_vless_profile_ready` показывает, получен ли свежий снимок для текущих настроек. `udr_vless_channel_up` отражает результат последней пробы, а `udr_vless_channel_active` указывает выбранный канал. Счётчики байтов начинаются заново при создании туннеля. Для графиков скорости используйте `rate()` на счётчиках или показатели `udr_vless_channel_receive_bits_per_second` и `udr_vless_channel_transmit_bits_per_second`.
+`udr_vless_profile_ready` показывает, получен ли свежий снимок для текущих настроек. `udr_vless_channel_up` отражает результат последней пробы, а `udr_vless_channel_active` указывает выбранный канал. `udr_vless_channel_probe_failure_streak` содержит число неудачных проб подряд. В JSON ему соответствует `probe_failure_streak` внутри канала. Счётчики байтов начинаются заново при создании туннеля. Для графиков скорости используйте `rate()` на счётчиках или показатели `udr_vless_channel_receive_bits_per_second` и `udr_vless_channel_transmit_bits_per_second`.
 
 ## Home Assistant
 
@@ -30,7 +30,7 @@ scrape_configs:
 
 ```yaml
 rest:
-  - resource: https://192.168.84.1:8443/api/metrics
+  - resource: https://192.168.10.1:4443/api/metrics
     scan_interval: 15
     headers:
       Authorization: !secret udr_vless_authorization
@@ -67,7 +67,7 @@ udr-vless tokens revoke automation
 | POST `/api/v1/restart` | control | Запрос перезапуска `main` или `backup`, максимум раз в минуту на профиль |
 
 ```sh
-base=https://192.168.84.1:8443
+base=https://192.168.10.1:4443
 curl --cacert web.crt -H "@$HOME/.udr-header" "$base/api/v1/status"
 curl --cacert web.crt -H "@$HOME/.udr-header" -H 'Content-Type: application/json' \
   -d '{"id":"1","rail":"wgclt2","role":"backup","seconds":300}' "$base/api/v1/priority"
@@ -92,6 +92,8 @@ udr-vless mqtt off
 - Брокер должен допускать публикацию устройства в `homeassistant/device/udrhome/config` и `udrvless/udrhome/{availability,state,result}`. Телеметрия обновляется примерно раз в 15 секунд. Датчики показывают выбранный канал, доступность, время проверки HTTPS, долю ошибок, приём, передачу, загрузку, память и температуру.
 - Для управления повторите настройку с `--control`. Выдайте роутеру только чтение `udrvless/udrhome/cmd/#`. Право записи в этот раздел оставьте доверенному контроллеру. Используйте отдельную учётную запись с паролем и TLS. Выбор канала действует пять минут. Команды публикуются без сохранения на брокере. Повторно доставленные при подписке сохранённые команды игнорируются.
 - Только SSH допускает дополнительный параметр `--allow-reboot` с отдельным подтверждением. Он разрешает перезагрузку всего роутера. Кнопка в Home Assistant изначально выключена. Перезагрузка недоступна первые десять минут после старта. Сохранение формы MQTT в веб-панели снимает это разрешение.
+- Для темы обнаружения разрешите сохранение сообщения на брокере и QoS 1. UDR ожидает подтверждение PUBACK. Телеметрия и команды используют QoS 0. Команды, полученные во время изменения списка компонентов, пропускаются. После изменения проверьте состояние в Home Assistant и повторите команду при необходимости.
+- После изменения каналов и прав UDR сначала [снимает старые компоненты](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery), затем заменяет сохранённое описание актуальным. В `mqtt-components.json` хранятся хэш адреса, порта и ID устройства, идентификаторы компонентов и их типы. Пароли, ссылки и адреса серверов VLESS в этот файл не попадают. Список обновляется при изменении состава. При потере подтверждения удаление повторяется после восстановления связи.
 - При отключении из работающей службы с доступным брокером удаляется публикация discovery. Если брокер недоступен, очистите сохранённую запись старого устройства на брокере отдельно.
 
 [Настройки REST в Home Assistant](https://www.home-assistant.io/integrations/rest/) · [Настройки опроса в Prometheus](https://prometheus.io/docs/prometheus/latest/configuration/configuration/).

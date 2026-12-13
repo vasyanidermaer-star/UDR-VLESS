@@ -18,6 +18,8 @@ TAG = re.compile("[0-9a-f]{24}")
 ALERTS = {"cpu_pct": "Высокая загрузка CPU", "memory_pct": "Мало оперативной памяти",
           "temperature_c": "Высокая температура UDR", "conntrack_pct": "Мало свободных записей conntrack",
           "space": "Свободно менее 512 МиБ на /data", "forecast": "Место на /data может закончиться за 14 дней",
+          "workers": "Нет свежих данных по одному из включённых профилей VLESS",
+          "vpn_subnets": "Маршрут выбранной VPN-подсети не подтверждён. Проверьте раздел «Маршрутизация».",
           "clock": "Часы не синхронизированы", "udr-vless": "Служба маршрутизации не активна",
           "udr-vless-web": "Панель не активна", "oom": "В журнале ядра есть OOM",
           "io": "В журнале ядра есть ошибки ввода-вывода", "stale": "Устарели показатели UDR"}
@@ -86,7 +88,15 @@ def _state(base, rows, now):
     state.setdefault("results", {})
     state.setdefault("mute", 0)
     state.setdefault("reports", {})
-    state.setdefault("alerts", [])
+    alerts = state.get("alerts", {})
+    tags = {row["tag"] for row in rows.values()}
+    if isinstance(alerts, list):  # old shared list
+        alerts = {tag: alerts for tag in tags if alerts}
+    state["alerts"] = {}
+    if isinstance(alerts, dict):
+        for tag, keys in alerts.items():
+            if tag in tags and isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+                state["alerts"][tag] = keys
     return state
 
 
@@ -107,6 +117,8 @@ def configure(kind, fields, base=config.BASE):
         state = _state(base, rows, now)
         state["results"].pop(kind, None)
         state["reports"].pop(kind, None)
+        if kind in rows:
+            state["alerts"].pop(rows[kind]["tag"], None)
         config.save(base / QUEUE, state if rows else {})
 
 
@@ -278,42 +290,92 @@ def send_one(base, runtime, now, *, deliver=delivery.send):
     return True
 
 
+def _host_observations(summary, now):
+    if not summary["fresh"]:
+        observed = dict.fromkeys(ALERTS)
+        stamp = summary.get("last_sample")
+        if type(stamp) is int and 0 < stamp <= now - 300:
+            observed["stale"] = True
+        return observed
+    active = set(summary["warnings"])
+    checks = summary.get("checks", {})
+    observed = {key: key in active for key in ALERTS}
+    for key in ("udr-vless", "udr-vless-web", "clock", "oom", "io", "vpn_subnets", "workers"):
+        if key not in checks and key not in active:
+            observed.pop(key)  # disabled checks retire silently
+        elif key in checks and checks[key] is None:
+            observed[key] = None
+    if "host" in summary:
+        for key in ("cpu_pct", "memory_pct", "conntrack_pct", "temperature_c", "space"):
+            field = "disk_free_bytes" if key == "space" else key
+            if summary["host"].get(field) is None:
+                observed[key] = None
+        if summary.get("disk_days_left") is None:
+            observed["forecast"] = None
+    return observed
+
+
+def _observations(summary, snapshot, now):
+    """True means a confirmed problem, False recovery, None no usable evidence."""
+    observed = _host_observations(summary, now)
+    for slot, profile in snapshot["profiles"].items():
+        if not profile["enabled"]:
+            continue
+        for role, sample in profile["channels"].items():
+            key = "channel." + slot + "." + role
+            observed[key] = None
+            if profile["ready"]:
+                if sample["up"]:
+                    observed[key] = False
+                elif (sample.get("probe_failure_streak") or 0) >= 3:
+                    observed[key] = True
+    return observed
+
+
+def _alert_text(key, failing):
+    if key.startswith("channel."):
+        _, slot, role = key.split(".")
+        return slot + " · " + role + (" · канал недоступен" if failing else " · канал снова доступен")
+    if key == "stale" and not failing:
+        return "Показатели UDR снова обновляются"
+    if key == "workers" and not failing:
+        return "Все включённые профили VLESS передают свежие данные"
+    if key == "vpn_subnets" and not failing:
+        return "Маршруты выбранных VPN-подсетей снова доступны"
+    return ALERTS[key] if failing else "Снято предупреждение · " + ALERTS[key]
+
+
 def health(base, runtime, now):
     summary = reports.report(1, base, runtime)
-    if not summary["fresh"]:
-        return
-    alerts = list(summary["warnings"])
-    for slot, row in integrations.snapshot(base, runtime)["profiles"].items():
-        if row["enabled"] and row["ready"]:
-            primary = slot == "primary"
-            worker = runtime if primary else runtime / ("profile-" + slot)
-            state = config.read(worker / "state.json", {})
-            for role in row["channels"]:
-                name = chain.device(slot, role)
-                if not row["channels"][role]["up"] and state.get("failure_streak", {}).get(name, 0) >= 3:
-                    alerts.append("channel." + slot + "." + role)
+    observed = _observations(summary, integrations.snapshot(base, runtime), now)
     with _locked(base):
         rows = settings(base)
         state = _state(base, rows, now)
-        old = set(state["alerts"])
-        current = set(alerts)
-        if old == current:
-            return
-        for key in sorted(old ^ current):
-            if key.startswith("channel."):
-                _, slot, role = key.split(".")
-                message = slot + " · " + role + " · канал недоступен"
-            else:
-                message = ALERTS.get(key)
-            if not message:
-                continue
-            if key in current:
-                _append(state, rows, now, "critical" if key in ("io", "space", "oom") else "warning",
-                        "health.warning", message)
-            else:
-                _append(state, rows, now, "ok", "health.recovered", "Снято предупреждение · " + message)
-        state["alerts"] = sorted(current)
-        config.save(base / QUEUE, state)
+        # Keep alert edges per recipient. A new endpoint must neither miss an
+        # active outage nor inherit a recovery from the previous recipient.
+        updated = {}
+        for kind, cfg in rows.items():
+            previous = set(state["alerts"].get(cfg["tag"], []))
+            current = set()
+            for key, failing in sorted(observed.items()):
+                if failing is None:
+                    if key in previous:
+                        current.add(key)
+                    continue
+                critical = key in ("io", "space", "oom")
+                if failing:
+                    if state["mute"] > now and not critical and key not in previous:
+                        continue
+                    current.add(key)
+                if failing != (key in previous):
+                    level = "ok" if not failing else "critical" if critical else "warning"
+                    event = "health.warning" if failing else "health.recovered"
+                    _append(state, {kind: cfg}, now, level, event, _alert_text(key, failing))
+            if current:
+                updated[cfg["tag"]] = sorted(current)
+        if updated != state["alerts"]:
+            state["alerts"] = updated
+            config.save(base / QUEUE, state)
 
 
 def run(stop, directory, runtime):

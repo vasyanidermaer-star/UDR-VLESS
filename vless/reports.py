@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from . import chain, config, integrations, profiles, telemetry
+from . import chain, config, integrations, metrics, profiles, telemetry
 
 FILE = "router-observations.json"
 FOLDER = "router-reports"
@@ -90,6 +90,23 @@ def checks(base):
     return result
 
 
+def vpn_check(base, runtime):
+    """Check selected client routes from the current worker, without retaining any address."""
+    try:
+        cfg, state = metrics.primary_state(base, runtime)
+        if not (cfg.get("routing") or {}).get("extra_subnets"):
+            return {}
+        routing = state.get("routing") or {}
+        if routing.get("error"):
+            return {"vpn_subnets": False}
+        missing = routing.get("missing")
+        if isinstance(missing, list) and isinstance(routing.get("ready"), bool):
+            return {"vpn_subnets": routing["ready"] and not missing}
+    except (OSError, ValueError, TypeError, RecursionError, AttributeError):
+        pass
+    return {"vpn_subnets": None}
+
+
 def warnings(latest, system, fill_days=None):
     """Stable warning codes, shared between dashboard and notification backends."""
     alerts = []
@@ -101,7 +118,7 @@ def warnings(latest, system, fill_days=None):
         alerts.append("space")
     elif _number(fill_days) and fill_days < 14:
         alerts.append("forecast")
-    for key in ("udr-vless", "udr-vless-web", "clock"):
+    for key in ("udr-vless", "udr-vless-web", "clock", "vpn_subnets", "workers"):
         if system.get(key) is False:
             alerts.append(key)
     for key in ("oom", "io"):
@@ -329,6 +346,19 @@ class Collector:
         self.check_time = -1e9
         self.system = {}
         self.last = -1e9
+        self.unconfirmed = {}
+
+    def _workers(self, records, mono):
+        # Wait for three consecutive missing minutes. Gaps and recovery of a
+        # different profile must not be counted against an enabled worker.
+        prior = self.unconfirmed if 40 <= mono - self.last <= 90 else {}
+        self.unconfirmed = {slot: min(3, prior.get(slot, 0) + 1) for slot, sample in records.items()
+                            if sample["active"] == "unknown"}
+        if not records:
+            return {}
+        if not self.unconfirmed:
+            return {"workers": True}
+        return {"workers": False if 3 in self.unconfirmed.values() else None}
 
     def tick(self):
         now, mono = int(time.time()), time.monotonic()
@@ -346,9 +376,10 @@ class Collector:
             self.check_time = mono
         bucket = self.state["hours"].setdefault(str(hour), {})
         accumulate(bucket, values, records, self.previous if 40 <= mono - self.last <= 90 else {})
+        current = {**self.system, **vpn_check(self.base, self.runtime), **self._workers(records, mono)}
         self.previous = records
         self.last = mono
-        self.state.update(time=now, values=values, conntrack=table, checks=self.system)
+        self.state.update(time=now, values=values, conntrack=table, checks=current)
         config.save(self.runtime / FILE, self.state)
 
 

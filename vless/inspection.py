@@ -70,6 +70,7 @@ def checks(report):
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = dict(zip(targets, pool.map(_live, targets)))
     host = system(config.BASE)
+    host.update(reports.vpn_check(config.BASE, config.RUN))
     state = config.read(config.RUN / "state.json", {})
     for field in ("routing", "dns"):
         if isinstance(state.get(field), dict):
@@ -97,6 +98,7 @@ EXPLANATIONS = {
     "io": ("ядро сообщало об ошибках хранилища за сутки", "udr-vless router"),
     "dns": ("есть ошибка DNS роутера", "udr-vless dns"),
     "routing": ("есть ошибка правил маршрутизации", "udr-vless drift"),
+    "vpn_subnets": ("маршрут выбранной VPN-подсети не подтверждён", "udr-vless routing --discover-vpn"),
     "duplicates": ("повторяются правила UDR-VLESS", "udr-vless dedup"),
     "channel_state": ("нет стабильного снимка процесса Xray", "udr-vless dashboard --once"),
     "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),

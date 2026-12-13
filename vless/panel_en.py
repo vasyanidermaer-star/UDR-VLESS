@@ -1,6 +1,10 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Нет свежих данных по одному из включённых профилей. Проверьте раздел «Обзор» и журнал службы.": "An enabled profile has stopped reporting. Check Overview and the service log.",
+    "Данные профилей актуальны ·": "Profile data current ·",
+    "Не подтверждён маршрут выбранной VPN-подсети. Проверьте интерфейсы в разделе «Маршрутизация».": "Could not confirm a selected VPN subnet route. Check the interfaces on the Routing page.",
+    "Маршруты VPN-подсетей ·": "VPN subnet routes ·",
     "Вставьте одну ссылку VLESS или настройте свой VPS по SSH.": "Paste one VLESS link or set up your own VPS over SSH.",
     "Разделы панели": "Panel navigation",
     "Раздел": "Page",

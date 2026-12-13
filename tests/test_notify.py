@@ -123,6 +123,94 @@ class NotificationsTest(unittest.TestCase):
         self.assertEqual([j["event"]["event"] for j in config.read(self.root / notify.QUEUE)["jobs"]],
                          ["report.daily", "report.weekly"])
 
+    def test_health_never_reports_recovery_from_stale_or_removed_channels(self):
+        notify.configure("ntfy", fields("ntfy"), self.root)
+        sample = {"up": False, "probe_failure_streak": 2}
+        row = dict(enabled=True, ready=True, channels={"extra1": sample})
+        report = {"fresh": True, "warnings": []}
+        with patch.object(reports, "report", return_value=report), \
+                patch.object(notify.integrations, "snapshot", return_value={"profiles": {"1": row}}):
+            def tick(expected):
+                notify.health(self.root, self.root, 1234567)
+                jobs = config.read(self.root / notify.QUEUE)["jobs"]
+                self.assertEqual([j["event"]["level"] for j in jobs], expected)
+            tick([])
+            sample["probe_failure_streak"] = 3
+            tick(["warning"])
+            row["ready"] = False
+            sample.update(up=True, probe_failure_streak=0)
+            tick(["warning"])
+            sample.update(up=False, probe_failure_streak=1)
+            row["ready"] = True
+            tick(["warning"])
+            sample.update(up=True, probe_failure_streak=0)
+            tick(["warning", "ok"])
+            sample.update(up=False, probe_failure_streak=4)
+            tick(["warning", "ok", "warning"])
+            row["enabled"] = False
+            tick(["warning", "ok", "warning"])
+            row["enabled"] = True
+            sample.update(up=True, probe_failure_streak=0)
+            tick(["warning", "ok", "warning"])
+
+    def test_health_edges_are_bound_to_recipient_and_confirmed_route(self):
+        notify.configure("ntfy", fields("ntfy"), self.root)
+        report = {"fresh": True, "warnings": ["vpn_subnets"], "checks": {"vpn_subnets": False}}
+        with patch.object(reports, "report", return_value=report):
+            now = int(time.time())
+            def tick():
+                notify.health(self.root, self.root, now)
+                return [(j["kind"], j["event"]["level"]) for j in config.read(self.root / notify.QUEUE)["jobs"]]
+            notify.mute(600, self.root)
+            self.assertEqual(tick(), [])
+            notify.mute(0, self.root)
+            first = [("ntfy", "warning")]
+            self.assertEqual(tick(), first)
+            notify.configure("webhook", fields("webhook"), self.root)
+            both = first + [("webhook", "warning")]
+            self.assertEqual(tick(), both)
+            self.assertEqual(tick(), both)
+            report.update(warnings=[], checks={"vpn_subnets": None})
+            self.assertEqual(tick(), both)
+            notify.configure("ntfy", fields("ntfy", url="https://notify.example/new"), self.root)
+            report.update(checks={"vpn_subnets": True})
+            self.assertEqual(tick(), [("webhook", "warning"), ("webhook", "ok")])
+
+    def test_stale_report_holds_old_alarm_but_not_current_channel_checks(self):
+        notify.configure("ntfy", fields("ntfy"), self.root)
+        report = {"fresh": True, "warnings": ["temperature_c"], "last_sample": 1234000}
+        row = dict(enabled=True, ready=True, channels={"main": {"up": True}})
+        with patch.object(reports, "report", return_value=report), \
+                patch.object(notify.integrations, "snapshot", return_value={"profiles": {"primary": row}}):
+            notify.health(self.root, self.root, 1234000)
+            report.update(fresh=False, warnings=["stale"])
+            row["channels"]["main"] = {"up": False, "probe_failure_streak": 3}
+            notify.health(self.root, self.root, 1234200)
+            notify.health(self.root, self.root, 1234300)
+            levels = lambda: [j["event"]["level"] for j in config.read(self.root / notify.QUEUE)["jobs"]]
+            self.assertEqual(levels(), ["warning", "warning", "warning"])
+            row["channels"]["main"]["up"] = True
+            notify.health(self.root, self.root, 1234350)
+            self.assertEqual(levels(), ["warning", "warning", "warning", "ok"])
+            report.update(fresh=True, warnings=[])
+            notify.health(self.root, self.root, 1234400)
+            self.assertEqual(levels(), ["warning"] * 3 + ["ok"] * 3)
+
+    def test_health_shared_legacy_alerts_ignore_unknown_values(self):
+        notify.configure("ntfy", fields("ntfy"), self.root)
+        state = config.read(self.root / notify.QUEUE)
+        state["alerts"] = ["temperature_c", "channel.untrusted-value"]
+        config.save(self.root / notify.QUEUE, state)
+        report = {"fresh": True, "host": {"temperature_c": None}, "warnings": []}
+        with patch.object(reports, "report", return_value=report):
+            notify.health(self.root, self.root, 1234567)
+            self.assertFalse(config.read(self.root / notify.QUEUE)["jobs"])
+            report["host"]["temperature_c"] = 30
+            notify.health(self.root, self.root, 1234667)
+            jobs = config.read(self.root / notify.QUEUE)["jobs"]
+            self.assertEqual([j["event"]["level"] for j in jobs], ["ok"])
+            self.assertNotIn("untrusted", str(jobs))
+
     def test_alert_edges_and_recovery(self):
         notify.configure("ntfy", fields("ntfy"), self.root)
         with patch.object(reports, "report", return_value={"fresh": True, "warnings": ["temperature_c"]}) as health:

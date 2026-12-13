@@ -22,6 +22,7 @@ _CHANNEL = (
     ("up", "channel_up", "Channel passed the latest health probe."),
     ("latency_seconds", "channel_latency_seconds", "Health probe latency in seconds."),
     ("probe_loss_ratio", "channel_probe_loss_ratio", "Fraction of failed HTTPS checks in the current window."),
+    ("probe_failure_streak", "channel_probe_failure_streak", "Consecutive failed channel checks."),
     ("probe_samples", "channel_probe_samples", "Actual HTTPS checks in the current window."),
     ("probe_rx", "channel_probe_rx", "Last cycle used inbound traffic and a previous HTTPS observation."),
     ("probe_age_seconds", "channel_probe_age_seconds", "Age of the latest real HTTPS probe."),
@@ -110,6 +111,7 @@ def _profile(enabled, state, names):
         channels[role] = {
             "probe_loss_ratio": _number(quality.get("loss_pct"), 100),
             "probe_samples": _number(quality.get("samples")),
+            "probe_failure_streak": _number(_row(state.get("failure_streak")).get(name)),
             "probe_rx": quality.get("source") == "rx",
             "probe_age_seconds": _number(quality.get("age_seconds")),
             "probe_fallbacks": _number(quality.get("fallbacks")),
@@ -128,12 +130,17 @@ def _profile(enabled, state, names):
             "channels": channels}
 
 
-def snapshot(directory=config.BASE, runtime=config.RUN):
+def primary_state(directory, runtime):
+    """Read primary settings with a fresh worker state from the same revision, if any."""
     path = directory / "config.json"
     generation = _version(path)
     entry = _row(config.read(path, {}))
+    return entry, _state(path, generation, runtime) if entry.get("main") else {}
+
+
+def snapshot(directory=config.BASE, runtime=config.RUN):
+    entry, state = primary_state(directory, runtime)
     enabled = bool(entry.get("main"))
-    state = _state(path, generation, runtime) if enabled else {}
     result = {"primary": _profile(enabled, state, chain.names("primary", entry))}
     host = _row(state.get("telemetry"))
     path = directory / profiles.REGISTRY

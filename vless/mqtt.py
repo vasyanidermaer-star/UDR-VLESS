@@ -1,5 +1,6 @@
 """Opt-in Home Assistant MQTT discovery, telemetry and guarded channel controls."""
 import fcntl
+import hashlib
 import ipaddress
 import json
 import re
@@ -11,6 +12,7 @@ from . import config, dnswire, integrations, mqttwire
 
 FILE = "mqtt.json"
 STATUS = "mqtt-status.json"
+INVENTORY = "mqtt-components.json"
 KEYS = {"address", "port", "node", "tls", "hostname", "fingerprint", "username", "password",
         "control", "reboot"}
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8"))
@@ -66,14 +68,25 @@ def configure(fields, directory=config.BASE):
             config.save(directory / FILE, cfg)
 
 
+def _revision(directory):
+    try:
+        info = (directory / FILE).stat()
+        return [info.st_ino, info.st_mtime_ns]
+    except FileNotFoundError:
+        return None
+
+
 def public(directory=config.BASE, runtime=config.RUN):
+    revision = _revision(directory)
     cfg = settings(directory)
     try:
         status = config.read(runtime / STATUS, {}) if cfg else {}
     except (OSError, ValueError):
         status = {}
     result = {k: v for k, v in (cfg or DEFAULTS).items() if k != "password"}
-    fresh = status.get("node") == result["node"] and 0 <= time.time() - status.get("when", 0) <= 45
+    fresh = (isinstance(status, dict) and revision is not None and revision == status.get("revision")
+             and status.get("node") == result["node"] and type(status.get("when")) is int
+             and 0 <= time.time() - status["when"] <= 45)
     state = status.get("state") if fresh else None
     return {"enabled": bool(cfg), "settings": result,
             "state": state if state in ("online", "tls", "unavailable") else "pending" if cfg else "disabled"}
@@ -96,7 +109,7 @@ def message(cfg, snapshot):
     def add(key, name, platform, value=None, **extra):
         spec = dict(platform=platform, name=name, unique_id=node + "_" + key, **extra)
         if platform != "button":
-            spec.update(state_topic=topic + "/state", value_template="{{ value_json." + key + " }}")
+            spec["value_template"] = "{{ value_json." + key + " }}"
             values[key] = value
         components[key] = spec
 
@@ -153,8 +166,61 @@ def message(cfg, snapshot):
         commands[command, "REBOOT_UDR"] = ("reboot", {})
     discovery = dict(device={"identifiers": [node], "name": "UDR-VLESS " + node},
                      origin={"name": "UDR-VLESS"}, components=components,
-                     availability_topic=topic + "/availability")
+                     state_topic=topic + "/state", availability_topic=topic + "/availability")
     return discovery, values, commands
+
+
+def _binding(cfg):
+    """Identify a discovery target independently of credentials and permissions."""
+    return hashlib.sha256(encode([cfg["address"], cfg["port"], cfg["node"]])).hexdigest()
+
+
+class Discovery:
+    """Retire removed entities across reconnects without republishing secrets."""
+    def __init__(self, directory, cfg):
+        self.path = directory / INVENTORY
+        self.topic = topics(cfg["node"])[1]
+        self.binding = _binding(cfg)
+        self.identifier = 1  # 1 was used by SUBSCRIBE
+        try:
+            saved = config.read(self.path, {})
+        except (ValueError, RecursionError):
+            saved = {}
+        old = saved.get("components") if isinstance(saved, dict) and saved.get("binding") == self.binding else {}
+        self.known = old if isinstance(old, dict) and len(old) <= 512 and all(
+            re.fullmatch(r"[a-z][a-z0-9_]{0,39}", key)
+            and platform in ("sensor", "binary_sensor", "select", "button")
+            for key, platform in old.items()) else {}
+
+    def _save(self, inventory):
+        if self.known != inventory:
+            config.save(self.path, dict(binding=self.binding, components=inventory))
+            self.known = inventory
+
+    def _send(self, sock, payload):
+        self.identifier = self.identifier % 65535 + 1
+        return mqttwire.publish_config(sock, self.topic, payload, self.identifier)
+
+    def update(self, sock, discovery):
+        components = discovery["components"]
+        current = {key: spec["platform"] for key, spec in components.items()}
+        removed = {key: {"platform": platform} for key, platform in self.known.items() if key not in current}
+        # A crash or missing PUBACK must leave enough information to retry
+        # retirement, including entities that might have just been published.
+        self._save({**self.known, **current})
+        pong = False
+        if removed:
+            retirement = dict(discovery, components={**components, **removed})
+            pong = self._send(sock, encode(retirement))
+        if self._send(sock, encode(discovery)):
+            pong = True
+        self._save(current)
+        return pong
+
+    def clear(self, sock):
+        self._send(sock, b"")
+        self.path.unlink(missing_ok=True)
+        self.known = {}
 
 
 def handle(action, fields, directory, runtime):
@@ -167,12 +233,15 @@ def handle(action, fields, directory, runtime):
     return reboot.schedule("mqtt", directory)
 
 
-def _status(runtime, cfg, state):
-    config.save(runtime / STATUS, dict(node=cfg.get("node"), state=state, when=int(time.time())))
+def _status(directory, runtime, cfg, state):
+    revision = _revision(directory)
+    if revision is not None and cfg and config.read(directory / FILE, {}) == cfg:
+        config.save(runtime / STATUS, dict(node=cfg["node"], revision=revision, state=state, when=int(time.time())))
 
 
 def session(stop, directory, runtime, cfg):
-    topic, discovery_topic = topics(cfg["node"])
+    topic, _ = topics(cfg["node"])
+    registry = Discovery(directory, cfg)
     commands, previous = {}, {}
     next_update = next_command = 0
     ping = time.monotonic() + 20
@@ -184,14 +253,14 @@ def session(stop, directory, runtime, cfg):
                 data = integrations.snapshot(directory, runtime)
                 discovery, values, commands = message(cfg, data)
                 if previous != discovery:
-                    components = discovery["components"].copy()
-                    for key, spec in previous.get("components", {}).items():
-                        components.setdefault(key, {"platform": spec["platform"]})
-                    mqttwire.publish(sock, discovery_topic, encode(dict(discovery, components=components)), True)
+                    if registry.update(sock, discovery):
+                        waiting = False
+                    if stop.is_set() or settings(directory) != cfg:
+                        break
                     previous = discovery
                 mqttwire.publish(sock, topic + "/state", encode(values))
                 mqttwire.publish(sock, topic + "/availability", b"online", True)
-                _status(runtime, cfg, "online")
+                _status(directory, runtime, cfg, "online")
                 next_update = now + 15
             if now >= ping:
                 if waiting:
@@ -214,8 +283,12 @@ def session(stop, directory, runtime, cfg):
                 next_update = time.monotonic() + 6
         mqttwire.publish(sock, topic + "/availability", b"offline", True)
         if not stop.is_set():
-            mqttwire.publish(sock, discovery_topic, b"", True)
+            target = settings(directory)
+            if target is None or _binding(target) != registry.binding:
+                registry.clear(sock)
         sock.sendall(mqttwire.packet(0xE0))
+        if stop.is_set():
+            _status(directory, runtime, cfg, "pending")
 
 
 def run(stop, directory, runtime):
@@ -232,8 +305,8 @@ def run(stop, directory, runtime):
             delay = 5
         except (OSError, ValueError, TypeError, RecursionError, KeyError) as exc:
             try:
-                _status(runtime, cfg or {}, "tls" if isinstance(exc, ssl.SSLError) else "unavailable")
-            except OSError:
+                _status(directory, runtime, cfg, "tls" if isinstance(exc, ssl.SSLError) else "unavailable")
+            except (OSError, ValueError, RecursionError):
                 pass
             # Reconfiguration and shutdown should interrupt the backoff.
             for _ in range(delay):
