@@ -1213,7 +1213,7 @@ def dispatch(args):
             raise SystemExit(1)
     elif args.cmd == "cleanup":
         from vless import wan_guard
-        wan_guard.cleanup(BASE, config.RUN)
+        wan_guard.cleanup(BASE, config.RUN, preserve=True)
         from vless import web_sessions
         web_sessions.invalidate(BASE)
         from vless import priority

@@ -42,6 +42,16 @@ class Guard(unittest.TestCase):
         self.assertIn(policy.FILE, upgrade.STATE)
         self.assertNotIn(policy.FILE, backup.PORTABLE_STATE)
 
+    def test_uninstall_preserves_opt_in_for_restore(self):
+        config.save(self.settings, self.item)
+        cached = self.root / ("wan-geo-" + "a" * 16 + ".json")
+        cached.write_text("fixture")
+        with patch.object(guard, "_reconcile") as detach:
+            guard.cleanup(self.root, self.run, preserve=True)
+            detach.assert_called_once_with(self.root, self.run, dict(owner=self.owner, policy=None))
+        self.assertEqual(policy.settings(self.root), self.item)
+        self.assertEqual(cached.read_text(), "fixture")
+
     def test_input_boundaries_and_no_unrequested_broadening(self):
         invalid = ({}, {"rate": True}, {"rate": 1}, {"rate": 21}, {"rate": 2, "hours": 25},
                    {"closed": [False]}, {"closed": list(range(1, 17))}, {"closed": ["22"]},

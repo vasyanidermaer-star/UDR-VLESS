@@ -132,6 +132,25 @@ def unit_state(base, units, name):
     return "changed" if owned.encode() in value.splitlines() else "foreign"
 
 
+def require_units(base, units, states=None):
+    """Check all targets before a new installation or stopping for upgrade."""
+    if not trusted(units) or units.resolve() != units:
+        raise ValueError("Проверьте владельца и права каталога systemd.")
+    for name in upgrade.SERVICES:
+        path = units / (name + ".service")
+        if states is None:
+            if path.exists() or path.is_symlink() or upgrade.service_state(name) != "missing":
+                raise ValueError("Имя службы уже занято. Проверьте " + name + ".service.")
+        else:
+            expected = "missing" if states[name] == "missing" else "match"
+            if unit_state(base, units, name) != expected:
+                raise ValueError("Файл службы изменён. Проверьте " + name + ".service перед обновлением.")
+            if expected == "match":
+                meta = path.lstat()
+                if meta.st_uid != os.geteuid() or meta.st_nlink != 1 or meta.st_mode & 0o022:
+                    raise ValueError("Небезопасные права файла службы " + name + ".service.")
+
+
 def _enabled(name):
     result = upgrade.service("is-enabled", name, check=False)
     return result.returncode == 0 and result.stdout.strip() == b"enabled"
@@ -213,7 +232,9 @@ def drift(base=config.BASE, runtime=config.RUN, units=UNITS, link=LINK, hook=HOO
 def main():
     base, units = Path(sys.argv[1]), Path(sys.argv[2])
     mode = sys.argv[3]
-    if mode == "link":
+    if mode == "vacant":
+        require_units(base, units)
+    elif mode == "link":
         cli(base)
     elif mode == "unlink":
         if base == config.BASE and _hook(HOOK) in ("enabled", "inactive"):

@@ -95,6 +95,8 @@ class Upgrade(unittest.TestCase):
         self.base, self.units = self.root / "install", self.root / "systemd"
         self.units.mkdir()
         write_kit(self.base, PREVIOUS)
+        for path in (self.base / "app/systemd").iterdir():
+            (self.units / path.name).write_bytes(path.read_bytes())
         config.save(self.base / "config.json", {"private": "keep"})
         self.payload = files(CURRENT)
         self.sum = package.digest(self.payload["install.sh"])

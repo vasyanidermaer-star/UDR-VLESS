@@ -169,6 +169,15 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual([c.args[0][1] for c in run.call_args_list], ["show", "show"])
                 self.assertFalse((self.base / "backups").exists())
 
+    def test_foreign_unit_is_refused_before_any_stop(self):
+        target = self.units / "udr-vless-web.service"
+        target.write_text("custom")
+        with self.assertRaisesRegex(ValueError, "udr-vless-web"):
+            self.perform()
+        self.assertEqual(target.read_text(), "custom")
+        self.assertFalse(any(call[0] == "stop" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
+
     def test_refuses_concurrent_config_edit(self):
         with (self.base/".config.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

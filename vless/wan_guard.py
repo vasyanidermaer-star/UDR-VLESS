@@ -121,9 +121,17 @@ def change(base, runtime, requested):
         _drop_caches(base, countries)
 
 
-def cleanup(base, runtime):
-    if (base / policy.FILE).exists() or (base / _PENDING).exists():
+def cleanup(base, runtime, *, preserve=False):
+    if not ((base / policy.FILE).exists() or (base / _PENDING).exists()):
+        return
+    if not preserve:
         change(base, runtime, None)
+        return
+    with _lock(base):
+        _recover(base, runtime)
+        previous = policy.settings(base)
+        if previous:
+            _reconcile(base, runtime, {"owner": previous["owner"], "policy": None})
 
 
 def refresh(base, runtime):

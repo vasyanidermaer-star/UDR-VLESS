@@ -238,6 +238,12 @@ class InstallerProxy(unittest.TestCase):
                 result = subprocess.run(["bash", "-c", script, "wrapper", *command], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(result.stdout.strip(), str(base))
+            (base / "app").mkdir()
+            (base / "app/install.sh").write_text('printf "%s\\n" "$@"\n')
+            for command in (("uninstall", "--dry-run"), ("purge", "--confirm", "a" * 20), ("restore",)):
+                result = subprocess.run(["bash", "-c", script, "wrapper", *command], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout.splitlines(), ["--" + command[0], *command[1:]])
             other = subprocess.run(["bash", "-c", script, "wrapper", "status"], capture_output=True, text=True)
             self.assertNotEqual(other.returncode, 0)
             self.assertEqual(other.stdout.strip(), str(base))
