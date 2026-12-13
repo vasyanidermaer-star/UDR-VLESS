@@ -2,6 +2,8 @@ name: UDR-VLESS checks
 on:
   push:
     branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, dev-1.3.3, dev-1.4.0, dev-1.5.0, dev-1.5.1, dev-1.5.2, dev-1.5.3, main, 'release-*', 'fix/1.5.3-audit']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,7 +73,7 @@ jobs:
 
       - name: Upgrade and rollback with preserved credentials and browser sessions
         run: |
-          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d 3b2b265ec9d8923c7426f84edd64a0b0d216b09f; do
+          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d 3b2b265ec9d8923c7426f84edd64a0b0d216b09f 051299907875a199798e5239f92285745e193b5a; do
             git fetch --depth=1 origin "$old"
             export OLD_KIT="$RUNNER_TEMP/old-$old"
             mkdir "$OLD_KIT"

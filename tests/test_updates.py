@@ -240,6 +240,16 @@ class Upgrade(unittest.TestCase):
                                               via="tunnel", base=self.base)
         self.assertTrue(app_jobs.last(self.base)["ok"])
 
+    def test_rollback_checks_interface_binding_compatibility_before_any_restart(self):
+        path = self.base / "config.json"
+        config.save(path, {"routing": {"extra_subnets": "10.8.0.0/24"}})
+        app_restore.compatible(self.base, "1.6.0-rc.56")
+        config.save(path, {"routing": {"extra_subnets": "10.8.0.0/24@wgsrv1"}})
+        with self.assertRaisesRegex(ValueError, "VPN"):
+            app_restore.compatible(self.base, "1.6.0-rc.56")
+        app_restore.compatible(self.base, "1.6.0-rc.57")
+        app_restore.compatible(self.base, "1.6.0")
+
     def test_modified_previous_kit_blocks_rollback(self):
         self.command("apply", sha256=self.sum)
         previous = app_restore.previous(self.base)

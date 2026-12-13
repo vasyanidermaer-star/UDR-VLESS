@@ -40,6 +40,25 @@ def cidrs(value, limit=128):
     return list(dict.fromkeys(out))
 
 
+VPN_SERVER = re.compile(r"(?:wgsrv|wgserver|tlprt)[0-9]+")
+
+
+def vpn_sources(value):
+    """Preserve old CIDRs. Discovered UniFi server networks can also pin their ingress."""
+    result = {}
+    for entry in words(value, 32):
+        raw, separator, iface = entry.partition("@")
+        if not raw or (separator and (len(iface) > 15 or not VPN_SERVER.fullmatch(iface))):
+            raise ValueError("Укажите IPv4/CIDR или IPv4/CIDR с интерфейсом VPN-сервера после @.")
+        cidr = ipaddress.IPv4Network(cidrs(raw, 1)[0])
+        if cidr in result and result[cidr] != iface:
+            raise ValueError("Для каждой VPN-подсети укажите только один интерфейс.")
+        if any(iface != peer and cidr.overlaps(other) for other, peer in result.items()):
+            raise ValueError("Пересекающиеся VPN-подсети должны иметь одинаковую привязку к интерфейсу.")
+        result[cidr] = iface
+    return {str(net): dev for net, dev in result.items()}
+
+
 def public4(ip):
     ip = ipaddress.IPv4Address(ip)
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
@@ -109,8 +128,10 @@ def normalize(value=None):
         raise ValueError("GeoIP: выберите хотя бы одну страну.")
     for key in ("direct_domains", "tunnel_domains"):
         d[key] = "\n".join(sorted(set(dnswire.hostname(x.lstrip(".").rstrip(".")) for x in words(d[key], 256))))
-    for key in ("direct_subnets", "tunnel_subnets", "tunnel_clients", "extra_subnets"):
-        d[key] = "\n".join(cidrs(d[key], 32 if key == "extra_subnets" else 128))
+    for key in ("direct_subnets", "tunnel_subnets", "tunnel_clients"):
+        d[key] = "\n".join(cidrs(d[key]))
+    d["extra_subnets"] = "\n".join(cidr + ("@" + iface if iface else "")
+                                     for cidr, iface in vpn_sources(d["extra_subnets"]).items())
     d["devices"] = "\n".join("%s %s" % pair for pair in sorted(device_map(d["devices"]).items()))
     return d
 

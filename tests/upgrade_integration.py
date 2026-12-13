@@ -59,6 +59,8 @@ def run():
         (base/"udr-vless").chmod(0o700)
         for p in (OLD/"systemd").glob("*.service"):
             shutil.copy2(p,units/p.name)
+            # Match install -m 644 even when root extracted git archive with 0664.
+            (units / p.name).chmod(0o644)
         # Create the password with the old version's implementation.
         command([sys.executable,"-I","-B","-c",
                  "import sys;sys.path.insert(0,sys.argv[1]);from vless import web;web.set_password(sys.argv[2],sys.stdin.read())",
@@ -129,6 +131,7 @@ p.write_text(json.dumps(s))
         fail=subprocess.run(["bash",str(kit/"install.sh"),"--update"],
                             env=dict(env,FAIL_NEW="1"),capture_output=True,text=True,timeout=120)
         assert fail.returncode!=0,fail.stdout
+        assert "start udr-vless-web" in state.with_suffix(".log").read_text().splitlines(), fail.stderr
         assert (base/"app"/"VERSION").read_text().strip()==OLD_VERSION,fail.stderr
         assert upgrade.signature(base)==before
         password_login(base/"app",base)
@@ -168,7 +171,7 @@ p.write_text(json.dumps(s))
             assert log.read_bytes()==operations
             assert upgrade.signature(base)==before
             (base/name).unlink()
-        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39"):
+        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39", "1.6.0-rc.55"):
             # Use only the temporary service executable, including during local
             # rollback. No host systemd or external downloads are needed.
             from unittest.mock import patch
@@ -179,6 +182,24 @@ p.write_text(json.dumps(s))
             assert old["version"]==OLD_VERSION
             with patch.object(upgrade,"service",side_effect=service), \
                     patch("vless.core_release.download",side_effect=AssertionError):
+                if OLD_VERSION == "1.6.0-rc.55":
+                    path = base / "config.json"
+                    raw = path.read_bytes()
+                    data = config.read(path)
+                    data["routing"]["extra_subnets"] = "10.8.0.0/24@wgsrv1"
+                    config.save(path, data)
+                    protected = upgrade.signature(base)
+                    try:
+                        updates.run("rollback", sha256=old["sha256"], base=base, units=units)
+                    except ValueError as exc:
+                        assert "VPN" in str(exc), exc
+                    else:
+                        raise AssertionError("Incompatible VPN subnet binding ignored")
+                    assert log.read_bytes() == operations
+                    assert upgrade.signature(base) == protected
+                    assert (base / "app/VERSION").read_text().strip() == NEW_VERSION
+                    path.write_bytes(raw)
+                    print("Incompatible binding stopped rollback before any service call")
                 restored=updates.run("rollback",sha256=old["sha256"],base=base,units=units)
             assert restored["version"]==OLD_VERSION
             assert upgrade.signature(base)==before

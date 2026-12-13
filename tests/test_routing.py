@@ -54,6 +54,73 @@ class Policy(unittest.TestCase):
         self.assertIn("10.9.0.2/32", local)
         self.assertEqual(missing, [])
 
+    def test_vpn_bindings_are_normalized_and_checked(self):
+        value = "10.8.0.4/24@wgsrv1,10.9.0.2@tlprt0 10.1.0.0/16 10.7.0.9@wgserver3"
+        d = policy.normalize({"extra_subnets": value})
+        self.assertEqual(d["extra_subnets"], "10.8.0.0/24@wgsrv1\n10.9.0.2/32@tlprt0\n"
+                                            "10.1.0.0/16\n10.7.0.9/32@wgserver3")
+        self.assertEqual(policy.normalize(d), d)
+        for suffix in ("", "br0", "lo", "wgsrv+", "wgsrv1@tlprt0", "wgsrv1;", "tlprt١",
+                       "wan0", "wgclt2", "vlmain", "wgserver12345678"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                policy.normalize({"extra_subnets": "10.1.0.0/16@" + suffix})
+        for bad in ("0.0.0.0/0@tlprt1", "@wgsrv1", "10.0.0.2 10.0.0.2/32@wgsrv0",
+                    "10.8.0.1/24@tlprt7 10.8.0.2/24@wgsrv1",
+                    "10.8.0.0/24@tlprt0 10.8.0.2/32@wgsrv0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                policy.normalize({"extra_subnets": bad})
+        with self.assertRaises(ValueError):
+            policy.normalize({"tunnel_subnets": "10.8.0.1@tlprt0"})
+
+    def test_missing_and_conflicting_routes_do_not_select_an_arbitrary_interface(self):
+        cfg = {"wan": "wan0", "rail": "wgclt1"}
+        subnet = "10.8.0.0/24"
+        route = {"dst": subnet, "dev": "wgsrv1"}
+        def find(rows, pin="@wgsrv1"):
+            with patch.object(routing.socket, "if_nameindex", return_value=[(1, "br0")]), \
+                    patch.object(routing.pbr, "_run", return_value=json.dumps(rows)):
+                _, extras, _, missing = routing.local_routes(cfg, policy.normalize({"extra_subnets": subnet + pin}))
+            return extras, missing
+        for other in (dict(route, dev="br0"), dict(route, dev="tlprt0"),
+                      dict(route, dst="10.8.0.7", dev="tlprt0"),
+                      dict(route, dst="10.8.0.0/16", dev="br0")):
+            with self.subTest(other=other):
+                self.assertEqual(find([route, other], ""), ([], [subnet]))
+                self.assertEqual(find([other, route]), ([], [subnet]))
+        for wrong in (dict(route, flags=["linkdown"]), dict(route, flags=["dead"]),
+                      dict(route, gateway="10.6.1.1"), dict(route, dev="br0"),
+                      dict(route, dev="wgsrv2")):
+            self.assertEqual(find([wrong]), ([], [subnet]))
+        self.assertEqual(find([dict(route, dev="br0")], ""), ([("br0", subnet)], []))
+        self.assertEqual(find([route, route, dict(route, dst="10.8.0.2")]), ([("wgsrv1", subnet)], []))
+
+    def test_unavailable_vpn_sources_and_domain_inspection(self):
+        cfg = dict(wan="wan0", rail="wgclt1", mark="0x200000/0x3ffe0000",
+                   routing={"extra_subnets": "10.8.0.0/24@wgsrv1\n10.9.0.2"})
+        d = policy.normalize(cfg["routing"])
+        _, guard, _, v6 = routing.decision_rules(d, cfg, ["br0"], [], ["10.0.0.0/8"], None, [], "vlmain")
+        self.assertIn("-i wgsrv+ -j UVR4U", guard["UVR4G"])
+        self.assertNotIn("-i br0 -j UVR4U", guard["UVR4G"])
+        self.assertIn("-s 10.8.0.0/24 -j DROP", guard["UVR4U"])
+        self.assertIn("-s 10.9.0.2/32 -j DROP", guard["UVR4U"])
+        self.assertIn("-i wgsrv1 -j DROP", v6["UVR6G"])
+        self.assertFalse(any("@" in rule for chain in guard.values() for rule in chain))
+        status = {"routing_status": {"ready": True, "missing": ["10.8.0.0/24", "10.9.0.2/32"],
+                                     "effective_mode": "all"}, "active": "vlmain"}
+        with patch.object(config, "read", return_value=cfg), patch.object(config, "status", return_value=status), \
+                patch.object(routing, "set_names", return_value=set()), \
+                patch.object(routecheck, "resolve", return_value=["8.8.8.8"]), \
+                patch.object(routing.pbr, "_run", return_value="dev vlmain") as route:
+            for src, expected in (("10.8.0.2", "blocked"), ("10.9.0.2", "unknown")):
+                row = routecheck.check("example.com", source=src)["rows"][0]
+                self.assertEqual(row["effective"], expected)
+                self.assertIsNone(row["interface"])
+            route.assert_not_called()
+            status["routing_status"]["missing"] = []
+            row = routecheck.check("example.com", mac="02:00:00:00:00:99", source="10.8.0.2")["rows"][0]
+            self.assertEqual(row["effective"], "vpn")
+            self.assertEqual(row["interface"], "vlmain")
+
     def test_validation(self):
         self.assertFalse(policy.enabled(policy.normalize()))
         d = policy.normalize(dict(mode="geoip", countries="HK CN,CN", direct_domains="Example.com.",
