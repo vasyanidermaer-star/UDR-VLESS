@@ -80,6 +80,23 @@ class Installer(unittest.TestCase):
         dst.chmod(0o755)
         return dst
 
+    def test_audit_has_no_side_effects_or_credentials(self):
+        client = remote.install(443, SNI)
+        self.calls.clear()
+        before = {p.name: p.read_bytes() for p in self.base.iterdir() if p.is_file()}
+        with patch.object(remote.socket, "create_connection", side_effect=OSError):
+            result = remote.audit(443, SNI)
+        row = result["audit"]
+        self.assertEqual(row["credential"], remote.credential_hash(client))
+        self.assertTrue(row["active"] and row["enabled"] and row["unit"] and row["config"])
+        self.assertFalse(row["listening"] or row["bbr"] or row["logs"])
+        self.assertFalse(any(value in str(result) for value in client.values()))
+        self.assertTrue(all(call[0] in ("is-active", "is-enabled", str(self.base / "xray")) for call in self.calls))
+        self.assertEqual({p.name: p.read_bytes() for p in self.base.iterdir() if p.is_file()}, before)
+        (self.base / "server.json").chmod(0o644)
+        with self.assertRaisesRegex(remote.Failure, "CONFLICT"):
+            remote.audit(443, SNI)
+
     def test_install_and_retry(self):
         reply = remote.install(443, SNI)
         self.assertEqual(set(reply), set(DATA))
@@ -338,6 +355,14 @@ class Core(unittest.TestCase):
             self.assertEqual(len(client["short_id"]), 16)
             self.assertEqual(len(client["public_key"]), 43)
             self.assertNotIn("private", json.dumps(client).lower())
+            root = Path(tmp)
+            (root / "unit").write_text(remote.QUIET_UNIT)
+            with (patch.multiple(remote, BASE=root, UNIT=root / "unit"),
+                  patch.object(remote, "platform_check"), patch.object(remote, "system", return_value=proc()),
+                  patch.object(remote.socket, "create_connection", side_effect=OSError)):
+                audit = remote.audit(443, SNI)["audit"]
+                self.assertTrue(audit["config"])
+                self.assertEqual(audit["credential"], remote.credential_hash(client))
             path = Path(tmp) / "server.json"
             config = json.loads(path.read_text())
             key = config["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"]

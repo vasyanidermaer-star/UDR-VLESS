@@ -226,6 +226,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, view)
             if role != "admin" and self.path in ("/api/vps/job", "/api/tools/job"):
                 return self.reply(200, {"running": False})
+            if not post and self.path == "/api/vps":
+                from . import fleet
+                return self.reply(200, fleet.listing(server.directory))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
             if not post and self.path == "/api/routing/router-preview":
@@ -460,9 +463,28 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 finally:
                     server.scanning.release()
+            if post and self.path == "/api/vps/manage":
+                from . import fleet
+                code, _ = server.auth.login(ip, identity["user"], data.pop("password", None), check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Настройки уже применяются."})
+                try:
+                    return self.reply(200, fleet.run(data, server.directory))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Проверьте доступ к VPS и локальному реестру."})
+                finally:
+                    data.clear()
+                    server.updating.release()
             if post and self.path == "/api/vps/setup":
                 if not any(isinstance(data.get(key), dict) for key in ("main", "backup")):
                     return self.reply(400, {"error": "Выберите хотя бы один VPS."})
+                code, _ = server.auth.login(ip, identity["user"], data.pop("password", None), check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
                 server.job = dict(running=True, ok=None, message="Проверяю параметры серверов…")

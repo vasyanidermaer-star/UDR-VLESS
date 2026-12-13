@@ -610,8 +610,27 @@ def main():
     p = sub.add_parser("passwd", help="Сменить или проверить пароль admin")
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
-    p.add_argument("role", nargs="?", choices=("main", "backup"))
     p.add_argument("--single", action="store_true")
+    vps_actions = p.add_subparsers(dest="action")
+    for role in ("main", "backup"):
+        vps_actions.add_parser(role).add_argument("--single", action="store_true", default=argparse.SUPPRESS)
+    vps_actions.add_parser("list", help="Управляемые VPS и привязки")
+    vps_actions.add_parser("key", help="Показать открытый ключ UDR или создать локальную пару Ed25519")
+    register = vps_actions.add_parser("register", help="Проверить и добавить ранее установленный сервер")
+    register.add_argument("--profile", choices=chain.SLOTS, default="primary")
+    register.add_argument("--role", choices=chain.ROLES, required=True)
+    register.add_argument("--user", default="root")
+    register.add_argument("--ssh-port", default=22, type=int)
+    register.add_argument("--fingerprint", required=True, help="Сверенный SHA256 ключа SSH на VPS")
+    register.add_argument("--name", default="")
+    register.add_argument("--password", action="store_true", help="Запросить одноразовый ввод пароля SSH")
+    for action in ("audit", "rename", "forget"):
+        command = vps_actions.add_parser(action)
+        command.add_argument("id", help="Идентификатор из vps list")
+        if action == "audit":
+            command.add_argument("--password", action="store_true", help="Ввести пароль SSH вместо ключа")
+        if action == "rename":
+            command.add_argument("--name", required=True)
     p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
     p.add_argument("role", choices=chain.ROLES)
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
@@ -913,7 +932,24 @@ def dispatch(args):
     elif args.cmd == "configure":
         change_links(args.single)
     elif args.cmd == "vps":
-        setup_vps(args.role, single=args.single)
+        from vless import fleet
+        if args.action in (None, "main", "backup"):
+            setup_vps(args.action, single=args.single)
+            return
+        if args.single:
+            raise ValueError("Режим --single применяется только для установки.")
+        fields = {"operation": args.action}
+        if args.action == "register":
+            target, _ = fleet.endpoint(versions.current(BASE, args.profile), args.role)
+            fields.update(ip=target["ip"], profile=args.profile, role=args.role, name=args.name,
+                          user=args.user, ssh_port=args.ssh_port, fingerprint=args.fingerprint)
+        if args.action in ("audit", "forget", "rename"):
+            fields["id"] = args.id
+        if args.action in ("register", "audit"):
+            fields["ssh_password"] = secret("Пароль SSH: ") if args.password else ""
+        if args.action == "rename":
+            fields["name"] = args.name
+        print(json.dumps(fleet.run(fields), indent=2, ensure_ascii=False))
     elif args.cmd == "bench":
         measured = bench.run(args.role, args.streams, args.mib, profile=args.profile)
         reports.record_speed(args.profile or "primary", args.role, measured)

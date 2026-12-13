@@ -34,6 +34,12 @@ BUILDS = {
                 "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
                 "c2d1e66a130556d32089adcf38202fcb6f9027e41fb456cc2cda9a5fabdc093a"),
 }
+PREVIOUS = {
+    # Release 26.10.31, from the pinned archives in vless/core_release.py.
+    "x86_64": "cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1",
+    "aarch64": "5939649960deaf535bcd5f7ce0467a2b1d63b72a2758a6f42eade714ae8d5328",
+}
+
 UNIT_TEXT = """[Unit]
 Description=UDR-VLESS managed Xray REALITY server
 After=network-online.target
@@ -200,7 +206,7 @@ def prepare(directory, port, sni, logs=False, bbr=False):
     return client
 
 
-def existing(port, sni, logs=False, bbr=False):
+def existing(port, sni, logs=False, bbr=False, *, allow_previous=False):
     # Refuse partial installs, edits and foreign units. Never rotate a working
     # client's credentials merely because the router retried after a timeout.
     try:
@@ -208,7 +214,10 @@ def existing(port, sni, logs=False, bbr=False):
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
                 raise Failure("CONFLICT")
         unit = UNIT.read_text()
-        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(BASE / "xray") != BUILDS[platform.machine()][2]
+        accepted = {BUILDS[platform.machine()][2]}
+        if allow_previous:
+            accepted.add(PREVIOUS[platform.machine()])
+        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(BASE / "xray") not in accepted
                 or (BASE / "server.json").stat().st_mode & 0o077
                 or (BASE / "client.json").stat().st_mode & 0o077):
             raise Failure("CONFLICT")
@@ -229,6 +238,42 @@ def existing(port, sni, logs=False, bbr=False):
         return client, desired if changed else None
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise Failure("CONFLICT") from None
+
+
+def credential_hash(client):
+    return hashlib.sha256(json.dumps(client, sort_keys=True).encode("ascii")).hexdigest()
+
+
+def audit(port, sni):
+    """Report only defined service properties. No keys, logs or command output."""
+    validate(port, sni)
+    platform_check()
+    client, _ = existing(port, sni, allow_previous=True)
+    saved = json.loads((BASE / "server.json").read_text())
+    stream = saved["inbounds"][0]["streamSettings"]
+    logs = saved["log"]["loglevel"] != "none"
+    listening = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            listening = True
+    except OSError:
+        pass
+
+    def check(unit, action="is-active"):
+        return system(action, "--quiet", unit, check=False).returncode == 0
+
+    return {"audit": {
+        "credential": credential_hash(client),
+        "version": VERSION if digest(BASE / "xray") == BUILDS[platform.machine()][2] else "26.10.31",
+        "unit": UNIT.read_text() == (UNIT_TEXT if logs else QUIET_UNIT),
+        "active": check(SERVICE), "enabled": check(SERVICE, "is-enabled"),
+        "listening": listening, "logs": logs, "bbr": bool(stream.get("sockopt")),
+        "config": command(str(BASE / "xray"), "run", "-test", "-c", str(BASE / "server.json"),
+                          check=False, error="XRAY").returncode == 0,
+        "fail2ban": check("fail2ban.service"),
+        "auto_updates": check("apt-daily-upgrade.timer"),
+        "free_mib": shutil.disk_usage(BASE).free // (1024 * 1024),
+    }}
 
 
 def available(port):
@@ -406,7 +451,11 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        result = install(*parse_args(sys.argv[1:]))
+        if sys.argv[1:2] == ["audit"]:
+            port, sni, _, _ = parse_args(sys.argv[2:])
+            result = audit(port, sni)
+        else:
+            result = install(*parse_args(sys.argv[1:]))
     except Failure as exc:
         print(json.dumps({"error": str(exc)}))
         return 1

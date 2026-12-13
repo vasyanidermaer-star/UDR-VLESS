@@ -112,6 +112,18 @@ class Transport(unittest.TestCase):
                 ssh.deploy(dict(SPEC, fingerprint=host_key(b"b")[0]), self.base, SCRIPT)
             run.assert_not_called()
 
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_audit_uses_same_pinned_transport(self, discover):
+        with patch.object(ssh, "_execute", return_value=(0, b'{"audit": {}}')) as execute:
+            self.assertEqual(ssh.deploy(SPEC, self.base, SCRIPT, action="audit"), {"audit": {}})
+            args = execute.call_args.args[0]
+            self.assertEqual(args[-3:], ["audit", str(SPEC["port"]), SPEC["sni"]])
+            self.assertIn("-oStrictHostKeyChecking=yes", args)
+            self.assertNotIn(SPEC["password"], str(args))
+            with self.assertRaises(ValueError):
+                ssh.deploy(SPEC, self.base, SCRIPT, action="unknown")
+            execute.assert_called_once()
+
     def test_no_injection_or_raw_remote_errors(self):
         with patch("vless.ssh._execute") as run:
             for change in (dict(ip="-oProxyCommand=cmd"), dict(user="x;id"), dict(sni="a.org\nid"),
