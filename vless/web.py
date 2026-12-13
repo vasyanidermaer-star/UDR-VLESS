@@ -17,6 +17,7 @@ _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascr
            "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
            "/portable.js": ("portable.js", "text/javascript"),
            "/totp.js": ("totp.js", "text/javascript"),
+           "/link_editor.js": ("link_editor.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
@@ -785,6 +786,12 @@ class _Handler(BaseHTTPRequestHandler):
                     server.tool_job = dict(running=False, ok=False, message="Не удалось запустить тест.")
                     return self.reply(503, {"error": server.tool_job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path == "/api/links/preview":
+                from . import link_review
+                try:
+                    return self.reply(200, link_review.preview(server.directory, data))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if post and self.path == "/api/configure":
                 single = data.get("single", False)
                 if (set(data) - {"single", "main", "backup"} or type(single) is not bool or single and data.get("backup")):

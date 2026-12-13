@@ -31,6 +31,8 @@ jobs:
           node tests/portable.mjs
           node --check vless/static/totp.js
           node tests/totp.mjs
+          node --check vless/static/link_editor.js
+          node tests/link_editor.mjs
           node --experimental-websocket tests/panel_smoke.mjs
           node --experimental-websocket tests/translate_chrome.mjs
           python3 -c 'from vless.localization import english; print(english("app.js").decode())' | node --check
