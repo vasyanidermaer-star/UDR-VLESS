@@ -99,6 +99,27 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="update-panel">
+        <summary>Обновление UDR-VLESS</summary>
+        <p id="update-view"></p>
+        <p>Проверка выбранного канала выполняется через VLESS и не меняет службы. Перед установкой сверьте контрольную сумму установщика. Прежняя версия сохраняется на UDR.</p>
+        <div class="tuning-grid">
+          <label>Канал обновлений<select id="update-select"><option value="stable">Стабильный</option><option value="candidate">Включая релиз-кандидаты</option></select></label>
+          <label>Пароль для сохранения канала или замены приложения<input id="update-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        </div>
+        <div class="row actions">
+          <button type="button" class="quiet" id="update-refresh">Обновить состояние</button>
+          <button type="button" class="quiet" id="update-channel" disabled>Сохранить канал</button>
+          <button type="button" class="quiet" id="update-check" disabled>Сверить версию</button>
+          <button type="button" class="quiet" id="update-verify" disabled>Проверить комплект</button>
+        </div>
+        <code id="update-kit"></code>
+        <p id="update-result" role="status"></p>
+        <div class="row actions">
+          <button type="button" id="update-apply" disabled>Установить выпуск</button>
+          <button type="button" class="quiet" id="update-rollback" disabled>Вернуть предыдущий выпуск</button>
+        </div>
+      </details>
       <details class="box tuning" id="core-panel">
         <summary>Версия и обновление Xray</summary>
         <p id="core-view"></p>

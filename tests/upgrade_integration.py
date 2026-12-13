@@ -19,7 +19,7 @@ XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
 sys.path.insert(0,str(ROOT))
-from vless import config, upgrade, core
+from vless import config, upgrade, core, updates
 from test_config import CFG, MAIN, BACKUP
 from test_upgrade import PASSWORD
 
@@ -153,6 +153,22 @@ p.write_text(json.dumps(s))
             assert log.read_bytes()==operations
             assert upgrade.signature(base)==before
             (base/name).unlink()
+        if OLD_VERSION=="1.6.0-rc.29":
+            # Use only the temporary service executable, including during local
+            # rollback. No host systemd or external downloads are needed.
+            from unittest.mock import patch
+            def service(*args,check=True):
+                return subprocess.run([mock,*args],env=env,capture_output=True,check=check,timeout=10)
+            state.write_text(json.dumps({"udr-vless":False,"udr-vless-web":False}))
+            old=updates.status(base)["previous"]
+            assert old["version"]==OLD_VERSION
+            with patch.object(upgrade,"service",side_effect=service), \
+                    patch("vless.core_release.download",side_effect=AssertionError):
+                restored=updates.run("rollback",sha256=old["sha256"],base=base,units=units)
+            assert restored["version"]==OLD_VERSION
+            assert upgrade.signature(base)==before
+            assert json.loads(state.read_text())=={"udr-vless":False,"udr-vless-web":False}
+            password_login(base/"app",base)
         print(f"Full installer {OLD_VERSION} -> {NEW_VERSION}: rollback, exact state, same admin password, reinstall guard OK")
 
 

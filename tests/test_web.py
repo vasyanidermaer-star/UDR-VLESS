@@ -381,6 +381,25 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.core_jobs.status", return_value={"pending": True}):
             self.assertTrue(json.loads(self.call(path)[1])["pending"])
 
+    def test_app_updates_require_confirmed_admin_and_do_not_forward_password(self):
+        path = "/api/update"
+        data = dict(operation="apply", channel="candidate", version="1.6.0-rc.30",
+                    expected="a" * 64, sha256="b" * 64)
+        self.assertEqual(self.call(path)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        with patch("vless.profile_control.request") as request:
+            self.assertEqual(self.call("/api/profiles/app-update", data)[0], 400)
+            self.assertEqual(self.call(path, data)[0], 403)
+            self.assertEqual(self.call(path, dict(data, path="/tmp/archive"))[0], 400)
+            self.assertEqual(self.call(path, dict(data, operation="check", version=None, sha256="bad"))[0], 400)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 202)
+            request.assert_called_once_with("app-update", data, timeout=20)
+            request.reset_mock()
+            self.assertEqual(self.call(path, dict(data, operation="check", version=None, sha256=None))[0], 202)
+        with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
+            self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
+
     def test_drift_is_an_admin_read_only_operation(self):
         path = "/api/drift"
         self.assertEqual(self.call(path)[0], 401)
@@ -409,6 +428,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/history")[0], 403)
             self.assertEqual(self.call("/api/xray")[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
+            self.assertEqual(self.call("/api/update")[0], 403)
+            self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)

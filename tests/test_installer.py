@@ -218,6 +218,10 @@ class InstallerProxy(unittest.TestCase):
                 result = subprocess.run(["bash", "-c", script, "wrapper", *args], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), str(Path.cwd()))
+            for command in (("update", "apply"), ("drift", "repair")):
+                result = subprocess.run(["bash", "-c", script, "wrapper", *command], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout.strip(), str(base))
             other = subprocess.run(["bash", "-c", script, "wrapper", "status"], capture_output=True, text=True)
             self.assertNotEqual(other.returncode, 0)
             self.assertEqual(other.stdout.strip(), str(base))

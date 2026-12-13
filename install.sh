@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.29
-MANIFEST=6c8c3abbb59952e0940378609544886febd9d8ae0652a06ba6c9aaba2da98a95
+VERSION=1.6.0-rc.30
+MANIFEST=169da12c1c5ae06741ded83861e62f9e36b6f04965ae451520dc53ac65bcbe45
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -129,10 +129,17 @@ case "${1:-}" in
         echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps]'
         echo 'bash install.sh --update | --rail-file | --restore | --uninstall | --verify'
         echo 'bash install.sh --dry-run [--rail wgcltN] [--web LAN_IP]'
+        echo 'bash install.sh --self-update --sha256 SHA256 [--channel stable|candidate] [--via auto|tunnel|direct]'
         echo 'Для новой установки можно указать --record FILE или --answers FILE [--secrets FILE].'
         echo 'Дополнительно: --socks5 HOST:PORT или --proxy socks5h://HOST:PORT (DNS через прокси)'
         echo 'Можно задать UDR_VLESS_PROXY=socks5h://HOST:PORT; обычные curl proxy-переменные тоже поддерживаются.'
         exit 0 ;;
+    --self-update)
+        [[ $EUID == 0 && -x "$BASE/udr-vless" && -e "$BASE/app/vless/updates.py" ]] ||
+            die "Сначала установите UDR-VLESS с поддержкой встроенного обновления."
+        [[ -z "$INSTALL_PROXY" ]] || die "Для встроенного обновления выберите --via tunnel или используйте локальный архив."
+        shift
+        exec "$BASE/udr-vless" update apply "$@" ;;
     --dry-run)
         [[ $EUID == 0 ]] || die "Запустите проверку по SSH от root на UDR."
         KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -222,7 +229,7 @@ case "${1:-}" in
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
         # Restore and Xray maintenance acquire their own installer lock.
-        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-} ${2:-}" != "drift repair" ]]; then
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-} ${2:-}" != "drift repair" ]]; then
             exec 8>"$BASE/install.lock"
             flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
         fi
