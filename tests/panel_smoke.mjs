@@ -60,7 +60,9 @@ function api(path) {
     {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"}
   ]};
   if (path === "/api/profiles") return {profiles, rails:[]};
-  if (path === "/api/access") return {role, user:"example", users:[], sessions:[]};
+  if (path === "/api/port/check") return {host:"127.0.0.1:19443", seconds:120};
+  if (path === "/api/access") return {role, user:"example", users:[], sessions:[], port:4443,
+    certificate_status:{state:"active",expires:1893456000,selected:{mode:"unifi-direct",hostname:"router.example"}}};
   if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles};
   if (path === "/api/events") return {events:[]};
   if (path === "/api/logs") return logView;
@@ -253,6 +255,16 @@ async function verify({call, ev, errors}) {
     await loaded("settings");
     await ev("el('access-panel').open=true");
     await wait(() => ev("!accessBusy && el('account-status').textContent.includes('example')"),"account");
+    assert.ok(await ev("el('cert-status').textContent.includes('UniFi') && el('cert-mode').value === 'unifi-direct' && el('cert-host').value === 'router.example'"));
+    await ev("el('panel-port').value='19443';el('access-password').value='fixture'");
+    await click("#port-check");
+    await wait(() => ev("!accessBusy && !el('port-trial').hidden"),"temporary port");
+    assert.ok(await ev("el('port-link').href==='https://127.0.0.1:19443/' && !el('access-password').value && el('panel-port').disabled"));
+    await ev("el('port-pin').value='123456'");
+    await click("#port-cancel");
+    await wait(() => ev("!accessBusy && el('port-trial').hidden"), "cancel port check");
+    assert.ok(await ev("!el('port-link').href && !el('port-pin').value && el('panel-port').value==='4443'"));
+    assert.deepEqual(writes.splice(0), ["/api/port/check","/api/port/cancel"]);
     const start = async () => {
       await ev("el('access-password').value='fixture'");
       await click("#factor-begin");

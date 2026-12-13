@@ -3232,6 +3232,31 @@ function beginEnrollment(updated, started) {
     el("access-result").textContent = "Начните подключение TOTP заново.";
   }, remaining);
 }
+let portTimer;
+function endPortTrial() {
+  clearTimeout(portTimer);
+  el("port-link").removeAttribute("href");
+  el("port-link").textContent = "";
+  el("port-pin").value = "";
+  el("port-trial").hidden = true;
+  el("panel-port").disabled = el("port-check").disabled = false;
+}
+function startPortTrial(view) {
+  endPortTrial();
+  const url = new URL("https://" + view.host + "/");
+  if (url.hostname !== location.hostname || url.username || url.password ||
+      Number(url.port) !== Number(el("panel-port").value) || url.host !== view.host) {
+    throw Error("Проверьте адрес панели.");
+  }
+  el("port-link").href = el("port-link").textContent = url.href;
+  el("port-trial").hidden = false;
+  el("panel-port").disabled = el("port-check").disabled = true;
+  portTimer = setTimeout(() => {
+    endPortTrial();
+    el("access-result").textContent = "Проверка порта завершилась. Запустите её заново.";
+  }, Math.min(view.seconds, 120) * 1000);
+  el("port-link").focus();
+}
 function clearAccessInputs() {
   clearApiToken();
   for (const id of ["factor-code", "access-password", "access-new", "access-repeat"]) el(id).value = "";
@@ -3247,6 +3272,9 @@ function resetAccess() {
   el("session-idle").value = el("session-lifetime").value = "";
   el("factor-secret").hidden = el("factor-finish").hidden = el("factor-code-wrap").hidden = true;
   el("access-name").value = el("cert-host").value = el("api-token-name").value = "";
+  el("cert-status").textContent = "";
+  endPortTrial();
+  el("panel-port").value = "";
   el("api-token-list").replaceChildren();
   el("api-token-scope").value = "read";
   el("api-token-days").value = 90;
@@ -3305,8 +3333,20 @@ function showAccounts(data) {
   el("api-token-list").replaceChildren(...(data.tokens || []).map(row =>
     accountLine([row.name, row.scope, "до " + new Date(row.expires*1000).toLocaleString(locale)].join(" · "),
       "Отозвать", () => { if (confirm("Отозвать токен " + row.name + "?")) changeAccess("tokens/revoke", {name:row.name}); })));
-  el("cert-mode").value = data.certificate?.mode || "local";
-  el("cert-host").value = data.certificate?.hostname || "";
+  if (el("port-trial").hidden) el("panel-port").value = data.port || location.port;
+  const cert = data.certificate_status || {};
+  const selected = cert.selected || data.certificate;
+  const details = {
+    local:"Используется локальный сертификат.",
+    active:"Сертификат UniFi проверяется каждые 5 минут. После обновления войдите заново.",
+    fallback:"Временно используется локальный сертификат. Когда UniFi станет доступен, панель вернётся к выбранному имени.",
+    retry:"Новый сертификат UniFi не прошёл проверку. Сохранена текущая пара. Повтор через 5 минут.",
+    invalid:"Не удалось прочитать выбор сертификата. Проверьте настройки по SSH."
+  };
+  el("cert-status").textContent = (details[cert.state] || "") +
+    (cert.expires ? " · действует до " + new Date(cert.expires * 1000).toLocaleString(locale) : "");
+  el("cert-mode").value = selected?.mode || "local";
+  el("cert-host").value = selected?.hostname || "";
   el("cert-host-wrap").hidden = el("cert-mode").value === "local";
   el("factor-begin").hidden = data.totp;
   el("factor-disable").hidden = !data.totp;
@@ -3337,7 +3377,7 @@ async function changeAccess(action = "", data = {}) {
   if (action && action !== "totp/finish") endEnrollment();
   const result = el("access-result");
   result.textContent = "";
-  if (action && !["totp/finish","session/revoke"].includes(action)) data.password = el("access-password").value;
+  if (action && !["totp/finish","session/revoke","port/confirm","port/cancel"].includes(action)) data.password = el("access-password").value;
   clearApiToken();
   if (action) clearAccessInputs();
   try {
@@ -3349,6 +3389,16 @@ async function changeAccess(action = "", data = {}) {
         el("api-token-output").hidden = false;
         el("api-token-scope").value = "read";
         el("api-token-name").value = "";
+      }
+      if (action === "port/check" && visible()) {
+        startPortTrial(updated);
+        return;
+      }
+      if (action === "port/cancel") endPortTrial();
+      if (action === "port/confirm") {
+        signedOut();
+        message("Порт изменён. Войдите по адресу https://" + updated.host + (language === "en" ? "/en" : "/"));
+        return;
       }
       if (action === "certificate") {
         signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + (language === "en" ? "/en" : "/")); return;
@@ -3379,6 +3429,7 @@ async function changeAccess(action = "", data = {}) {
 }
 function clearAccessSecrets() {
   accessGeneration++;
+  endPortTrial();
   clearAccessInputs();
   endEnrollment();
 }
@@ -3395,6 +3446,18 @@ el("api-token-issue").onclick = () => {
   changeAccess("tokens/issue", {name:el("api-token-name").value.trim(), scope, days:Number(el("api-token-days").value)});
 };
 el("cert-mode").onchange = () => { el("cert-host-wrap").hidden = el("cert-mode").value === "local"; };
+el("port-check").onclick = () => {
+  const port = el("panel-port");
+  if (port.reportValidity()) changeAccess("port/check", {port:Number(port.value)});
+};
+el("port-confirm").onclick = () => {
+  const pin = el("port-pin");
+  if (!pin.reportValidity()) return;
+  const code = pin.value;
+  pin.value = "";
+  changeAccess("port/confirm", {code});
+};
+el("port-cancel").onclick = () => changeAccess("port/cancel");
 el("cert-apply").onclick = () => {
   const mode = el("cert-mode").value;
   const hostname = mode === "local" ? "" : el("cert-host").value.trim();

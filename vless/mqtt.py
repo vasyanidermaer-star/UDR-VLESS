@@ -55,7 +55,13 @@ def validate(cfg):
 
 def settings(directory=config.BASE):
     path = directory / FILE
-    return validate(config.read(path)) if path.exists() else None
+    # An administrator may disable MQTT while the listener checks settings.
+    # Treat disappearance as an orderly shutdown so retained discovery is cleared.
+    try:
+        fields = config.read(path)
+    except FileNotFoundError:
+        return None
+    return validate(fields)
 
 
 def configure(fields, directory=config.BASE):

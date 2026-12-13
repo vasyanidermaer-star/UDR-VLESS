@@ -7,10 +7,11 @@ import os
 import secrets
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import transfer, chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
+from . import panel_port, transfer, chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
@@ -158,7 +159,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
         except (ValueError, RecursionError):
             return self.reply(400, {"error": "Неверный запрос."})
-        if self.headers.get_all("Host") != [server.host]:
+        if (self.connection.context is not server.tls or self.connection.getsockname()[1] != server.server_port
+                or self.headers.get_all("Host") != [server.host]):
             return self.reply(421, {"error": "Используйте настроенный адрес панели."})
         machine = self.path.startswith("/api/v1/")
         if post and (not machine or "Origin" in self.headers) and self.headers.get_all("Origin") != ["https://" + server.host]:
@@ -183,7 +185,10 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, snapshot)
             if post and self.path == "/api/login":
                 self.event = "login"
-                code, token = server.auth.login(ip, data.get("user"), data.get("password"), data.get("code"))
+                with server.auth.lock:
+                    if self.connection.context is not server.tls or self.connection.getsockname()[1] != server.server_port:
+                        return self.reply(421, {"error": "Используйте настроенный адрес панели."})
+                    code, token = server.auth.login(ip, data.get("user"), data.get("password"), data.get("code"))
                 if code == 429:
                     return self.reply(429, {"error": "Слишком много попыток. Повторите через 15 минут."})
                 if not token:
@@ -255,7 +260,11 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/access":
                 view = server.auth.access(token)
                 if role == "admin":
-                    view["certificate"] = server.certificate
+                    with server.auth.lock:
+                        view["port"] = server.server_port
+                        view["certificate"] = server.certificate
+                        view["certificate_status"] = dict(state=server.certificate_state, expires=server.tls.udr_expires,
+                                                          selected=server.certificate_target)
                     view["tokens"] = integrations.listing(server.directory)
                 return self.reply(200, view)
             if role != "admin" and self.path in ("/api/vps/job", "/api/tools/job"):
@@ -526,6 +535,18 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(200, {})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
+            if post and self.path in ("/api/port/check", "/api/port/confirm", "/api/port/cancel"):
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    code, response = panel_port.change(server, self.path.rsplit("/", 1)[1], data, ip, token, identity)
+                    return self.reply(code, response)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Не удалось изменить порт панели."})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/certificate":
                 if set(data) != {"mode", "hostname", "password"}:
                     return self.reply(400, {"error": "Выберите сертификат."})
@@ -1022,27 +1043,113 @@ class _Panel(ThreadingHTTPServer):
         self.reviews = transfer.Reviews()
         self.workers = threading.BoundedSemaphore(12)
         self.bind = bind
+        self.certificate_lock = threading.Lock()
+        self.certificate_check = time.monotonic() + certificates.REFRESH_SECONDS
+        self.certificate_worker = None
+        self.certificate_target = None
+        self.closed = False
+        self.next_listener = self.port_trial = None
+        self.stopping = threading.Event()
+        self.stopped = threading.Event()
+        self.stopped.set()
         try:
-            self.certificate = certificates.read(self.directory)
+            self.certificate_target = self.certificate = certificates.read(self.directory)
             self.tls = certificates.context(self.directory, self.certificate)
+            self.certificate_state = "local" if self.certificate["mode"] == "local" else "active"
         except (ValueError, OSError):
+            self.certificate_state = "fallback" if self.certificate_target else "invalid"
             self.certificate = certificates.choice("local")
             self.tls = certificates.context(self.directory, self.certificate)
             print("Сертификат UniFi недоступен. Используется локальная TLS-пара.", flush=True)
         super().__init__((bind, port), _Handler)
-        hostname = self.certificate["hostname"] or bind
-        self.host = hostname if self.server_port == 443 else f"{hostname}:{self.server_port}"
+        self.host = certificates.address(bind, self.server_port, self.certificate)
         try:
             self.auth = _Auth(directory, [self.host, self.tls.udr_fingerprint])
         except Exception:
             self.server_close()
             raise
 
-    def change_certificate(self, selected):
-        tls, host = certificates.activate(self.directory, self.bind, self.server_port, selected)
+    def _install_certificate(self, selected, tls, host):
         with self.auth.lock:
-            self.tls, self.host, self.certificate = tls, host, selected
+            if self.port_trial:
+                self.port_trial.cancel()
             self.auth.reset_origin([host, tls.udr_fingerprint])
+            self.tls, self.host, self.certificate = tls, host, selected
+            self.certificate_target = selected
+            self.certificate_state = "local" if selected["mode"] == "local" else "active"
+
+    def change_certificate(self, selected):
+        with self.certificate_lock:
+            tls, host = certificates.activate(self.directory, self.bind, self.server_port, selected)
+            self._install_certificate(selected, tls, host)
+            self.certificate_check = time.monotonic() + certificates.REFRESH_SECONDS
+
+    def _renew_certificate(self):
+        # No auth lock while reading keys or invoking OpenSSL. A manual selection
+        # and a renewal serialize, including a CLI update during validation.
+        with self.certificate_lock:
+            selected = self.certificate_target
+            if self.closed or not selected or selected["mode"] == "local":
+                return
+            try:
+                tls = certificates.context(self.directory, selected)
+                with certificates.selection_lock(self.directory):
+                    if self.closed or certificates.read(self.directory) != selected:
+                        return
+                    if self.certificate == selected and tls.udr_fingerprint == self.tls.udr_fingerprint:
+                        self.certificate_state = "active"
+                        return
+                    host = certificates.address(self.bind, self.server_port, selected)
+                    self._install_certificate(selected, tls, host)
+                print("Сертификат UniFi обновлён. Сеансы панели завершены.", flush=True)
+            except (OSError, ValueError, RecursionError):
+                if self.certificate_state == "active":
+                    print("Обновление сертификата UniFi отложено. Сохранена текущая TLS-пара.", flush=True)
+                if self.certificate_state != "fallback":
+                    self.certificate_state = "retry"
+
+    def serve_forever(self, poll_interval=.25):
+        # BaseServer.serve_forever registers a single fd once. Poll the current
+        # listener instead so only this thread replaces it between accepts.
+        self.stopped.clear()
+        self.timeout = poll_interval
+        try:
+            while not self.stopping.is_set():
+                self.handle_request()
+                self.service_actions()
+        finally:
+            self.stopped.set()
+
+    def shutdown(self):
+        self.stopping.set()
+        self.stopped.wait()
+
+    def service_actions(self):
+        if self.next_listener:
+            previous, self.socket = self.socket, self.next_listener
+            self.server_address = self.socket.getsockname()
+            self.next_listener = None
+            previous.close()
+        # Never stall the accept loop on certificate I/O.
+        if (self.closed or not self.certificate_target or self.certificate_target["mode"] == "local"
+                or time.monotonic() < self.certificate_check):
+            return
+        if self.certificate_worker and self.certificate_worker.is_alive():
+            return
+        self.certificate_check = time.monotonic() + certificates.REFRESH_SECONDS
+        self.certificate_worker = threading.Thread(target=self._renew_certificate, daemon=True)
+        try:
+            self.certificate_worker.start()
+        except RuntimeError:
+            self.certificate_worker = None
+
+    def server_close(self):
+        self.closed = True
+        if self.port_trial:
+            self.port_trial.cancel()
+        if self.next_listener:
+            self.next_listener.close()
+        super().server_close()
 
     def verify_request(self, request, client_address):
         return _local(client_address[0]) and self.workers.acquire(blocking=False)

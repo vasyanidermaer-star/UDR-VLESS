@@ -30,7 +30,7 @@ class PanelAudit(unittest.TestCase):
         config.save(self.path, dict(rail="wgclt2", wan="eth3",
                                     main=template.format(10), backup=template.format(20)))
         self.server = SimpleNamespace(
-            directory=self.root, host="127.0.0.1:4443",
+            directory=self.root, host="127.0.0.1:4443", server_port=4443, tls=object(),
             status=lambda: config.status(self.root, self.root),
             auth=SimpleNamespace(rate=lambda ip, post: True,
                                  get=lambda ip, token: {"user": "admin", "role": "admin", "csrf": "local-test"}),
@@ -42,9 +42,11 @@ class PanelAudit(unittest.TestCase):
         have_ipset.start()
         self.addCleanup(have_ipset.stop)
 
-    def call(self, section, data=None, etag=None):
+    def call(self, section, data=None, etag=None, connection=None):
         request = object.__new__(web._Handler)
         request.server = self.server
+        request.connection = connection or SimpleNamespace(context=self.server.tls,
+                                                           getsockname=lambda: ("127.0.0.1", self.server.server_port))
         request.client_address = ("127.0.0.1", 50000)
         request.request_version = "HTTP/1.1"
         request.requestline = "local unit test"
@@ -66,6 +68,11 @@ class PanelAudit(unittest.TestCase):
         response = HTTPResponse(SimpleNamespace(makefile=lambda *args: request.wfile))
         response.begin()
         return response.status, json.loads(response.read()), response.getheader("ETag")
+
+    def test_retired_tls_connections_cannot_use_the_new_origin(self):
+        for context, port in ((self.server.tls, 8443), (object(), self.server.server_port)):
+            conn = SimpleNamespace(context=context, getsockname=lambda: ("127.0.0.1", port))
+            self.assertEqual(self.call("status", connection=conn)[0], 421)
 
     def test_geoip_selector_matches_api(self):
         source = (Path(web.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
