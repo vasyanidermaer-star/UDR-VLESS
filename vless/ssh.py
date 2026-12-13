@@ -57,7 +57,7 @@ def _folder(directory):
     return folder
 
 
-def _execute(cmd, work, data=b"", password=b"", timeout=300):
+def _execute(cmd, work, data=b"", password=b"", timeout=300, *, max_output=65536):
     """Bound stdin, stdout and authentication to the same process deadline."""
     env = dict(_ENV)
     with selectors.DefaultSelector() as queue, contextlib.ExitStack() as stack:
@@ -99,7 +99,7 @@ def _execute(cmd, work, data=b"", password=b"", timeout=300):
                         if not chunk:
                             return proc.wait(timeout=max(.01, deadline - time.monotonic())), bytes(output)
                         output.extend(chunk)
-                        if len(output) > 65536:
+                        if len(output) > max_output:
                             raise _Failure(_BAD)
         finally:
             if proc.poll() is None:
@@ -112,13 +112,16 @@ def _execute(cmd, work, data=b"", password=b"", timeout=300):
             proc.stdout.close()
 
 
-def _args(port, file):
-    return ["ssh", "-F", "/dev/null", "-4", "-T", "-p", _port(port),
-            "-oConnectTimeout=12", "-oServerAliveInterval=20", "-oServerAliveCountMax=3",
+def _options(file):
+    return ["-oConnectTimeout=12", "-oServerAliveInterval=20", "-oServerAliveCountMax=3",
             "-oGlobalKnownHostsFile=/dev/null", "-oUserKnownHostsFile=" + str(file),
             "-oUpdateHostKeys=no", "-oVerifyHostKeyDNS=no", "-oHashKnownHosts=no",
             "-oIdentityAgent=none", "-oIdentitiesOnly=yes", "-oClearAllForwardings=yes",
             "-oForwardAgent=no", "-oKbdInteractiveAuthentication=no"]
+
+
+def _args(port, file):
+    return ["ssh", "-F", "/dev/null", "-4", "-T", "-p", _port(port), *_options(file)]
 
 
 def _anonymous_probe(ip, port, work):
@@ -140,7 +143,11 @@ def _discover(ip, port, work):
         _, record = _execute(["ssh-keyscan", "-4", "-T", "8", "-t", "ed25519", "-p", str(port), ip],
                              work, timeout=12)
         record = b"\n".join(line for line in record.splitlines() if not line.startswith(b"#"))
-    fields = (record or _anonymous_probe(ip, port, work)).split()
+    return _key_record(ip, port, record or _anonymous_probe(ip, port, work))
+
+
+def _key_record(ip, port, record):
+    fields = record.split()
     if len(fields) != 3 or fields[0] != _endpoint(ip, port).encode():
         raise _Failure(_SCAN)
     kind, blob = fields[1:]
@@ -196,7 +203,7 @@ def scan(ip, ssh_port, directory):
         raise ValueError(_SCAN) from None
 
 
-def _response(code, output):
+def _response(code, output, action="install"):
     if code == 255:
         raise _Failure("Не удалось подключиться к VPS. Проверьте SSH, отпечаток и данные входа.")
     try:
@@ -208,13 +215,31 @@ def _response(code, output):
             return data
     if code:
         raise _Failure("Скрипт VPS не запущен. Нужны Python 3, root или sudo без пароля.")
-    if not isinstance(data, dict) or set(data) != {"uuid", "public_key", "short_id"}:
+    expected = {"uuid", "public_key", "short_id"}
+    if action == "audit":
+        expected = {"audit"}
+    elif action in ("protect-check", "protect"):
+        expected = {"protection"}
+    elif action in ("rotate", "update"):
+        expected = {"trial"}
+    elif action in ("confirm", "cancel"):
+        expected = {"installed"}
+    if not isinstance(data, dict) or set(data) != expected:
         raise _Failure(_BAD)
     return data
 
 
-def deploy(spec, directory, script):
+def deploy(spec, directory, script, *, action="install", transaction="", expected=""):
     try:
+        if action in ("rotate", "update", "confirm", "cancel"):
+            if not re.fullmatch("[0-9a-f]{32}", transaction) or not re.fullmatch("[0-9a-f]{64}", expected):
+                raise _Failure("Некорректные данные операции VPS.")
+        elif action in ("protect-check", "protect"):
+            if (spec.get("password") != "" or transaction or not isinstance(expected, str)
+                    or (expected != "" if action == "protect-check" else not re.fullmatch("[a-f0-9]{64}", expected))):
+                raise _Failure("Для защиты VPS нужны вход по ключу UDR и проверка настроек.")
+        elif action not in ("install", "audit"):
+            raise _Failure("Неизвестная операция VPS.")
         ip, port = spec["ip"], spec["ssh_port"]
         _endpoint(ip, port)
         user, password, sni = spec["user"], spec["password"].encode(), spec["sni"]
@@ -254,7 +279,20 @@ def deploy(spec, directory, script):
             args.append(user + "@" + ip)
             if user != "root":
                 args += ["sudo", "-n", "--"]
-            args += ["python3", "-I", "-", listen, sni, str(int(logs)), str(int(bbr))]
+            args += ["python3", "-I", "-"]
+            if action == "audit":
+                args += ["audit", listen, sni]
+                return _response(*_execute(args, work, script, password, timeout=60), action=action)
+            if action in ("protect-check", "protect"):
+                # Expand on the server before sudo clears SSH_CONNECTION. Only the server
+                # port is passed to the worker. No user-controlled shell fragment.
+                args += ["protect", _port(port), expected or "-", listen, sni, '"${SSH_CONNECTION##* }"']
+                limit = 60 if action == "protect-check" else 600
+                return _response(*_execute(args, work, script, password, timeout=limit), action=action)
+            if action != "install":
+                args += ["maintain", action, transaction, expected, listen, sni]
+                return _response(*_execute(args, work, script, password, timeout=160), action=action)
+            args += [listen, sni, str(int(logs)), str(int(bbr))]
             return _response(*_execute(args, work, script, password))
     except _Failure:
         raise

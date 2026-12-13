@@ -1,0 +1,282 @@
+// Client-side timing for a single fixed site. No existing browser sessions or extensions.
+import {isIPv4} from "node:net";
+import {pathToFileURL} from "node:url";
+import {setTimeout as delay} from "node:timers/promises";
+import {performance} from "node:perf_hooks";
+import {withChrome} from "./chrome_session.mjs";
+
+const site = "https://translate.google.com/";
+const usage = [
+  "Проверка загрузки Google Переводчика с компьютера в LAN. Нужны Chrome и Node.js 22+.",
+  "node tools/translate_chrome.mjs --socks5 192.168.10.1:1079 [--runs 4] [--include-tcp] [--json]",
+  "node tools/translate_chrome.mjs --direct [--runs 4] [--include-tcp] [--json]",
+  "Сравнение с SOCKS5 требует адрес в локальной сети без логина и пароля.",
+  "Число серий от 1 до 8. Каждая пара открытий использует новый временный профиль.",
+  "Флаг --include-tcp добавляет прямое подключение без QUIC. --json выводит все замеры."
+].join("\n");
+
+function localProxy(value) {
+  const match = /^([0-9.]+):([1-9]\d{0,4})$/.exec(value || "");
+  if (!match || !isIPv4(match[1]) || Number(match[2]) > 65535) return false;
+  const [a,b] = match[1].split(".").map(Number);
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+export function parse(argv) {
+  if (!argv.length || (argv.length === 1 && argv[0] === "--help")) return null;
+  const seen = new Set();
+  const options = {runs:4, modes:["direct"], json:false};
+  for (let i=0; i<argv.length; i++) {
+    const key = argv[i];
+    if (seen.has(key)) throw Error("arguments");
+    seen.add(key);
+    if (key === "--direct") continue;
+    if (key === "--socks5" && localProxy(argv[i+1])) {
+      options.proxy = argv[++i];
+      options.modes.push("socks5");
+    } else if (key === "--runs" && /^[1-8]$/.test(argv[i+1])) {
+      options.runs = Number(argv[++i]);
+    } else if (key === "--include-tcp") options.modes.push("tcp");
+    else if (key === "--json") options.json = true;
+    else throw Error("arguments");
+  }
+  if (seen.has("--direct") === seen.has("--socks5")) throw Error("arguments");
+  return options;
+}
+
+export function order(modes, index) {
+  // Rotate who visits first. For three modes also alternate the direction.
+  const shift = index % modes.length;
+  const row = [...modes.slice(shift), ...modes.slice(0, shift)];
+  if (modes.length === 3 && Math.floor(index / 3) % 2) row.push(row.splice(1,1)[0]);
+  return row;
+}
+
+// Executed in the temporary tab. Do not copy any resource URL, name, headers or input.
+function navigation() {
+  const n = performance.getEntriesByType("navigation")[0];
+  const elapsed = (start, end) => start > 0 && end > start ? Math.round(end - start) : null;
+  const ms = value => value > 0 ? Math.round(value) : null;
+  const ready = Array.from(document.querySelectorAll("textarea")).some(input => {
+    const box = input.getBoundingClientRect();
+    return !input.matches(":disabled, [readonly]") && !input.closest("[inert]") &&
+      box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
+      box.top < innerHeight && box.left < innerWidth &&
+      input.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+  });
+  const result = {origin:location.origin, start:performance.timeOrigin, ready, observed:ms(performance.now())};
+  if (!n?.loadEventEnd) return result;
+  const types = ["script", "link", "img", "iframe", "css", "fetch", "xmlhttprequest", "beacon"];
+  const resources = performance.getEntriesByType("resource")
+    .filter(r => r.responseEnd > 0 && r.responseEnd <= n.loadEventEnd)
+    .map(r => ({
+      type:types.includes(r.initiatorType) ? r.initiatorType : "other",
+      start_ms:Math.round(r.startTime), duration_ms:Math.round(r.duration), end_ms:Math.round(r.responseEnd)
+    }));
+  result.timing = {
+    http:n.responseStatus, protocol:n.nextHopProtocol || null,
+    dns_ms:elapsed(n.domainLookupStart, n.domainLookupEnd),
+    tcp_ms:elapsed(n.connectStart, n.secureConnectionStart || n.connectEnd),
+    tls_ms:elapsed(n.secureConnectionStart, n.connectEnd),
+    first_byte_ms:ms(n.responseStart), html_ms:ms(n.responseEnd),
+    paint_ms:ms(performance.getEntriesByName("first-contentful-paint")[0]?.startTime),
+    interactive_ms:ms(n.domInteractive), load_ms:ms(n.loadEventEnd),
+    resources:performance.getEntriesByType("resource").length,
+    last_resources:resources.sort((a,b) => b.end_ms - a.end_ms).slice(0,3),
+    slowest_resource:resources.sort((a,b) => b.duration_ms - a.duration_ms)[0] ?? null
+  };
+  return result;
+}
+
+function declineOptional() {
+  if (location.origin !== "https://consent.google.com") return false;
+  const labels = ["Отклонить все", "Reject all", "Alle ablehnen", "Tout refuser", "Rechazar todo"];
+  const button = Array.from(document.querySelectorAll("button")).find(b =>
+    labels.includes(b.innerText.trim()) && !b.disabled && b.getBoundingClientRect().width > 0);
+  if (!button) return false;
+  button.click();
+  return true;
+}
+
+class VisitError extends Error {}
+
+async function visit({call, ev}, url, deadlineMs) {
+  // timeOrigin + now gives a shared browser clock across documents. Keep the
+  // final navigation timing separate from any intermediate consent page.
+  const [previous, entered] = await ev("[performance.timeOrigin, performance.timeOrigin + performance.now()]");
+  const deadline = performance.now() + deadlineMs;
+  const response = await call("Page.navigate", {url});
+  if (response.errorText) throw new VisitError("network");
+  let consent = false, consentSeen = null, consentLoad = null;
+  let missing = false, observedPage = null, input = null;
+  while (performance.now() < deadline) {
+    await delay(80);
+    let sample;
+    try {
+      sample = await ev("(" + navigation.toString() + ")()");
+    } catch {
+      continue; // execution context is replaced on a redirect
+    }
+    if (!sample || sample.start === previous) continue;
+    // Do not attribute a timestamp from a redirect or the consent page to the translator.
+    if (observedPage !== sample.start) {
+      observedPage = sample.start;
+      input = null;
+      missing = false;
+    }
+    if (sample.ready && input === null) input = sample.observed;
+    if (!sample.timing) continue;
+    if (sample.origin === "https://consent.google.com" && url === site) {
+      // Only decline optional cookies. A consent screen is never a successful visit.
+      if (!consent) {
+        consentSeen = Math.max(0, Math.round(sample.start - entered + sample.observed));
+        consentLoad = sample.timing.load_ms;
+        if (!await ev("(" + declineOptional.toString() + ")()")) throw new VisitError("consent");
+        consent = true;
+      }
+      continue;
+    }
+    if (sample.origin !== new URL(url).origin) throw new VisitError("redirect");
+    if (sample.timing.http !== 200) {
+      const http = sample.timing.http;
+      throw new VisitError(Number.isInteger(http) && http >= 100 && http <= 599 ? "http_" + http : "status");
+    }
+    if (!sample.ready) {
+      missing = true;
+      continue;
+    }
+    const before = Math.max(0, Math.round(sample.start - entered));
+    return {...sample.timing, input_ms:input, consent, consent_seen_ms:consentSeen, consent_load_ms:consentLoad,
+      before_document_ms:before,
+      total_input_ms:before + input, total_load_ms:before + sample.timing.load_ms};
+  }
+  throw new VisitError(missing ? "no_input" : "timeout");
+}
+
+export async function openingPair(session, url=site, deadlineMs=30000) {
+  // Loopback is used only by the offline test. The CLI exposes no URL option.
+  if (url !== site && !/^http:\/\/127\.0\.0\.1:\d+\/[a-z]*$/.test(url)) throw Error("target");
+  const row = {};
+  await session.call("Page.enable");
+  for (const phase of ["cold","warm"]) {
+    try {
+      row[phase] = await visit(session, url, deadlineMs);
+    } catch (error) {
+      row[phase] = {error:error instanceof VisitError ? error.message : "browser"};
+      break; // a revisit requires a successful first load
+    }
+  }
+  return row;
+}
+
+function median(samples) {
+  const nums = samples.filter(Number.isFinite).sort((a,b) => a-b);
+  if (!nums.length) return null;
+  return (nums[(nums.length - 1) >> 1] + nums[nums.length >> 1]) / 2;
+}
+
+export function summarize(rows) {
+  const output = [];
+  for (const mode of new Set(rows.map(r => r.mode))) {
+    for (const phase of ["cold","warm"]) {
+      const group = rows.filter(r => r.mode === mode).map(r => r[phase]);
+      const successes = group.filter(r => r && !r.error);
+      const metrics = {};
+      for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms",
+                         "consent_seen_ms","consent_load_ms","before_document_ms","total_input_ms","total_load_ms"]) {
+        metrics[key] = median(successes.map(r => r[key]));
+      }
+      const errors = group.filter(r => !r || r.error).map(r => r?.error || "skipped");
+      output.push({mode, phase, passed:successes.length, total:group.length, errors,
+        protocols:[...new Set(successes.map(r => r.protocol).filter(Boolean))], ...metrics});
+    }
+  }
+  return output;
+}
+
+export function paired(rows) {
+  const output = [];
+  for (const other of ["socks5", "tcp"]) {
+    if (!rows.some(row => row.mode === other)) continue;
+    const peers = new Map(rows.filter(r => r.mode === other).map(r => [r.run,r]));
+    for (const phase of ["cold","warm"]) {
+      const differences = [], inputs = [], totals = [], totalInputs = [];
+      for (const row of rows.filter(r => r.mode === "direct")) {
+        const a = row[phase], b = peers.get(row.run)?.[phase];
+        if (a?.error || b?.error || !Number.isFinite(a?.load_ms) || !Number.isFinite(b?.load_ms)) continue;
+        differences.push(a.load_ms - b.load_ms);
+        if (Number.isFinite(a.input_ms) && Number.isFinite(b.input_ms)) inputs.push(a.input_ms - b.input_ms);
+        if ([a.total_input_ms, b.total_input_ms, a.total_load_ms, b.total_load_ms].every(Number.isFinite)) {
+          totals.push(a.total_load_ms - b.total_load_ms);
+          totalInputs.push(a.total_input_ms - b.total_input_ms);
+        }
+      }
+      output.push({other, phase, pairs:differences.length, direct_minus_other_ms:median(differences),
+        input_pairs:inputs.length, direct_minus_other_input_ms:median(inputs),
+        total_pairs:totals.length, direct_minus_other_total_input_ms:median(totalInputs),
+        direct_minus_other_total_ms:median(totals)});
+    }
+  }
+  return output;
+}
+
+async function main(argv) {
+  let options;
+  try {
+    options = parse(argv);
+  } catch {
+    console.error("Некорректные параметры.\n" + usage);
+    process.exitCode = 2;
+    return;
+  }
+  if (!options) return console.log(usage);
+  const rows = [];
+  for (let i=0; i<options.runs; i++) {
+    for (const mode of order(options.modes, i)) {
+      if (!options.json) console.error("Серия " + (i + 1) + "/" + options.runs + " · " + mode);
+      const opts = {proxy:mode === "socks5" ? options.proxy : null, tcp:mode === "tcp"};
+      try {
+        const pair = await withChrome(client => openingPair(client), opts);
+        rows.push({mode, run:i+1, ...pair});
+      } catch {
+        // Do not export browser logs, machine paths or proxy addresses.
+        rows.push({mode, run:i+1, cold:{error:"chrome"}});
+      }
+    }
+  }
+  const summary = summarize(rows), comparisons = paired(rows);
+  const declined = rows.filter(r => r.cold?.consent || r.warm?.consent).length;
+  if (options.json) {
+    console.log(JSON.stringify({site, runs:options.runs, summary, comparisons, declined, rows}));
+  } else {
+    console.log("Страница переводчика · медианы успешных открытий, мс");
+    console.table(summary.map(s => ({
+      "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
+      "Успех":s.passed + "/" + s.total, "Протокол":s.protocols.join(", ") || "—",
+      "Первый байт":s.first_byte_ms ?? "—", "HTML":s.html_ms ?? "—",
+      "Отрисовка":s.paint_ms ?? "—", "Поле ввода":s.input_ms ?? "—", "Загрузка":s.load_ms ?? "—",
+      "Ошибки":s.errors.join(", ") || "—"
+    })));
+    if (declined) console.log("Профилей с отказом от необязательных cookie — " + declined + ".");
+    console.log("От начала перехода с учётом промежуточных страниц · медианы, мс");
+    console.table(summary.map(s => ({
+      "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
+      "До экрана согласия":s.consent_seen_ms ?? "—", "До страницы":s.before_document_ms ?? "—",
+      "До поля ввода":s.total_input_ms ?? "—",
+      "До полной загрузки":s.total_load_ms ?? "—"
+    })));
+    for (const pair of comparisons) {
+      const phase = pair.phase === "cold" ? "первое" : "повторное";
+      console.log("Медиана разницы за " + pair.pairs + " пар · " + phase + " · direct − " + pair.other +
+        " · поле ввода " + (pair.direct_minus_other_input_ms ?? "—") +
+        " мс · полная загрузка " + (pair.direct_minus_other_ms ?? "—") + " мс");
+      if (pair.total_pairs) console.log("  От начала перехода · поле ввода " +
+        pair.direct_minus_other_total_input_ms + " мс · полная загрузка " + pair.direct_minus_other_total_ms + " мс");
+    }
+  }
+  if (summary.some(s => s.passed !== s.total)) process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main(process.argv.slice(2));
+}
