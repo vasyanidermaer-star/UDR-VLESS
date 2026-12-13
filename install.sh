@@ -1,5 +1,5 @@
 #!/bin/bash
-# UDR-VLESS. Run locally from a checkout or via bash <(curl -fsSL .../install.sh).
+# UDR-VLESS. Check install.sh.sha256 against the expected release before running.
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.52
-MANIFEST=e3bd7cfc4a821dd800e143ed0cd999d34f821072563d5ece642e7f00c8fea18d
+VERSION=1.6.0-rc.53
+MANIFEST=6c2e301ba84194817962c0c657e308c866b8299782b4902281e75a1cca8fd614
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
