@@ -177,7 +177,7 @@ details p {padding-left:16px}
 #fleet-result,#fleet-pin,#fleet-summary {white-space:pre-line;overflow-wrap:anywhere;line-height:1.55}
 #fleet-result {min-height:1.4em}
 #fleet-id,#fleet-channel {min-width:0;max-width:100%}
-#dashboard[data-limited] :is(#fleet-panel,#chain-panel,#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#transfer-panel,#copies-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#dashboard[data-limited] :is(#fleet-panel,#chain-panel,#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#security-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#transfer-panel,#copies-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
 #notify-panel .row,#mqtt-panel .row,#subscriptions-panel .row {flex-wrap:wrap}
 .node-checks {margin-top:12px}
 #transfer-result,#copies-info,#copies-result {white-space:pre-wrap;overflow-wrap:anywhere}
@@ -207,7 +207,16 @@ details p {padding-left:16px}
 #traffic-table td,#traffic-table th {text-align:right;padding:8px;white-space:nowrap;border-bottom:1px solid var(--line)}
 #traffic-table td:first-child,#traffic-table th:first-child {text-align:left}
 #traffic-table th {position:sticky;top:0;background:var(--panel)}
-#report-panel h3 {font-size:15px;margin-top:18px}
+#security-panel .row {flex-wrap:wrap}
+#security-index {font-weight:600}
+#security-findings {padding:0;list-style:none}
+#security-findings li {margin:8px 0;padding:4px 12px;border-left:3px solid var(--line);overflow-wrap:anywhere}
+#security-findings li[data-level=crit],#security-findings li[data-level=warn] {border-left-color:var(--alert)}
+#security-findings li[data-level=ok] {border-left-color:var(--ok)}
+#security-table table {border-collapse:collapse;font-size:14px;width:100%}
+#security-table :is(td,th) {padding:8px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+#security-totals,#security-events {white-space:pre-line;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#security-panel h3,#report-panel h3 {font-size:15px;margin-top:18px}
 #report-marker {stroke:var(--dim);stroke-dasharray:3 3}
 #report-hour {width:100%;margin-inline:0;accent-color:var(--blue)}
 #report-panel .row {flex-wrap:wrap}

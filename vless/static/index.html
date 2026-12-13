@@ -500,6 +500,30 @@
           </div>
         </div>
         <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
+        <details id="security-panel">
+          <summary>Безопасность входящих соединений</summary>
+          <p>Проверка локальных правил UniFi и журналов без изменения настроек. Она не определяет доступность портов из интернета.</p>
+          <div class="row actions">
+            <button type="button" class="quiet" id="security-refresh">Обновить</button>
+            <span class="small" id="security-status" role="status"></span>
+          </div>
+          <div id="security-results" hidden>
+            <p id="security-index"></p>
+            <ul id="security-findings"></ul>
+            <h3>Правила WAN</h3>
+            <div id="security-totals"></div>
+            <div class="traffic-wrap" id="security-table" tabindex="0">
+              <table>
+                <thead><tr><th>Правило</th><th>Протокол</th><th>Порт назначения</th><th>Адрес в LAN</th><th>Служба по порту</th><th>Источник</th><th>Порт источника</th><th>Пакеты</th></tr></thead>
+                <tbody id="security-rows"></tbody>
+              </table>
+            </div>
+            <p class="small">Названия служб предположительные. Адрес или набор в правиле не гарантирует, что доступ ограничен. Счётчики относятся к текущим правилам ядра.</p>
+            <h3>Службы, журналы и соединения</h3>
+            <div id="security-events"></div>
+            <p class="small">Для журналов берётся последний 1 МиБ текущего файла за 24 часа. Отсутствие процесса в списке или событий в журнале не доказывает, что служба выключена.</p>
+          </div>
+        </details>
         <details id="report-panel">
           <summary>Состояние роутера и отчёты</summary>
           <div class="row actions">

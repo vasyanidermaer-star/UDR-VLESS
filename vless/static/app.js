@@ -567,6 +567,7 @@ function signedOut() {
   el("traffic-status").textContent = ""; counting = null;
   el("events-panel").open = false; el("events-list").textContent = "";
   resetReport();
+  resetSecurity();
   el("history-result").textContent = ""; el("history-panel").open = false;
   el("copies-panel").open = false; resetCopies();
   el("transfer-panel").open = false; el("transfer-form").reset();
@@ -886,6 +887,82 @@ const warningText = {
 const readableProfile = slot => slot === "primary" ? "Основной" : "Профиль " + slot;
 const percent = value => value == null ? "—" : value.toFixed(1) + "%";
 const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + " ч " + minutes % 60 + " мин" : minutes + " мин";
+function resetSecurity() {
+  el("security-panel").open = false;
+  el("security-results").hidden = true;
+  el("security-refresh").disabled = false;
+  for (const id of ["status","index","findings","totals","rows","events"]) el("security-" + id).replaceChildren();
+}
+function renderSecurity(data) {
+  const unknown = "нет данных", show = x => x == null ? unknown : x ? "да" : "нет";
+  const levels = {crit:"Важно",warn:"Внимание",ok:"Проверено",unknown:"Нет данных",info:"Справка"};
+  const source = {any:"без фильтра IP",address:"адрес",range:"диапазон",set:"набор"};
+  el("security-status").textContent = new Date(data.time * 1000).toLocaleString(locale) + " · " +
+    "кэш до 60 секунд";
+  el("security-index").textContent = "Индекс по замечаниям" + " · " +
+    (data.score == null ? unknown : data.score + "/100") + " · " +
+    "важных" + " " + data.counts.crit + " · " + "предупреждений" + " " + data.counts.warn;
+  const findings = el("security-findings"), rows = el("security-rows"), totals = [], events = [];
+  findings.replaceChildren();
+  rows.replaceChildren();
+  for (const item of data.findings) {
+    const line = document.createElement("li"), heading = document.createElement("strong");
+    line.dataset.level = item.level;
+    heading.textContent = levels[item.level] + " · " + item.message;
+    line.append(heading, document.createElement("br"), item.note);
+    findings.append(line);
+  }
+  for (const [key,label] of [["dnat","DNAT"],["ipv4","WAN Local IPv4"],["ipv6","WAN Local IPv6"]]) {
+    const group = data[key];
+    if (!group) { totals.push(label + " · " + unknown); continue; }
+    const parts = [label, "правил" + " " + group.total, "без фильтра IP" + " " + group.any_source];
+    if (group.counters) parts.push("DROP/REJECT " + group.dropped, "INVALID " + group.invalid,
+      "DROP/REJECT (FORWARD) " + group.forwarded_drops);
+    if (group.rows.length < group.total) parts.push("показано" + " " + group.rows.length);
+    totals.push(parts.join(" · "));
+    for (const row of group.rows) {
+      const tr = rows.insertRow();
+      const dest = key === "dnat" ? (row.target || "—") + ":" + (row.local_port || "—") : "—";
+      const port = row.port || (row.destination_set ? "набор" : "—");
+      for (const text of [label,row.protocol,port,dest,row.service || "—",source[row.source] || "—",
+                         row.source_port || "—",row.packets ?? "—"]) tr.insertCell().textContent = text;
+    }
+  }
+  if (data.review_ports.length) totals.push("Сверить порты IPv4" + " · " + data.review_ports.join(", "));
+  el("security-table").hidden = rows.rows.length === 0;
+  el("security-totals").textContent = totals.join("\n");
+  if (data.sshd) events.push(["SSH", "пароль" + " " + show(data.sshd.passwordauthentication),
+    "ключ" + " " + show(data.sshd.pubkeyauthentication), "интерактивный вход" + " " +
+    show(data.sshd.kbdinteractiveauthentication), "root " + (data.sshd.root || "—")].join(" · "));
+  const detected = {ssh:"SSH",ips:"Suricata",upnp:"UPnP",honeypot:"Honeypot"};
+  events.push("Обнаруженные процессы" + " · " + (Object.keys(detected).filter(k => data.processes[k])
+    .map(k => detected[k]).join(", ") || "—"));
+  for (const [log,title] of [[data.auth,"Ошибки SSH с публичных IP"],[data.alerts,"Оповещения Suricata"]]) {
+    events.push(title + " · " + (log ? log.count : unknown) +
+      (log?.truncated || log?.unreadable ? " · " + "неполная выборка" : ""));
+  }
+  const inbound = data.inbound;
+  events.push("Conntrack " + (data.conntrack.count ?? "—") + " / " + (data.conntrack.max ?? "—") +
+    " · " + "на адрес WAN" + " " + (inbound ? inbound.total + " · " + "с публичных IP" + " " + inbound.public : unknown) +
+    (inbound?.truncated ? " · " + "неполная выборка" : ""));
+  el("security-events").textContent = events.join("\n");
+  el("security-results").hidden = false;
+}
+async function showSecurity() {
+  const button = el("security-refresh"), status = el("security-status"), session = token;
+  if (!session || button.disabled || el("dashboard").hasAttribute("data-limited")) return;
+  button.disabled = true;
+  el("security-results").hidden = true;
+  status.textContent = "Проверяю правила WAN и журналы…";
+  try {
+    const data = await api("security");
+    if (data && session === token && el("security-panel").open) renderSecurity(data);
+  } catch (error) {
+    if (session === token) status.textContent = error.message;
+  } finally { if (session === token) button.disabled = false; }
+}
+el("security-panel").ontoggle = () => { if (el("security-panel").open) showSecurity(); };
+el("security-refresh").onclick = showSecurity;
 function resetReport() {
   hourly = [];
   el("report-panel").open = false;

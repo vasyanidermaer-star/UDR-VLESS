@@ -651,6 +651,19 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
             request.assert_called_once_with("wan-fallback", data, timeout=20)
 
+    def test_security_is_a_read_only_admin_view(self):
+        path = "/api/security"
+        self.assertEqual(self.call(path)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        with patch("vless.profile_control.request", return_value={"time": 10, "score": None}) as request:
+            self.assertEqual(json.loads(self.call(path)[1]), {"time": 10, "score": None})
+            self.assertEqual(self.call(path, {"apply": True})[0], 404)
+            request.assert_called_once_with("security", {}, timeout=12)
+            request.side_effect = ConnectionError("details")
+            code, body = self.call(path)
+            self.assertEqual(code, 503)
+            self.assertNotIn(b"details", body)
+
     def test_drift_is_an_admin_read_only_operation(self):
         path = "/api/drift"
         self.assertEqual(self.call(path)[0], 401)
@@ -681,6 +694,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/backup")[0], 403)
             self.assertEqual(self.call("/api/backup", {"action": "check"})[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
+            self.assertEqual(self.call("/api/security")[0], 403)
             self.assertEqual(self.call("/api/update")[0], 403)
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
