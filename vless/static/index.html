@@ -262,6 +262,7 @@
               <div class="tuning-grid">
                 <label>Действие<select id="fleet-action">
                   <option value="audit">Проверить сервер</option>
+                  <option value="protect-check">Проверить защиту VPS</option>
                   <option value="rotate">Сменить ключи VLESS и REALITY</option>
                   <option value="update">Обновить Xray на VPS</option>
                   <option value="recover">Завершить восстановление</option>
@@ -295,6 +296,7 @@
               </div>
               <div class="row actions">
                 <button id="fleet-execute" type="button" disabled>Проверить сервер</button>
+                <button id="fleet-protect" type="button" hidden disabled>Настроить защиту VPS</button>
                 <button id="fleet-reload" type="button" class="quiet">Обновить список</button>
               </div>
             </fieldset>

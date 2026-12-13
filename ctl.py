@@ -697,6 +697,10 @@ def argument_parser():
     register.add_argument("--fingerprint", required=True, help="Сверенный SHA256 ключа SSH на VPS")
     register.add_argument("--name", default="")
     register.add_argument("--password", action="store_true", help="Запросить одноразовый ввод пароля SSH")
+    protect = vps_actions.add_parser("protect", help="Проверить защиту своего VPS через ключ UDR", allow_abbrev=False)
+    protect.add_argument("id", help="Идентификатор из vps list")
+    protect.add_argument("--apply", metavar="SHA256", help="Подтвердить план из поля expected предыдущей проверки")
+    protect.add_argument("--confirm", action="store_true", help="Разрешить установку пакетов и настройку Fail2ban и APT")
     for action in ("audit", "rename", "forget", "rotate", "update", "recover"):
         command = vps_actions.add_parser(action)
         command.add_argument("id", help="Идентификатор из vps list")
@@ -1073,6 +1077,12 @@ def dispatch(args):
         if args.single:
             raise ValueError("Режим --single применяется только для установки.")
         fields = {"operation": args.action}
+        if args.action == "protect":
+            if bool(args.apply) != args.confirm:
+                raise ValueError("Укажите вместе --apply SHA256 и --confirm либо выполните проверку без этих флагов.")
+            fields = dict(operation="protect-check", id=args.id)
+            if args.confirm:
+                fields.update(operation="protect", confirm=True, expected=args.apply)
         if args.action == "register":
             target, _ = fleet.endpoint(versions.current(BASE, args.profile), args.role)
             fields.update(ip=target["ip"], profile=args.profile, role=args.role, name=args.name,
