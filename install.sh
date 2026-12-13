@@ -8,7 +8,7 @@ BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
 VERSION=1.6.0-rc.61
-MANIFEST=7b8ce98bb71f56fdee11d5ab6a9b8c5506c0e6f40e2c72e415ca4c9a36762086
+MANIFEST=ae1adab0dc046895fd6eb8217993278899abae7a0198d9bcf80ec2d4bdd7e236
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT

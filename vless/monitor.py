@@ -544,6 +544,7 @@ def run(profile=None):
     published_ips = None
     was_wan = False
     cleanup_wan = (BASE / wan.FILE).exists()
+    installing = netfilter.installing(BASE)
     with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool:
         try:
             while not stop.is_set():
@@ -685,6 +686,9 @@ def run(profile=None):
                               loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
                 last_repair = repair
                 target = restart.prepare(policy, restart_role, latency) if test_token is None else None
+                # A later update must not remove rules from a running worker.
+                installing = installing and netfilter.installing(BASE)
+                forwarding = pbr.startup_policy(cfg, installing)
                 with netfilter.snapshots():
                     wan_until = wan_error = None
                     if (policy.active is None and not restart_role and
@@ -697,7 +701,7 @@ def run(profile=None):
                         active, pbr_ok, problem = None, True, None
                         policy.reason = "emergency"
                     else:
-                        active, pbr_ok, problem = apply_route(cfg, policy, latency, active6=six.previous(cfg))
+                        active, pbr_ok, problem = apply_route(forwarding, policy, latency, active6=six.previous(cfg))
                         problem = problem or wan_error
                         cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
                     if restart_role:
@@ -726,10 +730,10 @@ def run(profile=None):
                             policy.reason = "manual" if temporary.get("until_failure") else "temporary"
                     child = tunnels[active].child if active else None
                     pid = child.pid if child and child.poll() is None else None
-                    status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)
+                    status6 = six.reconcile(forwarding, active if pbr_ok else None, pid, pool)
                     guard = None
                     if pbr_ok:
-                        guard = pbr.kill_switch(cfg, pbr.WAN if wan_until else active, names,
+                        guard = pbr.kill_switch(forwarding, pbr.WAN if wan_until else active, names,
                                                 active6=status6.get("active"))
                     if primary:
                         route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
@@ -767,6 +771,7 @@ def run(profile=None):
                 telemetry_snapshot = sampler.sample(pids)
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
+                                         "vision_pending": installing,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
                                          "probe_totals": {n: window.counters() for n, window in windows.items()},

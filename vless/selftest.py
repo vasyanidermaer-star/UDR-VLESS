@@ -188,8 +188,11 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     result["duplicates"] = duplicate_rules(route, snapshot)
     status6 = state.get("ipv6") or {}
     active6 = active if fresh and active in names and cfg.get("ipv6") == "route" and status6.get("active") == active else None
-    policy = pbr.firewall_policy(cfg, path, names)
+    pending = fresh and state.get("vision_pending") is True
+    policy = pbr.firewall_policy(pbr.startup_policy(cfg, pending), path, names)
     result.update(_firewall_checks(policy, path, names, snapshot, active6=active6))
+    if pending:
+        result["vision_pending"] = True
     if policy.get("_vision"):
         result["vision_reject_ipv4"] = bool(result["forward_ipv4"] and pbr.vision_rules(policy, path, "iptables"))
         if active6:

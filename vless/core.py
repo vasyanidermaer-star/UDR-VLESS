@@ -137,7 +137,10 @@ def _baseline(active, base, runtime):
 
 
 def _healthy(base, runtime, expected):
-    result = selftest.report(base, runtime)
+    return health_matches(selftest.report(base, runtime), expected)
+
+
+def health_matches(result, expected):
     if not result["ok"]:
         return False
     enabled = {k: v for k, v in result["profiles"].items() if v["enabled"]}

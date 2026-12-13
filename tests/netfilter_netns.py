@@ -1,4 +1,5 @@
 """Verify whole transactions in a clean network namespace. No external traffic."""
+import fcntl
 import os
 from pathlib import Path
 import shlex
@@ -67,6 +68,25 @@ def vision(cfg, names):
         original = pbr.rule_snapshot(tool, "filter", "FORWARD")
         assert netfilter.can_reject(tool), tool
         assert pbr.rule_snapshot(tool, "filter", "FORWARD") == original
+    # Exercise an older updater's strict before/after comparison. Delay
+    # acceleration while both locks are held. Keep both guards exact.
+    with tempfile.TemporaryDirectory() as root:
+        base = Path(root)
+        assert not netfilter.installing(base)
+        with (base / "install.lock").open("a") as outer, (base / ".config.lock").open("a") as inner:
+            fcntl.flock(outer, fcntl.LOCK_EX)
+            assert not netfilter.installing(base)
+            fcntl.flock(inner, fcntl.LOCK_EX)
+            pending = netfilter.installing(base)
+            assert pending
+            initial = pbr.startup_policy(selected, pending)
+            binding = pbr.firewall_policy(initial, names[0], names)
+            assert binding == cfg
+            pbr._firewall(binding, names[0], tunnels=names, active6=names[0])
+            checks = selftest._firewall_checks(cfg, names[0], names, selftest._firewall_snapshot(), active6=names[0])
+            assert all(checks.values()), checks
+        assert not netfilter.installing(base)
+        assert pbr.startup_policy(selected, False) is selected
     for name in (names[0], names[1], names[0], None):
         binding = pbr.firewall_policy(selected, name, names)
         pbr._firewall(binding, name, tunnels=names, active6=name)

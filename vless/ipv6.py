@@ -223,7 +223,8 @@ def inspect(base=config.BASE, runtime=config.RUN):
         status = state.get("ipv6", {}) if fresh else {}
         dev = status.get("active")
         marked = lookup(route["mark"])
-        guard = verified_guard(pbr.firewall_policy(cfg, dev, names), raw, dev if dev in names else None)
+        forwarding = pbr.startup_policy(cfg, fresh and state.get("vision_pending") is True)
+        guard = verified_guard(pbr.firewall_policy(forwarding, dev, names), raw, dev if dev in names else None)
         active = (dev in names and dev == state.get("active") and mode(cfg) == "route"
                   and guard and effective(route, dev))
         output[slot] = dict(current=revision(cfg), rail=cfg["rail"], mode=mode(cfg),

@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -208,6 +209,32 @@ def _sync_dir(path):
         os.close(fd)
 
 
+_INSPECT = """
+import json, sys
+from pathlib import Path
+base, runtime = map(Path, sys.argv[1:])
+sys.path.insert(0, str(base / "app"))
+from vless import selftest
+print(json.dumps(selftest.report(base, runtime), allow_nan=False))
+"""
+
+
+def installed_report(base, runtime):
+    """Use the installed release's exact rules, never an old module cached by the updater."""
+    try:
+        version = (base / "app/VERSION").read_text(encoding="ascii").strip()
+        proc = subprocess.run([sys.executable, "-IB", "-X", "utf8", "-c", _INSPECT, str(base), str(runtime)],
+                              capture_output=True, timeout=30, check=True)
+        if len(proc.stdout) <= 256 * 1024:
+            report = json.loads(proc.stdout)
+            if (isinstance(report, dict) and report.get("version") == version
+                    and type(report.get("ok")) is bool and isinstance(report.get("profiles"), dict)):
+                return report
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        pass
+    raise RuntimeError("Не удалось проверить маршруты установленной версии UDR-VLESS.")
+
+
 def install_update(base, stage, units, *, health=False):
     """Replace only managed program artifacts and units; on failure restore old release.
     Services that were inactive/disabled are not enabled or started by an update.
@@ -224,7 +251,12 @@ def install_update(base, stage, units, *, health=False):
     baseline = None
     if health and "udr-vless" in active:
         from vless import core, selftest
-        before = selftest.report(base, config.RUN)
+        # install.sh can run this module from the incoming kit. The CLI runs
+        # from the installed app. Older legacy installations lack selftest.py.
+        if (base / "app/vless/selftest.py").is_file() and Path(__file__).resolve().parents[1] != base / "app":
+            before = installed_report(base, config.RUN)
+        else:
+            before = selftest.report(base, config.RUN)
         if before["ok"]:
             baseline = {k: core._up(v) for k, v in before["profiles"].items() if v["enabled"]}
     moved, deployed, unit_changes, stopped = [], [], [], []
@@ -288,7 +320,7 @@ def install_update(base, stage, units, *, health=False):
                         raise RuntimeError("Не запустилась прежняя активная служба " + name)
             if baseline:
                 deadline = time.monotonic() + 55
-                while not core._healthy(base, config.RUN, baseline):
+                while not core.health_matches(installed_report(base, config.RUN), baseline):
                     if time.monotonic() >= deadline or service_state("udr-vless") != "active":
                         raise RuntimeError("После обновления не восстановились маршруты и каналы VLESS.")
                     time.sleep(2)

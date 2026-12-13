@@ -207,6 +207,38 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.command()["previous"]["version"], CURRENT)
         self.assertEqual(upgrade.signature(self.base), before)
 
+    def test_app_health_uses_installed_rules_even_when_the_imported_validator_disagrees(self):
+        module = self.base / "app/vless/selftest.py"
+        (self.base / "app/vless/__init__.py").write_bytes(b"")
+        for version in (PREVIOUS, CURRENT, PREVIOUS):
+            (self.base / "app/VERSION").write_text(version + "\n")
+            module.write_text("def report(base, runtime):\n"
+                              "    assert runtime == base / 'run'\n"
+                              f"    return dict(ok=True, version={version!r}, profiles={{}})\n")
+            with patch.object(core.selftest, "report", side_effect=AssertionError):
+                view = upgrade.installed_report(self.base, self.base / "run")
+            self.assertEqual(view["version"], version)
+        (self.base / "app/VERSION").write_text(CURRENT + "\n")
+        with self.assertRaises(RuntimeError):
+            upgrade.installed_report(self.base, self.base / "run")
+        module.write_text("raise RuntimeError('private-diagnostic')\n")
+        with self.assertRaises(RuntimeError) as error:
+            upgrade.installed_report(self.base, self.base / "run")
+        self.assertNotIn("private-diagnostic", str(error.exception))
+
+    def test_healthy_update_compares_all_roles_with_installed_health_report(self):
+        self.states["udr-vless"] = "active"
+        view = dict(enabled=True, active="main", effective_route=True, diagnosis={
+                    "channels":{"main":{"status":"up"},"backup":{"status":"up"}}})
+        report = {"ok":True,"profiles":{"primary":view}}
+        with patch.object(core.selftest, "report", return_value=report) as baseline, \
+                patch.object(upgrade, "installed_report", return_value=report) as installed, \
+                patch.object(upgrade.time, "sleep"):
+            self.assertTrue(self.command("apply", sha256=self.sum)["applied"])
+            self.assertTrue(self.command("rollback", sha256=self.command()["previous"]["sha256"])["applied"])
+        self.assertEqual(baseline.call_count, 2)
+        self.assertEqual(installed.call_count, 2)
+
     def test_not_newer_and_channel_selection(self):
         self.assertEqual(self.command("channel", selected="stable")["channel"], "stable")
         self.assertEqual(self.command()["channel"], "stable")
@@ -249,7 +281,8 @@ class Upgrade(unittest.TestCase):
         self.states["udr-vless"] = "active"
         inspection = {"ok": True, "profiles": {"primary": dict(enabled=True, diagnosis={"channels": {}})}}
         with patch.object(core.selftest, "report", return_value=inspection), \
-                patch.object(core, "_healthy", side_effect=RuntimeError("kernel")), patch.object(upgrade.time, "sleep"), \
+                patch.object(upgrade, "installed_report", side_effect=RuntimeError("kernel")), \
+                patch.object(upgrade.time, "sleep"), \
                 self.assertRaisesRegex(RuntimeError, "kernel"):
             self.command("apply", sha256=self.sum)
         self.assertEqual(self.command()["current"], PREVIOUS)

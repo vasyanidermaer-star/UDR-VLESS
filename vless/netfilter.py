@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+import fcntl
 import os
 import re
 import shutil
@@ -11,6 +12,20 @@ import time
 TOOLS = ("iptables", "ip6tables")
 TABLES = ("filter", "mangle", "nat")
 _views = ContextVar("netfilter_views", default=None)
+
+
+def installing(base):
+    """True only while the installer owns both installation and settings locks."""
+    for name in ("install.lock", ".config.lock"):
+        try:
+            with (base / name).open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            continue
+        except OSError:
+            return False
+    return True
 
 
 @contextmanager

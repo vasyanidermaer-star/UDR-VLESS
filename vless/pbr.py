@@ -255,6 +255,15 @@ def lease_name(cfg):
     return "uvw_" + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
 
 
+def startup_policy(cfg, pending):
+    # Old installers compare the exact FORWARD chain after restarting us.
+    # Until their transaction commits, keep the full original guard and
+    # postpone only the new, optional UDP/443 acceleration.
+    if pending:
+        return dict(_validate(cfg), ipv6=cfg.get("ipv6", "block"), enabled=cfg.get("enabled", True))
+    return cfg
+
+
 def firewall_policy(cfg, active, tunnels=TUNNELS):
     """Keep only the verified binding and the selected channel's transport restriction."""
     route = _validate(cfg)
