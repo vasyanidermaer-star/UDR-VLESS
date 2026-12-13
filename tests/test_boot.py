@@ -27,6 +27,17 @@ class Maintenance(unittest.TestCase):
         self.enabled = set()
         self.changes = []
 
+    def test_first_install_only_accepts_vacant_service_names(self):
+        with patch.object(upgrade, "service_state", return_value="missing") as state:
+            boot.require_units(self.base, self.units)
+            state.return_value = "inactive"
+            with self.assertRaises(ValueError):
+                boot.require_units(self.base, self.units)
+            state.return_value = "missing"
+            (self.units / "udr-vless-web.service").symlink_to(self.root / "other")
+            with self.assertRaises(ValueError):
+                boot.require_units(self.base, self.units)
+
     def test_hook_opt_in_and_explicit_remove(self):
         self.assertEqual(boot.status(self.base, self.hook, self.link)["hook"], "off")
         boot.configure(True, self.base, self.hook)

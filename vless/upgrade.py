@@ -217,7 +217,9 @@ def install_update(base, stage, units, *, health=False):
         old, new = base / name, stage / name
         if not old.exists() or old.is_symlink() or not new.exists() or new.is_symlink():
             raise ValueError("Неполная установка: " + name + ". Используйте восстановление.")
+    from vless import boot
     states = {name: service_state(name) for name in SERVICES}
+    boot.require_units(base, units, states)
     active = [name for name in SERVICES if states[name] == "active"]
     baseline = None
     if health and "udr-vless" in active:
@@ -247,6 +249,7 @@ def install_update(base, stage, units, *, health=False):
             expected = snapshot(base, backup)
             critical = signature(base, CRITICAL)
             validate(base, stage)
+            boot.require_units(base, units, states)
             for name in SERVICES:
                 target = units / (name + ".service")
                 if target.is_symlink():
