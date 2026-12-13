@@ -12,6 +12,7 @@ from . import bench, bulkcheck, chain, config, diagnostics, probes, profile_cont
 
 SOCKET = "network-tools.sock"
 FIELDS = {
+    "selftest": set(),
     "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
     "ping": {"profile", "role"}, "bulk": set(),
@@ -20,7 +21,7 @@ FIELDS = {
     "subscription-check": {"node", "profile"},
     "verify-vps": {"link", "wan"}, "support": set(),
 }
-TIMEOUT = {"support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
+TIMEOUT = {"selftest": 720, "support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
            "subscription-set": 75, "subscription-refresh": 75, "subscription-check": 55}
 UNAVAILABLE = "Контроллер не подтвердил сетевую проверку. Проверьте службу udr-vless."
 
@@ -53,6 +54,9 @@ def execute(action, fields, progress, base):
         if action == "switch-check":
             return switch_trial.preview(fields["profile"])
         return switch_trial.run(fields["profile"], fields["ticket"], progress)
+    if action == "selftest":
+        from . import inspection
+        return inspection.panel_report()
     if action == "support":
         from . import support
         return support.cached("support", base)

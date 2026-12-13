@@ -890,6 +890,23 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(code, 503)
             self.assertNotIn(b"details", body)
 
+    def test_service_maintenance_needs_admin_password_csrf_and_explicit_action(self):
+        path = "/api/services/apply"
+        body = dict(password=self.login_data["password"], action="repair", expected="a"*64, confirm=True)
+        self.assertEqual(self.call(path, body)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, body)[0], 403)
+        self.headers["X-CSRF"] = token
+        with patch("vless.profile_control.request", return_value={"action":"repair", "started":104}) as request:
+            for bad in (dict(body, confirm=1), dict(body, action="ssh"), dict(body, expected=None), dict(body, unit="ssh")):
+                self.assertEqual(self.call(path, bad)[0], 400)
+            with self.panel.updating:
+                self.assertEqual(self.call(path, body)[0], 409)
+            self.assertEqual(self.call(path, dict(body, password="wrong"))[0], 403)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, body)[0], 202)
+            request.assert_called_once_with("services", {"action":"repair", "expected":"a"*64}, timeout=30)
+
     def test_drift_is_an_admin_read_only_operation(self):
         path = "/api/drift"
         self.assertEqual(self.call(path)[0], 401)
@@ -921,6 +938,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/backup")[0], 403)
             self.assertEqual(self.call("/api/backup", {"action": "check"})[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
+            self.assertEqual(self.call("/api/services/apply", {})[0], 403)
+            self.assertEqual(self.call("/api/tools/start", {"kind":"switch-test"})[0], 403)
             self.assertEqual(self.call("/api/security")[0], 403)
             self.assertEqual(self.call("/api/security/unban", {})[0], 403)
             self.assertEqual(self.call("/api/update")[0], 403)
@@ -1358,6 +1377,25 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(start, fields)[0], 409)
             self.assertEqual(switch.call_count, 1)
             self.assertEqual(switch.call_args.args[:2], ("1", "a" * 24))
+
+    def test_full_system_check_has_no_custom_or_secret_fields(self):
+        data = {"kind": "selftest"}
+        self.assertEqual(self.call("/api/tools/start", data)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        sample = {"ok":False, "findings":[{"reason":"нет ответа DNS-over-HTTPS через канал"}], "count":1}
+        with patch("vless.inspection.panel_report", return_value=sample) as check:
+            for bad in (dict(data, role="main"), dict(data, profile="1"), dict(data, command="ip addr")):
+                self.assertEqual(self.call("/api/tools/start", bad)[0], 400)
+            self.assertEqual(self.call("/api/tools/start", data)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            self.headers["X-UDR-Language"] = "en"
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            result = json.loads(body)
+            self.assertFalse(result["ok"])
+            self.assertIn("No DNS over HTTPS", result["result"]["findings"][0]["reason"])
+            check.assert_called_once_with()
 
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}

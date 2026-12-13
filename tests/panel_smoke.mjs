@@ -78,7 +78,10 @@ function api(path) {
     hours:Array.from({length:24}, (_,i) => ({hour:1799917200+3600*i, samples:i===8 ? 0 : 10,
       cpu_pct:i, memory_pct:61, disk_free_bytes:i===8 ? null : 5e9-i, temperature_c:56+i,conntrack_pct:3})),
     checks:{clock:true},processes:[],speeds:[]};
-  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off"}};
+  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off"},
+    services:{"udr-vless":{state:"active",file:"match",enabled:true},
+              "udr-vless-web":{state:"active",file:"match",enabled:true}}, expected:"b".repeat(64),
+    allowed:["udr-vless","udr-vless-web","repair"]};
   return {running:false};
 }
 const server = createServer((req, res) => {
@@ -92,9 +95,17 @@ const server = createServer((req, res) => {
     let body = "";
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
-      assert.deepEqual(JSON.parse(body), {kind:"switch-check", profile:"primary"});
-      readiness = {ok:true, kind:"switch-check", profile:"primary", confirmation:"a".repeat(32),
-                   result:{mode:"preview", source:"main", target:"backup", cycles:3, recover:60, min_dwell:10}};
+      if (JSON.parse(body).kind === "selftest") {
+        assert.deepEqual(JSON.parse(body), {kind:"selftest"});
+        readiness = {ok:false, kind:"selftest", result:{passed:10, unknown:1, count:1,
+          findings:[{profile:"1",role:"backup",reason:"<img>",command:"udr-vless probe backup --profile 1"}],
+          profiles:{"1":{binding:true, route:true, blackhole:true, guard_ipv4:true, guard_ipv6:true,
+            channels:{backup:{https_ms:123, udp_dns:true, doh:false, external_ip:true, mtu_ok:true}}}}}};
+      } else {
+        assert.deepEqual(JSON.parse(body), {kind:"switch-check", profile:"primary"});
+        readiness = {ok:true, kind:"switch-check", profile:"primary", confirmation:"a".repeat(32),
+                     result:{mode:"preview", source:"main", target:"backup", cycles:3, recover:60, min_dwell:10}};
+      }
       res.writeHead(202, {"Content-Type":"application/json"});
       res.end(JSON.stringify({running:true}));
     });
@@ -162,6 +173,32 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("document.querySelector('#other-routes').innerText.includes('wgclt3')"),false);
     assert.deepEqual(await ev("[el('primary-guard').dataset.ok,document.querySelector('#other-routes .guard').dataset.ok]"), ["true","false"]);
     assert.equal(await ev("el('primary-guard').textContent"), lang === "ru" ? "Kill Switch · проверен" : "Kill Switch · verified");
+    await wait(() => ev("el('path-flow').dataset.status==='vless'"),"VLESS diagram");
+    assert.equal(await ev("el('path-profile').options.length"), 2);
+    assert.ok(await ev("el('path-latency').textContent.includes('268')"));
+    assert.deepEqual(await ev(`(()=> {
+      const current = latest, modes=[];
+      for (const change of [{emergency_wan:true,active:null,kill_switch:false}, {active:null},
+                            {kill_switch:null}, {kill_switch:false}, {main:{ok:false}}]) {
+        latest={...current,...change};trafficPath();
+        modes.push(el("path-flow").dataset.status);
+        if (!latest.active && !el("path-test").hidden) throw Error("No channel for test");
+      }
+      latest=current;trafficPath();
+      return modes;
+    })()`), ["emergency","blocked","unknown","unsafe","down"]);
+    await ev("el('path-profile').value='1';el('path-profile').dispatchEvent(new Event('change'))");
+    assert.equal(await ev("el('path-flow').dataset.status"),"unsafe");
+    assert.equal(await ev("el('path-rail').textContent"),"wgclt2");
+    await viewport(320);
+    assert.ok(await ev("el('path-flow').scrollWidth<=el('path-flow').clientWidth && document.documentElement.scrollWidth<=320"));
+    await viewport(1250);
+    await click("#path-test");
+    await loaded("tools");
+    assert.deepEqual(await ev("[el('tool-role').value,el('tool-profile').value]"), ["main","1"]);
+    await ev("history.back()");
+    await loaded("overview");
+
     await wait(() => ev("!el('quality-content').hidden && el('quality-bars').childElementCount===1"),"channel day");
     assert.deepEqual(await ev("[el('quality-profile').value,el('quality-role').value]"), ["primary","main"]);
     assert.ok(await ev("el('quality-reading').textContent.includes('124')"));
@@ -198,6 +235,20 @@ async function verify({call, ev, errors}) {
     await loaded("overview");
     await click("[data-page=router]");
     await loaded("router");
+    await click("#drift-check");
+    await wait(() => ev("el('service-list').childElementCount===2"),"service inventory");
+    assert.ok(await ev("el('service-apply').disabled && el('service-password').disabled"));
+    await ev("el('service-action').value='repair';el('service-action').dispatchEvent(new Event('change'))");
+    await ev("el('service-password').value='synthetic';serviceButtons();window.confirm=()=>false");
+    assert.ok(await ev("!el('service-apply').disabled && el('service-note').textContent.includes('PATH')"));
+    await click("#service-apply");
+    await ev("delete window.confirm");
+    assert.ok(await ev("!el('service-password').value && el('service-apply').disabled"));
+    await ev("el('service-password').value='synthetic';el('service-action').value='udr-vless-web';el('service-action').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("!el('service-password').value && el('service-note').textContent.includes('Xray')"));
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth<=320"));
+    await viewport(1250);
     await wait(() => ev("el('host-meters').childElementCount===5"),"host resources");
     assert.equal(await ev("document.querySelectorAll('#host-meters .fill').length"), 5);
     for (const key of ["disk_free_bytes", "temperature_c", "conntrack_pct", "cpu_pct", "memory_pct"]) {
@@ -233,8 +284,13 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("!el('switch-password').value && el('switch-apply').disabled"));
     await ev("el('switch-password').value='synthetic';el('tool-profile').value='1';toolButtons()");
     assert.ok(await ev("el('switch-preview').hidden && !el('switch-password').value"));
+    await ev("el('tool-kind').value='selftest';toolButtons()");
+    assert.ok(await ev("el('tool-role-label').hidden && el('tool-profile-label').hidden"));
+    await click("#tool-start");
+    await wait(() => ev("el('tool-result').textContent.includes('udr-vless probe backup --profile 1')"), "first issue");
+    assert.ok(await ev("el('tool-result').textContent.includes('DoH ×') && !el('tool-result').querySelector('img')"));
     readiness = null;
-    assert.deepEqual(writes.splice(0), ["/api/tools/start"]);
+    assert.deepEqual(writes.splice(0), ["/api/tools/start","/api/tools/start"]);
     await click("#domain-routes");
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);
@@ -390,6 +446,7 @@ async function verify({call, ev, errors}) {
     assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","settings"]);
     assert.equal(await ev("el('operator-controls').hidden"),role !== "operator");
     assert.equal(await ev("el('other-profiles').hidden"),true);
+    await wait(() => ev("el('path-profile').options.length===2 && el('path-test').hidden"),"limited path");
     assert.equal(await ev("document.querySelector('#channels .ms').disabled"),true);
     await click("[data-page=settings]");
     await loaded("settings");
@@ -401,7 +458,7 @@ async function verify({call, ev, errors}) {
   await visit("/en","tunnels");
   assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","settings"]);
   assert.equal(await ev("el('config').getClientRects().length"),1);
-  assert.ok(await ev("['chain-panel','history-panel','tuning'].every(id=>el(id).hidden)"));
+  assert.ok(await ev("['chain-panel','history-panel','tuning','path-card'].every(id=>el(id).hidden)"));
   assert.ok(await ev("el('single-mode').offsetWidth <= 24"));
   await click("#single-mode");
   assert.ok(await ev("el('backup-editor').hidden && el('backup-editor').disabled"));
@@ -420,6 +477,7 @@ async function verify({call, ev, errors}) {
   assert.deepEqual(writes, ["/api/logout"]);
   assert.equal(await ev("el('page-select').length"),0);
   assert.equal(await ev("el('dashboard').hidden"),true);
+  assert.ok(await ev("!el('path-profile').childElementCount && !el('path-rail').textContent"));
   assert.deepEqual(errors, []);
   console.log("Chrome passed: 9 sections, RU/EN, drafts, profiles, history, roles, first run, sign out");
 }

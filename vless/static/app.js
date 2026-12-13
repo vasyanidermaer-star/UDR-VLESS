@@ -252,6 +252,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("page-select").value = page;
   el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
   if (page === currentPage && !focus) return;
+  if (currentPage === "router" && page !== "router") resetServices();
   if (currentPage === "tools" && page !== "tools") {
     el("switch-password").value = "";
     el("switch-apply").disabled = true;
@@ -350,6 +351,57 @@ function showProtection(node, profile) {
   node.textContent = profile.rail ? protectionText(profile) : "";
   node.dataset.ok = profile.emergency_wan ? "false" : String(profile.kill_switch ?? "");
 }
+
+function clearPath() {
+  el("path-card").hidden = el("path-test").hidden = true;
+  el("path-profile").replaceChildren();
+  for (const id of ["rail","channel","mode","latency","state"]) el("path-" + id).textContent = "";
+  el("path-flow").removeAttribute("data-status");
+  el("path-test").onclick = null;
+}
+
+function trafficPath() {
+  if (!latest || el("channels").hidden || !latest.rail) return clearPath();
+  const select = el("path-profile"), old = select.value;
+  const admin = latest.role === "admin";
+  const active = roleByDevice(latest.active);
+  const routes = {...(admin ? toolTargets : operatorEntries), primary:{
+    enabled:true, rail:latest.rail, kill_switch:latest.kill_switch, emergency_wan:latest.emergency_wan,
+    active, active_ok:latest.running && latest[active]?.ok, latency_ms:{[active]:latest[active]?.ms}
+  }};
+  const slots = ["primary", ...Object.keys(routes).filter(id => id !== "primary" && routes[id].enabled)];
+  if (Array.from(select.options, o => o.value).join(",") !== slots.join(",")) {
+    select.replaceChildren(...slots.map(id => new Option(id === "primary" ? "Основной профиль" : "Профиль " + id, id)));
+    if (slots.includes(old)) select.value = old;
+  }
+  select.disabled = slots.length === 1;
+  const slot = select.value, row = routes[slot], role = row.active;
+  const ms = row.latency_ms?.[role];
+  const status = row.emergency_wan ? "emergency" : row.kill_switch === false ? "unsafe" :
+    row.kill_switch !== true ? "unknown" : !role ? "blocked" : row.active_ok ? "vless" : "down";
+  el("path-flow").dataset.status = status;
+  el("path-rail").textContent = row.rail;
+  el("path-channel").textContent = row.emergency_wan ? "WAN" : names[role] ||
+    (status === "blocked" ? "Блокировка" : "Нет канала");
+  el("path-mode").textContent = row.emergency_wan ? "Без VLESS" : role ? "Xray · VLESS" : "—";
+  el("path-latency").textContent = row.emergency_wan ? "Напрямую" : status === "blocked" ? "Нет выхода" :
+    role && Number.isFinite(ms) ? "HTTPS · " + ms + " мс" : "Нет данных";
+  const notes = {
+    vless:"Маршрут через VLESS и Kill Switch подтверждены.",
+    emergency:"Аварийный WAN. Трафик выходит напрямую до истечения разрешения.",
+    blocked:"Нет доступного канала. Kill Switch блокирует выход.",
+    unsafe:"Нарушена защита маршрута. Проверьте правила Kill Switch.",
+    unknown:"Нет подтверждения защиты. Проверьте службу и правила PBR.",
+    down:"Защита включена, проверка активного канала не прошла."
+  };
+  el("path-state").textContent = notes[status];
+  el("path-state").dataset.ok = status === "vless" ? "true" : status === "unknown" ? "" : "false";
+  el("path-test").hidden = !admin || !role || Boolean(row.emergency_wan);
+  el("path-test").disabled = occupied();
+  el("path-test").onclick = () => openChannelTest(slot, role);
+  el("path-card").hidden = false;
+}
+el("path-profile").onchange = trafficPath;
 
 function showOtherProfiles(targets) {
   const panel = el("other-profiles"), content = el("other-routes");
@@ -469,22 +521,24 @@ function toolButtons() {
   const secondary = slot === "primary" ? null : toolTargets[slot];
   channelOptions(el("tool-role"), secondary ? secondary.roles || ["main","backup"] : primaryRoles(latest));
   const role = el("tool-role").value;
-  const checkSwitch = kind === "switch-check";
-  el("tool-role-label").hidden = kind === "bulk" || checkSwitch;
+  const checkSwitch = kind === "switch-check", allProfiles = ["bulk", "selftest"].includes(kind);
+  el("tool-role-label").hidden = allProfiles || checkSwitch;
   const ready = checkSwitch && switchPreview?.profile === slot && !el("tools").hidden && !toolRunning;
   el("switch-preview").hidden = !ready;
   if (!ready) el("switch-password").value = "";
   el("switch-apply").disabled = !ready || occupied() || !el("switch-password").value;
   el("tool-start").textContent = checkSwitch ? "Проверить готовность" : "Запустить";
-  el("tool-profile-label").hidden = kind === "bulk";
+  el("tool-profile-label").hidden = allProfiles;
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
   const active = secondary ? secondary.active : roleByDevice(latest?.active);
   const activeOK = secondary ? secondary.active_ok : latest?.[active]?.ok;
   const channelReady = secondary ? secondary.enabled : latest?.[role]?.host;
-  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !checkSwitch && !channelReady) ||
+  el("tool-start").disabled = occupied() || (!latest?.running && kind !== "selftest") || (!allProfiles && !checkSwitch && !channelReady) ||
     (kind === "mtu" && (!active || active === role || !activeOK));
-  el("tool-hint").textContent = checkSwitch ?
+  el("tool-hint").textContent = kind === "selftest" ?
+    "Проверка служб, PBR, Kill Switch, DNS, MTU и связи по всем каналам. Может занять несколько минут. Настройки не изменятся." :
+    checkSwitch ?
     "Сначала проверим приоритетный канал, резерв и защиту маршрута. Трафик продолжит идти как обычно." :
     kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
@@ -510,6 +564,28 @@ function showTool(job) {
   let lines = [job.message || ""];
   if (job.profile && names[job.role] && !(r && job.kind === "trace")) lines.push((job.profile === "primary" ? "Основной профиль" :
     "Профиль " + job.profile) + " · " + names[job.role]);
+  if (r && job.kind === "selftest") {
+    const verdict = value => value ? "OK" : "×";
+    const title = id => id === "primary" ? "Основной профиль" : "Профиль " + id;
+    lines.push("Системные проверки пройдены · " + r.passed + " · нет данных · " + r.unknown);
+    if (r.count) lines.push("Замечаний · " + r.count);
+    for (const [i, row] of r.findings.entries()) {
+      const place = [row.profile && title(row.profile), names[row.role]].filter(Boolean).join(" · ");
+      lines.push("", [i ? "#" + (i + 1) : "Первая проблема", place, row.reason].filter(Boolean).join(" · "),
+        "Следующий шаг по SSH · " + row.command);
+    }
+    if (r.count > r.findings.length) lines.push("Полный список по SSH · udr-vless diagnose --full");
+    for (const [slot, row] of Object.entries(r.profiles)) {
+      lines.push("", title(slot) + (row.emergency ? " · " + "WAN без VLESS" : ""),
+        "PBR " + verdict(row.binding && row.route) + " · Blackhole " + verdict(row.blackhole) +
+        " · Kill Switch IPv4 " + verdict(!row.emergency && row.guard_ipv4) + " · IPv6 " + verdict(row.guard_ipv6));
+      for (const [role, probe] of Object.entries(row.channels)) {
+        lines.push(names[role] + " · HTTPS " + (probe.https_ms == null ? "×" : probe.https_ms + " мс") +
+          " · UDP DNS " + verdict(probe.udp_dns) + " · DoH " + verdict(probe.doh) +
+          " · IPv4 " + verdict(probe.external_ip) + " · MTU " + verdict(probe.mtu_ok));
+      }
+    }
+  }
   if (r && ["switch-check", "switch-test"].includes(job.kind)) {
     const route = (job.profile === "primary" ? "Основной профиль" : "Профиль " + job.profile) +
       " · " + names[r.source] + " → " + names[r.target];
@@ -770,6 +846,8 @@ function signedOut() {
   running = false;
   resetPages();
   previousJob = null;
+  clearPath();
+  toolTargets = {};
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   revisions = [];
   el("history-list").replaceChildren(); el("history-form").reset();
@@ -1524,17 +1602,68 @@ function resetReport() {
   el("host-legend").replaceChildren();
   el("host-axis").replaceChildren();
   el("report-panel").open = false;
+  resetServices();
   el("drift-status").textContent = "";
   for (const id of ["rows","status","warning","reading","checks","processes","speed"]) el("report-" + id).replaceChildren();
   for (const id of ["cpu","memory","marker"]) el("report-" + id).setAttribute("d","");
 }
-el("drift-check").onclick = async () => {
-  const button = el("drift-check"), output = el("drift-status"), session = token;
+let serviceView = null, serviceRefresh = null, serviceEpoch = 0;
+const serviceLabels = {"udr-vless":"Монитор и каналы", "udr-vless-web":"Панель HTTPS", repair:"Восстановить службы и автозапуск"};
+function resetServices() {
+  serviceEpoch++;
+  clearTimeout(serviceRefresh);
+  serviceView = null;
+  el("service-result").textContent = "";
+  el("service-list").replaceChildren();
+  el("service-actions").hidden = el("services-view").hidden = true;
+  el("service-password").value = "";
+  el("service-action").replaceChildren();
+  el("drift-check").disabled = false;
+}
+function serviceButtons() {
+  const action = el("service-action").value;
+  const available = Boolean(serviceView?.allowed?.includes(action));
+  el("service-password").disabled = !available;
+  el("service-apply").disabled = occupied() || !available || !el("service-password").value;
+  el("service-note").textContent = !available ? "" : action === "repair" ?
+    "Восстанавливает отсутствующие файлы служб UDR-VLESS, команду в PATH и автозапуск. Обе службы перезапустятся. Соединения могут прерваться." :
+    action === "udr-vless" ? "Перезапустятся монитор и все каналы Xray. Соединения могут прерваться." :
+    "Панель будет ненадолго недоступна. Каналы Xray продолжат работу.";
+}
+el("service-action").onchange = () => { el("service-password").value = ""; serviceButtons(); };
+el("service-password").oninput = serviceButtons;
+function showServices(data) {
+  const labels = {active:"Работает", inactive:"Остановлена", failed:"Ошибка", missing:"Отсутствует",
+    unknown:"Нет данных", match:"Файл проверен", changed:"Файл изменён", foreign:"Чужой файл"};
+  const items = Object.entries(data.services || {}).filter(([name]) => Object.hasOwn(serviceLabels, name));
+  el("services-view").hidden = !items.length && !data.job;
+  el("service-list").replaceChildren(...items.map(([name, row]) => {
+    const item = document.createElement("li"), heading = document.createElement("strong"), info = document.createElement("small");
+    heading.textContent = serviceLabels[name] + " · " + name;
+    info.textContent = [labels[row.state] || "Нет данных", labels[row.file] || "Нет данных",
+      row.enabled === true ? "Автозапуск включён" : row.enabled === false ? "Автозапуск выключен" : "Нет данных"].join(" · ");
+    item.append(heading, info);
+    return item;
+  }));
+  const job = data.job;
+  el("service-result").textContent = job ? [new Date(1000 * job.started).toLocaleString(locale), serviceLabels[job.action],
+    job.running ? "Выполняется…" : job.ok ? "Службы запущены." : "Проверьте журнал служб."].join(" · ") : "";
+  serviceView = data.expected && data.allowed?.length ? data : null;
+  el("service-actions").hidden = !serviceView;
+  el("service-action").replaceChildren(new Option("Выберите действие", ""),
+    ...(serviceView?.allowed || []).map(name => new Option(name === "repair" ? serviceLabels[name] : "Перезапустить " + name, name)));
+  serviceButtons();
+}
+
+async function checkDrift(retryUntil = 0) {
+  resetServices();
+  const button = el("drift-check"), output = el("drift-status"), session = token, epoch = serviceEpoch;
   button.disabled = true;
   output.textContent = "Проверяю службы и правила…";
+  let retry = false;
   try {
     const data = await api("drift");
-    if (session !== token || !data) return;
+    if (session !== token || !data || epoch !== serviceEpoch) return;
     const differences = [];
     if (data.application.length) differences.push("UDR-VLESS · " + data.application.join(", "));
     if (data.unifi.length) differences.push("UniFi · " + data.unifi.join(", "));
@@ -1543,9 +1672,42 @@ el("drift-check").onclick = async () => {
       unavailable:"нет защищённого каталога on_boot.d", off:"выключено"};
     differences.push("Восстановление при загрузке · " + (hook[data.boot.hook] || "неизвестно"));
     output.textContent = differences.join(" · ");
+    showServices(data);
+    retry = data.job?.running;
   } catch (error) {
-    if (session === token) output.textContent = error.message;
-  } finally { button.disabled = false; }
+    retry = true;
+    if (session === token && epoch === serviceEpoch) output.textContent = error.message;
+  } finally {
+    if (session === token && epoch === serviceEpoch) {
+      button.disabled = false;
+      if (retry && Date.now() < retryUntil) serviceRefresh = setTimeout(() => checkDrift(retryUntil), 6000);
+    }
+  }
+}
+el("drift-check").onclick = () => checkDrift();
+el("service-apply").onclick = async () => {
+  serviceButtons();
+  if (el("service-apply").disabled) return;
+  const action = el("service-action").value, expected = serviceView.expected;
+  const password = el("service-password").value, session = token;
+  el("service-password").value = "";
+  serviceButtons();
+  if (!confirm(el("service-note").textContent + "\n" + "Продолжить?")) return;
+  resetServices();
+  const epoch = serviceEpoch, output = el("drift-status");
+  output.textContent = "Запрашиваю обслуживание служб…";
+  el("drift-check").disabled = true;
+  try {
+    const value = await api("services/apply", {action, expected, password, confirm:true});
+    if (session !== token || !value || epoch !== serviceEpoch) return;
+    output.textContent = "Запрос принят. Повторная сверка начнётся автоматически.";
+    serviceRefresh = setTimeout(() => checkDrift(Date.now() + 180000), 8000);
+  } catch (error) {
+    if (session === token && epoch === serviceEpoch) {
+      output.textContent = error.message;
+      el("drift-check").disabled = false;
+    }
+  }
 };
 function readHour() {
   const idx = Number(el("report-hour").value), row = hourly[idx];
@@ -1687,7 +1849,7 @@ async function showReport() {
 el("report-days").onchange = el("report-refresh").onclick = showReport;
 el("report-panel").ontoggle = () => {
   if (el("report-panel").open) showReport();
-  else { el("reconnect-panel").open = false; resetReconnect(); }
+  else { resetServices(); el("reconnect-panel").open = false; resetReconnect(); }
 };
 
 function saveDiagnostic(filename, data) {
@@ -2438,10 +2600,12 @@ async function refresh() {
     if (state.role && state.role !== "admin") await showLimited(state);
     displayJob(job);
     showTool(tool);
+    trafficPath();
     if (currentPage === "overview" && !el("quality-panel").hidden) loadQuality();
     buttons();
   } catch (_) {
     if (n !== sequence) return;
+    clearPath();
     message("Нет связи с панелью. Данные могут быть устаревшими.");
   }
   if (n === sequence) timer = setTimeout(refresh, running || toolRunning ? 2000 : 5000);
@@ -3884,7 +4048,7 @@ el("tools").onsubmit = async event => {
   event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
   const kind = el("tool-kind").value, role = el("tool-role").value;
   const request = kind === "switch-check" ? {kind, profile:el("tool-profile").value} :
-    kind === "bulk" ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :
+    ["bulk", "selftest"].includes(kind) ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :
     {kind,role,profile:el("tool-profile").value,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
   if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
   await startTool(request);

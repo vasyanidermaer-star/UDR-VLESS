@@ -85,6 +85,38 @@
             <h2>Дополнительные профили</h2>
             <div id="other-routes"></div>
           </section>
+          <section id="path-card" class="box tuning" hidden>
+            <div class="row">
+              <h2>Путь трафика</h2>
+              <select id="path-profile" aria-label="Профиль на схеме"></select>
+            </div>
+            <ol id="path-flow" aria-describedby="path-state">
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                <div><strong>Клиенты</strong><small>С меткой PBR</small></div>
+              </li>
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="12" width="20" height="8" rx="2"/><path d="M5 12V4M19 12V4M6 16h1M10 16h1M16 16h2"/></svg>
+                <div><strong>UniFi PBR</strong><small id="path-rail"></small></div>
+              </li>
+              <li id="path-exit">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path id="path-shield" d="M12 2 3 6v5c0 6 6 10 9 11 3-1 9-5 9-11V6Z M8 12l3 3 5-6"/>
+                  <path id="path-alert" d="M12 3 2 21h20Z M12 9v5M12 17v.2"/>
+                  <path id="path-stop" d="M8 3h8l5 5v8l-5 5H8l-5-5V8Z M8 12h8"/>
+                </svg>
+                <div><strong id="path-channel"></strong><small id="path-mode"></small></div>
+              </li>
+              <li id="path-end">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20Z"/></svg>
+                <div><strong>Интернет</strong><small id="path-latency"></small></div>
+              </li>
+            </ol>
+            <div class="row">
+              <span class="state" id="path-state"></span>
+              <button id="path-test" type="button" class="quiet" hidden>Диагностика канала</button>
+            </div>
+          </section>
           <details id="quality-panel" class="box tuning" hidden open>
             <summary>Качество каналов за сутки</summary>
             <div class="quality-select">
@@ -575,7 +607,7 @@
             <h2>Диагностика и тестирование</h2>
             <fieldset id="tools-fields" class="tuning-grid">
               <label id="tool-role-label">Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-              <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / DoH / IPv4 / MTU</option><option value="switch-check">Тест переключения</option><option value="ping">Задержка HTTPS</option><option value="translate">Google Переводчик</option><option value="bulk">Полная загрузка по всем профилям</option><option value="trace">TCP-трассировка до VPS</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
+              <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / DoH / IPv4 / MTU</option><option value="selftest">Полная самопроверка</option><option value="switch-check">Тест переключения</option><option value="ping">Задержка HTTPS</option><option value="translate">Google Переводчик</option><option value="bulk">Полная загрузка по всем профилям</option><option value="trace">TCP-трассировка до VPS</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
               <label id="tool-profile-label">Профиль<select id="tool-profile"><option value="primary">Основной профиль</option></select></label>
               <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
               <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
@@ -620,6 +652,19 @@
                 <button type="button" class="quiet" id="drift-check">Сверить службы и UniFi</button>
               </div>
               <p id="drift-status" role="status"></p>
+              <section id="services-view" hidden>
+                <h3>Службы UDR-VLESS</h3>
+                <ul id="service-list"></ul>
+                <p id="service-result" role="status"></p>
+                <div id="service-actions" hidden>
+                  <div class="tuning-grid">
+                    <label>Действие<select id="service-action"></select></label>
+                    <label>Пароль администратора<input id="service-password" type="password" autocomplete="current-password" disabled></label>
+                  </div>
+                  <p id="service-note"></p>
+                  <button type="button" class="quiet" id="service-apply" disabled>Подтвердить действие</button>
+                </div>
+              </section>
               <p id="report-status" role="status"></p>
               <div id="report-warning" role="status"></div>
               <div class="traffic-wrap">

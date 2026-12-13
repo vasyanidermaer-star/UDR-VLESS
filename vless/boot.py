@@ -160,13 +160,15 @@ def _required(base):
     return [n for n in upgrade.SERVICES if n == "udr-vless" or (base / "web.json").is_file()]
 
 
-def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK):
+def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, preflight=None):
     if mode not in ("manual", "boot", "repair"):
         raise ValueError("Неизвестный режим восстановления.")
     validate_install(base)
     if not trusted(units):
         raise ValueError("Проверьте владельца и права каталога systemd.")
     with core._lock(base / ".config.lock"):
+        if preflight is not None:
+            preflight()
         upgrade.validate(base, base)
         desired = _required(base)
         files = {name: unit_state(base, units, name) for name in upgrade.SERVICES}
