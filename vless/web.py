@@ -262,6 +262,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, fleet.listing(server.directory))
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
+            if not post and self.path == "/api/routing/router-reconnect":
+                try:
+                    return self.reply(200, profile_control.request("router-connections", {}, timeout=10))
+                except (OSError, ValueError):
+                    return self.reply(503, {"error": "Проверьте старые соединения по SSH командой routing --router-reconnect."})
             if not post and self.path == "/api/routing/router-preview":
                 try:
                     return self.reply(200, profile_control.request("router-preview", {}, timeout=15))
@@ -302,6 +307,25 @@ class _Handler(BaseHTTPRequestHandler):
                 slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
                 if slot in bot.SLOTS:
                     self.event_profile = slot
+            if post and self.path == "/api/routing/router-reconnect":
+                from . import router_reconnect
+                fields = dict(data)
+                password = fields.pop("password", None)
+                try:
+                    router_reconnect.validate(fields)
+                    code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                    if code != 200:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    if not server.updating.acquire(blocking=False):
+                        return self.reply(409, {"error": "Дождитесь завершения операции."})
+                    try:
+                        return self.reply(200, profile_control.request("router-reconnect", fields, timeout=30))
+                    finally:
+                        server.updating.release()
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Проверьте старые соединения по SSH командой routing --router-reconnect."})
             if post and self.path == "/api/security/unban":
                 from . import wan_guard
                 fields = dict(data)

@@ -1024,7 +1024,63 @@ el("security-panel").ontoggle = () => {
   else resetProtection();
 };
 el("security-refresh").onclick = showSecurity;
+let reconnectCode = "", reconnectStep = 0;
+function resetReconnect() {
+  reconnectStep++;
+  reconnectCode = "";
+  el("reconnect-form").hidden = true;
+  el("reconnect-password").value = "";
+  el("reconnect-result").textContent = "";
+  el("reconnect-check").disabled = el("reconnect-submit").disabled = false;
+}
+async function reconnectView(apply = false) {
+  const panel = el("reconnect-panel"), status = el("reconnect-result"), input = el("reconnect-password");
+  const code = reconnectCode, session = token, password = input.value;
+  input.value = "";
+  if (!session || !panel.open || el("dashboard").hasAttribute("data-limited") || el("reconnect-check").disabled) return;
+  if (apply && (!code || !password || !confirm("Закрыть проверенные TCP-соединения UDR и обновить маршрут для UDP?"))) return;
+  resetReconnect();
+  const step = reconnectStep;
+  el("reconnect-check").disabled = el("reconnect-submit").disabled = true;
+  status.textContent = apply ? "Освобождаю соединения…" : "Проверяю исходящие соединения…";
+  try {
+    const data = await api("routing/router-reconnect",apply ? {code,password,confirm:true} : undefined);
+    if (!data || step !== reconnectStep || !panel.open || session !== token) return;
+    if (apply) {
+      status.textContent = ["Обработано" + " " + data.released, "пропущено" + " " + data.skipped,
+        "ошибок" + " " + data.failed, "Повторите проверку, чтобы увидеть оставшиеся соединения."].join(" · ");
+    } else if (data.mode === "off") {
+      status.textContent = "Повторение явных назначений UniFi для трафика UDR выключено.";
+    } else if (!data.count) {
+      status.textContent = "Подходящих прямых соединений нет.";
+    } else {
+      const pairs = Object.entries(data.profiles).map(([id,count]) => readableProfile(id) + " " + count);
+      status.textContent = ["TCP " + data.tcp, "UDP " + data.udp, ...pairs].join(" · ") +
+        (data.more ? " · " + "Есть ещё соединения." : "");
+      reconnectCode = data.code;
+      el("reconnect-form").hidden = !reconnectCode;
+    }
+  } catch (error) {
+    if (step === reconnectStep && session === token) status.textContent = error.message;
+  } finally {
+    if (step === reconnectStep && session === token) el("reconnect-check").disabled = el("reconnect-submit").disabled = false;
+  }
+}
+el("reconnect-panel").ontoggle = () => {
+  if (el("reconnect-panel").open) reconnectView();
+  else resetReconnect();
+};
+el("reconnect-check").onclick = () => reconnectView();
+el("reconnect-form").onsubmit = event => { event.preventDefault(); reconnectView(true); };
+el("rt-router-connections").onclick = () => {
+  el("report-panel").open = true;
+  if (el("reconnect-panel").open) reconnectView();
+  else el("reconnect-panel").open = true;
+  el("reconnect-panel").scrollIntoView({block:"start"});
+};
 function resetReport() {
+  el("reconnect-panel").open = false;
+  resetReconnect();
   hourly = [];
   el("report-panel").open = false;
   el("drift-status").textContent = "";
@@ -1109,7 +1165,10 @@ async function showReport() {
   finally {select.disabled = refresh.disabled = false;}
 }
 el("report-days").onchange = el("report-refresh").onclick = showReport;
-el("report-panel").ontoggle = () => { if (el("report-panel").open) showReport(); };
+el("report-panel").ontoggle = () => {
+  if (el("report-panel").open) showReport();
+  else { el("reconnect-panel").open = false; resetReconnect(); }
+};
 
 async function showEvents() {
   const box = el("events-list"), button = el("events-refresh");

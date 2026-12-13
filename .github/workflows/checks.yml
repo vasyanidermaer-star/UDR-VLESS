@@ -35,9 +35,9 @@ jobs:
 
       - name: DNS packet path in isolated network namespaces
         run: |
-          if ! command -v ipset >/dev/null || ! command -v traceroute >/dev/null || ! command -v mosquitto >/dev/null || ! command -v mosquitto_sub >/dev/null; then
+          if ! command -v conntrack >/dev/null || ! command -v ipset >/dev/null || ! command -v traceroute >/dev/null || ! command -v mosquitto >/dev/null || ! command -v mosquitto_sub >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ipset traceroute mosquitto mosquitto-clients
+            sudo apt-get install -y --no-install-recommends conntrack ipset traceroute mosquitto mosquitto-clients
           fi
           sudo -n python3 tests/dns_netns.py
 
@@ -56,6 +56,7 @@ jobs:
         run: |
           sudo -n python3 tests/netfilter_netns.py
           sudo -n python3 tests/wan_filter_netns.py
+          sudo -n python3 tests/router_reconnect_netns.py
           sudo -n python3 tests/routing_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/ipv6_netns.py

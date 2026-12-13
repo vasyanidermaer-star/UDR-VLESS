@@ -1,6 +1,22 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Старые исходящие соединения UDR": "Earlier outbound UDR connections",
+    "Проверка ищет прямые соединения самого роутера, для которых уже действует явное правило PBR через VLESS. За один раз можно обработать до восьми соединений.": "Find direct connections from the router that now match an explicit UniFi policy through VLESS. You can process up to eight connections at once.",
+    "Проверить соединения": "Check connections",
+    "Активные TCP-соединения из проверки будут закрыты. Службам потребуется подключиться заново. Для UDP следующий пакет получит новый маршрут.": "This closes the selected TCP connections. Services will need to reconnect. UDP will take the new route on the next packet.",
+    "Освободить старые соединения": "Release earlier connections",
+    "Старые соединения UDR": "Earlier UDR connections",
+    "Закрыть проверенные TCP-соединения UDR и обновить маршрут для UDP?": "Close the selected UDR TCP connections and refresh the route for UDP?",
+    "Освобождаю соединения…": "Releasing connections…",
+    "Проверяю исходящие соединения…": "Checking outbound connections…",
+    "Обработано": "Processed",
+    "пропущено": "skipped",
+    "ошибок": "errors",
+    "Повторите проверку, чтобы увидеть оставшиеся соединения.": "Check again to see any remaining connections.",
+    "Повторение явных назначений UniFi для трафика UDR выключено.": "Mirroring UniFi destinations for UDR traffic is off.",
+    "Подходящих прямых соединений нет.": "No matching direct connections.",
+    "Есть ещё соединения.": "More connections are available.",
     "Дополнительная защита WAN": "Additional WAN protection",
     "Сверьте код записи с выводом udr-vless security bans по SSH. Показаны до 16 блокировок. Снятие действует только на выбранную запись UDR-VLESS.": "Match the entry code with the output of udr-vless security bans over SSH. Up to 16 blocks are shown. Only the selected UDR-VLESS entry will be removed.",
     "Временная блокировка": "Temporary block",
@@ -998,6 +1014,12 @@ UI = {
 }
 
 MESSAGES = {
+    "Проверьте старые соединения по SSH командой routing --router-reconnect.": "Check the existing connections over SSH with udr-vless routing --router-reconnect.",
+    "Слишком много назначений для переподключения за один раз.": "Too many destinations to reconnect in one batch.",
+    "Таблица соединений слишком велика для безопасной проверки.": "The connection table is too large to inspect safely.",
+    "Правила или соединения изменились. Повторите предварительную проверку.": "Rules or connections changed. Preview the selection again.",
+    "Проверьте активные профили и правила трафика UDR.": "Check the active profiles and the UDR traffic rules.",
+    "Подтвердите выбранные соединения роутера.": "Confirm the selected router connections.",
     "Не удалось снять блокировку WAN. Проверьте её по SSH.": "Could not remove the WAN block. Check it over SSH.",
     "Выберите временную блокировку и подтвердите снятие.": "Select a temporary block and confirm removal.",
     "Блокировка отсутствует или устарела. Обновите список.": "This block is absent or outdated. Refresh the list.",

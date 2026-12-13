@@ -17,7 +17,7 @@ login logout configure tuning channels/swap routing routing/refresh dns vps/setu
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 transfer/export transfer/preview transfer/apply
-history/export history/restore router/reboot tools/start routing/check traffic/settings routing/label routing/controller
+history/export history/restore router/reboot routing/router-reconnect tools/start routing/check traffic/settings routing/label routing/controller
 users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 xray update wan-fallback ipv6 chain security/unban notify/set notify/off notify/test notify/mute notify/bot
 """.split())
@@ -109,6 +109,10 @@ def cli_action(args):
         return None
     if command == "certificate" and (args.mode == "status" or args.check):
         return None
+    if command == "routing" and getattr(args, "router_pbr", None):
+        return "routing.router-pbr"
+    if command == "routing" and getattr(args, "router_confirm", None):
+        return "routing.router-reconnect"
     if command in ("routing", "dns") and not (args.off or args.config):
         return None
     sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "telegram_action", "schedule_action", "controller_action")]

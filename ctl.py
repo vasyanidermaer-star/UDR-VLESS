@@ -743,6 +743,8 @@ def main():
     modes.add_argument("--discover-vpn", action="store_true")
     modes.add_argument("--router-preview", action="store_true", help="Проверить явные назначения UniFi без изменений")
     modes.add_argument("--router-pbr", choices=("off", "primary", "all"))
+    modes.add_argument("--router-reconnect", action="store_true", help="Проверить старые исходящие соединения UDR без изменений")
+    modes.add_argument("--router-confirm", metavar="CODE", help="Освободить только соединения из предварительной проверки")
     p = sub.add_parser("dns", help="DNS settings and emergency disable")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
@@ -1093,6 +1095,10 @@ def dispatch(args):
         elif args.refresh:
             config.refresh_lists()
             print("List refresh requested. Check routing status.")
+        elif args.router_reconnect or args.router_confirm is not None:
+            from vless import router_reconnect
+            fields = {"code": args.router_confirm, "confirm": True} if args.router_confirm is not None else None
+            print(json.dumps(router_reconnect.run(BASE, config.RUN, fields=fields), indent=2))
         elif args.router_preview:
             from vless import router_policy
             print(json.dumps(router_policy.preview(), indent=2, ensure_ascii=False))
