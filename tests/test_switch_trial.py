@@ -1,5 +1,6 @@
 import io
 import json
+import math
 import tempfile
 import time
 import unittest
@@ -138,6 +139,69 @@ class FailoverTest(unittest.TestCase):
         (self.runtime / drill.FILE).unlink()
         self.assertEqual(self.advance(), "cancelled")
         self.assertEqual(self.policy.active, self.names[0])
+
+    def test_exact_expiry_at_fractional_uptime_for_both_sides(self):
+        self.begin()
+        # At this uptime subtracting the start from the deadline gives
+        # 44.999999999999986, which must not grant an extra iteration.
+        start = 114.577883865
+        deadline = start + drill.TTL
+        self.job["started"] = start
+        config.save(self.runtime / drill.FILE, self.job)
+        for when in (start, math.nextafter(deadline, -math.inf)):
+            self.assertEqual(drill.pending(self.runtime, self.generation, when), self.job)
+        for when in (math.nextafter(start, -math.inf), deadline, math.nextafter(deadline, math.inf)):
+            self.assertIsNone(drill.pending(self.runtime, self.generation, when))
+        ticket = self.job["ticket"]
+        with (patch.object(drill, "time") as clock,
+              patch.object(drill, "_preview", return_value=({"ticket": ticket}, self.generation, self.names[1]))):
+            clock.monotonic.side_effect = [start, deadline]
+            with self.assertRaisesRegex(ValueError, "вовремя"):
+                drill.run("primary", ticket)
+            clock.sleep.assert_not_called()
+        self.assertFalse((self.runtime / drill.FILE).exists())
+
+    def test_expiry_during_final_check_cannot_change_active_channel(self):
+        self.begin()
+        for _ in range(monitor.FAILS - 1):
+            self.assertEqual(self.advance(), "checking")
+        deadline = self.job["started"] + drill.TTL
+        simulate = drill._simulate
+        with patch.object(drill, "time") as clock:
+            clock.monotonic.return_value = math.nextafter(deadline, -math.inf)
+
+            def finish(*args):
+                chosen = simulate(*args)
+                clock.monotonic.return_value = deadline
+                return chosen
+
+            with patch.object(drill, "_simulate", side_effect=finish):
+                self.assertEqual(self.advance(), "cancelled")
+        self.assertEqual(self.policy.active, self.names[0])
+        self.assertEqual(self.policy.failed, 0)
+        self.assertIsNone(self.policy.reason)
+
+    def test_withdrawn_request_is_rechecked_before_commit(self):
+        self.begin()
+        for _ in range(monitor.FAILS - 1):
+            self.assertEqual(self.advance(), "checking")
+        simulate = drill._simulate
+
+        def cancel(*args):
+            chosen = simulate(*args)
+            (self.runtime / drill.FILE).unlink()
+            return chosen
+
+        with patch.object(drill, "_simulate", side_effect=cancel):
+            self.assertEqual(self.advance(), "cancelled")
+        self.assertEqual(self.policy.active, self.names[0])
+        self.assertIsNone(self.policy.reason)
+
+    def test_invalid_start_is_never_an_active_request(self):
+        self.begin()
+        for value in (True, None, "1", [], {}, -1, 10**400):
+            config.save(self.runtime / drill.FILE, dict(self.job, started=value))
+            self.assertIsNone(drill.pending(self.runtime, self.generation, 2))
 
     def test_bounded_request_cannot_be_replayed_or_forge_success(self):
         self.begin()

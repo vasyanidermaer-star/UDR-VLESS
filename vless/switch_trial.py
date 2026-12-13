@@ -48,8 +48,8 @@ def _protected(cfg, active, names, active6):
 def pending(runtime, generation, now):
     try:
         job = config.read(runtime / FILE, {})
-        if (job.get("generation") == generation and type(job.get("started")) in (float, int)
-                and 0 <= now - job["started"] < TTL
+        if (job.get("generation") == generation
+                and config.request_current(job.get("started"), now, TTL)
                 and re.fullmatch("[0-9a-f]{32}", job.get("id", ""))
                 and re.fullmatch("[0-9a-f]{24}", job.get("ticket", ""))):
             return job
@@ -115,7 +115,7 @@ def run(slot, ticket, progress=lambda message: None):
             config.save(runtime / FILE, job)
         try:
             last = 0
-            while time.monotonic() - job["started"] < TTL:
+            while config.request_current(job["started"], time.monotonic(), TTL):
                 if path.stat().st_mtime_ns != generation:
                     raise ValueError(CHANGED)
                 state = config.read(runtime / "state.json", {})
@@ -175,7 +175,13 @@ class Trial:
             self.receipt["cycles"] += 1
             if chosen == source:
                 return
-            if chosen != target or self.policy.reason != "unavailable":
+            # The operator can cancel or time out during the last check. Never
+            # copy a simulated choice into the live policy after that point.
+            if (chosen != target or self.policy.reason != "unavailable"
+                    or pending(runtime, generation, now) != job or path.stat().st_mtime_ns != generation):
+                raise ValueError(CHANGED)
+            now = time.monotonic()
+            if not config.request_current(job["started"], now, TTL):
                 raise ValueError(CHANGED)
         except (ValueError, OSError):
             self.receipt["status"] = "cancelled"

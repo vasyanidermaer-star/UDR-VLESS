@@ -26,6 +26,12 @@ ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred", "standbys", "single")
 MAX_LATENCY_MS = 2000
 
 
+def request_current(created, now, lifetime):
+    """Use the same exclusive monotonic deadline at both ends of a local request."""
+    # Subtracting fractional uptime from its deadline can round below lifetime.
+    return type(created) in (float, int) and 0 <= created <= now < created + lifetime
+
+
 def read(path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8"))

@@ -137,7 +137,7 @@ class _Handler(StreamRequestHandler):
             job = profile_control._read(self.rfile)
             if not isinstance(job, dict) or set(job) != {"action", "created", "fields"}:
                 raise ValueError("Неверная операция.")
-            if type(job["created"]) not in (int, float) or not 0 <= time.monotonic() - job["created"] < 5:
+            if not config.request_current(job["created"], time.monotonic(), 5):
                 raise ValueError("Запрос устарел. Повторите проверку.")
             result = execute(job["action"], job["fields"], lambda text: self.send({"progress": text}), config.BASE)
             self.send({"result": result})

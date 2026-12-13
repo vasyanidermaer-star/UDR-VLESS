@@ -199,8 +199,7 @@ class _Handler(StreamRequestHandler):
             job = _read(self.rfile)
             if not isinstance(job, dict) or set(job) != {"action", "fields", "created"}:
                 raise ValueError("Неверная команда профиля.")
-            now = time.monotonic()
-            if type(job["created"]) not in (int, float) or not now - 5 < job["created"] <= now:
+            if not config.request_current(job["created"], time.monotonic(), 5):
                 raise ValueError("Команда устарела. Обновите список и повторите.")
             result = _apply(job["action"], job["fields"])
             reply = {"ok": True}

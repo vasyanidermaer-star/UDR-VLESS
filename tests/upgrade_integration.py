@@ -18,7 +18,7 @@ ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
-MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67")
+MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68")
 sys.path.insert(0,str(ROOT))
 from vless import config, upgrade, core, profiles, updates
 from test_config import CFG, MAIN, BACKUP

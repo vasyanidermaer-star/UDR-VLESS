@@ -1,5 +1,6 @@
 """Network operations cross a private local socket. These tests make no outbound connections."""
 import json
+import math
 from pathlib import Path
 import socket
 import stat
@@ -95,6 +96,23 @@ class NetworkToolsTest(unittest.TestCase):
                                ("subscription-refresh", {"name": []})):
             with self.assertRaises(ValueError):
                 self.request(action, fields)
+
+    def test_both_control_sockets_use_the_same_exclusive_deadline(self):
+        start = 4.000000027
+        for control, method in ((profile_control, "_apply"), (tools, "execute")):
+            for now, allowed in ((start, True), (math.nextafter(start + 5, -math.inf), True),
+                                 (start + 5, False), (math.nextafter(start, -math.inf), False)):
+                with self.subTest(socket=control.SOCKET, now=now):
+                    client, server = socket.socketpair()
+                    with (client, server, patch.object(control, "time") as clock,
+                          patch.object(control, method, return_value={}) as run):
+                        clock.monotonic.return_value = now
+                        client.settimeout(2)
+                        client.sendall(profile_control._line(dict(action="test", fields={}, created=start)))
+                        control._Handler(server, None, None)
+                        response = json.loads(client.recv(4096))
+                        self.assertEqual(run.call_count, int(allowed))
+                        self.assertEqual("error" in response, not allowed)
 
     def test_controller_rechecks_stale_and_oversized_input(self):
         fields = dict(profile="1", role="main")

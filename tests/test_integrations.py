@@ -1,4 +1,5 @@
 """The machine API cannot impersonate the panel or change persistent profiles."""
+import math
 from pathlib import Path
 import stat
 import tempfile
@@ -46,6 +47,27 @@ class Credentials(unittest.TestCase):
                 integrations.issue(name, scope, days, self.root)
         config.save(self.root / integrations.FILE, {"hi": "not a record"})
         self.assertIsNone(integrations.scope(["Bearer udrv1_" + "Z" * 43], self.root))
+
+    def test_restart_keeps_inclusive_expiry_and_exact_cooldown(self):
+        path = self.root / "config.json"
+        config.save(path, {"main": "sensitive", "rail": "wgclt2"})
+        generation = path.stat().st_mtime_ns
+        start = 15.000000001
+        config.save(self.root / restart.FILE, dict(time=start, role="main", generation=generation))
+        deadline = start + restart.MAX_AGE
+        self.assertEqual(restart.take(self.root, generation, 0, deadline), ("main", start))
+        self.assertIsNone(restart.take(self.root, generation, 0, math.nextafter(deadline, math.inf))[0])
+        start = 114.577883865
+        config.save(self.root / restart.FILE, dict(time=start, role="main", generation=generation))
+        ready = start + restart.COOLDOWN
+        config.save(self.root / "state.json", dict(generation=generation, stamp=ready - 1,
+                    latency={"vlmain": 70, "vlbackup": 30}))
+        with patch.object(restart, "time") as clock:
+            clock.monotonic.return_value = math.nextafter(ready, -math.inf)
+            with self.assertRaisesRegex(ValueError, "в минуту"):
+                restart.request("primary", "wgclt2", "main", self.root, self.root)
+            clock.monotonic.return_value = ready
+            restart.request("primary", "wgclt2", "main", self.root, self.root)
 
     def test_restart_expiry_route_and_binding(self):
         path = self.root / "config.json"

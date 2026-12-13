@@ -167,7 +167,7 @@ class Failover:
 
         if self.chosen_at is None:
             self.chosen_at = now
-        settled = now - self.chosen_at >= min_dwell
+        settled = now >= self.chosen_at + min_dwell
         current_ms = latency[self.active]
         self.failed = self.failed + 1 if current_ms is None else 0
         losing = loss_state(self.active)[0]
@@ -176,7 +176,7 @@ class Failover:
         quality_bad = other is not None and (slow or losing)
         self.degraded = self.degraded + 1 if quality_bad else 0
         recovered = next((name for name in order[:order.index(self.active)]
-                          if name in good and now - self.healthy_since[name] >= recover), None)
+                          if name in good and now >= self.healthy_since[name] + recover), None)
         if self.failed >= FAILS:
             self.active = next((name for name in up if name != self.active), None)
             self.reason = "unavailable"

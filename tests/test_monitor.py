@@ -1,4 +1,5 @@
 """Выбор VLESS-канала, пробы и DNS без доступа к сети и часам роутера."""
+import math
 import os
 import socket
 import ssl
@@ -33,6 +34,19 @@ class FailoverTest(unittest.TestCase):
         self.select(25, False, True, MAIN)
         self.select(30, False, True, BACKUP)
         self.select(35, False, False, BACKUP)  # счётчик основного сброшен
+
+    def test_return_on_exact_recovery_and_dwell_deadlines(self):
+        start = 114.577883865
+        deadline = start + 60
+        for recovery, dwell in ((60, 0), (0, 60), (60, 60)):
+            with self.subTest(recovery=recovery, dwell=dwell):
+                policy = Failover()
+                policy.active = BACKUP
+                values = {MAIN: 50, BACKUP: 50}
+                for when in (start, math.nextafter(deadline, -math.inf)):
+                    self.assertEqual(policy.choose(values, when, recovery, min_dwell=dwell), BACKUP)
+                self.assertEqual(policy.choose(values, deadline, recovery, min_dwell=dwell), MAIN)
+                self.assertEqual(policy.reason, "preferred")
 
     def test_recovery_needs_uninterrupted_health(self):
         self.select(0, False, True, BACKUP)

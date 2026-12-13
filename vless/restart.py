@@ -28,7 +28,7 @@ def request(slot, rail, role, directory=config.BASE, runtime=config.RUN):
         if (state.get("generation") != generation or not 0 <= now - state.get("stamp", -1e9) <= 25
                 or state.get("mtu_test")):
             raise ValueError("Дождитесь следующей проверки каналов.")
-        if now - config.read(worker / FILE, {}).get("time", -1e9) < COOLDOWN:
+        if now < config.read(worker / FILE, {}).get("time", -1e9) + COOLDOWN:
             raise ValueError("Разрешён один перезапуск профиля в минуту.")
         names = chain.names(slot, item)
         if role not in chain.roles(names):
@@ -44,7 +44,7 @@ def take(runtime, generation, last, now):
         entry = config.read(runtime / FILE, {})
         stamp = entry.get("time", -1e9)
         if (entry.get("generation") == generation and entry.get("role") in chain.ROLES
-                and stamp > last and 0 <= now - stamp <= MAX_AGE):
+                and type(stamp) in (float, int) and stamp > last and stamp <= now <= stamp + MAX_AGE):
             return entry["role"], stamp
     except (OSError, AttributeError, ValueError, TypeError):
         pass
