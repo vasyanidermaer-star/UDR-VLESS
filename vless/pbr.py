@@ -62,7 +62,7 @@ def _validate(cfg):
     if not isinstance(rail, str) or not RAIL.fullmatch(rail):
         raise RuntimeError("Нужен профиль UniFi вида wgclt1")
     if (not isinstance(wan, str) or not IFNAME.fullmatch(wan)
-            or wan.startswith(("wg", "tun", "awg", "vlmain", "vlbackup", "vlr", "lo"))):
+            or wan.startswith(("wg", "tun", "awg", "vlmain", "vlbackup", "vlr", "vlex", "lo"))):
         raise RuntimeError("Не определён внешний интерфейс WAN")
     return {"rail": rail, "table": table, "mark": _mark(cfg.get("mark")), "wan": wan}
 

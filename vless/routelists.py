@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from . import config, pbr, routeconfig as policy
+from . import chain, config, pbr, routeconfig as policy
 
 MAX_NETS = 262144
 MAX_BYTES = 20_000_000
@@ -85,11 +85,11 @@ def fetch(url, active, path):
     if not ip:
         raise ValueError("Источник не имеет публичного IPv4.")
     if path == "tunnel":
-        candidates = [active] if active in config.NAMES else []
+        candidates = [active] if chain.primary(active) else []
     elif path == "direct":
         candidates = [None]
     else:
-        candidates = ([active] if active in config.NAMES else []) + [None]
+        candidates = ([active] if chain.primary(active) else []) + [None]
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "list"
         for iface in candidates:
@@ -279,7 +279,7 @@ class Lists:
                 # Restore the last complete cache first, even offline. Fetch
                 # afterwards if it is stale or a refresh was requested.
                 restore_cache = cache if cache_valid and ready is None and cache is self.cache else None
-                if restore_cache is not None or d["list_path"] != "tunnel" or active in config.NAMES:
+                if restore_cache is not None or d["list_path"] != "tunnel" or chain.primary(active):
                     self.next_try = time.monotonic() + RETRY
                     self.thread = threading.Thread(target=self._work,
                         args=(dict(d), active, key, restore_cache, token), daemon=True)

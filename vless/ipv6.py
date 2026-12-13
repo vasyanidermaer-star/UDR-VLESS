@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 
-from . import config, pbr, profiles
+from . import config, pbr, profiles, chain
 
 PROTO = "198"
 METRIC, STOP = 5, 6
@@ -54,7 +54,7 @@ def configure(fields, base=config.BASE):
             if not cfg.get("enabled", True) or pbr.detect(cfg["rail"]) != pbr._validate(cfg):
                 raise ValueError("Проверьте действующую привязку UniFi.")
             policy(cfg, slot, check_only=True)
-            defaults(cfg, names_for(slot))
+            defaults(cfg, chain.names(slot, cfg))
             pbr._run("ip6tables", "-w", "3", "-t", "nat", "-S", "POSTROUTING")
             cfg["ipv6"] = "route"
         else:
@@ -67,7 +67,10 @@ def names_for(slot):
 
 
 def address(slot, dev):
-    return str(SOURCES[2 * SLOTS.index(slot) + names_for(slot).index(dev) + 1])
+    if dev in names_for(slot):
+        return str(SOURCES[2 * SLOTS.index(slot) + names_for(slot).index(dev) + 1])
+    devices = chain.layout(slot, count=chain.LIMIT)[0]
+    return str(SOURCES[32 + SLOTS.index(slot) * chain.LIMIT + devices.index(dev) - 2])
 
 
 def _addr(dev):
@@ -211,7 +214,7 @@ def inspect(base=config.BASE, runtime=config.RUN):
         if not cfg.get("main") or not cfg.get("backup"):
             continue
         route = pbr._validate(cfg)
-        names = names_for(slot)
+        names = chain.names(slot, cfg)
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
         worker = runtime if slot == "primary" else runtime / ("profile-" + slot)
         state = config.read(worker / "state.json", {})
@@ -281,6 +284,7 @@ def withdraw(cfg, slot, names, *, addresses=False):
 def cleanup(base, slot, cfg):
     worker = Manager(slot, base, base=base)
     if worker.managed:
+        worker.names = chain.names(slot, cfg)
         worker.close(cfg)
 
 

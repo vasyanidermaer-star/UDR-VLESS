@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 
-from . import config, profiles, wan
+from . import chain, config, profiles, wan
 
 TOKEN_FILE = "metrics.auth"
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43})")
@@ -99,7 +99,7 @@ def _profile(enabled, state, names):
     active = state.get("active")
     telemetry = _row(state.get("telemetry"))
     channels = {}
-    for role, name in zip(config.ROLES, names):
+    for role, name in zip(chain.ROLES, names):
         row = _row(_row(telemetry.get("channels")).get(name))
         latency = _number(_row(state.get("latency")).get(name), 1000)
         quality = _row(_row(state.get("quality")).get(name))
@@ -123,16 +123,17 @@ def _profile(enabled, state, names):
 def snapshot(directory=config.BASE, runtime=config.RUN):
     path = directory / "config.json"
     generation = _version(path)
-    enabled = bool(_row(config.read(path, {})).get("main"))
+    entry = _row(config.read(path, {}))
+    enabled = bool(entry.get("main"))
     state = _state(path, generation, runtime) if enabled else {}
-    result = {"primary": _profile(enabled, state, config.NAMES)}
+    result = {"primary": _profile(enabled, state, chain.names("primary", entry))}
     host = _row(state.get("telemetry"))
     path = directory / profiles.REGISTRY
     generation = _version(path)
     for profile, entry in sorted(profiles.read_registry(directory).items()):
         enabled = entry.get("enabled") is True
         state = _state(path, generation, runtime / ("profile-" + profile)) if enabled else {}
-        result[profile] = _profile(enabled, state, profiles.layout(profile)[0])
+        result[profile] = _profile(enabled, state, chain.names(profile, entry))
         if not host:
             host = _row(state.get("telemetry"))
     memory = _row(host.get("memory"))

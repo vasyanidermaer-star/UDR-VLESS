@@ -5,7 +5,7 @@ import re
 import secrets
 import time
 
-from . import config, delivery, integrations, profiles, reports, routeconfig
+from . import chain, config, delivery, integrations, profiles, reports, routeconfig
 
 FILE = "notifications.json"
 QUEUE = "notification-queue.json"
@@ -172,6 +172,10 @@ def on_event(item, base):
         _, channel, reason = operation.split(".", 2)
         text = {"main": "основной", "backup": "резервный", "wan": "аварийный WAN без VLESS",
                 "blocked": "каналы недоступны"}.get(channel)
+        if channel in chain.EXTRAS:
+            text = "дополнительный резерв " + channel[5:]
+        if not text:
+            return
         reason_text = {"loss": "ошибки HTTPS", "quality": "задержка", "routing": "проверка PBR",
                        "preferred": "возврат на приоритетный", "available": "канал доступен",
                        "temporary": "временный приоритет", "restart": "перезапуск",
@@ -190,8 +194,9 @@ def report_text(data):
     lines = ["Сводка за " + str(data["days"]) + " дн. · минутных отсчётов " + str(data["samples"])]
     for slot, row in data["profiles"].items():
         up = "—" if row["up_pct"] is None else str(row["up_pct"]) + "%"
+        extras = sum(row.get(role, 0) for role in chain.EXTRAS)
         lines.append(f"{slot} · доступность {up} · основной {row['main']} мин · резерв {row['backup']} мин"
-                     f" · WAN {row.get('wan', 0)} мин · блокировка {row['blocked']} мин · RX/TX {row['rx']/2**20:.1f}/{row['tx']/2**20:.1f} МиБ")
+                     f" · доп. резервы {extras} мин · WAN {row.get('wan', 0)} мин · блокировка {row['blocked']} мин · RX/TX {row['rx']/2**20:.1f}/{row['tx']/2**20:.1f} МиБ")
     return "\n".join(lines)
 
 
@@ -266,10 +271,10 @@ def health(base, runtime, now):
     for slot, row in integrations.snapshot(base, runtime)["profiles"].items():
         if row["enabled"] and row["ready"]:
             primary = slot == "primary"
-            names = config.NAMES if primary else profiles.layout(slot)[0]
             worker = runtime if primary else runtime / ("profile-" + slot)
             state = config.read(worker / "state.json", {})
-            for role, name in zip(config.ROLES, names):
+            for role in row["channels"]:
+                name = chain.device(slot, role)
                 if not row["channels"][role]["up"] and state.get("failure_streak", {}).get(name, 0) >= 3:
                     alerts.append("channel." + slot + "." + role)
     with _locked(base):

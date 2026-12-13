@@ -17,7 +17,8 @@ PORT = 1053
 DOH_IDLE = 60
 DOH_WARM_INTERVAL = 5
 DOH_REFRESH = 7
-TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
+TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2",
+          **{"vlex" + str(i + 1): "198.18.253." + str(32 + i) for i in range(6)}}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
     "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
@@ -37,7 +38,7 @@ def ipv4(value):
     except ValueError:
         raise ValueError("DNS: нужен корректный IPv4-адрес.") from None
     if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
-            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/30")):
+            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/25")):
         raise ValueError("DNS: недопустимый IPv4-адрес.")
     return str(ip)
 

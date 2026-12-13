@@ -8,15 +8,15 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import bench, config, monitor
+from . import chain, bench, config, monitor
 
 CANDIDATES = (1280, 1380, 1400, 1420, 1500)
 
 
 def name_for(role):
-    if role not in config.ROLES:
+    if role not in chain.ROLES:
         raise ValueError("Неизвестный канал.")
-    return config.NAMES[config.ROLES.index(role)]
+    return chain.device('primary', role)
 
 
 def external_ip(name):
@@ -98,13 +98,13 @@ def speed(role, streams, mib):
 
 def state_for(role, generation):
     name = name_for(role)
-    other = next(n for n in config.NAMES if n != name)
     state = config.read(config.RUN / "state.json", {})
     if (config.BASE / "config.json").stat().st_mtime_ns != generation:
         raise ValueError("Конфигурация изменилась. Подбор остановлен.")
     if state.get("generation") != generation or not 0 <= time.monotonic() - state.get("stamp", -100) <= 25:
         raise ValueError("Нет свежих данных монитора.")
-    if state.get("active") != other or state.get("latency", {}).get(other) is None:
+    other = state.get("active")
+    if other == name or not chain.primary(other) or state.get("latency", {}).get(other) is None:
         raise ValueError("Подбор разрешён только на неактивном канале при исправном втором.")
     return state
 
@@ -152,7 +152,7 @@ def tune(role, progress=lambda message: None):
     path = config.BASE / "config.json"
     generation = path.stat().st_mtime_ns
     cfg = config.read(path)
-    original = config.mtu_for(cfg, role)
+    original = chain.mtu_for(cfg, role)
     state_for(role, generation)
     candidates = [original] + [n for n in CANDIDATES if n != original]
     ip = config.resolve(bench.HOST)

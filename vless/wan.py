@@ -21,6 +21,8 @@ def signature(cfg):
     binding = pbr._validate(cfg)
     # A new pair, rebind or change of WAN must not inherit consent.
     binding["pair"] = sorted([cfg["main"], cfg["backup"]])
+    if cfg.get("standbys"):
+        binding["standbys"] = [row["link"] for row in cfg["standbys"]]
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
@@ -108,7 +110,8 @@ def leased(state):
 
 
 def eligible(cfg, windows, latency, fails, *, trial=False):
-    return bool(cfg.get("main") and cfg.get("backup") and cfg.get("enabled", True) and not trial and len(windows) >= 2
+    return bool(cfg.get("main") and cfg.get("backup") and cfg.get("enabled", True) and not trial
+                and len(windows) == 2 + len(cfg.get("standbys", [])) and windows.keys() == latency.keys()
                 and all(window.failed >= fails and name in latency and latency[name] is None
                         for name, window in windows.items()))
 

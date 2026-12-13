@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import time
 
-from . import clients, config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
+from . import chain, clients, config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
 
 TRACE_HOPS = 24
 
@@ -145,7 +145,7 @@ def request_check(domain, mac="", source="", directory=config.BASE, runtime=conf
 
 
 def _trace_args(profile, role):
-    if profile not in ("primary", *profiles.IDS) or role not in config.ROLES:
+    if profile not in ("primary", *profiles.IDS) or role not in chain.ROLES:
         raise ValueError("Проверьте профиль и канал.")
     return {"profile": profile, "role": role}
 

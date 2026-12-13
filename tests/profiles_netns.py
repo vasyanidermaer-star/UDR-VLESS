@@ -11,7 +11,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
+from vless import chain, config, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
 
 wan.LEASE = 4
 
@@ -31,6 +31,8 @@ def worker(root):
     pbr.detect = lambda _: ROUTE.copy()
 
     def probe_result(name):
+        if name.startswith("vlr1e"):
+            return (None, ["tcp_connect"]) if (root / ("fail-" + name)).exists() else (650, [])
         if name != "vlr1m":
             return (None, ["tcp_connect"]) if (root / "fail-backup").exists() else (500, [])
         if (root / "fail-main").exists():
@@ -96,7 +98,8 @@ def scenario():
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and process.poll() is None:
                 status = config.read(state, {})
-                if status and status["active"] == expected:
+                if (status and status.get("generation") == registry.stat().st_mtime_ns
+                        and status["active"] == expected):
                     if reason is not None:
                         assert status["history"][-1]["reason"] == reason, status["history"]
                     if expected is not None:
@@ -160,6 +163,53 @@ def scenario():
             status = config.read(state)
             assert status["probe_failures"][names[0]] == ["tcp_connect"]
             assert status["probe_failures"][names[1]] == [] and status["pbr_ok"] is True
+            pair = names
+            original_pids = config.read(state)["pids"]
+
+            def extend(action, **fields):
+                nonlocal names
+                entry = profiles.read_registry(root)["1"]
+                chain.edit(dict(action=action, current=chain.revision(entry), profile="1", **fields), root)
+                names = chain.names("1", profiles.read_registry(root)["1"])
+
+            extend("append", link=link("10.7.0.43"), mtu=1390)
+            wait_active(pair[1])
+            extend("append", link=link("10.7.0.44"), mtu=1350)
+            wait_active(pair[1])
+            assert len(config.read(state)["pids"]) == 4
+            assert all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
+            assert config.read(state)["mtu_actual"][names[3]] == 1350
+            (root / "fail-backup").touch()
+            wait_active(names[2], "unavailable")
+            assert profiles.status()["1"]["active"] == "extra1"
+            action("priority", role="extra2", seconds=60)
+            wait_active(names[3], "temporary")
+            (root / "fail-vlr1e2").touch()
+            wait_active(names[2], "unavailable")
+            action("priority", role="auto", seconds=0)
+            (root / "fail-vlr1e1").touch()
+            wait_active(None, "unavailable")
+            assert not wan.leased(config.read(state))
+            assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+            (root / "fail-vlr1e2").unlink()
+            wait_active(names[3])
+            (root / "fail-vlr1e1").unlink()
+            wait_active(names[2], "preferred")
+            extend("up", role="extra2")
+            wait_active(names[2])
+            assert config.read(state)["mtu_actual"][names[2]] == 1350
+            extend("remove", role="extra1")
+            wait_active(names[2])
+            assert not (Path("/sys/class/net") / "vlr1e2").exists()
+            assert not (state.parent / "vlr1e2.json").exists()
+            (root / "fail-backup").unlink()
+            wait_active(pair[1], "preferred")
+            extend("remove", role="extra1")
+            wait_active(pair[1])
+            assert names == pair and all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
+            assert not (Path("/sys/class/net") / "vlr1e1").exists()
+            assert not any("vlr1e" in line for line in cmd("iptables-save").splitlines())
+            print("Two extra Xray processes, ordered recovery, hot reload, temporary priority and fail-closed: OK")
             grant = dict(profile="1", current=wan.signature(profiles.read_registry(root)["1"]),
                          allowed=True, confirm_direct=True)
             profile_control.request("wan-fallback", grant, runtime=run, timeout=10)
@@ -223,4 +273,4 @@ if __name__ == "__main__":
     else:
         subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
                         sys.executable, "-B", __file__, "scenario"],
-                       check=True, timeout=90)
+                       check=True, timeout=150)

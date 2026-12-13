@@ -8,7 +8,7 @@ import stat
 import struct
 import time
 
-from . import config, pbr, priority, profiles, restart
+from . import chain, config, pbr, priority, profiles, restart
 
 SOCKET = "profiles.sock"
 LIMIT = 32768
@@ -62,7 +62,7 @@ def validate(action, fields):
         config.loss_limit(fields)
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"])
-    elif action == "restart" and fields["role"] not in config.ROLES:
+    elif action == "restart" and fields["role"] not in chain.ROLES:
         raise ValueError("Выберите канал.")
 
 

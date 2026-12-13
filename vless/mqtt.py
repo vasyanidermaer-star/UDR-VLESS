@@ -123,8 +123,8 @@ def message(cfg, snapshot):
         if cfg["control"]:
             choice = (profile["temporary_priority"] or {}).get("role", "auto")
             add(prefix + "priority", rail + " priority 5 min", "select", choice,
-                options=["auto", *config.ROLES], command_topic=cmd + "priority", retain=False)
-            for role in (*config.ROLES, "auto"):
+                options=["auto", *profile["channels"]], command_topic=cmd + "priority", retain=False)
+            for role in (*profile["channels"], "auto"):
                 commands[cmd + "priority", role] = ("priority", dict(id=slot, rail=rail, role=role,
                                                                       seconds=0 if role == "auto" else 300))
         for role, row in profile["channels"].items():

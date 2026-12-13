@@ -16,7 +16,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
+from vless import chain, bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, wan as emergency
 from vless.config import BASE, read, save
 
@@ -280,7 +280,7 @@ def _install_route(route, old, changing):
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(old)
             ipv6.cleanup(BASE, "primary", old)
-            pbr.cleanup(old)
+            pbr.cleanup(old, chain.names("primary", old))
         return config.update(route=route, expected=old)
     except (Exception, KeyboardInterrupt):
         if changing:
@@ -383,6 +383,16 @@ def main():
         sub.add_parser(name)
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    chains = sub.add_parser("chain", help="Очередь резервных каналов VLESS")
+    actions = chains.add_subparsers(dest="action", required=True)
+    actions.add_parser("status")
+    for mode in chain.ACTIONS:
+        change = actions.add_parser(mode, allow_abbrev=False)
+        change.add_argument("--profile", choices=chain.SLOTS, required=True)
+        if mode != "append":
+            change.add_argument("role", choices=chain.EXTRAS)
+        if mode in ("append", "replace"):
+            change.add_argument("--mtu", type=int)
     v6 = sub.add_parser("ipv6", help="Проверить IPv6, выбрать маршрут через VLESS или блокировку")
     v6cmd = v6.add_subparsers(dest="action", required=True)
     v6cmd.add_parser("status")
@@ -488,7 +498,7 @@ def main():
     remote_restore.add_argument("--recipient", type=Path, required=True)
     decryption_options(remote_restore)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
-    temporary.add_argument("role", choices=("main", "backup", "auto"))
+    temporary.add_argument("role", choices=(*chain.ROLES, "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
     temporary.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
     export = sub.add_parser("metrics", help="Вывести метрики работоспособности")
@@ -533,7 +543,7 @@ def main():
     token_issue.add_argument("--scope", choices=integrations.SCOPES, default="read")
     token_issue.add_argument("--days", type=int, default=90)
     restart_parser = sub.add_parser("restart-channel", help="Перезапустить один канал под защитой второго")
-    restart_parser.add_argument("role", choices=config.ROLES)
+    restart_parser.add_argument("role", choices=chain.ROLES)
     restart_parser.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
@@ -583,12 +593,12 @@ def main():
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
     p.add_argument("role", nargs="?", choices=("main", "backup"))
     p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
-    p.add_argument("role", choices=config.ROLES)
+    p.add_argument("role", choices=chain.ROLES)
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
     p.add_argument("--mib", type=int, choices=bench.SIZES, default=16, help="МиБ для каждого из двух замеров (16)")
     p.add_argument("--profile", choices=profiles.IDS)
     p = sub.add_parser("trace", help="Трассировка TCP через WAN до сервера VLESS")
-    p.add_argument("role", choices=config.ROLES)
+    p.add_argument("role", choices=chain.ROLES)
     p.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
     p.add_argument("--max-hops", type=int, default=16)
     p.add_argument("--show-addresses", action="store_true", help="Показать IP-адреса в отчёте")
@@ -660,6 +670,19 @@ def dispatch(args):
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "chain":
+        if args.action != "status":
+            entry = versions.current(BASE, args.profile)
+            fields = dict(profile=args.profile, action=args.action, current=chain.revision(entry))
+            if args.action != "append":
+                fields["role"] = args.role
+            if args.action in ("append", "replace"):
+                mtu = args.mtu
+                if mtu is None:
+                    mtu = entry.get("mtu", 1400) if args.action == "append" else chain.mtu_for(entry, args.role)
+                fields.update(mtu=mtu, link=secret("Ссылка vless:// для дополнительного канала: "))
+            chain.edit(fields, BASE)
+        print(json.dumps(chain.listing(BASE, config.RUN), indent=2))
     elif args.cmd == "ipv6":
         if args.action != "status":
             entry = versions.current(BASE, args.profile)
@@ -985,12 +1008,12 @@ def dispatch(args):
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(cfg)
             ipv6.cleanup(BASE, "primary", cfg)
-            pbr.cleanup(cfg)
+            pbr.cleanup(cfg, chain.names("primary", cfg))
         for profile_id, entry in profiles.read_registry(BASE).items():
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(entry)
             ipv6.cleanup(BASE, profile_id, entry)
-            pbr.cleanup(entry, profiles.layout(profile_id)[0])
+            pbr.cleanup(entry, chain.names(profile_id, entry))
     elif args.cmd == "certificate":
         selected = certificates.read() if args.mode == "status" else certificates.choice(args.mode, args.hostname)
         if args.check or args.mode == "status":

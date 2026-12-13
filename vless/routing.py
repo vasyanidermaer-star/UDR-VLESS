@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 
-from . import config, dnswire, geourl, pbr, routeconfig as policy, routelists
+from . import chain, config, dnswire, geourl, pbr, routeconfig as policy, routelists
 
 DIRECT = "UVR_DIRECT4"
 TUNNEL = "UVR_TUN4"
@@ -259,7 +259,7 @@ def _client_routes(cfg):
             iface = row["dev"]
         except (KeyError, ValueError):
             continue
-        if not net.prefixlen or iface in ("lo", cfg["wan"], *config.NAMES, cfg["rail"]):
+        if not net.prefixlen or iface in ("lo", cfg["wan"], cfg["rail"]) or chain.allowed(iface):
             continue
         if not pbr.IFNAME.fullmatch(iface) or iface.startswith("wgclt"):
             continue
@@ -397,7 +397,7 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         "UVR4G": entry("UVR4Q"),
         "UVR4Q": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True),
         "UVR4H": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True, force_base=True),
-        "UVR4B": [("! -o " + active + " " if active in config.NAMES else "") + "-j DROP"],
+        "UVR4B": [("! -o " + active + " " if chain.primary(active) else "") + "-j DROP"],
     }
     if cfg.get("_wan_lease") is True and active is None:
         # Keep the independent guard closed to unmarked traffic. Only a
@@ -634,7 +634,7 @@ class Manager:
                     for n in (TUNNEL, TUNNEL6):
                         pbr._run("ipset", "flush", n)
                 self.d = d
-                protected = set(ips) | set(cfg.get("ips", []))
+                protected = set(ips) | set(chain.addresses(cfg))
                 for ip in protected - self.protected:
                     pbr._run("ipset", "del", CN4, ip, "-exist")
                     pbr._run("ipset", "del", DIRECT, ip, "-exist")

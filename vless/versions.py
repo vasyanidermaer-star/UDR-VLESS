@@ -6,12 +6,12 @@ import os
 from pathlib import Path
 import time
 
-from . import config, profiles, routeconfig
+from . import config, profiles, routeconfig, chain
 
 FILE = "channel-history.json"
 LIMIT = 10
 FIELDS = ("main", "backup", "recover", "mtu", "mtu_main", "mtu_backup", "preferred",
-          "latency_limit_ms", "loss_limit_pct")
+          "latency_limit_ms", "loss_limit_pct", "standbys")
 
 
 def current(directory, slot):
@@ -81,6 +81,8 @@ def listing(directory=config.BASE):
             public = {"profile": slot, "rail": entry["rail"], "version": _id(pair), "time": row["time"]}
             for role, server in zip(config.ROLES, config.settings(pair)):
                 public[role] = {k: server[k] for k in ("host", "port", "type", "security")}
+            if pair.get("standbys"):
+                public["standbys"] = len(chain.items(pair))
             result.append(public)
     return result
 
@@ -124,7 +126,10 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None):
     if follow and not all(routeconfig.public4(ip) for ip in ips):
         raise ValueError("Для автозамены нужны серверы с публичными адресами IPv4.")
     updated["ips"] = list(ips)
-    config.check(directory, config.render(updated, updated["ips"], names), names)
+    if updated.get("standbys"):
+        chain.check(directory, slot, updated)
+    else:
+        config.check(directory, config.render(updated, updated["ips"], names), names)
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if current(directory, slot) != old:

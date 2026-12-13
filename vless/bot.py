@@ -4,7 +4,7 @@ import re
 import secrets
 import time
 
-from . import (config, delivery, diagnostics, events, integrations, notify, profiles, reports,
+from . import (chain, config, delivery, diagnostics, events, integrations, notify, profiles, reports,
                roles, routecheck, selftest, versions)
 
 FILE = "telegram-commands.json"
@@ -98,13 +98,15 @@ def _status(data, control):
     return _view("\n".join(lines) or "Нет включённых профилей.", buttons)
 
 
-def _menu(slot):
+def _menu(slot, extras=()):
     return _view("Профиль " + slot, [
         [_button("Основной на 5 мин", "/route " + slot + " main"),
          _button("Резерв на 5 мин", "/route " + slot + " backup")],
         [_button("Автовыбор", "/auto " + slot), _button("Поменять роли", "/swap " + slot)],
         [_button("Перезапуск main", "/restart " + slot + " main"),
          _button("Перезапуск backup", "/restart " + slot + " backup")],
+        *[[_button(role + " на 5 мин", "/route " + slot + " " + role),
+           _button("Перезапуск " + role, "/restart " + slot + " " + role)] for role in extras],
         [_button("Назад", "/status")]])
 
 
@@ -118,7 +120,7 @@ def _intent(parts):
         return "swap", args[0] if args else "primary", {}
     if name in ("/switch", "/route", "/restart") and len(args) in (1, 2):
         slot, role = (args[0], args[1]) if len(args) == 2 else ("primary", args[0])
-        if role in config.ROLES:
+        if role in chain.ROLES:
             if name == "/restart":
                 return "restart", slot, {"role": role}
             return "priority", slot, {"role": role, "seconds": 300}
@@ -195,7 +197,7 @@ class Bot:
         if command in ("/start", "/status", "/routes"):
             return _status(integrations.snapshot(self.base, self.runtime), mode == "control")
         if command == "/help":
-            extra = ("\n/switch main|backup, /route ID main|backup|auto, /auto [ID], /restart [ID] main|backup,"
+            extra = ("\n/switch main|backup|extra1…6, /route ID канал|auto, /auto [ID], /restart [ID] канал,"
                      " /swap [ID], /mute минуты, /ip" if mode == "control" else "")
             return _view("/status, /routes, /events, /stats, /week, /router, /clients, /selftest" + extra)
         if command == "/events":
@@ -224,7 +226,9 @@ class Bot:
             value = diagnostics.external_ip(diagnostics.name_for(active)) if active else None
             return _view("Внешний IPv4 основного профиля · " + (value or "недоступен"))
         if command == "/menu" and len(parts) == 2 and parts[1] in SLOTS:
-            return _menu(parts[1])
+            slot = parts[1]
+            entry = versions.current(self.base, slot)
+            return _menu(slot, chain.roles(chain.names(slot, entry))[2:])
         return self._prepare(chat, parts)
 
     def update(self, event, devices):

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import time
 
-from . import config, dnswire, pbr, profiles, routeconfig, routing
+from . import chain, config, dnswire, pbr, profiles, routeconfig, routing
 
 OUTPUT = ("iptables", "mangle", "OUTPUT", "UVS4M", ("UVS4M", "UVS4D"))
 GUARD = ("iptables", "mangle", "POSTROUTING", "UVS4G", ("UVS4G", "UVS4F"))
@@ -51,7 +51,7 @@ def exclusions(cfg, entries, runtime, ips):
     addresses.update(d["encrypted_ips"].split())
     addresses.update(("223.5.5.5", "223.6.6.6"))
     for slot, entry in entries.items():
-        addresses.update(entry.get("ips", []))
+        addresses.update(chain.addresses(entry))
         if slot != "primary":
             addresses.update(config.read(runtime / ("profile-" + slot) / "endpoints.json", []))
     addresses = {str(ipaddress.IPv4Address(ip)) for ip in addresses}
@@ -63,14 +63,14 @@ def exclusions(cfg, entries, runtime, ips):
 def _paths(cfg, active, base, runtime, mode):
     registry = profiles.read_registry(base)
     entries = {"primary": cfg, **registry}
-    links = {"primary": active if active in config.NAMES else None}
+    links = {"primary": active if chain.primary(active) else None}
     if mode == "all" and registry:
         version = (base / profiles.REGISTRY).stat().st_mtime_ns
         for slot, row in sorted(registry.items()):
             if not row.get("enabled"):
                 continue
             state = config.read(runtime / ("profile-" + slot) / "state.json", {})
-            names, _ = profiles.layout(slot)
+            names = chain.names(slot, row)
             ok = (state.get("pbr_ok") is True and state.get("active") in names
                   and state.get("generation") == version
                   and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)

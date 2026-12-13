@@ -88,7 +88,9 @@ def set_profile(profile, route, main, backup, *, existing=None):
         current.setdefault("recover", 60)
         current["ips"] = [config.link_ip(role, current[role], server["host"], previous)
                           for role, server in zip(config.ROLES, config.settings(current))]
-        config.check(base, config.render(current, current["ips"], names), names)
+        from . import chain
+        names = chain.names(profile, current)
+        chain.check(base, profile, current)
         pbr.check_routes(route, names)
         if main.strip() or backup.strip():
             current.pop("follow", None)
@@ -134,7 +136,8 @@ def swap_roles(profile, *, rail=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
         swapped = config.reversed_roles(_entry(registry, profile, rail))
-        config.check(base, config.render(swapped, swapped["ips"], names), names)
+        from . import chain
+        chain.check(base, profile, swapped)
         versions.remember(base, profile, registry[profile], swapped)
         registry[profile] = swapped
         config.save(base / REGISTRY, registry)
@@ -179,14 +182,15 @@ def remove(profile, *, rail=None):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
         from . import wan
         wan.forget(base, profile, route)
-        pbr.cleanup(route, names)
+        from . import chain
+        pbr.cleanup(route, chain.names(profile, route))
         versions.forget(base, profile)
         del registry[profile]
         config.save(base / REGISTRY, registry)
 
 
 def status(directory=None, runtime=None):
-    from . import priority, wan
+    from . import priority, wan, chain
 
     directory = config.BASE if directory is None else directory
     runtime = config.RUN if runtime is None else runtime
@@ -198,20 +202,22 @@ def status(directory=None, runtime=None):
     for profile, entry in sorted(read_registry(directory).items()):
         worker = runtime / ("profile-" + profile)
         state = config.read(worker / "state.json", {})
-        names, _ = layout(profile)
+        names = chain.names(profile, entry)
         active = state.get("active")
         fresh = (state.get("generation") == generation
                  and 0 <= time.monotonic() - state.get("stamp", -1e9) < 30)
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
-        result[profile]["active"] = (config.ROLES[names.index(active)]
+        result[profile]["active"] = (chain.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
         if fresh and entry["enabled"] and wan.leased(state):
             result[profile]["emergency_wan"] = True
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
         result[profile]["following"] = bool(entry.get("follow"))
+        if len(names) > 2:
+            result[profile]["roles"] = list(chain.roles(names))
         result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
-                                        for role, name in zip(config.ROLES, names)}
+                                        for role, name in zip(chain.ROLES, names)}
                                        if fresh and entry["enabled"] else {})
         request = priority.current(worker, generation, time.monotonic()) if fresh and entry["enabled"] else None
         result[profile]["temporary_priority"] = priority.public(request)

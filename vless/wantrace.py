@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 
-from . import config, pbr, profiles
+from . import chain, config, pbr, profiles
 
 HOP = re.compile(
     r"\s*(\d{1,2})\s+(?:\*|([\d.]+)\s+(\d{1,5}(?:\.\d{1,6})?)\s+ms"
@@ -53,7 +53,7 @@ def _hops(output, address, limit, show_addresses):
 
 
 def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=config.BASE):
-    if role not in config.ROLES or profile not in ("primary", *profiles.IDS):
+    if role not in chain.ROLES or profile not in ("primary", *profiles.IDS):
         raise ValueError("Проверьте канал и ID профиля.")
     config.integer(max_hops, 1, 30, "Число переходов")
     if profile == "primary":
@@ -64,12 +64,15 @@ def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=
             raise ValueError("Выбранный профиль VLESS не включён.")
     if not isinstance(entry, dict) or not all(entry.get(key) for key in config.ROLES):
         raise ValueError("Сначала настройте пару каналов VLESS.")
-    index = config.ROLES.index(role)
-    server = config.settings(entry)[index]
+    index = chain.ROLES.index(role)
+    servers = chain.servers(entry)
+    if index >= len(servers):
+        raise ValueError("В профиле нет такого канала.")
+    server = servers[index]
     saved = entry.get("ips")
     if not isinstance(saved, list) or len(saved) != len(config.ROLES):
         raise ValueError("Нет сохранённого IPv4 выбранного сервера VLESS.")
-    address = config._validate_ip(saved[index])
+    address = config._validate_ip(chain.addresses(entry)[index])
     host = server["host"]
     if host.replace(".", "").isdigit() and host != address:
         raise ValueError("Сохранённый IPv4 не совпадает с адресом в ссылке VLESS.")

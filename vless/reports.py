@@ -8,14 +8,14 @@ import statistics
 import subprocess
 import time
 
-from . import config, integrations, profiles, telemetry
+from . import chain, config, integrations, profiles, telemetry
 
 FILE = "router-observations.json"
 FOLDER = "router-reports"
 DAY = 86400
 PERIODS = (1, 7, 30)
 HOST_FIELDS = ("cpu_pct", "memory_pct", "disk_free_bytes", "temperature_c", "conntrack_pct")
-KINDS = ("main", "backup", "wan", "blocked", "unknown")
+KINDS = (*chain.ROLES, "wan", "blocked", "unknown")
 KNOWN = ("xray", "python3", "unifi-core", "dnsmasq", "java", "mongod", "postgres", "node",
          "suricata", "systemd", "ubios-udapi-ser", "redis-server", "nginx", "systemd-journal")
 
@@ -124,13 +124,12 @@ def observe(base, runtime):
             continue
         primary = slot == "primary"
         worker = runtime if primary else runtime / ("profile-" + slot)
-        names = config.NAMES if primary else profiles.layout(slot)[0]
         state = config.read(worker / "state.json", {})
         active = ("wan" if profile.get("emergency_wan") else profile["active"]
                   or ("blocked" if profile["ready"] else "unknown"))
         endpoints = {}
-        for role, name in zip(config.ROLES, names):
-            row = profile["channels"][role]
+        for role, row in profile["channels"].items():
+            name = chain.device(slot, role)
             endpoints[role] = {"ms": row["latency_seconds"] * 1000 if row["up"] else None,
                                "rx": row["rx_bytes"], "tx": row["tx_bytes"],
                                "pid": state.get("pids", {}).get(name)}
@@ -153,7 +152,7 @@ def _mean(row, key):
 
 
 def _empty():
-    return dict(main=0, backup=0, wan=0, blocked=0, unknown=0, switches=0, rx=0, tx=0)
+    return dict.fromkeys((*KINDS, "switches", "rx", "tx"), 0)
 
 
 def accumulate(bucket, values, records, previous):
@@ -166,10 +165,9 @@ def accumulate(bucket, values, records, previous):
         old = previous.get(slot, {})
         active = item["active"]
         row[active] = row.get(active, 0) + 1
-        if old.get("active") in config.ROLES and active in config.ROLES and old["active"] != active:
+        if old.get("active") in chain.ROLES and active in chain.ROLES and old["active"] != active:
             row["switches"] += 1
-        for role in config.ROLES:
-            channel = item["channels"][role]
+        for role, channel in item["channels"].items():
             _add(row, role + "_ms", channel["ms"])
             prior = old.get("channels", {}).get(role, {})
             if not channel["pid"] or channel["pid"] != prior.get("pid"):
@@ -227,16 +225,16 @@ def _combine(hours):
             row = output.setdefault(slot, _empty())
             for key in (*KINDS, "switches", "rx", "tx"):
                 row[key] += sample.get(key, 0)
-            for role in config.ROLES:
+            for role in chain.ROLES:
                 key = role + "_ms"
                 if key in sample:
                     group = row.setdefault(key, [0, 0])
                     group[0] += sample[key][0]
                     group[1] += sample[key][1]
     for row in output.values():
-        running = row["main"] + row["backup"]
+        running = sum(row[role] for role in chain.ROLES)
         row["up_pct"] = ratio(running, running + row["blocked"] + row["wan"])
-        for role in config.ROLES:
+        for role in chain.ROLES:
             key = role + "_ms"
             row[key] = _mean(row, key)
     return observed, output
@@ -295,7 +293,7 @@ def speed_history(base, start, end):
         return []
     out = []
     for row in values[-120:]:
-        if (isinstance(row, dict) and row.get("role") in config.ROLES
+        if (isinstance(row, dict) and row.get("role") in chain.ROLES
                 and row.get("profile") in ("primary", *profiles.IDS)
                 and type(row.get("time")) is int and start <= row["time"] <= end
                 and _number(row.get("download_mbps")) and type(row.get("streams")) is int
@@ -310,7 +308,7 @@ def record_speed(slot, role, result, base=config.BASE):
         now = int(time.time())
         sample = result["samples"][-1]
         if (not _number(sample["mbps"]) or type(sample["streams"]) is not int
-                or role not in config.ROLES or slot not in ("primary", *profiles.IDS)):
+                or role not in chain.ROLES or slot not in ("primary", *profiles.IDS)):
             return
         with (base / ".speed.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

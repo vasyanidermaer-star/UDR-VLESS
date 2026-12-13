@@ -4,7 +4,7 @@ import re
 import threading
 import time
 
-from . import config, routelists
+from . import chain, config, routelists
 
 URL = ("https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/"
        "master/accelerated-domains.china.conf")
@@ -63,7 +63,7 @@ class Domains:
             if not forced and (time.monotonic() < self.retry or
                                0 <= time.time() - self.updated < routelists.AGE):
                 return
-            if self.names and path == "tunnel" and active not in config.NAMES:
+            if self.names and path == "tunnel" and not chain.primary(active):
                 return
             self.thread = threading.Thread(target=self._work, args=(active, path, token), daemon=True)
             self.thread.start()
