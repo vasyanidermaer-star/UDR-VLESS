@@ -23,7 +23,7 @@ PY = sys.executable
 SCRIPT = str(Path(__file__).resolve())
 ID = "abc12345-1234-1234-1234-123456789abc"
 CFG = dict(rail="wgclt1", table=178, mark="0x200000/0x3ffe0000", wan="wan6",
-           mtu=1400, ips=["192.0.2.2", "192.0.2.3"], recover=0)
+           mtu=1400, ips=["10.77.6.2", "10.77.6.3"], recover=0)
 for role, ip in zip(config.ROLES, CFG["ips"]):
     CFG[role] = "vless://" + ID + "@" + ip + ":12443?security=none&type=tcp"
 
@@ -210,10 +210,10 @@ def main():
             ip(r, "-6", "route", "add", "default", "via", "2001:db8:7::2")
             ip(srv, "-6", "route", "add", "fd02:7::/64", "via", "2001:db8:7::1")
             ip(srv, "-6", "addr", "add", ipv6.TARGET + "/128", "dev", "lo", "nodad")
-            ip(r, "addr", "add", "192.0.2.1/24", "dev", "wan6")
+            ip(r, "addr", "add", "10.77.6.1/24", "dev", "wan6")
             # Match the UDR underlay: an IPv4 default and a separate IPv6
             # default. Neither test network has any external connectivity.
-            ip(r, "-4", "route", "add", "default", "via", "192.0.2.2")
+            ip(r, "-4", "route", "add", "default", "via", "10.77.6.2")
             for addr in CFG["ips"]:
                 ip(srv, "addr", "add", addr + "/24", "dev", "eth0")
             run(*ns(r, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"))
