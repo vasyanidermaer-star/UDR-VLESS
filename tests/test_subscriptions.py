@@ -39,6 +39,23 @@ class ReplacementTest(unittest.TestCase):
         self.record = dict(nodes=nodes, updated=100, url=feed, path="auto", skipped=0)
         config.save(self.root / subscriptions.REGISTRY, {"demo": self.record})
 
+    def test_single_subscription_and_follow(self):
+        selector = "demo/" + next(iter(self.record["nodes"]))
+        with self.assertRaises(ValueError):
+            subscriptions.apply(selector, "", single=True, follow=True, directory=self.root)
+        config.save(self.root / "config.json", self.rules)
+        subscriptions.apply(selector, "", single=True, follow=True, directory=self.root)
+        self.assertEqual(set(versions.current(self.root, "primary")["follow"]), {"main"})
+        self.changed()
+        with patch.object(vps, "verify_link", return_value=123) as verify:
+            subscriptions.reconcile_followed(self.root, self.stop, {})
+        self.assertTrue(verify.called)
+        entry = versions.current(self.root, "primary")
+        self.assertTrue(entry["single"])
+        self.assertFalse(entry["backup"])
+        self.assertEqual(len(entry["ips"]), 1)
+        self.assertNotIn("main.example", entry["main"])
+
     def changed(self, feed=FEED):
         lines = [BACKUP + "DE Berlin", MAIN.replace("main.", "slow.") + "Netherlands",
                  MAIN.replace("main.", "fast.") + "NL Rotterdam",

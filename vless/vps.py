@@ -159,8 +159,12 @@ def plan(data, old, directory=None):
     """Check the full pair before sending any credentials or modifying a VPS."""
     if not old.get("rail") or not old.get("wan"):
         raise ValueError("Сначала выберите профиль PBR в установщике.")
+    single = data.get("single", False)
+    if type(single) is not bool or (single and (data.get("backup") or old.get("backup"))):
+        raise ValueError("Для одиночного режима нужен профиль без резервного канала.")
+    roles = config.ROLES[:1] if single or (old.get("single") and not data.get("backup")) else config.ROLES
     prepared, ips, manual = {}, [], {}
-    for role, name in zip(config.ROLES, config.NAMES):
+    for role, name in zip(roles, config.NAMES):
         item = data.get(role, "")
         try:
             if isinstance(item, dict):
@@ -177,7 +181,10 @@ def plan(data, old, directory=None):
             raise ValueError("%s сервер. %s" % (LABEL[role], exc)) from None
         prepared[role] = item
         ips.append(ip)
-    if ips[0] == ips[1]:
+    if old.get("standbys"):
+        from . import chain
+        chain.validate_endpoints(old, ips)
+    if len(ips) == 2 and ips[0] == ips[1]:
         raise ValueError("Укажите два разных IPv4 для основного и резервного серверов.")
     if not any(isinstance(x, dict) for x in prepared.values()):
         raise ValueError("Выберите хотя бы один VPS.")
@@ -215,6 +222,6 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
                 raise ValueError("%s%s сервер. %s Конфигурация UDR не изменена." % (note, label, exc)) from None
             finally:
                 spec["password"] = ""
-        progress("Сохраняю проверенную пару на роутере…")
-        config.update(items["main"], items["backup"], directory=directory,
+        progress("Сохраняю проверенные каналы на роутере…")
+        config.update(items["main"], items.get("backup", ""), directory=directory, single=len(items) == 1,
                       expected=old, planned_ips=ips)

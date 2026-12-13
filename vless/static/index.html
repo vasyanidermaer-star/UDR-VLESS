@@ -100,8 +100,8 @@
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
       <details class="box tuning" id="chain-panel">
-        <summary>Дополнительные резервы VLESS</summary>
-        <p>В каждом профиле можно добавить до шести каналов после основной пары. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
+        <summary>Резервные каналы VLESS</summary>
+        <p>Если у вас один сервер, здесь можно добавить первый резерв. После основной пары можно добавить ещё до шести каналов. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
         <div class="tuning-grid">
           <label>Профиль<select id="chain-profile"></select></label>
           <label>Канал<select id="chain-role"></select></label>
@@ -263,6 +263,7 @@
           <fieldset id="profile-fields" class="tuning-grid" disabled>
             <label>Профиль<select id="profile-id" required></select></label>
             <label>UniFi VPN Client<select id="profile-rail" required></select></label>
+            <label id="profile-single-label"><input id="profile-single" type="checkbox"> Один канал без резерва</label>
             <label>Основная ссылка VLESS<input id="profile-main" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
             <label>Резервная ссылка VLESS<input id="profile-backup" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
             <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="profile-latency" type="number" min="0" max="2000" step="1" value="0" required></label>
@@ -309,6 +310,7 @@
           <label>Основной сервер<select id="sub-main"><option value="">Выберите узел</option></select></label>
           <label>Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
         </div>
+        <label id="sub-single-label"><input type="checkbox" id="sub-single"> Выбрать один сервер без резерва</label>
         <label><input type="checkbox" id="sub-follow"> Заменять исчезнувшие узлы после проверки HTTPS через VLESS</label>
         <p>Автозамена действует только для TLS и REALITY. Страна, подписка и тип подключения должны совпадать.</p>
         <p id="sub-mode"></p>
@@ -566,6 +568,7 @@
         <h2 id="form-title">Изменить серверы</h2>
         <p id="hint"></p>
         <fieldset id="editors">
+          <label id="single-mode-label"><input type="checkbox" id="single-mode"> Один основной сервер без резерва</label>
           <div id="sources" class="grid"></div>
           <div id="install-info" hidden>
             <strong>Установка Xray · VLESS с REALITY</strong>

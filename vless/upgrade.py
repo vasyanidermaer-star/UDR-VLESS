@@ -120,7 +120,7 @@ def validate(base, stage):
     config.integer(cfg.get("recover", 60), 0, 86400, "Время возврата")
     dnswire.normalize(cfg.get("dns"))
     routeconfig.normalize(cfg.get("routing"))
-    if cfg.get("main") or cfg.get("backup"):
+    if cfg.get("main") or cfg.get("backup") or cfg.get("single") or cfg.get("standbys"):
         chain.check(stage, "primary", cfg)
     registry = profiles.read_registry(base)
     if registry:

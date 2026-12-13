@@ -60,7 +60,7 @@ def verify_password(directory, password):
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following", "emergency_wan",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following", "emergency_wan", "single",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in chain.ROLES:
@@ -537,13 +537,16 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(503, {"error": server.tool_job["message"]})
                 return self.reply(202, {"running": True})
             if post and self.path == "/api/configure":
+                single = data.get("single", False)
+                if (set(data) - {"single", "main", "backup"} or type(single) is not bool or single and data.get("backup")):
+                    return self.reply(400, {"error": "Проверьте режим и ссылки VLESS."})
                 links = [data.get(role, "") for role in ("main", "backup")]
                 if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
                     return self.reply(400, {"error": "Вставьте хотя бы одну ссылку vless://."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
                 try:
-                    server.configure(*(link.strip() for link in links))
+                    server.configure(*(link.strip() for link in links), **({"single": True} if single else {}))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
@@ -624,7 +627,9 @@ class _Handler(BaseHTTPRequestHandler):
         params = dict(data)
         slot = params.pop("profile", "primary") if action == "apply" else params.get("profile", "primary")
         follow = params.pop("follow", False) if action == "apply" else False
-        if (set(params) != fields or not all(isinstance(value, str) for value in params.values())
+        single = params.pop("single", False) if action == "apply" else False
+        if (type(single) is not bool or single and params.get("backup")
+                or set(params) != fields or not all(isinstance(value, str) for value in params.values())
                 or type(follow) is not bool or slot not in ("primary", *profiles.IDS)):
             return self.reply(400, {"error": "Проверьте параметры подписки."})
         if not server.updating.acquire(blocking=False):
@@ -638,8 +643,9 @@ class _Handler(BaseHTTPRequestHandler):
                 subscriptions.remove(data["name"], directory)
             elif action == "unfollow":
                 subscriptions.stop_following(slot, directory)
-            elif follow or slot != "primary":
-                subscriptions.apply(data["main"], data["backup"], slot, follow, directory)
+            elif follow or single or slot != "primary":
+                subscriptions.apply(data["main"], data["backup"], slot, follow, directory,
+                                    **({"single": True} if single else {}))
             else:
                 server.configure(*subscriptions.pair(data["main"], data["backup"], directory))
         except ValueError as exc:

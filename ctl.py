@@ -103,13 +103,13 @@ def choose_rail(name):
             print(exc)
 
 
-def change_links():
+def change_links(single=False):
     if read(BASE / "config.json", {}).get("main"):
         print("Оставьте поле пустым, чтобы сохранить прежний сервер.")
     main = secret("Основной vless://   ")
-    backup = secret("Резервный vless://  ")
-    config.update(main, backup)
-    print("Обе конфигурации проверены Xray и сохранены.")
+    backup = "" if single else secret("Резервный vless://  ")
+    config.update(main, backup, single=single)
+    print("Конфигурация проверена Xray и сохранена.")
 
 
 def server_questions():
@@ -133,12 +133,15 @@ def server_questions():
                               sni=domain, ip=result["ip"], fingerprint=result["fingerprint"], logs=logs, bbr=bbr))
 
 
-def setup_vps(only=None):
+def setup_vps(only=None, *, single=False):
     current = read(BASE / "config.json", {})
-    data = {}
+    if single and (only == "backup" or current.get("backup")):
+        raise ValueError("Резервный канал уже настроен или выбран.")
+    single = single or bool(current.get("single") and only != "backup")
+    data = {"single": True} if single else {}
     if not current.get("rail"):
         raise ValueError("Сначала выберите профиль PBR в установщике.")
-    for role in config.ROLES:
+    for role in (config.ROLES[:1] if single else config.ROLES):
         if only and role != only and current.get(role):
             continue
         print("\n%s канал" % vps.LABEL[role])
@@ -344,14 +347,16 @@ def _setup(args):
 
 
 def _setup_channels(args, old):
+    mode = {"single": True} if getattr(args, "single", False) else {}
     if args.vps:
         args.method = "vps"
-        setup_vps()
-    elif args.method == "links":
+        setup_vps(**mode)
+    elif args.method == "links" or mode:
         if args.supplied:
-            config.update(args.supplied["main"], args.supplied["backup"])
+            config.update(args.supplied["main"], args.supplied.get("backup", ""), **mode)
         else:
-            change_links()
+            args.method = "links"
+            change_links(**mode)
     elif args.web:
         args.method = "panel"
     elif not old.get("main"):
@@ -379,8 +384,9 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "panel", "configure", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
+    for name in ("run", "panel", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
+    sub.add_parser("configure", allow_abbrev=False).add_argument("--single", action="store_true")
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     chains = sub.add_parser("chain", help="Очередь резервных каналов VLESS")
@@ -390,7 +396,7 @@ def main():
         change = actions.add_parser(mode, allow_abbrev=False)
         change.add_argument("--profile", choices=chain.SLOTS, required=True)
         if mode != "append":
-            change.add_argument("role", choices=chain.EXTRAS)
+            change.add_argument("role", choices=("backup", *chain.EXTRAS) if mode == "remove" else chain.EXTRAS)
         if mode in ("append", "replace"):
             change.add_argument("--mtu", type=int)
     v6 = sub.add_parser("ipv6", help="Проверить IPv6, выбрать маршрут через VLESS или блокировку")
@@ -553,6 +559,7 @@ def main():
     add = actions.add_parser("set")
     add.add_argument("id", choices=profiles.IDS)
     add.add_argument("--rail", required=True)
+    add.add_argument("--single", action="store_true", help="Только основной канал")
     for action in ("disable", "remove", "swap"):
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
     quality = actions.add_parser("quality", help="Задать пороги качества HTTPS для профиля")
@@ -571,7 +578,9 @@ def main():
         feed_actions.add_parser(action).add_argument("name")
     feed_apply = feed_actions.add_parser("apply")
     feed_apply.add_argument("--main", required=True, metavar="NAME/ID")
-    feed_apply.add_argument("--backup", required=True, metavar="NAME/ID")
+    source_mode = feed_apply.add_mutually_exclusive_group(required=True)
+    source_mode.add_argument("--backup", metavar="NAME/ID", default="")
+    source_mode.add_argument("--single", action="store_true")
     feed_apply.add_argument("--profile", choices=profiles.IDS)
     feed_apply.add_argument("--follow", action="store_true", help="Заменять исчезнувшие узлы проверенными узлами той же страны")
     feed_stop = feed_actions.add_parser("unfollow")
@@ -592,6 +601,7 @@ def main():
     p.add_argument("--check", action="store_true", help="Проверить пароль без изменения web.auth")
     p = sub.add_parser("vps", help="Автонастройка основного или резервного VPS по SSH")
     p.add_argument("role", nargs="?", choices=("main", "backup"))
+    p.add_argument("--single", action="store_true")
     p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
     p.add_argument("role", choices=chain.ROLES)
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
@@ -612,6 +622,7 @@ def main():
         p.add_argument("--rail")
         if name == "setup":
             p.add_argument("--vps", action="store_true")
+            p.add_argument("--single", action="store_true", help="Настроить один канал без резерва")
             p.add_argument("--web", metavar="LAN_IP")
             p.add_argument("--port", type=int)
             p.add_argument("--record", type=Path, help="Сохранить ответы без секретов")
@@ -860,8 +871,8 @@ def dispatch(args):
         elif args.action == "set":
             route = choose_rail(args.rail)
             main_link = secret("Основная ссылка VLESS ")
-            backup_link = secret("Резервная ссылка VLESS ")
-            profiles.set_profile(args.id, route, main_link, backup_link)
+            backup_link = "" if args.single else secret("Резервная ссылка VLESS ")
+            profiles.set_profile(args.id, route, main_link, backup_link, single=args.single)
         elif args.action == "disable":
             profiles.disable(args.id)
         elif args.action == "remove":
@@ -886,13 +897,13 @@ def dispatch(args):
             subscriptions.stop_following(args.profile or "primary")
             result = {"profile": args.profile or "primary", "following": False}
         else:
-            subscriptions.apply(args.main, args.backup, args.profile or "primary", args.follow)
+            subscriptions.apply(args.main, args.backup, args.profile or "primary", args.follow, single=args.single)
             result = {"profile": args.profile or "primary", "updated": True, "following": args.follow}
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.cmd == "configure":
-        change_links()
+        change_links(args.single)
     elif args.cmd == "vps":
-        setup_vps(args.role)
+        setup_vps(args.role, single=args.single)
     elif args.cmd == "bench":
         measured = bench.run(args.role, args.streams, args.mib, profile=args.profile)
         reports.record_speed(args.profile or "primary", args.role, measured)

@@ -218,6 +218,21 @@ def scenario():
             wait_active(pair[1], "unavailable")
             assert not (Path("/sys/class/net") / "vlr1e1").exists()
             assert not any("vlr1e" in line for line in cmd("iptables-save").splitlines())
+            (root / "fail-main").unlink()
+            wait_active(pair[0], "preferred")
+            before_single = config.read(state)["pids"][pair[0]]
+            extend("remove", role="backup")
+            wait_active(pair[0])
+            assert names == (pair[0],) and config.read(state)["pids"] == {pair[0]: before_single}
+            assert not (Path("/sys/class/net") / pair[1]).exists()
+            (root / "fail-main").touch()
+            wait_active(None, "unavailable")
+            assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+            assert not wan.leased(config.read(state))
+            extend("append", link=link("10.7.0.42"), mtu=1400)
+            wait_active(pair[1])
+            assert names == pair
+            print("Single VLESS TUN, closed failure and live addition of the first standby: OK")
             print("Two extra Xray processes, ordered recovery, hot reload, temporary priority and fail-closed: OK")
             grant = dict(profile="1", current=wan.signature(profiles.read_registry(root)["1"]),
                          allowed=True, confirm_direct=True)

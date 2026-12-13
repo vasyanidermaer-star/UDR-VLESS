@@ -62,15 +62,15 @@ def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=
         entry = profiles.read_registry(directory).get(profile, {})
         if not entry.get("enabled"):
             raise ValueError("Выбранный профиль VLESS не включён.")
-    if not isinstance(entry, dict) or not all(entry.get(key) for key in config.ROLES):
-        raise ValueError("Сначала настройте пару каналов VLESS.")
+    if not isinstance(entry, dict) or not config.configured(entry):
+        raise ValueError("Сначала настройте VLESS.")
     index = chain.ROLES.index(role)
     servers = chain.servers(entry)
     if index >= len(servers):
         raise ValueError("В профиле нет такого канала.")
     server = servers[index]
     saved = entry.get("ips")
-    if not isinstance(saved, list) or len(saved) != len(config.ROLES):
+    if not isinstance(saved, list) or len(saved) != len(config.base_roles(entry)):
         raise ValueError("Нет сохранённого IPv4 выбранного сервера VLESS.")
     address = config._validate_ip(chain.addresses(entry)[index])
     host = server["host"]

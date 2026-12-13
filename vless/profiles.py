@@ -59,7 +59,7 @@ def worker_lock(profile):
         yield
 
 
-def set_profile(profile, route, main, backup, *, existing=None):
+def set_profile(profile, route, main, backup, *, existing=None, single=False):
     from . import versions
 
     names, _ = layout(profile)
@@ -84,6 +84,7 @@ def set_profile(profile, route, main, backup, *, existing=None):
         current = {**previous, **route, "enabled": True,
                    "main": main.strip() or previous.get("main", ""),
                    "backup": backup.strip() or previous.get("backup", "")}
+        config.select_mode(current, single)
         current.setdefault("mtu", 1400)
         current.setdefault("recover", 60)
         current["ips"] = [config.link_ip(role, current[role], server["host"], previous)
@@ -214,7 +215,7 @@ def status(directory=None, runtime=None):
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
         result[profile]["following"] = bool(entry.get("follow"))
-        if len(names) > 2:
+        if len(names) != 2:
             result[profile]["roles"] = list(chain.roles(names))
         result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
                                         for role, name in zip(chain.ROLES, names)}

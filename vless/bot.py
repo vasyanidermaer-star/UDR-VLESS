@@ -89,7 +89,7 @@ def _status(data, control):
         for key, channel in profile["channels"].items():
             ms = channel["latency_seconds"]
             lines.append(key + " · " + (str(round(ms * 1000)) + " мс" if ms is not None else "нет ответа"))
-        if control:
+        if control and len(profile["channels"]) > 1:
             buttons.append([_button(name + " · выбрать канал", "/menu " + slot)])
     buttons.extend([[_button("Роутер", "/router"), _button("События", "/events"), _button("Проверка", "/selftest")],
                     [_button("Клиенты", "/clients"), _button("Сутки", "/stats"), _button("Неделя", "/week")]])
@@ -172,6 +172,8 @@ class Bot:
             old = versions.current(self.base, slot)
             if slot != "primary" and not old.get("enabled"):
                 raise ValueError("Профиль выключен.")
+            if old.get("single") or (fields.get("role") not in (*chain.roles(chain.names(slot, old)), "auto", None)):
+                raise ValueError("Для этого действия нужен доступный резерв или другой канал.")
             rev = roles.revision(old)
             fields.update(id=slot, rail=old["rail"])
         key = secrets.token_hex(12)
@@ -228,6 +230,8 @@ class Bot:
         if command == "/menu" and len(parts) == 2 and parts[1] in SLOTS:
             slot = parts[1]
             entry = versions.current(self.base, slot)
+            if entry.get("single"):
+                return _view("В профиле один канал. Добавьте резерв на UDR.")
             return _menu(slot, chain.roles(chain.names(slot, entry))[2:])
         return self._prepare(chat, parts)
 

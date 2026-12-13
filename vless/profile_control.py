@@ -43,6 +43,9 @@ def validate(action, fields):
     if action == "quality":
         if not {"id", "rail"} < set(fields) <= ACTIONS[action]:
             raise ValueError("Укажите пороги качества профиля.")
+    elif action == "set" and "single" in fields:
+        if set(fields) != ACTIONS[action] | {"single"} or type(fields["single"]) is not bool:
+            raise ValueError("Проверьте режим профиля.")
     elif set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
     allowed = (*profiles.IDS, "primary") if action in ("priority", "restart") else profiles.IDS
@@ -55,8 +58,10 @@ def validate(action, fields):
             raise ValueError("Обновите список профилей.")
         if any(not isinstance(fields[key], str) or len(fields[key]) > 8192 for key in config.ROLES):
             raise ValueError("Проверьте длину ссылок VLESS.")
-        if not fields["existing"] and not all(fields[key].strip() for key in config.ROLES):
-            raise ValueError("Вставьте обе ссылки VLESS.")
+        if not fields["existing"] and not all(fields[key].strip() for key in config.base_roles(fields)):
+            raise ValueError("Вставьте ссылки для всех выбранных каналов VLESS.")
+        if fields.get("single") and fields["backup"]:
+            raise ValueError("Резервный канал в одиночном режиме не используется.")
     elif action == "quality":
         config.latency_limit(fields)
         config.loss_limit(fields)
@@ -91,7 +96,7 @@ def _apply(action, fields):
     slot, rail = fields["id"], fields["rail"]
     if action == "set":
         profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],
-                             existing=fields["existing"])
+                             existing=fields["existing"], **({"single": True} if fields.get("single") else {}))
     elif action == "quality":
         profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail)
     elif action == "priority":

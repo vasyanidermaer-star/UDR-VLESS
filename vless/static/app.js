@@ -6,7 +6,7 @@ const names = {main:"Основной", backup:"Резервный",
 const devices = {main:"vlmain", backup:"vlbackup",
   ...Object.fromEntries(extraRoles.map((role, i) => [role, "vlex" + (i + 1)]))};
 const roleByDevice = dev => Object.keys(devices).find(key => devices[key] === dev);
-const primaryRoles = data => ["main", "backup", ...extraRoles.filter(key => data?.[key])];
+const primaryRoles = data => data?.single ? ["main"] : ["main", "backup", ...extraRoles.filter(key => data?.[key])];
 function channelOptions(select, roles, operator = false) {
   const values = operator ? [...roles, "auto"] : roles;
   if (Array.from(select.options, o => o.value).join(",") === values.join(",")) return;
@@ -121,7 +121,7 @@ function rtButtons() {
 }
 function showRouting(data) {
   const d=data.routing, s=data.routing_status, l=s?.lists;
-  const configured=Boolean(data.rail&&data.main?.host&&data.backup?.host&&d);
+  const configured=Boolean(data.rail&&data.main?.host&&(data.single||data.backup?.host)&&d);
   el("routing-config").hidden=!configured;
   if (!configured) return;
   if (!rtDirty || sameSection(rtSaved, d)) rtTag=data.etag;
@@ -175,7 +175,7 @@ function dnsResult(value, ok=null) {
 }
 function showDNS(data) {
   const d = data.dns, state = data.dns_status;
-  const configured = Boolean(data.rail && data.main?.host && data.backup?.host && d);
+  const configured = Boolean(data.rail && data.main?.host && (data.single || data.backup?.host) && d);
   el("dns-config").hidden = !configured;
   if (!configured) return;
   if (!dnsDirty || sameSection(dnsSaved, d)) dnsTag = data.etag;
@@ -200,6 +200,8 @@ function tuningButtons() {
   const disabled = occupied() || !tuningSaved;
   const edited = [...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]);
   el("tuning-fields").disabled = disabled;
+  el("mtu_backup").disabled = Boolean(latest?.single);
+  el("preferred-input").querySelector('option[value="backup"]').disabled = Boolean(latest?.single);
   el("tuning-apply").disabled = disabled || !edited ||
     [...tuningDirty].some(k => !el(tuningIds[k]).validity.valid);
   el("tuning-swap").disabled = disabled || edited || !latest?.main?.host || !latest?.backup?.host;
@@ -215,6 +217,7 @@ const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : 
 const mibText = v => typeof v === "number" ? (v/1048576).toFixed(1) + " МиБ" : "—";
 function showMetrics(data) {
   const t = data.telemetry, history = data.history || [];
+  el("vlbackup-rates").closest(".metric").hidden = Boolean(data.single);
   el("metrics").hidden = !data.rail;
   const stats = [];
   if (t?.disk?.total) stats.push("Диск /data · свободно " + mibText(t.disk.free) + " из " + mibText(t.disk.total));
@@ -493,6 +496,7 @@ function clearSecrets() {
 }
 
 function resetEditors() {
+  el("profile-single").checked = el("sub-single").checked = el("single-mode").checked = false;
   el("config").reset();
   for (const source of Object.values(sources)) source.reset();
 }
@@ -541,7 +545,9 @@ function signedOut() {
 }
 
 function buttons() {
-  const edits = Object.values(sources), servers = edits.filter(s => s.isVps());
+  const single = el("single-mode").checked;
+  const edits = single ? [sources.main] : Object.values(sources), servers = edits.filter(s => s.isVps());
+  el("backup-editor").disabled = el("backup-editor").hidden = single;
   const install = servers.length > 0;
   const ready = edits.map(s => s.ready()).every(Boolean);
   el("editors").disabled = occupied();
@@ -572,14 +578,18 @@ function profileButtons() {
   el("profile-refresh").disabled = locked;
   el("profile-rail").disabled = Boolean(row);
   el("profile-loss").disabled = el("profile-latency").disabled = !row;
-  for (const role of ["main", "backup"]) el("profile-" + role).required = !row;
+  el("profile-single-label").hidden = Boolean(row && row.roles?.length !== 1);
+  const single = el("profile-single").checked;
+  el("profile-main").required = !row;
+  el("profile-backup").disabled = single;
+  el("profile-backup").required = !single && (!row || row.roles?.length === 1);
   const hasLinks = ["main", "backup"].some(role => el("profile-" + role).value.trim());
   el("profile-save").disabled = disabled || !el("profile-rail").value || (row?.enabled && !hasLinks);
   el("profile-save").textContent = row && !row.enabled ? "Включить профиль" : "Сохранить профиль";
   el("profile-quality").disabled = disabled || !row || !el("profile-latency").validity.valid ||
     !el("profile-loss").validity.valid || (el("profile-latency").valueAsNumber === (row.latency_limit_ms ?? 0) &&
       el("profile-loss").valueAsNumber === (row.loss_limit_pct ?? 0));
-  el("profile-swap").disabled = disabled || !row;
+  el("profile-swap").disabled = disabled || !row || row.roles?.length === 1;
   el("profile-disable").disabled = disabled || !row?.enabled;
   el("profile-remove").disabled = disabled || !row || row.enabled;
   priorityButtons("profile", disabled || !row?.enabled || hasLinks, row?.temporary_priority, profileView?.observedAt);
@@ -591,6 +601,9 @@ function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
   const until = current ? observedAt + current.remaining_seconds * 1000 : 0;
   const temporary = until > Date.now();
   for (const control of ["role", "seconds", "set", "restart"]) el(prefix + "-priority-" + control).disabled = disabled;
+  if (el(prefix + "-priority-role").options.length === 1) {
+    for (const control of ["role","seconds","set","restart"]) el(prefix + "-priority-" + control).disabled = true;
+  }
   el(prefix + "-priority-clear").disabled = disabled || !temporary;
   el(prefix + "-priority-status").textContent = temporary
     ? names[current.role] + " до " + new Date(until).toLocaleTimeString("ru-RU")
@@ -631,6 +644,7 @@ function showProfileSelection() {
   const row = selectedProfile();
   const rails = row ? [row.rail] : profileView.rails;
   el("profile-rail").replaceChildren(...rails.map(rail => new Option(rail, rail)));
+  el("profile-single").checked = row?.roles?.length === 1;
   el("profile-latency").value = row?.latency_limit_ms ?? 0;
   el("profile-loss").value = row?.loss_limit_pct ?? 0;
   el("profile-samples").textContent = Object.keys(names).filter(role => row?.quality?.[role]?.samples)
@@ -710,7 +724,7 @@ el("profiles-form").onsubmit = event => {
   if (el("profile-save").disabled || !event.target.reportValidity()) return;
   const main = el("profile-main").value.trim(), backup = el("profile-backup").value.trim();
   if (row?.enabled && !confirm("Изменить серверы профиля? Соединения могут прерваться.")) return;
-  changeProfile("set", {main, backup, existing:Boolean(row)}, "Профиль сохранён.");
+  changeProfile("set", {main, backup, existing:Boolean(row), ...(el("profile-single").checked ? {single:true} : {})}, "Профиль сохранён.");
 };
 el("profile-quality").onclick = () => changeProfile("quality",
   {latency_limit_ms:el("profile-latency").valueAsNumber,
@@ -928,7 +942,7 @@ async function historyRequest(action) {
     revisions = data.versions;
     el("history-list").replaceChildren(...revisions.map(item => {
       const stamp = item.time ? new Date(item.time * 1000).toLocaleString("ru-RU") : "текущая";
-      return new Option([item.rail, stamp, item.main.host, item.backup.host + (item.standbys ? " +" + item.standbys : "")].join(" · "), item.version);
+      return new Option([item.rail, stamp, item.main.host, (item.backup?.host || "без резерва") + (item.standbys ? " +" + item.standbys : "")].join(" · "), item.version);
     }));
     result.textContent = action ? "Пара восстановлена." : revisions.length ? "" : "Пока нет сохранённых пар.";
   } catch (error) { result.textContent = error.message; }
@@ -952,7 +966,12 @@ function subscriptionButtons() {
   el("sub-profile").disabled = disabled;
   el("sub-save").disabled=el("sub-list").disabled=disabled;
   el("sub-refresh").disabled=el("sub-remove").disabled=disabled||!source;
-  el("sub-apply").disabled=disabled||!main||!backup||main===backup;
+  const allowSingle = slot === "primary" ? !latest?.backup?.host : profileView?.profiles?.[slot]?.roles?.length === 1;
+  el("sub-single-label").hidden = !allowSingle;
+  if (!allowSingle) el("sub-single").checked = false;
+  const single = el("sub-single").checked;
+  el("sub-backup").disabled = single;
+  el("sub-apply").disabled=disabled||!main||(!single && (!backup||main===backup));
 }
 
 function showSubscriptions(sources) {
@@ -1014,10 +1033,15 @@ el("sub-create").onsubmit=event=>{
 el("subscriptions-panel").ontoggle = () => {
   if (el("subscriptions-panel").open && !profileView) refreshProfiles();
 };
-el("sub-profile").onchange = () => { el("sub-follow").checked = false; subscriptionButtons(); };
+el("sub-profile").onchange = () => {
+  const slot = el("sub-profile").value;
+  el("sub-follow").checked = false;
+  el("sub-single").checked = slot === "primary" ? Boolean(latest?.single) : profileView?.profiles?.[slot]?.roles?.length === 1;
+  subscriptionButtons();
+};
 el("sub-country").onchange = () => { showSubscriptions(latestSources); subscriptionButtons(); };
 el("sub-unfollow").onclick = () => subscriptionRequest("unfollow", {profile:el("sub-profile").value}, "Автозамена отключена.");
-el("sub-source").onchange=el("sub-main").onchange=el("sub-backup").onchange=subscriptionButtons;
+el("sub-single").onchange=el("sub-source").onchange=el("sub-main").onchange=el("sub-backup").onchange=subscriptionButtons;
 el("sub-list").onclick=()=>subscriptionRequest("",null,"Списки загружены.");
 el("sub-refresh").onclick=()=>subscriptionRequest("refresh",{name:el("sub-source").value},"Подписка обновлена.");
 el("sub-remove").onclick=()=>{
@@ -1028,7 +1052,9 @@ el("sub-remove").onclick=()=>{
 el("sub-apply").onclick=()=>{
   const slot = el("sub-profile");
   if(!el("sub-apply").disabled&&confirm("Применить выбранные серверы к профилю «" + slot.selectedOptions[0].text + "»? Соединения могут прерваться.")){
-    subscriptionRequest("apply",{main:el("sub-main").value,backup:el("sub-backup").value,
+    const single = el("sub-single").checked;
+    subscriptionRequest("apply",{main:el("sub-main").value,backup:single ? "" : el("sub-backup").value,
+      ...(single ? {single:true} : {}),
       profile:slot.value,follow:el("sub-follow").checked},"Выбранные узлы сохранены.");
   }
 };
@@ -1043,14 +1069,20 @@ function display(data) {
   el("dashboard").toggleAttribute("data-limited", limited);
   el("limited-profiles").hidden = !limited;
   el("operator-controls").hidden = data.role !== "operator";
-  const setup = limited ? !data.rail : !data.main.host || !data.backup.host;
+  const setup = limited ? !data.rail : !data.main.host || (!data.single && !data.backup.host);
+  if (Boolean(data.single) !== Boolean(latest?.single) || data.backup.host) {
+    el("single-mode").checked = Boolean(data.single);
+    if (el("sub-profile").value === "primary") el("sub-single").checked = Boolean(data.single);
+    if (data.single) { tuningDirty.delete("preferred"); tuningDirty.delete("mtu_backup"); }
+  }
+  el("single-mode-label").hidden = limited || Boolean(data.backup.host);
   el("channels").hidden = setup;
   el("profiles-panel").hidden = setup;
   latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
   showRouting(data);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
-  el("hint").textContent = setup
+  el("hint").textContent = data.single ? "Настроен один сервер. Для добавления резерва снимите флажок и заполните второе поле." : setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
     : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
   el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без VLESS" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
@@ -1060,6 +1092,7 @@ function display(data) {
   el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
   for (const [key, card] of Object.entries(channels)) {
     const item = data[key];
+    card.hidden = Boolean(data.single && key === "backup");
     if (sources[key]) sources[key].link.required = !item.host;
     const ok = data.running ? item.ok : null;
     card.classList.toggle("active", current === key);
@@ -1129,15 +1162,18 @@ function clearChainSecrets() {
 function chainButtons() {
   const row = chainView?.profiles[el("chain-profile").value], channels = row?.channels || [];
   const selected = el("chain-role").value, index = channels.findIndex(c => c.role === selected);
-  const existing = index >= 2, locked = chainBusy || !row;
+  const existing = index >= 1, locked = chainBusy || !row;
   el("chain-refresh").disabled = chainBusy;
   for (const id of ["profile","role","password","link","mtu"]) el("chain-" + id).disabled = locked;
   el("chain-up").disabled = locked || index <= 2;
   el("chain-down").disabled = locked || !existing || index === channels.length - 1;
-  el("chain-remove").disabled = el("chain-replace").disabled = locked || !existing;
+  el("chain-remove").disabled = locked || !existing;
+  el("chain-replace").disabled = locked || index < 2;
   el("chain-append").disabled = locked || existing || channels.length >= 8;
   el("chain-append").hidden = existing;
-  for (const id of ["up","down","remove","replace"]) el("chain-" + id).hidden = !existing;
+  el("chain-remove").hidden = !existing;
+  for (const id of ["up","down","replace"]) el("chain-" + id).hidden = index < 2;
+  if (index === 1) el("chain-link").disabled = el("chain-mtu").disabled = true;
 }
 function chainSelection() {
   clearChainSecrets();
@@ -1159,7 +1195,7 @@ function renderChain(prefer) {
   }));
   const select = el("chain-role");
   select.replaceChildren(...(channels.length < 8 ? [new Option("Новый резерв", "new")] : []),
-    ...channels.slice(2).map(c => new Option(names[c.role] + " · " + c.host, c.role)));
+    ...channels.slice(channels.length === 2 ? 1 : 2).map(c => new Option(names[c.role] + " · " + c.host, c.role)));
   if ([...select.options].some(o => o.value === prefer)) select.value = prefer;
   el("chain-note").textContent = !row ? "Сначала настройте пару VLESS." :
     (row.enabled ? "" : "Профиль отключён. ") +
@@ -1195,7 +1231,10 @@ async function requestChain(action) {
     const index = row.channels.findIndex(c => c.role === role);
     if (action === "up" || action === "down") prefer = row.channels[index + (action === "up" ? -1 : 1)].role;
     if (action === "remove") prefer = "new";
-    if (!confirm(chainActions[action] + " " + (names[role] || "резерв") + " в профиле " + row.rail + "?")) return;
+    const question = role === "backup" && action === "remove" ?
+      "Оставить только основной канал в профиле " + row.rail + "? При его отказе помеченный трафик будет заблокирован." :
+      chainActions[action] + " " + (names[role] || "резерв") + " в профиле " + row.rail + "?";
+    if (!confirm(question)) return;
   }
   clearChainSecrets();
   const id = ++chainGeneration;
@@ -1216,6 +1255,7 @@ async function requestChain(action) {
         const previous = profileView.profiles[profile];
         if (previous && view.profiles[profile]) {
           previous.roles = view.profiles[profile].channels.map(c => c.role);
+          if (el("profile-id").value === profile) el("profile-single").checked = previous.roles.length === 1;
           previous.temporary_priority = null;
           previous.quality = {};
           previous.active = null;
@@ -1690,7 +1730,11 @@ async function showLimited(state) {
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
   if (operatorEntries[old]?.enabled) select.value = old;
-  select.onchange = () => channelOptions(el("operator-role"), operatorEntries[select.value]?.roles || ["main","backup"], true);
+  select.onchange = () => {
+    const roles = operatorEntries[select.value]?.roles || ["main","backup"];
+    channelOptions(el("operator-role"), roles, true);
+    el("operator-role").disabled = el("operator-submit").disabled = roles.length === 1;
+  };
   select.onchange();
 }
 el("operator-submit").onclick = async () => {
@@ -1834,7 +1878,15 @@ el("logout").onclick = async () => {
   }
 };
 
+el("profile-single").onchange = () => {
+  if (el("profile-single").checked) el("profile-backup").value = "";
+  profileButtons();
+};
 el("config").oninput = event => {
+  if (event.target === el("single-mode") && event.target.checked) {
+    sources.backup.link.value = sources.backup.fields.password.value = "";
+    sources.backup.reset();
+  }
   if (event.target !== el("confirm")) el("confirm").checked = false;
   result("");
   buttons();
@@ -1843,8 +1895,9 @@ el("config").onsubmit = async event => {
   event.preventDefault();
   buttons();
   if (el("apply").disabled) return;
-  const install = Object.values(sources).some(s => s.isVps());
-  const request = {main:sources.main.payload(), backup:sources.backup.payload()};
+  const single = el("single-mode").checked;
+  const install = sources.main.isVps() || (!single && sources.backup.isVps());
+  const request = {main:sources.main.payload(), backup:single ? "" : sources.backup.payload(), ...(single ? {single:true} : {})};
   sequence++;
   clearTimeout(timer);
   clearSecrets();
@@ -1915,7 +1968,7 @@ async function reloadSection(section) {
   try {
     const data = await api("status");
     if (!data) return;
-    if (!data.etag || !data[section] || !data.rail || !data.main?.host || !data.backup?.host)
+    if (!data.etag || !data[section] || !data.rail || !data.main?.host || (!data.single && !data.backup?.host))
       throw new Error("Не удалось получить актуальные настройки.");
     if (dns) dnsDirty = false; else rtDirty = false;
     display(data);

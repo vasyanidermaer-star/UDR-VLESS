@@ -51,6 +51,8 @@ def remember(base, release, backup):
 def compatible(base, version):
     """An older worker must not silently drop a configured channel."""
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if package.number(version) < package.number("1.6.0-rc.35") and any(cfg.get("single") for cfg in entries):
+        raise ValueError("Этот выпуск требует резервный канал в каждом профиле. Сначала добавьте резерв.")
     if package.number(version) < package.number("1.6.0-rc.34") and any(cfg.get("standbys") for cfg in entries):
         raise ValueError("Этот выпуск не поддерживает дополнительные резервы. Сначала сохраните и удалите их.")
 

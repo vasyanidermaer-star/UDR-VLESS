@@ -20,7 +20,7 @@ HASH = re.compile("[0-9a-f]{64}")
 def signature(cfg):
     binding = pbr._validate(cfg)
     # A new pair, rebind or change of WAN must not inherit consent.
-    binding["pair"] = sorted([cfg["main"], cfg["backup"]])
+    binding["pair"] = sorted(cfg[role] for role in config.base_roles(cfg))
     if cfg.get("standbys"):
         binding["standbys"] = [row["link"] for row in cfg["standbys"]]
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
@@ -55,7 +55,7 @@ def configure(fields, base=config.BASE):
         fcntl.flock(lock, fcntl.LOCK_EX)
         fcntl.flock(gate, fcntl.LOCK_EX)
         cfg = _entry(slot, base)
-        if not cfg or not cfg.get("main") or not cfg.get("backup") or signature(cfg) != fields["current"]:
+        if not cfg or not config.configured(cfg) or signature(cfg) != fields["current"]:
             raise ValueError("Привязка или пара VLESS изменилась. Обновите список.")
         data = records(base)
         if fields["allowed"]:
@@ -90,7 +90,7 @@ def listing(base=config.BASE, runtime=config.RUN):
     allowed = records(base)
     output = {}
     for slot, cfg in {"primary": _entry("primary", base), **profiles.read_registry(base)}.items():
-        if not cfg.get("main") or not cfg.get("backup"):
+        if not config.configured(cfg):
             continue
         key = signature(cfg)
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
@@ -110,8 +110,8 @@ def leased(state):
 
 
 def eligible(cfg, windows, latency, fails, *, trial=False):
-    return bool(cfg.get("main") and cfg.get("backup") and cfg.get("enabled", True) and not trial
-                and len(windows) == 2 + len(cfg.get("standbys", [])) and windows.keys() == latency.keys()
+    return bool(config.configured(cfg) and cfg.get("enabled", True) and not trial
+                and len(windows) == len(config.base_roles(cfg)) + len(cfg.get("standbys", [])) and windows.keys() == latency.keys()
                 and all(window.failed >= fails and name in latency and latency[name] is None
                         for name, window in windows.items()))
 

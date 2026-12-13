@@ -198,10 +198,12 @@ def list_nodes(name=None, country=None, directory=config.BASE):
     }
 
 
-def pair(main, backup, directory=config.BASE):
+def pair(main, backup, directory=config.BASE, *, single=False):
     data = _read(directory)
     selected = []
-    for selector in (main, backup):
+    if type(single) is not bool or single and backup:
+        raise ValueError("Для одиночного режима выберите только основной узел.")
+    for selector in ((main,) if single else (main, backup)):
         name, _, node = selector.partition("/")
         if not NODE.fullmatch(node):
             raise ValueError("Укажите узел в формате имя-подписки/ID.")
@@ -216,26 +218,28 @@ def _source_id(record):
     return hashlib.sha256(record["url"].encode()).hexdigest()
 
 
-def apply(main, backup, slot="primary", follow=False, directory=config.BASE):
+def apply(main, backup, slot="primary", follow=False, directory=config.BASE, *, single=False):
     """Attach the opt-in to a concrete source URL and to the selected node IDs."""
     with _locked(directory) as data:
-        links_pair = pair(main, backup, directory)
+        links_pair = pair(main, backup, directory, single=single)
         tracking = {}
         if follow:
-            for role, selector in zip(config.ROLES, (main, backup)):
+            for role, selector in zip(config.ROLES, (main, backup)[:len(links_pair)]):
                 source, identity = selector.split("/")
                 record = data[source]
                 row = record["nodes"][identity]
                 country = row["country"] or country_for(row["name"])
                 if not country or row["security"] not in ("tls", "reality"):
-                    raise ValueError("Для автозамены у обоих узлов нужны страна и TLS или REALITY.")
+                    raise ValueError("Для автозамены у каждого узла нужны страна и TLS или REALITY.")
                 tracking[role] = {"source": source, "feed": _source_id(record), "id": identity,
                                   "country": country}
         if slot == "primary":
-            config.update(*links_pair, directory=directory, follow=tracking)
+            config.update(*links_pair, directory=directory, follow=tracking, single=single)
         else:
             old = versions.current(directory, slot)
-            versions.replace(directory, slot, old, dict(old, **dict(zip(config.ROLES, links_pair))), tracking)
+            updated = dict(old, **dict(zip(config.ROLES, links_pair)))
+            config.select_mode(updated, single)
+            versions.replace(directory, slot, old, updated, tracking)
 
 
 def stop_following(slot, directory=config.BASE):
@@ -288,7 +292,7 @@ def reconcile_followed(directory, stop, attempts):
         if not tracking or not old.get("enabled", True):
             continue
         next_pair, next_tracking, ips = old.copy(), tracking.copy(), list(old["ips"])
-        for index, role in enumerate(config.ROLES):
+        for index, role in enumerate(config.base_roles(old)):
             rule = tracking.get(role)
             source = data.get(rule["source"]) if rule else None
             if (not source or _source_id(source) != rule["feed"] or rule["id"] in source["nodes"]
@@ -302,7 +306,8 @@ def reconcile_followed(directory, stop, attempts):
             if now - last < RETRY and source["updated"] == stamp:
                 continue
             attempts[slot, role] = (now, source["updated"], offset + 4)
-            best = _replacement(directory, old, role, rule, source, {ips[1 - index]}, offset, stop)
+            avoid = set(ips[:index] + ips[index + 1:]) | {r["ip"] for r in chain.items(old)}
+            best = _replacement(directory, old, role, rule, source, avoid, offset, stop)
             if best:
                 _, node, next_pair[role], ips[index] = best
                 next_tracking[role] = dict(rule, id=node)

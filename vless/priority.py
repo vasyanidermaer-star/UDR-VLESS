@@ -65,6 +65,8 @@ def set_priority(profile, rail, role, seconds, *, directory=None, runtime=None):
         now = time.monotonic()
         state = config.read(runtime / "state.json", {})
         names = chain.names(profile, entry)
+        if len(names) == 1:
+            raise ValueError("Выбор приоритета доступен после добавления резерва.")
         if role not in chain.roles(names):
             raise ValueError("Канал отсутствует в этом профиле.")
         name = names[chain.ROLES.index(role)]

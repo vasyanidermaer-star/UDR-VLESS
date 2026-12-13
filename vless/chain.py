@@ -41,6 +41,8 @@ def layout(slot, cfg=None, *, count=None):
         count = len(items(cfg or {}))
     config.integer(count, 0, LIMIT, "Количество резервов")
     pair, addresses = profiles.layout(slot) if index else (config.NAMES, config.TUN_IP)
+    if cfg and len(config.base_roles(cfg)) == 1:
+        return pair[:1], {pair[0]: addresses[pair[0]]}
     extra = tuple(("vlr" + slot + "e" if index else "vlex") + str(i + 1) for i in range(count))
     more = {name: "198.18.253." + str(32 + index * LIMIT + i) for i, name in enumerate(extra)}
     return (*pair, *extra), {**addresses, **more}
@@ -122,7 +124,7 @@ def with_mtu(cfg, role, mtu):
 
 def render(cfg, ips, devices):
     validate_endpoints(cfg, ips)
-    if len(devices) != len(ips) or len(devices) != 2 + len(items(cfg)):
+    if len(devices) != len(ips) or len(devices) != len(config.base_roles(cfg)) + len(items(cfg)):
         raise ValueError("Набор резервов и интерфейсов не совпадает.")
     result = config.render(dict(cfg, standbys=[]), ips[:2], devices[:2])
     for name, row, ip in zip(devices[2:], items(cfg), ips[2:]):
@@ -151,7 +153,8 @@ def validate(fields):
     if (set(fields) != fields_set or fields["profile"] not in SLOTS or
             not isinstance(fields["current"], str) or not HASH.fullmatch(fields["current"])):
         raise ValueError("Обновите список каналов.")
-    if action != "append" and fields["role"] not in EXTRAS:
+    if (action != "append" and fields["role"] not in EXTRAS
+            and not (action == "remove" and fields["role"] == "backup")):
         raise ValueError("Выберите дополнительный резерв.")
     if action in ("append", "replace"):
         if not isinstance(fields["link"], str) or not 1 <= len(fields["link"]) <= 8192:
@@ -168,6 +171,24 @@ def edit(fields, base=config.BASE):
     if revision(old) != fields["current"]:
         raise ValueError("Настройки изменились. Обновите список каналов.")
     rows = items(old).copy()
+    if action == "remove" and fields["role"] == "backup":
+        if rows or old.get("single") or not old.get("backup"):
+            raise ValueError("Сначала удалите дополнительные резервы или проверьте режим профиля.")
+        updated = dict(old, single=True, backup="", preferred="auto")
+        updated.pop("mtu_backup", None)
+        follow = old.get("follow", {})
+        versions.replace(base, slot, old, updated, {"main": follow["main"]} if "main" in follow else None,
+                         ips=old["ips"][:1])
+        return
+    if old.get("single"):
+        if action != "append":
+            raise ValueError("В этом профиле нет резервных каналов.")
+        link = fields["link"].strip()
+        updated = dict(old, backup=link, mtu_backup=fields["mtu"])
+        updated.pop("single")
+        ips = [old["ips"][0], config.resolve(links.parse_vless(link)["host"])]
+        versions.replace(base, slot, old, updated, old.get("follow"), ips=ips)
+        return
     index = len(rows) if action == "append" else EXTRAS.index(fields["role"])
     if action != "append" and index >= len(rows):
         raise ValueError("Дополнительный канал не найден.")
@@ -198,7 +219,7 @@ def listing(base=config.BASE, runtime=config.RUN):
     entries = {"primary": config.read(base / "config.json", {}), **profiles.read_registry(base)}
     result = {}
     for slot, entry in sorted(entries.items()):
-        if not entry.get("main") or not entry.get("backup"):
+        if not config.configured(entry):
             continue
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
         directory = runtime if slot == "primary" else runtime / ("profile-" + slot)

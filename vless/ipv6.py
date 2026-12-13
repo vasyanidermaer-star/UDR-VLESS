@@ -46,7 +46,7 @@ def configure(fields, base=config.BASE):
         primary = slot == "primary"
         path = base / ("config.json" if primary else profiles.REGISTRY)
         cfg = config.read(path, {}) if primary else entries.get(slot, {})
-        if not cfg.get("main") or not cfg.get("backup") or revision(cfg) != fields["current"]:
+        if not config.configured(cfg) or revision(cfg) != fields["current"]:
             raise ValueError("Настройки изменились. Обновите список профилей IPv6.")
         if fields["mode"] == mode(cfg):
             return
@@ -211,7 +211,7 @@ def inspect(base=config.BASE, runtime=config.RUN):
     rules = _rules()
     raw = pbr._run("ip6tables", "-w", "3", "-t", "filter", "-S", "FORWARD")
     for slot, cfg in {"primary": primary, **profiles.read_registry(base)}.items():
-        if not cfg.get("main") or not cfg.get("backup"):
+        if not config.configured(cfg):
             continue
         route = pbr._validate(cfg)
         names = chain.names(slot, cfg)
