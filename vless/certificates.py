@@ -1,5 +1,6 @@
 """Choose an existing UniFi TLS pair without copying private keys into the app."""
 import fcntl
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -43,7 +44,11 @@ def context(directory, selected, root=None):
         stem = SOURCES[mode]
         cert, key = root / (stem + ".crt"), root / (stem + ".key")
     try:
+        pem = cert.read_bytes()
         ctx.load_cert_chain(cert, key, password=b"")
+        if cert.read_bytes() != pem:
+            raise ValueError("Сертификат меняется. Повторите проверку.")
+        ctx.udr_fingerprint = hashlib.sha256(pem).hexdigest()
         if mode != "local":
             probe = subprocess.run(["openssl", "x509", "-noout", "-in", str(cert), "-startdate", "-enddate",
                                     "-checkhost", hostname], text=True, timeout=5, capture_output=True,

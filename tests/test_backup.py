@@ -91,6 +91,10 @@ class BackupTest(unittest.TestCase):
 
     def test_restore_replaces_only_managed_state_and_rolls_back(self):
         from vless import integrations
+        from vless import web_sessions
+        session_file = web_sessions.path(self.base)
+        session_file.parent.mkdir(mode=0o700, exist_ok=True)
+        session_file.write_text("test data")
         old_token = integrations.issue("client", "control", 7, self.base)
         config.save(self.base / "config.json", dict(self.config, recover=120))
         backup.export(self.archive, self.cert, base=self.base)
@@ -108,6 +112,7 @@ class BackupTest(unittest.TestCase):
                 backup.restore(self.archive, self.cert, self.key, "unit-test-only", self.base)
             self.assertEqual(upgrade.signature(self.base), original)
             self.assertEqual(service.call_args.args, ("start", "udr-vless-web"))
+            self.assertFalse(session_file.exists())
         with patch("vless.pbr.detect", return_value=ROUTE), \
                 patch("vless.upgrade.service_state", return_value="active"), \
                 patch("vless.upgrade.service"), patch("vless.backup._wait_restored"):

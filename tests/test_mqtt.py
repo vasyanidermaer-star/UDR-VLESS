@@ -72,17 +72,14 @@ class MqttTest(unittest.TestCase):
         self.assertIn("reboot", mqtt.message(settings(reboot=True), snapshot())[0]["components"])
 
     def test_reboot_only_opt_in_and_after_startup(self):
-        with patch.object(mqtt.subprocess, "run") as call, patch.object(mqtt, "open_uptime") as up:
-            with self.assertRaises(ValueError):
-                mqtt.handle("reboot", {}, self.root, self.root)
-            mqtt.configure(settings(reboot=True), self.root)
-            up.return_value = 120
+        from vless import reboot
+        with patch.object(reboot, "schedule") as call:
             with self.assertRaises(ValueError):
                 mqtt.handle("reboot", {}, self.root, self.root)
             call.assert_not_called()
-            up.return_value = 600
+            mqtt.configure(settings(reboot=True), self.root)
             mqtt.handle("reboot", {}, self.root, self.root)
-            call.assert_called_once_with(["systemctl", "--no-block", "reboot"], timeout=8, check=True)
+            call.assert_called_once_with("mqtt", self.root)
 
     def test_malformed_and_retained_packets(self):
         left, right = socket.socketpair()

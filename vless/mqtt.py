@@ -7,7 +7,7 @@ import ssl
 import subprocess
 import time
 
-from . import config, dnswire, events, integrations, mqttwire
+from . import config, dnswire, integrations, mqttwire
 
 FILE = "mqtt.json"
 STATUS = "mqtt-status.json"
@@ -158,15 +158,8 @@ def handle(action, fields, directory, runtime):
     # This permission can only be granted in the SSH CLI.
     if not (settings(directory) or {}).get("reboot"):
         raise ValueError("Перезагрузка через MQTT запрещена.")
-    if open_uptime() < 600:
-        raise ValueError("Слишком рано после запуска.")
-    events.record("mqtt", "reboot.request", True, None, directory)
-    subprocess.run(["systemctl", "--no-block", "reboot"], timeout=8, check=True)
-
-
-def open_uptime():
-    with open("/proc/uptime", encoding="ascii") as stream:
-        return float(stream.read().split()[0])
+    from . import reboot
+    return reboot.schedule("mqtt", directory)
 
 
 def _status(runtime, cfg, state):

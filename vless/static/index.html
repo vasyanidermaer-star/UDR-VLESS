@@ -24,10 +24,24 @@
       <label>Код TOTP, если включён<input id="login-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></label>
       <button type="submit">Войти</button>
     </form>
+    <dialog class="box" id="reboot-dialog" aria-labelledby="reboot-title">
+      <form method="post" id="reboot-form">
+        <h2 id="reboot-title">Перезагрузить UDR?</h2>
+        <p>Все устройства временно потеряют доступ к сети. Перезагрузка начнётся через 5 секунд после подтверждения.</p>
+        <label>Текущий пароль администратора<input type="password" id="reboot-password" autocomplete="current-password" maxlength="256" required></label>
+        <p id="reboot-result" role="alert"></p>
+        <div class="row"><button id="reboot-cancel" class="quiet" type="button" autofocus>Отмена</button>
+          <button type="submit" id="reboot-submit">Перезагрузить UDR</button></div>
+      </form>
+    </dialog>
+    <p id="reboot-progress" role="status" hidden></p>
     <section id="dashboard" hidden>
       <div class="row heading">
         <h1>Туннели VLESS</h1>
-        <span id="timestamp"></span>
+        <div class="row overview-tools">
+          <span id="timestamp"></span>
+          <button type="button" id="reboot-overview" class="quiet" hidden>Перезагрузить UDR</button>
+        </div>
       </div>
       <div class="box overview">
         <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
@@ -95,7 +109,18 @@
           <button type="button" id="cert-apply" class="quiet">Проверить и применить</button>
         </section>
         <h3>Активные сеансы</h3>
-        <p>Сеанс завершается через 15 минут бездействия или через 30 минут после входа.</p>
+        <p id="session-limits"></p>
+        <section id="session-settings" hidden>
+          <div class="tuning-grid">
+            <label>Без действий, мин<input id="session-idle" type="number" min="1" max="1440" step="1" required></label>
+            <label>Всего после входа, мин<input id="session-lifetime" type="number" min="1" max="1440" step="1" required></label>
+          </div>
+          <p>Для изменения сроков или выхода на всех устройствах введите текущий пароль выше. Оба действия завершают и ваш сеанс.</p>
+          <div class="row actions">
+            <button type="button" class="quiet" id="session-save">Применить сроки</button>
+            <button type="button" class="quiet" id="session-revoke-all">Завершить все сеансы</button>
+          </div>
+        </section>
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
@@ -423,6 +448,7 @@
           <label>Час на графике<input id="report-hour" type="range" min="0" max="23" value="23"></label>
           <p id="report-reading"></p>
           <p id="report-checks"></p>
+          <button type="button" id="reboot-report" class="quiet" hidden>Перезагрузить UDR</button>
           <details><summary>Память системных процессов</summary><pre id="report-processes"></pre></details>
           <details><summary>Последние тесты скорости</summary><pre id="report-speed"></pre></details>
         </details>

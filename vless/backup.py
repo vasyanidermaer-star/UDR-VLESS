@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import time
 
-from . import bot, config, controller, integrations, maintenance, mqtt, notify, pbr, profiles, selftest, upgrade, wan
+from . import web_sessions, bot, config, controller, integrations, maintenance, mqtt, notify, pbr, profiles, selftest, upgrade, wan
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_MEMBERS = 256
@@ -276,6 +276,7 @@ def _restore_state(base, staged):
         for name in reversed(active):
             stopped.append(name)
             upgrade.service("stop", name)
+        web_sessions.invalidate(base)
         before = upgrade.snapshot(base, backup)
         expected = upgrade.signature(staged)
         for name in PORTABLE_STATE:

@@ -17,7 +17,6 @@ _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascr
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
-_LIFETIME = access.LIFETIME
 
 
 def _local(address):
@@ -88,6 +87,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.event = None
         if not isinstance(data, bytes):
             data = json.dumps(data, ensure_ascii=False).encode()
+        return code, data, ctype, cookie, etag
+
+    def send_reply(self, code, data, ctype, cookie, etag):
+        # Finish the handler (including its finally blocks) before sending
+        # any response bytes. An immediate follow-up may need the same lock.
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -103,15 +107,15 @@ class _Handler(BaseHTTPRequestHandler):
                          "base-uri 'none'; object-src 'none'; form-action 'none'")
         if cookie is not None:
             self.send_header("Set-Cookie", f"{_COOKIE}={cookie}; Path=/; Secure; HttpOnly; "
-                             f"SameSite=Strict; Max-Age={_LIFETIME if cookie else 0}")
+                             f"SameSite=Strict; Max-Age={60 * self.server.auth.settings['lifetime_minutes'] if cookie else 0}")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
-        self.dispatch()
+        self.send_reply(*self.dispatch())
 
     def do_POST(self):
-        self.dispatch()
+        self.send_reply(*self.dispatch())
 
     def body(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -268,13 +272,14 @@ class _Handler(BaseHTTPRequestHandler):
                 if slot in bot.SLOTS:
                     self.event_profile = slot
             if post and self.path in ("/api/session/touch", "/api/session/revoke",
+                                       "/api/session/policy", "/api/session/revoke-all",
                                        "/api/totp/begin", "/api/totp/finish", "/api/totp/disable",
                                        "/api/users/set", "/api/users/remove"):
                 try:
                     result = server.auth.change(token, self.path.removeprefix("/api/"), data)
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
-                return self.reply(200, result)
+                return self.reply(200, result, cookie="" if result.get("reauth") else None)
             if post and self.path in ("/api/routing/label", "/api/routing/controller"):
                 from . import controller
                 fields = dict(data)
@@ -330,6 +335,23 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Проверьте состояние маршрутов по SSH."})
+            if post and self.path == "/api/router/reboot":
+                if set(data) != {"password", "confirm"} or data["confirm"] is not True:
+                    return self.reply(400, {"error": "Подтвердите перезагрузку UDR."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                    if code != 200 or server.auth.get(ip, token) != identity:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    result = profile_control.request("router-reboot", {}, timeout=8)
+                    return self.reply(202, result)
+                except ValueError as exc:
+                    return self.reply(409, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Нет ответа от службы. Проверьте журнал перед повтором."})
+                finally:
+                    server.updating.release()
             if post and self.path in ("/api/xray", "/api/update"):
                 from . import core_jobs, app_jobs
                 xray = self.path == "/api/xray"
@@ -811,7 +833,6 @@ class _Panel(ThreadingHTTPServer):
     def __init__(self, bind, port, directory, status, configure, tune=None):
         if not _local(bind):
             raise ValueError("Укажите частный IPv4-адрес роутера в локальной сети.")
-        self.auth = _Auth(directory)
         self.status, self.configure = status, configure
         self.tune = tune if tune is not None else configure
         self.directory = Path(directory)
@@ -832,12 +853,17 @@ class _Panel(ThreadingHTTPServer):
         super().__init__((bind, port), _Handler)
         hostname = self.certificate["hostname"] or bind
         self.host = hostname if self.server_port == 443 else f"{hostname}:{self.server_port}"
+        try:
+            self.auth = _Auth(directory, [self.host, self.tls.udr_fingerprint])
+        except Exception:
+            self.server_close()
+            raise
 
     def change_certificate(self, selected):
         tls, host = certificates.activate(self.directory, self.bind, self.server_port, selected)
         with self.auth.lock:
             self.tls, self.host, self.certificate = tls, host, selected
-            self.auth.sessions.clear()
+            self.auth.reset_origin([host, tls.udr_fingerprint])
 
     def verify_request(self, request, client_address):
         return _local(client_address[0]) and self.workers.acquire(blocking=False)

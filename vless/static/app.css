@@ -46,7 +46,13 @@ button:focus-visible,input:focus,select:focus {outline:2px solid var(--focus); o
 #login {max-width:380px; margin:10vh auto 0; display:grid; gap:18px; padding:30px}
 #config {margin-bottom:30px}
 #result {font-size:14px}
-#notice {text-align:center}
+#notice,#reboot-progress {text-align:center}
+#reboot-dialog {width:min(430px,92%);color:var(--text)}
+#reboot-dialog::backdrop {background:#08163199}
+#reboot-dialog .row,.overview-tools,.heading {flex-wrap:wrap}
+#reboot-submit {background:#ae2136}
+#reboot-result {color:var(--alert)}
+#reboot-overview,#reboot-report {border:1px solid var(--line);font-size:13px}
 @media (max-width:720px) {
   .grid {grid-template-columns:minmax(0,1fr)}
   .overview {grid-template-columns:repeat(2,minmax(0,1fr))}

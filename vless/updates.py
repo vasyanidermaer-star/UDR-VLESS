@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from . import app_release, app_restore, boot, config, core, core_release, package, upgrade
+from . import app_release, app_restore, boot, config, core, core_release, package, upgrade, web_sessions
 
 FILE = "update-channel.json"
 CHANNELS = app_release.CHANNELS
@@ -125,4 +125,6 @@ def run(action="status", *, selected=None, version=None, sha256=None, via="auto"
             if action == "verify":
                 return dict(state, release=info, validated=True)
             saved = _apply(base, stage, units)
+            if action == "rollback" and not (base / "app/vless/web_sessions.py").is_file():
+                web_sessions.invalidate(base)
             return dict(version=info["version"], backup=saved, applied=True)
