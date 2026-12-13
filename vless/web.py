@@ -282,6 +282,18 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
             if not post and self.path in ("/api/traffic/1", "/api/traffic/7", "/api/traffic/30"):
                 return self.reply(200, accounting.report(int(self.path.rsplit("/", 1)[1]), server.directory))
+            if not post and self.path == "/api/support":
+                try:
+                    return self.reply(200, server.network("support", {}))
+                except (ValueError, OSError):
+                    return self.reply(503, {"error": "Отчёт недоступен. Выполните udr-vless support по SSH."})
+            if not post and self.path == "/api/logs":
+                from . import support
+                try:
+                    journal = profile_control.request("journal", {}, timeout=6)
+                except (ValueError, OSError):
+                    journal = dict(available=False, events=[])
+                return self.reply(200, support.feed(server.directory, journal))
             if not post and self.path == "/api/events":
                 return self.reply(200, {"events": events.recent(100, server.directory)})
             if not post and self.path == "/api/history":

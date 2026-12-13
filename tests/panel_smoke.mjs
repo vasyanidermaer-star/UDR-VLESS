@@ -26,7 +26,16 @@ const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:tr
                          latency_ms:{main:312, backup:351}},
                   "2": {rail:"wgclt3", enabled:false}};
 const totals = {main:72, backup:3, blocked:0, unknown:0, up_pct:100, rx:512, tx:1200, switches:2};
-let role = "admin", setup = false, logins = 0, pendingQr;
+let role = "admin", setup = false, logins = 0, pendingQr, delaySupport = false, pendingSupport;
+const logView = {time:1800000000, journal:true, limited:true, events:[
+  {time:1799999997, origin:"monitor", level:"error", operation:"switch.extra6.loss", profile:"1"},
+  {time:1799999991, origin:"panel", level:"ok", operation:"update.verify", profile:"primary"},
+  {time:1799996000, origin:"web", level:"info", operation:"systemd.started", profile:null}]};
+const supportReport = {schema:1, audit:{version:"1.6.0-rc.59", xray:"26.11.9", ok:false,
+  checks:{installation:true, space:false, clock:null}, counts:{passed:3, failed:1, unknown:1},
+  profiles:{primary:{enabled:true, checks:{route:true}, channels:{main:{https:true}}}}},
+  profiles:{primary:{ready:true, kill_switch:true, active:"main", channels:{main:{ms:728, loss_pct:0}}}},
+  logs:{journal:false, limited:false, sources:{}}};
 const writes = [], touches = [];
 function api(path) {
   const hidden = setup || role !== "admin";
@@ -46,6 +55,8 @@ function api(path) {
   if (path === "/api/access") return {role, user:"example", users:[], sessions:[]};
   if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles};
   if (path === "/api/events") return {events:[]};
+  if (path === "/api/logs") return logView;
+  if (path === "/api/support") return supportReport;
   if (path === "/api/traffic/7") return {enabled:false, running:false, clients:[], rx:0, tx:0};
   if (path === "/api/report/7") return {samples:75, warnings:[], profiles:{primary:totals,"1":totals},
     hours:[],checks:{clock:true},processes:[],speeds:[]};
@@ -64,6 +75,14 @@ const server = createServer((req, res) => {
       res.writeHead(200, {"Content-Type":"application/json","Cache-Control":"no-store"});
       res.end(JSON.stringify({user:"admin", secret:"A".repeat(32), expires_in:seconds}));
       pendingQr = null;
+    };
+    return;
+  }
+  if (path === "/api/support" && delaySupport) {
+    pendingSupport = () => {
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify(supportReport));
+      pendingSupport = null;
     };
     return;
   }
@@ -206,6 +225,54 @@ async function verify({call, ev, errors}) {
     await click("[data-page=logs]");
     await loaded("logs");
     assert.equal(await ev("el('language').hash"), "#/logs");
+    await wait(() => ev("el('events-list').children.length===3"), "service events");
+    // Intercept the in-memory file before Chrome writes it, then check its exact contents.
+    await ev("window.files=[]; window.diagBlobs=new Map();const makeURL=URL.createObjectURL.bind(URL);" +
+      "URL.createObjectURL=file=>{const url=makeURL(file);diagBlobs.set(url,file);return url};" +
+      "const oldClick=HTMLAnchorElement.prototype.click; HTMLAnchorElement.prototype.click=function(){" +
+      "if (!this.download) return oldClick.call(this);" +
+      "files.push({name:this.download, text:diagBlobs.get(this.href).text()})}");
+    const setFilter = async (id, value) => ev("el('events-" + id + "').value='" + value +
+      "';el('events-" + id + "').dispatchEvent(new Event('input',{bubbles:true}))");
+    await setFilter("hours", "1");
+    assert.equal(await ev("el('events-list').children.length"), 2);
+    await setFilter("level", "error");
+    await setFilter("source", "monitor");
+    await setFilter("profile", "1");
+    await setFilter("find", "EXTRA6");
+    assert.equal(await ev("el('events-list').children.length"), 1);
+    await click("#events-download");
+    assert.equal(await ev("files[0].name"), "udr-vless-events.json");
+    assert.deepEqual(JSON.parse(await ev("files[0].text")), [logView.events[0]]);
+    await setFilter("source", "web");
+    assert.equal(await ev("el('events-download').disabled"), true);
+    await click("#events-reset");
+    await wait(() => ev("el('events-list').children.length===3"), "reset event filters");
+    await click("[data-page=tools]");
+    await loaded("tools");
+    await click("#support-panel summary");
+    await click("#support-run");
+    await wait(() => ev("!el('support-download').disabled"), "local diagnostics");
+    assert.ok(await ev("el('support-results').textContent.includes('728')"));
+    assert.deepEqual(JSON.parse(await ev("el('support-json').textContent")), supportReport);
+    assert.ok(await ev("el('support-results').querySelector('[data-failed]') !== null"));
+    await click("#support-download");
+    assert.equal(await ev("files[1].name"), "udr-vless-support.json");
+    assert.deepEqual(JSON.parse(await ev("files[1].text")), supportReport);
+    await click("#support-preview summary");
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth <= 320"));
+    await viewport(1280);
+    delaySupport = true;
+    await click("#support-run");
+    await wait(() => Boolean(pendingSupport), "late support response");
+    await click("#support-panel summary");
+    pendingSupport();
+    delaySupport = false;
+    await click("[data-page=logs]");
+    await loaded("logs");
+    await wait(() => ev("!el('support-json').textContent && !supportData && el('support-download').disabled"),
+               "diagnostic results cleared on close");
     await click("#language");
     await wait(() => ev("document.documentElement.lang!=='" + lang + "'"), "change language");
     await loaded("logs");
@@ -221,6 +288,7 @@ async function verify({call, ev, errors}) {
     await click("[data-page=settings]");
     await loaded("settings");
     assert.equal(await ev("el('update-panel').getClientRects().length"),0);
+    assert.ok(await ev("['support-panel','events-panel'].every(id=>!el(id).getClientRects().length)"));
   }
   setup = true;
   role = "admin";

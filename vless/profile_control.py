@@ -46,7 +46,7 @@ def validate(action, fields):
     if action == "security-unban":
         from . import wan_guard
         return wan_guard.validate_unban(fields)
-    if action in ("drift", "security", "router-preview", "ipv6-status", "router-reboot") and fields == {}:
+    if action in ("drift", "security", "journal", "router-preview", "ipv6-status", "router-reboot") and fields == {}:
         return
     if action == "xray":
         from . import core_jobs
@@ -120,6 +120,9 @@ def _apply(action, fields):
             return wan_guard.unban(config.BASE, fields=fields)
         except (OSError, RuntimeError):
             raise ValueError("Не удалось снять блокировку WAN. Проверьте её по SSH.") from None
+    if action == "journal":
+        from . import support
+        return support.cached("journal")
     if action == "security":
         from . import security, wan_guard
         return dict(security.cached(), protection=wan_guard.summary(config.BASE, config.RUN))
@@ -203,8 +206,9 @@ class _Handler(StreamRequestHandler):
             reply = {"error": "Неверная команда профиля."}
         except ValueError as exc:
             reply = {"error": str(exc)}
-        except (OSError, RuntimeError, TypeError, RecursionError):
-            reply = {"error": "Сетевые проверки профиля не прошли. Проверьте правило PBR в UniFi."}
+        except (OSError, RuntimeError, TypeError, RecursionError) as exc:
+            from . import storage
+            reply = {"error": storage.message(exc) or "Сетевые проверки профиля не прошли. Проверьте правило PBR в UniFi."}
         try:
             self.wfile.write(_line(reply))
         except OSError:

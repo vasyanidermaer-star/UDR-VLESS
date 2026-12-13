@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.58
-MANIFEST=8d9f8610ffead3368db98414743b5e22021ce39e771d436e58c2a773589ac9fd
+VERSION=1.6.0-rc.59
+MANIFEST=e7291b5fbbf6bb58e0ec440e0138c1a33a9f0cc33295e6aba73cb8998e60c77a
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -52,16 +52,24 @@ parse_proxy() {
     fi
 }
 
+check_space() {
+    [[ $(df -Pk "$BASE" | awk 'NR==2 {print $4}') -ge 87040 ]] ||
+        die "Для подготовки обновления нужно не менее 85 МиБ в /data. Проверьте df -h /data."
+}
+
 download() {
+    local status
     local -a retries=(--retry 3 --retry-max-time 600)
     # Older curl versions lack --retry-all-errors. Preserve compatibility.
     if [[ "$(curl -q --help all 2>/dev/null)" == *--retry-all-errors* ]]; then
         retries+=(--retry-all-errors)
     fi
-    if ! curl -q -fSsL --proto '=https' --proto-redir '=https' "${retries[@]}" \
-        --connect-timeout 12 --max-time 240 "${PROXY_ARGS[@]}" "$1" -o "$2"; then
+    curl -q -fSsL --proto '=https' --proto-redir '=https' "${retries[@]}" \
+        --connect-timeout 12 --max-time 240 "${PROXY_ARGS[@]}" "$1" -o "$2" || {
+        status=$?
+        [[ $status != 23 ]] || die "Не удалось записать файл обновления. Проверьте место и права записи в /data."
         die "Загрузка не удалась. Проверьте SOCKS5 или используйте локальный архив Xray (XRAY_ZIP)."
-    fi
+    }
 }
 
 verify_kit() {
@@ -188,6 +196,7 @@ for cmd in curl openssl sha256sum tar ip iptables ip6tables iptables-restore ip6
     command -v "$cmd" >/dev/null || die "Нет $cmd."
 done
 /usr/bin/python3 -I -c 'import ssl, sys, zipfile; sys.exit(sys.version_info < (3,9))' || die "Нужен Python 3.9+."
+[[ "${1:-}" == --rail-file ]] || check_space
 TMP=$(mktemp -d "$BASE/.stage.XXXXXX")
 if [[ -n "$INSTALL_PROXY" ]]; then echo "Загрузка через SOCKS5-прокси"; fi
 KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -207,7 +216,7 @@ if [[ "${1:-}" != --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/vless/boot.py" "$BASE" "$UNITS" vacant
     /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
 fi
-[[ $(df -Pm "$BASE" | awk 'NR==2 {print $4}') -ge 85 ]] || die "Освободите 85 МБ в /data."
+check_space
 if [[ "${1:-}" == --update && ( -e "$BASE/xray-selected.json" || -L "$BASE/xray-selected.json" ) ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/vless/core.py" "$BASE" "$TMP"
 else

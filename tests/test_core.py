@@ -5,12 +5,13 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 
 from test_config import MAIN, BACKUP, CFG
-from vless import core, config, core_jobs, core_release as release, profiles, upgrade
+from vless import core, config, core_jobs, core_release as release, profiles, storage, upgrade
 
 PREV = "26.10.31"
 NEXT = "26.12.1"
@@ -161,6 +162,24 @@ class Transaction(unittest.TestCase):
         if action in ("update", "check", "pinned"):
             options.update(archive=self.archives[version], version=None if action == "pinned" else version)
         return core.run(action, base=self.base, runtime=self.base, **options)
+
+    def test_check_storage_before_archive_and_xray_backup(self):
+        empty = SimpleNamespace(free=0)
+        enough = SimpleNamespace(free=storage.STAGE)
+        old = core.current(self.base)
+        with patch("vless.storage.shutil.disk_usage", return_value=empty):
+            self.assertEqual(self.command("status")["current"], old)
+            with self.assertRaises(storage.LocalError):
+                self.command("check")
+            with self.assertRaisesRegex(ValueError, "Нет прерванного"):
+                self.command("recover")
+        for usage in ([enough, empty], [enough, enough, empty]):
+            with patch("vless.storage.shutil.disk_usage", side_effect=usage):
+                with self.assertRaisesRegex(storage.LocalError, "отката"):
+                    self.command()
+            self.assertEqual(core.current(self.base), old)
+            self.assertFalse((self.base / core.PENDING).exists())
+            self.assertFalse(self.called)
 
     def test_job_lifecycle(self):
         old = core.current(self.base)["sha256"]

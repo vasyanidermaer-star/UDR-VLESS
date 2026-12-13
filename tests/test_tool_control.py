@@ -43,6 +43,13 @@ class NetworkToolsTest(unittest.TestCase):
     def request(self, action, fields, progress=lambda m: None):
         return tools.request(action, fields, progress, runtime=self.root)
 
+    def test_support_uses_only_fixed_local_checks(self):
+        with patch("vless.support.cached", return_value={"schema":1}) as report:
+            self.assertEqual(self.request("support", {}), {"schema":1})
+            with self.assertRaises(ValueError):
+                self.request("support", {"unit":"other"})
+        report.assert_called_once_with("support", self.root)
+
     def test_isolated_socket_with_progress_and_fixed_targets(self):
         def tune(role, progress, profile):
             self.assertEqual((role, profile), ("extra1", "1"))

@@ -748,6 +748,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
+            self.assertEqual(self.call("/api/logs")[0], 403)
+            self.assertEqual(self.call("/api/support")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)
             self.assertEqual(self.call("/api/profiles/swap", {"id": "1", "rail": "wgclt2"})[0], 403)
             fields = {"id": "1", "rail": "wgclt2", "role": "main", "seconds": 300}
@@ -762,6 +764,25 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/session/revoke", {"id": session["id"]})[0], 200)
         self.cookie = operator_cookie
         self.assertEqual(self.call("/api/status")[0], 401)
+
+    def test_admin_support_and_event_fallback(self):
+        for endpoint in ("/api/logs", "/api/support"):
+            self.assertEqual(self.call(endpoint)[0], 401)
+        self.login()
+        with patch("vless.profile_control.request", side_effect=OSError("private")) as call:
+            code, data = self.call("/api/logs")
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(data)["journal"])
+            self.assertIn(b"login", data)
+            self.assertNotIn(b"private", data)
+            call.assert_called_once_with("journal", {}, timeout=6)
+        with patch("vless.support.cached", return_value={"schema":1}) as action:
+            self.assertEqual(json.loads(self.call("/api/support")[1]), {"schema":1})
+            action.assert_called_once_with("support", self.dir)
+            action.side_effect = ValueError("private")
+            code, data = self.call("/api/support")
+            self.assertEqual(code, 503)
+            self.assertNotIn(b"private", data)
 
     def test_accounting_and_event_view_require_authentication(self):
         for path in ("/api/events", "/api/traffic/7"):

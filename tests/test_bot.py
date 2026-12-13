@@ -28,6 +28,17 @@ def event(chat=OWNER, text="/status", kind="private"):
 
 
 class BotTest(unittest.TestCase):
+    def test_log_only_first_outage_and_recovery(self):
+        from unittest.mock import Mock
+        stop = Mock()
+        stop.is_set.side_effect = [False] * 4 + [True]
+        with patch.object(bot, "access", return_value={"id":1}), patch.object(bot, "Bot") as worker, \
+                patch.object(bot, "poll", side_effect=[OSError(), OSError(), None, None]):
+            worker.return_value.target = {"id":1}
+            bot.run(stop, self.root, self.root)
+        rows = [r for r in bot.events.recent(directory=self.root) if r["operation"] == "poll"]
+        self.assertEqual([r["ok"] for r in rows], [True, False])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

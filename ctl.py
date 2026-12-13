@@ -476,11 +476,17 @@ def argument_parser():
     audit = sub.add_parser("audit", help="Проверить программу, процессы, TUN, защиту и права файлов")
     audit.add_argument("--json", action="store_true", help="Вывести результат в JSON")
     audit.add_argument("--history-stdin", action="store_true", help="Проверить переданную историю на ссылки VLESS")
+    sub.add_parser("support", help="Диагностика для обращения в поддержку в JSON без адресов и текстов событий")
     watch = sub.add_parser("dashboard", help="Интерактивная SSH-панель состояния")
     watch.add_argument("--page", choices=(*dashboard.PAGES, "all"), help="Открыть выбранный экран")
     watch.add_argument("--once", action="store_true", help="Показать один снимок и завершить")
     log = sub.add_parser("events", help="События панели, CLI и переключений")
-    log.add_argument("--limit", type=int, default=50)
+    log.add_argument("--limit", type=int, default=None)
+    log.add_argument("--system", action="store_true", help="Включить события служб и статистику")
+    log.add_argument("--source", choices=(*events.ORIGINS, "controller", "web", "updates", "core"))
+    log.add_argument("--level", choices=("ok", "warning", "error", "info"))
+    log.add_argument("--profile", choices=chain.SLOTS)
+    log.add_argument("--hours", type=int, choices=(1, 24, 168))
     lan = sub.add_parser("clients", help="Устройства LAN и исключения по MAC")
     client_actions = lan.add_subparsers(dest="action", required=True)
     client_actions.add_parser("list").add_argument("--search", default="")
@@ -789,8 +795,21 @@ def dispatch(args):
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(host_audit.lines(result)))
         if not result["ok"]:
             raise SystemExit(1)
+    elif args.cmd == "support":
+        from vless import support
+        print(json.dumps(support.report(BASE, config.RUN), indent=2, allow_nan=False))
     elif args.cmd == "events":
-        print(json.dumps(events.recent(args.limit), indent=2, ensure_ascii=False))
+        if args.system or args.source or args.level or args.profile or args.hours:
+            from vless import support
+            view = support.select(support.feed(BASE, support.journal()), source=args.source, level=args.level,
+                                  profile=args.profile, hours=args.hours)
+            if args.limit is not None:
+                config.integer(args.limit, 1, 200, "Число событий")
+                view["limited"] |= len(view["events"]) > args.limit
+                view["events"] = view["events"][:args.limit]
+        else:
+            view = events.recent(50 if args.limit is None else args.limit, BASE)
+        print(json.dumps(view, indent=2, ensure_ascii=False))
     elif args.cmd in ("setup", "rebind"):
         setup(args)
     elif args.cmd == "rail":

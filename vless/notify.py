@@ -5,7 +5,7 @@ import re
 import secrets
 import time
 
-from . import chain, config, delivery, integrations, profiles, reports, routeconfig
+from . import chain, config, delivery, events, integrations, profiles, reports, routeconfig
 
 FILE = "notifications.json"
 QUEUE = "notification-queue.json"
@@ -288,6 +288,8 @@ def send_one(base, runtime, now, *, deliver=delivery.send):
             job["due"] = now + max(retry, min(3600, 30 * 2**min(7, job["tries"] - 1)))
             state["jobs"].append(job)
         config.save(base / QUEUE, state)
+    # This origin is never routed back into the delivery queue.
+    events.record("notify", "delivery." + kind, outcome == "ok", directory=base)
     return True
 
 

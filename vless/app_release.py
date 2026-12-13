@@ -4,7 +4,7 @@ import json
 import re
 import tarfile
 
-from . import core_release, package
+from . import core_release, package, storage
 
 REPO = "vasyanidermaer-star/UDR-VLESS"
 API = "https://api.github.com/repos/" + REPO + "/"
@@ -27,6 +27,8 @@ def _fetch(root, file, url, devices, limit=4 * MIB):
 def _json(root, file, url, devices):
     try:
         return json.loads(_fetch(root, file, url, devices).read_bytes())
+    except storage.LocalError:
+        raise
     except (ValueError, RecursionError):
         raise ValueError("Не удалось получить сведения о выпуске UDR-VLESS.") from None
 

@@ -16,9 +16,9 @@ FIELDS = {
     "speed": {"profile", "role", "streams", "mib"}, "mtu": {"profile", "role", "confirm"},
     "subscription-set": {"name", "url", "path"}, "subscription-refresh": {"name"},
     "subscription-check": {"node", "profile"},
-    "verify-vps": {"link", "wan"},
+    "verify-vps": {"link", "wan"}, "support": set(),
 }
-TIMEOUT = {"mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
+TIMEOUT = {"support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
            "subscription-set": 75, "subscription-refresh": 75, "subscription-check": 55}
 UNAVAILABLE = "Контроллер не подтвердил сетевую проверку. Проверьте службу udr-vless."
 
@@ -41,6 +41,9 @@ def validate(action, fields):
 
 def execute(action, fields, progress, base):
     validate(action, fields)
+    if action == "support":
+        from . import support
+        return support.cached("support", base)
     if action == "subscription-set":
         subscriptions.set_source(fields["name"], fields["url"], fields["path"], base)
         return {}

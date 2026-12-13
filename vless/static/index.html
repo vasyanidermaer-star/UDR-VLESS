@@ -539,6 +539,20 @@
             <button id="tool-start" type="submit" disabled>Запустить</button>
             <pre id="tool-result" role="status"></pre>
           </form>
+          <details class="box tuning" id="support-panel">
+            <summary>Диагностика для поддержки</summary>
+            <p>Проверка служб, маршрутов и каналов. В отчёте нет адресов, имён устройств, ключей и текстов журналов. Файл остаётся у вас.</p>
+            <div class="row actions">
+              <button type="button" id="support-run">Собрать отчёт</button>
+              <button type="button" class="quiet" id="support-download" disabled>Скачать отчёт JSON</button>
+            </div>
+            <p id="support-status" role="status"></p>
+            <div id="support-results"></div>
+            <details id="support-preview" hidden>
+              <summary>Просмотреть JSON перед отправкой</summary>
+              <pre id="support-json"></pre>
+            </details>
+          </details>
           <div class="box tuning page-jump" id="domain-jump">
             <h2>Проверка домена</h2>
             <button id="domain-routes" type="button" class="quiet">Открыть проверку маршрута</button>
@@ -626,8 +640,24 @@
         <section id="page-logs" class="page" hidden>
           <details class="box tuning" id="events-panel">
               <summary>Журнал действий</summary>
-              <div class="row"><button id="events-refresh" type="button" class="quiet">Обновить журнал</button></div>
-              <pre id="events-list"></pre>
+              <p>Последние 200 действий и до 120 записей служб за сутки. Вместо текста системного журнала показаны коды событий.</p>
+              <form id="events-filters" class="tuning-grid">
+                <label>Источник<select id="events-source"><option value="">Все источники</option></select></label>
+                <label>Уровень<select id="events-level"><option value="">Все уровни</option></select></label>
+                <label>Профиль<select id="events-profile"><option value="">Все профили</option></select></label>
+                <label>Период<select id="events-hours">
+                  <option value="">За всё время</option><option value="1">За час</option>
+                  <option value="24">За сутки</option><option value="168">За неделю</option>
+                </select></label>
+                <label>Операция<input id="events-find" type="search" maxlength="56" autocomplete="off" placeholder="switch, update, systemd"></label>
+                <button id="events-reset" type="reset" class="quiet">Сбросить фильтры</button>
+              </form>
+              <p id="events-info" role="status"></p>
+              <div class="row actions">
+                <button id="events-refresh" type="button" class="quiet">Обновить журнал</button>
+                <button id="events-download" type="button" class="quiet" disabled>Скачать выборку JSON</button>
+              </div>
+              <ul id="events-list"></ul>
             </details>
             <details id="switch-panel" class="box tuning"><summary>Последние переключения (до 50, за текущий запуск)</summary><pre id="switch-history"></pre></details>
         </section>

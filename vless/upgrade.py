@@ -15,7 +15,7 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
+from vless import events, storage, wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
@@ -227,18 +227,22 @@ def install_update(base, stage, units, *, health=False):
         before = selftest.report(base, config.RUN)
         if before["ok"]:
             baseline = {k: core._up(v) for k, v in before["profiles"].items() if v["enabled"]}
-    backup = backup_dir(base)
-    print("Резервная копия перед обновлением: " + str(backup), flush=True)
-    release = backup / "release"
-    release.mkdir(mode=0o700)
-    old_units = release / "units"
-    old_units.mkdir(mode=0o700)
     moved, deployed, unit_changes, stopped = [], [], [], []
     with (base / ".config.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Изменяются настройки UDR-VLESS. Завершите операцию и повторите обновление.") from None
+        # Old artifacts are renamed in place. Only state and a reinstallable
+        # application kit are copied. Recheck under the lock after staging.
+        names = STATE + (("app",) if (base / "app/install.sh").is_file() else ())
+        storage.backup(base, _entries(base, names))
+        backup = backup_dir(base)
+        print("Резервная копия перед обновлением: " + str(backup), flush=True)
+        release = backup / "release"
+        release.mkdir(mode=0o700)
+        old_units = release / "units"
+        old_units.mkdir(mode=0o700)
         try:
             # Downloads/verification are completed before entering this step.
             # Quiesce both services so the snapshot includes the last saved state.
@@ -323,6 +327,7 @@ def install_update(base, stage, units, *, health=False):
             except BaseException:
                 print("Автооткат не завершён. Прежние файлы и настройки находятся в " + str(backup),
                       file=sys.stderr, flush=True)
+            events.record("installer", "update", False, directory=base)
             raise
     # Retain a verified reinstall kit, excluding the previous Xray, CLI and units.
     # An unrecognized older layout is still upgradable and retains the settings snapshot.
@@ -336,6 +341,7 @@ def install_update(base, stage, units, *, health=False):
     except OSError:
         print("Прежние файлы программы оставлены в " + str(release), flush=True)
     print("Настройки, пароль admin, TLS и ключи SSH сохранены без изменений.", flush=True)
+    events.record("installer", "update", True, directory=base)
     print("Обновление завершено. Обновите страницу панели.", flush=True)
     return backup
 
@@ -356,7 +362,9 @@ def main():
         install_update(args.base, args.stage, args.units, health=args.base == config.BASE)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, KeyboardInterrupt) as exc:
         # Never echo arbitrary JSON, credentials, or config contents.
-        if isinstance(exc, (ValueError, RuntimeError)) and not isinstance(exc, (KeyError,)):
+        if storage.message(exc):
+            print(storage.message(exc), file=sys.stderr)
+        elif isinstance(exc, (ValueError, RuntimeError)) and not isinstance(exc, (KeyError,)):
             print("Ошибка обновления: " + str(exc)[:240], file=sys.stderr)
         else:
             print("Ошибка обновления. Проверьте локальную резервную копию и службы.", file=sys.stderr)

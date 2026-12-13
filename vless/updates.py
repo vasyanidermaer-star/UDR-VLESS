@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from . import app_release, app_restore, boot, config, core, core_release, package, upgrade, web_sessions
+from . import app_release, app_restore, boot, config, core, core_release, package, storage, upgrade, web_sessions
 
 FILE = "update-channel.json"
 CHANNELS = app_release.CHANNELS
@@ -99,6 +99,7 @@ def run(action="status", *, selected=None, version=None, sha256=None, via="auto"
                 raise ValueError("Укажите stable или candidate.")
             core._set(base, FILE, {"channel": selected})
             return status(base)
+        storage.prepare(base, metadata=action == "check")
         with tempfile.TemporaryDirectory(prefix=".release-", dir=base) as tmp:
             root = Path(tmp)
             if action == "rollback":
