@@ -218,6 +218,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"running": False})
             if not post and self.path == "/api/vps/job":
                 return self.reply(200, server.job.copy())
+            if not post and self.path == "/api/routing/router-preview":
+                try:
+                    return self.reply(200, profile_control.request("router-preview", {}, timeout=15))
+                except (OSError, ValueError):
+                    return self.reply(503, {"error": "Не удалось проверить назначения. Проверьте routing --router-preview по SSH."})
             if not post and self.path == "/api/routing/devices":
                 rows = clients.inventory(routecheck.devices(), directory=server.directory)
                 return self.reply(200, {"devices": rows})

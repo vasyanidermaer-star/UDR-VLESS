@@ -15,7 +15,7 @@ LOCAL6 = ("::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
 DEFAULT = dict(geoip_cn=True, geourl_cn=False, mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
                tunnel_domains="", direct_subnets="", tunnel_subnets="", tunnel_clients="",
-               devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto")
+               devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto", router_pbr="off")
 
 
 def words(value, limit=128, size=8192):
@@ -92,6 +92,8 @@ def normalize(value=None):
         raise ValueError("Маршрутизация: неверный режим.")
     if d["extra_mode"] not in ("all", "policy") or d["list_path"] not in ("auto", "tunnel", "direct"):
         raise ValueError("Маршрутизация: неверный режим подсетей или загрузки.")
+    if d["router_pbr"] not in ("off", "primary", "all"):
+        raise ValueError("Выберите профили PBR для трафика самого роутера.")
     if d["native_scope"] not in ("auto", "full"):
         raise ValueError("Маршрутизация: неверный режим PBR.")
     cc = sorted(set(x.lower() for x in words(d["countries"], 64)))
@@ -114,6 +116,10 @@ def normalize(value=None):
 
 
 def enabled(d):
+    return d["router_pbr"] != "off" or lan_enabled(d)
+
+
+def lan_enabled(d):
     return d["mode"] != "all" or any(d[x] for x in ("direct_domains", "tunnel_domains",
         "direct_subnets", "tunnel_subnets", "devices", "extra_subnets"))
 
