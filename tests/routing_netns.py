@@ -10,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import accounting, config, pbr, routing, routeconfig as policy, routelists, wan, wantrace
+from vless import accounting, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
 from test_routing import query, answer
 
 PY=sys.executable
@@ -26,9 +26,9 @@ def cmd(*args, capture=False, timeout=15):
 def server(marker):
     sockets=[]
     try:
-        for ip in IPS:
+        for ip, port in [(ip, 5300) for ip in IPS] + [("8.8.8.8", 443), ("4.2.2.2", 853)]:
             sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-            sock.bind((ip,5300))
+            sock.bind((ip,port))
             sockets.append(sock)
         print("READY",flush=True)
         while True:
@@ -40,12 +40,12 @@ def server(marker):
         for sock in sockets: sock.close()
 
 
-def client(ip,source):
+def client(ip,source,port=5300):
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         sock.settimeout(1.2)
         try:
             sock.bind((source,0))
-            sock.connect((ip,5300))
+            sock.connect((ip,int(port)))
             sock.sendall(b"test")
             print(sock.recv(1024).decode())
         except OSError as exc:
@@ -119,11 +119,11 @@ def router(lan,extra,wireguard,base):
             assert state["effective_mode"]==cfg["routing"]["mode"],state
         return state
 
-    def local_packet(ip, expected):
-        got = cmd(PY, SCRIPT, "client", ip, "0.0.0.0", capture=True, timeout=5).strip()
+    def local_packet(ip, expected, port=5300):
+        got = cmd(PY, SCRIPT, "client", ip, "0.0.0.0", str(port), capture=True, timeout=5).strip()
         if got != expected:
             for table, chain in (("mangle", "OUTPUT"), ("mangle", "UVS4M"), ("mangle", "UVS4D"),
-                                 ("filter", "UVS4G"), ("filter", "UVS4F"), ("nat", "POSTROUTING")):
+                                 ("mangle", "UVS4G"), ("mangle", "UVS4F"), ("nat", "POSTROUTING")):
                 subprocess.run(["iptables", "-t", table, "-nvxL", chain])
             subprocess.run(["ip", "-4", "route", "get", ip, "from", "192.0.2.1",
                             "mark", cfg["mark"].split("/")[0]])
@@ -161,6 +161,23 @@ def router(lan,extra,wireguard,base):
         apply("vlmain")
         local_packet("1.0.0.1", "MAIN")
         print("Router OUTPUT matches only explicit UniFi destinations and protects endpoints: OK",flush=True)
+        cloud = dns.normalized(dict(router=True, cloud=True, encrypted_ips="4.2.2.2"))
+        cmd("ipset", "create", dns.UISET, "hash:ip", "family", "inet", "timeout", "600")
+        cmd("ipset", "add", dns.UISET, "8.8.8.8")
+        with_cloud = (dns.OUTPUT_FILTER, dns.EGRESS, ("iptables", "mangle", "OUTPUT"))
+        for channel, result in (("vlmain", "MAIN"), ("vlbackup", "BACKUP"), (None, "BLOCK")):
+            apply(channel)
+            rules = dns._specs(cfg, cloud, [], channel, set())
+            for key in with_cloud:
+                dns._sync(key, rules[key])
+            local_packet("8.8.8.8", result, 443)
+            local_packet("4.2.2.2", result, 853)
+            local_packet("8.8.8.8", "WAN")
+        for key in reversed(with_cloud):
+            dns._sync(key, [])
+        cmd("ipset", "destroy", dns.UISET)
+        apply("vlmain")
+        print("UniFi cloud and encrypted DNS follow the final local egress: OK", flush=True)
         mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
         ask("1.1.1.1","MAIN")
@@ -300,7 +317,7 @@ def router(lan,extra,wireguard,base):
         ask("9.9.9.9","WAN","10.77.0.11")
         local_packet("1.0.0.1", "WAN")
         assert "UVS4M" not in cmd("iptables","-t","mangle","-S",capture=True)
-        assert "UVS4G" not in cmd("iptables","-t","filter","-S",capture=True)
+        assert "UVS4G" not in cmd("iptables","-t","mangle","-S",capture=True)
         assert "UVR4P" not in cmd("iptables","-t","mangle","-S",capture=True)
         assert "UBIOS_PREROUTING_PBR" in cmd("iptables","-t","mangle","-S",capture=True)
         print("Module disable restores native PBR and preserves unrelated chains: OK",flush=True)

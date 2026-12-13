@@ -7,7 +7,7 @@ import time
 from . import config, dnswire, pbr, profiles, routeconfig, routing
 
 OUTPUT = ("iptables", "mangle", "OUTPUT", "UVS4M", ("UVS4M", "UVS4D"))
-GUARD = ("iptables", "filter", "OUTPUT", "UVS4G", ("UVS4G", "UVS4F"))
+GUARD = ("iptables", "mangle", "POSTROUTING", "UVS4G", ("UVS4G", "UVS4F"))
 MAX_TERMS = 512
 
 
@@ -131,7 +131,8 @@ def rules(matches, exclude):
             guard.append(destination + " -o " + active + " -j RETURN")
         guard.append(destination + " -j DROP")
     return ({"UVS4M": common + ["-m conntrack --ctdir ORIGINAL -g UVS4D"], "UVS4D": mark},
-            {"UVS4G": common + ["-m conntrack --ctdir ORIGINAL -g UVS4F"], "UVS4F": guard})
+            {"UVS4G": ["-m addrtype ! --src-type LOCAL -j RETURN"] + common +
+                      ["-m conntrack --ctdir ORIGINAL -g UVS4F"], "UVS4F": guard})
 
 
 class Manager:
@@ -157,7 +158,8 @@ class Manager:
             if matches:
                 exclude = exclusions(cfg, entries, self.runtime, ips)
                 mark, guard = rules(matches, exclude)
-                # Independent OUTPUT guard must be present before any marks.
+                # OUTPUT still sees the initial device on some kernels. Check the
+                # final local egress after rerouting, before SNAT, and before marking.
                 self.chains.sync(GUARD, guard)
                 self.chains.sync(OUTPUT, mark)
             else:

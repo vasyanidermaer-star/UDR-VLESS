@@ -478,9 +478,9 @@ class Chains:
         # Mangle must come AFTER UniFi's marking. Guard must precede all
         # ordinary FORWARD decisions, but can follow our existing PBR block.
         def earlier(line):
-            return "udr-vless." in line or (parent == "OUTPUT" and "udr-vless-dns." in line)
+            return "udr-vless." in line or (parent == "POSTROUTING" and "udr-vless-dns." in line)
 
-        if table == "mangle":
+        if table == "mangle" and parent != "POSTROUTING":
             pos = len(parent_rows)-1
         else:
             pos = next((i for i,l in enumerate(parent_rows)
@@ -494,7 +494,7 @@ class Chains:
         for n in names:
             ops += ["-A " + n + " " + r for r in rules[n]]
         comment = "-m comment --comment " + tag + " -j " + hook
-        if table == "mangle":
+        if table == "mangle" and parent != "POSTROUTING":
             ops.append("-A " + parent + " " + comment)
         else:
             remaining = [l for i,l in enumerate(parent_rows) if i not in {j for j,_ in hooks}]

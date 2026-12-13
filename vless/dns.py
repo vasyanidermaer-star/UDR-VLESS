@@ -17,11 +17,13 @@ TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
 NO_BRIDGE = "No eligible UniFi LAN bridge."
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
+EGRESS = ("iptables", "mangle", "POSTROUTING")
 TUN_SOURCE = "198.18.253.0/30"
 PORT = wire.PORT
 CHAINS = (
     ("iptables", "filter", "INPUT"),
     OUTPUT_FILTER,
+    EGRESS,
     ("ip6tables", "filter", "OUTPUT"),
     ("ip6tables", "mangle", "PREROUTING"),
     ("iptables", "mangle", "FORWARD"),
@@ -105,7 +107,12 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
                       "-m conntrack --ctdir ORIGINAL" % (dest, TUN_SOURCE, proto, ports))
             if mark:
                 marks.append(prefix + " -j MARK --set-xmark " + cfg["mark"])
-            out.append(prefix + (" ! -o " + active if active else "") + " -j DROP")
+            # OUTPUT may still expose the initial WAN device even after a
+            # successful MARK. Check the mark here and the final device in
+            # POSTROUTING, restricted to local traffic before masquerading.
+            out.append(prefix + (" -m mark ! --mark " + cfg["mark"] if active else "") + " -j DROP")
+            rules[EGRESS].append("-m addrtype --src-type LOCAL " + prefix +
+                                 (" ! -o " + active if active else "") + " -j DROP")
     return rules
 
 
@@ -373,7 +380,7 @@ class Manager:
                 for key in CHAINS:
                     # Do not replace existing OUTPUT cloud safeguards before
                     # the replacement set is ready.
-                    if key not in (OUTPUT_FILTER, ("iptables", "mangle", "OUTPUT")):
+                    if key not in (OUTPUT_FILTER, EGRESS, ("iptables", "mangle", "OUTPUT")):
                         _sync(key, base_rules[key])
             retiring = set()
             if d["cloud"]:
@@ -391,7 +398,9 @@ class Manager:
             for key in CHAINS:
                 _sync(key, rules[key])
             if retiring:
-                _sync(OUTPUT_FILTER, _specs(cfg, d, bridges, active, protected)[OUTPUT_FILTER])
+                final = _specs(cfg, d, bridges, active, protected)
+                for key in (OUTPUT_FILTER, EGRESS):
+                    _sync(key, final[key])
                 for name in retiring:
                     pbr._run("ipset", "destroy", name)
             wanted = {(name, proto) for name in (bridges if d["intercept"] and d["intercept_target"] == "proxy" else [])

@@ -143,10 +143,11 @@ def _sync_chain(cmd, table, chain, tag, rules):
     """
     base = (cmd, "-w", "3", "-t", table)
     lines = [line for line in _run(*base, "-S", chain).splitlines() if line.startswith("-A ")]
-    # Только в mangle/FORWARD делим начало цепочки с DNS. Его блок
+    # В mangle/FORWARD и POSTROUTING делим начало цепочки с DNS. Его блок
     # DROP идёт первым, затем TCPMSS. Не пропускаем чужие правила
     # или разрывы между этими блоками после перенастройки UniFi.
-    after_dns = (cmd, table, chain) == ("iptables", "mangle", "FORWARD") and tag.startswith("udr-vless.")
+    after_dns = ((cmd, table) == ("iptables", "mangle") and chain in ("FORWARD", "POSTROUTING")
+                 and tag.startswith("udr-vless."))
     offset = 0
     head = 0
     old = []

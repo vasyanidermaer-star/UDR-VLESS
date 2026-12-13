@@ -94,7 +94,10 @@ class Policy(unittest.TestCase):
         self.assertIn("UDRVLESS_UI4", marks)
         self.assertIn("! -s 198.18.253.0/30", marks)
         out = " ".join(rules["iptables", "filter", "OUTPUT"])
-        self.assertIn("! -o vlbackup -j DROP", out)
+        self.assertIn("! --mark 0x21660000/0x3ffe0000 -j DROP", out)
+        self.assertNotIn("! -o vlbackup", out)
+        self.assertTrue(all("--src-type LOCAL" in rule and "! -o vlbackup -j DROP" in rule
+                            for rule in rules[dns.EGRESS]))
         off = dns._specs(cfg, d, ["br7"], None, {"8.8.8.8"})
         self.assertNotIn("! -o vlbackup", " ".join(off["iptables", "filter", "OUTPUT"]))
         self.assertTrue(all(not v for v in dns._specs(cfg, wire.normalize(), [], None, set()).values()))
@@ -255,6 +258,7 @@ class CloudRouting(unittest.TestCase):
         self.assertIsNone(mgr.active)
         self.assertEqual(self.rules[self.mark], {dns.UISET})
         self.assertIn(dns.UISET, self.rules[self.guard])
+        self.assertIn(dns.UISET, self.rules[dns.EGRESS])
         self.assertEqual(self.sets[dns.UISET], {"8.8.4.4"})
         self.fail_mark = False
         mgr.reconcile(self.cfg, "vlmain", [])
