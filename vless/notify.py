@@ -18,6 +18,7 @@ TAG = re.compile("[0-9a-f]{24}")
 ALERTS = {"cpu_pct": "Высокая загрузка CPU", "memory_pct": "Мало оперативной памяти",
           "temperature_c": "Высокая температура UDR", "conntrack_pct": "Мало свободных записей conntrack",
           "space": "Свободно менее 512 МиБ на /data", "forecast": "Место на /data может закончиться за 14 дней",
+          "lan_tso": "TSO IPv4 на проводном порту снова включён. Если VLESS замедлился, проверьте настройки LAN.",
           "workers": "Нет свежих данных по одному из включённых профилей VLESS",
           "vpn_subnets": "Маршрут выбранной VPN-подсети не подтверждён. Проверьте раздел «Маршрутизация».",
           "clock": "Часы не синхронизированы", "udr-vless": "Служба маршрутизации не активна",
@@ -300,7 +301,7 @@ def _host_observations(summary, now):
     active = set(summary["warnings"])
     checks = summary.get("checks", {})
     observed = {key: key in active for key in ALERTS}
-    for key in ("udr-vless", "udr-vless-web", "clock", "oom", "io", "vpn_subnets", "workers"):
+    for key in ("udr-vless", "udr-vless-web", "clock", "oom", "io", "vpn_subnets", "workers", "lan_tso"):
         if key not in checks and key not in active:
             observed.pop(key)  # disabled checks retire silently
         elif key in checks and checks[key] is None:
@@ -338,6 +339,8 @@ def _alert_text(key, failing):
         return slot + " · " + role + (" · канал недоступен" if failing else " · канал снова доступен")
     if key == "stale" and not failing:
         return "Показатели UDR снова обновляются"
+    if key == "lan_tso" and not failing:
+        return "TSO IPv4 для проводной LAN снова отключён"
     if key == "workers" and not failing:
         return "Все включённые профили VLESS передают свежие данные"
     if key == "vpn_subnets" and not failing:

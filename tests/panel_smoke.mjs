@@ -1,15 +1,12 @@
 // Production assets and a disposable Chrome profile. The only server is a local fixture.
 import assert from "node:assert/strict";
-import {spawn, execFileSync} from "node:child_process";
+import {execFileSync} from "node:child_process";
 import {once} from "node:events";
 import * as fs from "node:fs/promises";
 import {createServer} from "node:http";
-import {tmpdir} from "node:os";
-import {basename, dirname, join, resolve} from "node:path";
-import {setTimeout as delay} from "node:timers/promises";
+import {wait, withChrome} from "../tools/chrome_session.mjs";
 
 const windows = process.platform === "win32";
-const chromePath = windows ? "C:/Program Files/Google/Chrome/Application/chrome.exe" : "google-chrome";
 function english(file) {
   return execFileSync(windows ? "python" : "python3", ["-B", "-c",
     "import sys;from vless.localization import english;sys.stdout.buffer.write(english(sys.argv[1]))", file],
@@ -68,69 +65,8 @@ const server = createServer((req, res) => {
   res.end(bytes);
 });
 
-async function wait(test, description, attempts=120) {
-  let last;
-  for (let i=0; i<attempts; i++) {
-    try {
-      const result = await test();
-      if (result) return result;
-    } catch (error) { last = error; }
-    await delay(65);
-  }
-  throw Error("Timeout " + description, {cause:last});
-}
-
-const parent = resolve(tmpdir());
-const folder = await fs.mkdtemp(join(parent, "udr-panel-test-"));
-let browser, ws;
-try {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+async function verify({call, ev, errors}) {
   const home = "http://127.0.0.1:" + server.address().port;
-  browser = spawn(chromePath, ["--headless", "--disable-gpu", "--disable-background-networking",
-    "--disable-crash-reporter", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
-    "--user-data-dir=" + folder, "--remote-debugging-port=0", "about:blank"],
-    {stdio:["ignore","ignore","pipe"], windowsHide:true});
-  let log = "";
-  browser.stderr.setEncoding("utf8").on("data", data => { log = (log + data).slice(-1800); });
-  await once(browser, "spawn");
-  // Cold Ubuntu runners can spend tens of seconds in Chrome setup before opening CDP.
-  const port = await wait(async () => {
-    // Some Windows launchers hand off the profile to Chrome and exit with code 0.
-    if (browser.exitCode || browser.signalCode) return -1;
-    return Number((await fs.readFile(join(folder, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]);
-  }, "Chrome", 900).catch(error => { throw Error("Chrome startup failed: " + log, {cause:error}); });
-  assert.ok(port > 0, "Chrome stopped (" + (browser.signalCode || browser.exitCode) + "): " + log);
-  const tab = await wait(async () => (await (await fetch("http://127.0.0.1:" + port + "/json/list")).json())
-    .find(x => x.type === "page"), "browser tab");
-  ws = new WebSocket(tab.webSocketDebuggerUrl);
-  await once(ws, "open");
-  const pending = new Map(), errors = [];
-  let id = 0;
-  ws.addEventListener("message", event => {
-    const m = JSON.parse(event.data);
-    if (pending.has(m.id)) {
-      const reply = pending.get(m.id);
-      pending.delete(m.id);
-      if (m.error) reply.reject(Error(m.error.message));
-      else reply.resolve(m.result);
-    }
-    if (m.method === "Runtime.exceptionThrown") {
-      const info = m.params.exceptionDetails;
-      errors.push(info.exception?.description || info.text);
-    }
-  });
-  const call = (method, params={}) => new Promise((resolve, reject) => {
-    const seq = ++id;
-    pending.set(seq,{resolve,reject});
-    ws.send(JSON.stringify({id:seq, method, params}));
-  });
-  const ev = async expression => {
-    const value = await call("Runtime.evaluate", {expression, returnByValue:true, awaitPromise:true});
-    const error = value.exceptionDetails;
-    if (error) throw Error(error.exception?.description || error.text);
-    return value.result.value;
-  };
   const page = "document.querySelector('.page:not([hidden])')?.id";
   const loaded = name => wait(() => ev(page + "==='page-" + name + "' && !document.getElementById('logout').hidden"), name);
   const viewport = width => call("Emulation.setDeviceMetricsOverride",
@@ -241,20 +177,12 @@ try {
   assert.equal(await ev("el('dashboard').hidden"),true);
   assert.deepEqual(errors, []);
   console.log("Chrome passed: 9 sections, RU/EN, drafts, profiles, history, roles, first run, sign out");
+}
+try {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  await withChrome(verify);
 } finally {
-  if (ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({id:9900, method:"Browser.close"}));
-    await delay(400);
-  }
-  ws?.close();
-  if (browser?.pid && browser.exitCode === null && !browser.signalCode) {
-    const stopped = once(browser, "exit");
-    browser.kill();
-    await stopped;
-  }
   server.closeAllConnections();
   server.close();
-  if (dirname(folder) === parent && basename(folder).startsWith("udr-panel-test-")) {
-    await fs.rm(folder, {recursive:true, force:true, maxRetries:8, retryDelay:250});
-  }
 }

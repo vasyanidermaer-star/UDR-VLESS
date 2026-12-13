@@ -50,8 +50,33 @@ def enabled():
     for line in command("ethtool", "-k", LAN).splitlines():
         name, _, value = line.strip().partition(":")
         if name == FEATURE:
-            return value.split()[0] == "on"
+            fields = value.split()
+            if fields and fields[0] in ("on", "off"):
+                return fields[0] == "on"
+            break
     raise RuntimeError(f"{FEATURE} недоступен на {LAN}")
+
+
+def eligible():
+    """Only the live service knows its opt-out and the measured platform."""
+    try:
+        return affected()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def observation():
+    """Read the exact IPv4 feature. Never change it during a health check."""
+    try:
+        before = link_index()
+        if not before or not wired_lan():
+            return {}
+        value = enabled()
+        if before == link_index() and wired_lan():
+            return {"lan_tso": not value}
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return {"lan_tso": None}
 
 
 def set_feature(value):
@@ -64,7 +89,7 @@ def apply():
     if not affected() or not wired_lan():
         return
     index = link_index()
-    if index is None or not enabled():
+    if not index or not enabled() or link_index() != index or not wired_lan():
         return
     # Record ownership before touching the feature so systemd can undo it
     # even if the service fails to finish startup.
@@ -78,7 +103,7 @@ def restore():
         index = STATE.read_text().strip()
     except FileNotFoundError:
         return
-    if index and index == link_index() and not enabled():
+    if index and index == link_index() and wired_lan() and not enabled() and index == link_index():
         set_feature(True)
         print(f"UDR-VLESS: {FEATURE} восстановлен на {LAN}", flush=True)
     STATE.unlink()

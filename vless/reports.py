@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from . import chain, config, integrations, metrics, profiles, telemetry
+from . import chain, config, integrations, lanoffload, metrics, profiles, telemetry
 
 FILE = "router-observations.json"
 FOLDER = "router-reports"
@@ -90,6 +90,20 @@ def checks(base):
     return result
 
 
+def wired_lan_check(runtime, *, live=False):
+    """Use eligibility from the running service, including its systemd environment."""
+    state = _read(runtime / FILE)
+    stamp = state.get("time")
+    checks = state.get("checks")
+    if (type(stamp) is not int or not 0 <= time.time() - stamp <= 150
+            or not isinstance(checks, dict) or "lan_tso" not in checks):
+        return {}
+    value = checks["lan_tso"]
+    if live and type(value) is bool:
+        return lanoffload.observation()
+    return {"lan_tso": value if type(value) is bool else None}
+
+
 def vpn_check(base, runtime):
     """Check selected client routes from the current worker, without retaining any address."""
     try:
@@ -118,7 +132,7 @@ def warnings(latest, system, fill_days=None):
         alerts.append("space")
     elif _number(fill_days) and fill_days < 14:
         alerts.append("forecast")
-    for key in ("udr-vless", "udr-vless-web", "clock", "vpn_subnets", "workers"):
+    for key in ("udr-vless", "udr-vless-web", "clock", "vpn_subnets", "workers", "lan_tso"):
         if system.get(key) is False:
             alerts.append(key)
     for key in ("oom", "io"):
@@ -347,6 +361,7 @@ class Collector:
         self.system = {}
         self.last = -1e9
         self.unconfirmed = {}
+        self.check_lan = False
 
     def _workers(self, records, mono):
         # Wait for three consecutive missing minutes. Gaps and recovery of a
@@ -373,10 +388,16 @@ class Collector:
         values, records, table = observe(self.base, self.runtime)
         if mono - self.check_time >= 900:
             self.system = checks(self.base)
+            if self.base == config.BASE and self.runtime == config.RUN:
+                self.check_lan = lanoffload.eligible()
             self.check_time = mono
         bucket = self.state["hours"].setdefault(str(hour), {})
         accumulate(bucket, values, records, self.previous if 40 <= mono - self.last <= 90 else {})
         current = {**self.system, **vpn_check(self.base, self.runtime), **self._workers(records, mono)}
+        if self.check_lan:
+            current.update(lanoffload.observation())
+        elif self.check_lan is None:
+            current["lan_tso"] = None
         self.previous = records
         self.last = mono
         self.state.update(time=now, values=values, conntrack=table, checks=current)

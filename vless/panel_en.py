@@ -1,6 +1,8 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Обход TSO IPv4 на LAN ·": "Wired LAN IPv4 TSO workaround ·",
+    "На проводном порту switch0.1 включён TSO для IPv4. Если сайты через VLESS открываются медленно, сравните прямой доступ и SOCKS5.": "IPv4 TSO is on for wired port switch0.1. If VLESS pages load slowly, compare direct and SOCKS5 access.",
     "Нет свежих данных по одному из включённых профилей. Проверьте раздел «Обзор» и журнал службы.": "An enabled profile has stopped reporting. Check Overview and the service log.",
     "Данные профилей актуальны ·": "Profile data current ·",
     "Не подтверждён маршрут выбранной VPN-подсети. Проверьте интерфейсы в разделе «Маршрутизация».": "Could not confirm a selected VPN subnet route. Check the interfaces on the Routing page.",

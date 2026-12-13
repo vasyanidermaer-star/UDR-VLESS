@@ -98,6 +98,7 @@ EXPLANATIONS = {
     "io": ("ядро сообщало об ошибках хранилища за сутки", "udr-vless router"),
     "dns": ("есть ошибка DNS роутера", "udr-vless dns"),
     "routing": ("есть ошибка правил маршрутизации", "udr-vless drift"),
+    "lan_tso": ("на проводном порту снова включён TSO IPv4", "ethtool -k switch0.1"),
     "vpn_subnets": ("маршрут выбранной VPN-подсети не подтверждён", "udr-vless routing --discover-vpn"),
     "duplicates": ("повторяются правила UDR-VLESS", "udr-vless dedup"),
     "channel_state": ("нет стабильного снимка процесса Xray", "udr-vless dashboard --once"),
@@ -173,6 +174,9 @@ def inspect(full=False):
     report = selftest.report()
     if full:
         checks(report)
+    link = reports.wired_lan_check(config.RUN, live=full)
+    if link:
+        report.setdefault("system_checks", {}).update(link)
     findings = list(issues(report))
     report.update(findings=findings, first=findings[0] if findings else None,
                   ok=report["ok"] and not findings)
@@ -192,6 +196,9 @@ def explain(report):
                 parts.append(label + (" OK" if live.get(key) else " —"))
             lines.append(" · ".join(parts))
     if "system_checks" in report:
+        if report["system_checks"].get("lan_tso") is not None:
+            state = "отключён" if report["system_checks"]["lan_tso"] else "включён"
+            lines.append("Проводная LAN · TSO IPv4 на switch0.1 " + state)
         unknown = [key for key, ok in report["system_checks"].items() if ok is None]
         if unknown:
             lines.append("Нет данных · " + ", ".join(unknown))
