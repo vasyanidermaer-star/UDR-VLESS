@@ -1,4 +1,5 @@
 """Read-only device discovery and IPv4 route inspection."""
+import fcntl
 import ipaddress
 import json
 import re
@@ -7,7 +8,9 @@ import shlex
 import subprocess
 import time
 
-from . import config, dnswire, pbr, routeconfig as policy, routing
+from . import chain, clients, config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
+
+TRACE_HOPS = 24
 
 
 def devices():
@@ -16,14 +19,15 @@ def devices():
     for r in rows:
         try:
             mac, ip, iface = r["lladdr"].lower(), str(ipaddress.IPv4Address(r["dst"])), r["dev"]
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError, AttributeError):
             continue
-        if not policy.MAC.fullmatch(mac) or not re.fullmatch(r"br[0-9]{1,10}", iface):
+        if not isinstance(iface, str) or not policy.MAC.fullmatch(mac) or not re.fullmatch(r"br[0-9]{1,10}", iface):
             continue
         out[mac] = dict(mac=mac, ip=ip, interface=iface)
         if len(out) >= 256:
             break
-    return sorted(out.values(), key=lambda row: (row["interface"], ipaddress.IPv4Address(row["ip"])))
+    ordered = sorted(out.values(), key=lambda row: (row["interface"], ipaddress.IPv4Address(row["ip"])))
+    return clients.attach_names(ordered)
 
 
 def contains(name, addr, depth=0):
@@ -86,7 +90,10 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
     sets = routing.set_names() if policy.enabled(d) and ready else set()
     addresses = resolve(domain)
     selected = policy.device_map(d["devices"]).get(mac.lower())
-    extra = bool(src and any(src in ipaddress.IPv4Network(n) for n in d["extra_subnets"].split()))
+    sources = policy.vpn_sources(d["extra_subnets"])
+    extra = [net for net in sources if src and src in ipaddress.IPv4Network(net)]
+    pinned = any(sources[net] for net in extra)
+    unresolved = bool(extra and all(net in (state.get("missing") or []) for net in extra))
     rows = []
     keep = routing.read_keep(cfg, sets) if ready and state.get("effective_mode") != "all" else None
     for ip in addresses:
@@ -95,7 +102,14 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
         if ready:
             if any(addr in net for net in policy.LOCAL4):
                 action, reason = "direct", "локальная сеть"
-            elif selected:
+            elif unresolved:
+                reason = ("Для VPN-подсети нет подтверждённого маршрута. "
+                          "На входе WireGuard Server и Teleport действует блокировка."
+                          if pinned else "Для VPN-подсети не удалось подтвердить интерфейс.")
+                rows.append(dict(ip=ip, requested="vpn", effective="blocked" if pinned else "unknown",
+                                 interface=None, reason=reason))
+                continue
+            elif selected and not pinned:
                 action, reason = selected, "ручное правило MAC"
             elif extra and d["extra_mode"] == "all":
                 action, reason = "vpn", "подсеть VPN-сервера: весь интернет"
@@ -110,6 +124,13 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
                 listset = state.get("listset")
                 if keep and any(matches_term(term, ip) for term in keep):
                     reason = "явное назначение UniFi PBR"
+                elif (keep is not None and policy.use_domains(d) and
+                      state.get("cn_ready") and routing.CN4 in sets
+                      and contains(routing.CN4, ip)):
+                    action = "direct" if d["mode"] == "geoip" else "vpn"
+                    reason = "Geo URL CN"
+                elif keep is not None and d["mode"] == "only_countries" and not policy.list_sources(d):
+                    action, reason = "direct", "вне Geo URL CN"
                 elif listset in sets and keep is not None:
                     hit = contains(listset, ip)
                     mode = state.get("effective_mode")
@@ -130,31 +151,59 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
 
 
 def request_check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN, timeout=22):
+    return _request("domain", validate(domain, mac, source), directory, runtime, timeout)
+
+
+def _trace_args(profile, role):
+    if profile not in ("primary", *profiles.IDS) or role not in chain.ROLES:
+        raise ValueError("Проверьте профиль и канал.")
+    return {"profile": profile, "role": role}
+
+
+def request_trace(profile, role, directory=config.BASE, runtime=config.RUN, timeout=40):
+    return _request("trace", _trace_args(profile, role), directory, runtime, timeout)
+
+
+def _request(kind, args, directory, runtime, timeout):
     """Submit a bounded read-only check to the existing privileged controller.
 
     The web service retains an empty CapabilityBoundingSet and read-only /run.
     Only the data-directory mailbox is writable by the web service.
     """
-    args = validate(domain, mac, source)
     token = secrets.token_hex(16)
     request = directory / "route-check-request.json"
-    config.save(request, {"token": token, "created": time.time(), "args": args})
-    try:
-        until = time.monotonic() + timeout
-        while time.monotonic() < until:
-            reply = config.read(runtime / "route-check-result.json", {})
-            if reply.get("token") == token:
-                if "error" in reply:
-                    raise ValueError(reply["error"])
-                return reply["result"]
-            time.sleep(.15)
-        raise ValueError("Контроллер не ответил на диагностику. Проверьте udr-vless или выполните команду domain через SSH.")
-    finally:
+    with (directory / ".route-check.lock").open("a") as lock:
         try:
-            if config.read(request, {}).get("token") == token:
-                request.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Дождитесь завершения текущей диагностики маршрута.") from None
+        config.save(request, {"token": token, "created": time.time(), "kind": kind, "args": args})
+        try:
+            until = time.monotonic() + timeout
+            while time.monotonic() < until:
+                reply = config.read(runtime / "route-check-result.json", {})
+                if isinstance(reply, dict) and reply.get("token") == token:
+                    if "error" in reply:
+                        raise ValueError(reply["error"])
+                    return reply["result"]
+                time.sleep(.15)
+            raise ValueError("Контроллер не ответил на диагностику. Проверьте службу udr-vless.")
+        finally:
+            try:
+                if config.read(request, {}).get("token") == token:
+                    request.unlink(missing_ok=True)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
+def _run_request(job, directory, runtime):
+    args = job.get("args")
+    if isinstance(args, dict):
+        if job.get("kind") == "trace" and set(args) == {"profile", "role"}:
+            return wantrace.trace(**_trace_args(**args), max_hops=TRACE_HOPS, directory=directory)
+        if job.get("kind", "domain") == "domain" and set(args) == {"domain", "mac", "source"}:
+            return check(directory=directory, runtime=runtime, **args)
+    raise ValueError("Неверные параметры диагностики.")
 
 
 def serve_requests(stop, directory=config.BASE, runtime=config.RUN):
@@ -170,14 +219,11 @@ def serve_requests(stop, directory=config.BASE, runtime=config.RUN):
                 previous = token
                 reply = {"token": token}
                 try:
-                    args = job.get("args")
-                    if not isinstance(args, dict) or set(args) != {"domain", "mac", "source"}:
-                        raise ValueError("Неверные параметры диагностики.")
-                    reply["result"] = check(directory=directory, runtime=runtime, **args)
+                    reply["result"] = _run_request(job, directory, runtime)
                 except (ValueError, TypeError):
-                    reply["error"] = "Неверные параметры или не удалось прочитать конфигурацию маршрутизации."
+                    reply["error"] = "Проверьте параметры диагностики и настройки выбранного профиля."
                 except (OSError, RuntimeError, subprocess.SubprocessError):
-                    reply["error"] = "Не удалось прочитать маршруты или ipset. Проверьте состояние контроллера."
+                    reply["error"] = "Диагностика не завершилась. Проверьте состояние контроллера."
                 if not stop.is_set():
                     config.save(runtime / "route-check-result.json", reply)
         except (OSError, ValueError, AttributeError, TypeError):

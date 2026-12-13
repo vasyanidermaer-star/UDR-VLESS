@@ -112,6 +112,54 @@ class Transport(unittest.TestCase):
                 ssh.deploy(dict(SPEC, fingerprint=host_key(b"b")[0]), self.base, SCRIPT)
             run.assert_not_called()
 
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_audit_uses_same_pinned_transport(self, discover):
+        with patch.object(ssh, "_execute", return_value=(0, b'{"audit": {}}')) as execute:
+            self.assertEqual(ssh.deploy(SPEC, self.base, SCRIPT, action="audit"), {"audit": {}})
+            args = execute.call_args.args[0]
+            self.assertEqual(args[-3:], ["audit", str(SPEC["port"]), SPEC["sni"]])
+            self.assertIn("-oStrictHostKeyChecking=yes", args)
+            self.assertNotIn(SPEC["password"], str(args))
+            with self.assertRaises(ValueError):
+                ssh.deploy(SPEC, self.base, SCRIPT, action="unknown")
+            execute.assert_called_once()
+
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_protection_uses_only_the_pinned_endpoint_and_key_authentication(self, discover):
+        spec = dict(SPEC, password="")
+        key = ssh._folder(self.base) / "id_ed25519"
+        key.write_bytes(b"synthetic-key")
+        key.chmod(0o600)
+        with patch.object(ssh, "_execute", return_value=(0, b'{"protection":{}}')) as execute:
+            for current, action, expected in ((SPEC, "protect-check", ""), (spec, "protect", ""),
+                                              (spec,"protect-check", "b"*64), (spec,"protect", "a;bad")):
+                with self.assertRaises(ValueError):
+                    ssh.deploy(current, self.base, SCRIPT, action=action, expected=expected)
+            execute.assert_not_called()
+            for action, expected in (("protect-check", ""), ("protect","c"*64)):
+                self.assertEqual(ssh.deploy(spec, self.base, SCRIPT, action=action, expected=expected), {"protection":{}})
+                cmd, _, script, pw = execute.call_args.args
+                self.assertEqual(pw, b"")
+                self.assertEqual(script, SCRIPT)
+                self.assertEqual(cmd[-6:], ["protect", "2222", expected or "-", "443", spec["sni"],
+                                            '"${SSH_CONNECTION##* }"'])
+                self.assertIn("-oBatchMode=yes", cmd)
+                self.assertIn("-oStrictHostKeyChecking=yes", cmd)
+                self.assertNotIn("synthetic-key", str(cmd))
+
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_maintenance_metadata_is_strict_and_secret_free(self, discover):
+        with patch.object(ssh, "_execute", return_value=(0, b'{"trial":{}}')) as execute:
+            params = dict(action="rotate", transaction="a" * 32, expected="b" * 64)
+            for value in (dict(params, transaction="a;bad"), dict(params, expected="c" * 65)):
+                with self.assertRaises(ValueError):
+                    ssh.deploy(SPEC, self.base, SCRIPT, **value)
+            self.assertFalse(execute.called)
+            self.assertEqual(ssh.deploy(SPEC, self.base, SCRIPT, **params), {"trial": {}})
+            args = execute.call_args.args[0]
+            self.assertEqual(args[-6:], ["maintain", "rotate", "a" * 32, "b" * 64, str(SPEC["port"]), SPEC["sni"]])
+            self.assertNotIn(SPEC["password"], str(args))
+
     def test_no_injection_or_raw_remote_errors(self):
         with patch("vless.ssh._execute") as run:
             for change in (dict(ip="-oProxyCommand=cmd"), dict(user="x;id"), dict(sni="a.org\nid"),
