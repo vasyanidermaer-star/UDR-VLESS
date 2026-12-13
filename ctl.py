@@ -210,7 +210,10 @@ def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None):
     else:
         if admin_password is not None:
             raise ValueError("Уже есть пароль панели. Замена через файл ответов запрещена.")
-        web._Auth(BASE)  # Reject an unreadable password record before installation.
+        from vless import web_sessions
+        # A preflight has no live TLS origin and must never open the session store.
+        access.identities(BASE)
+        web_sessions.policy(BASE)
     if (old.get("bind") != bind or not (BASE / "web.crt").exists() or not (BASE / "web.key").exists()
             or subprocess.call(["openssl", "x509", "-noout", "-in", str(BASE / "web.crt"),
                                 "-checkend", "86400"], stdout=subprocess.DEVNULL) != 0):

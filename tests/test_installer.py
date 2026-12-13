@@ -139,6 +139,22 @@ class FirstInstall(unittest.TestCase):
         self.assertFalse(list(self.base.glob(".web-*")))
 
     @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
+    def test_existing_login_is_untouched_by_cancelled_preflight(self):
+        from vless import web_sessions
+        self.args.vps = False
+        with patch.object(ctl, "secret", return_value="example-password"):
+            ctl.setup(self.args)
+        session = web_sessions.path(self.base)
+        session.parent.mkdir(mode=0o700, exist_ok=True)
+        session.write_bytes(b"existing-session")
+        self.args.web = "192.168.10.2"
+        self.args.vps = True
+        self.vps.side_effect = ValueError("cancelled")
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            ctl.setup(self.args)
+        self.assertEqual(session.read_bytes(), b"existing-session")
+
+    @unittest.skipUnless(shutil.which("openssl"), "TLS test needs openssl")
     def test_new_address_keeps_old_panel_on_setup_and_publish_failures(self):
         self.args.vps = False
         with patch.object(ctl, "secret", return_value="example-password"):
