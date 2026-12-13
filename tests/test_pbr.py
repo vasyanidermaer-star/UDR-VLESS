@@ -1,4 +1,5 @@
 """Проверки PBR без root и без изменений маршрутов машины, запускающей тесты."""
+import json
 import shlex
 import subprocess
 import unittest
@@ -323,6 +324,24 @@ class PBRTest(unittest.TestCase):
         self.assertTrue(self.r.guarded())
         pbr.cleanup(CFG)
         self.assertEqual(self.r.routes, initial)
+
+
+class KernelRouteTest(unittest.TestCase):
+    def test_only_exact_router_address_can_skip_the_first_route_probe(self):
+        cfg = {"table": 179, "mark": "0x200000/0x3ffe0000"}
+        local = dict(type="2", dst="192.0.2.1", table="255", dev="wan0")
+        expected = dict(dst="default", table="179", protocol=pbr.PROTO, dev="vlmain", metric=pbr.METRIC)
+        with patch.object(pbr, "_run", side_effect=[json.dumps([r]) for r in (local, expected)]) as cmd:
+            self.assertTrue(pbr.effective_route(cfg, "vlmain"))
+            self.assertIn("198.51.100.1", cmd.call_args.args)
+        for bad in (dict(local, type="6"), dict(local, table=179), dict(local, dst="192.0.2.0/24"),
+                    dict(expected, dev="wan0"), dict(expected, table=254), dict(expected, type="blackhole")):
+            with patch.object(pbr, "_run", return_value=json.dumps([bad])) as cmd:
+                self.assertFalse(pbr.effective_route(cfg, "vlmain"))
+                self.assertEqual(cmd.call_count, 1)
+        with patch.object(pbr, "_run", side_effect=[json.dumps([r]) for r in
+                          (local, dict(local, dst="198.51.100.1"))]):
+            self.assertFalse(pbr.effective_route(cfg, "vlmain"))
 
 
 class CommandTest(unittest.TestCase):

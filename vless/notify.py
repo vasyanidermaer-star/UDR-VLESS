@@ -194,8 +194,9 @@ def on_event(item, base):
         reason_text = {"loss": "ошибки HTTPS", "quality": "задержка", "routing": "проверка PBR",
                        "preferred": "возврат на приоритетный", "available": "канал доступен",
                        "temporary": "временный приоритет", "manual": "ручной выбор", "restart": "перезапуск",
+                       "test": "проверка переключения",
                        "emergency": "все туннели недоступны", "unavailable": "отказ канала"}.get(reason, "переключение")
-        level = ("critical" if channel in ("blocked", "wan") else "info" if reason in ("temporary", "restart")
+        level = ("critical" if channel in ("blocked", "wan") else "info" if reason in ("temporary", "restart", "test")
                  else "warning" if reason in ("quality", "loss", "unavailable", "routing") else "ok")
         enqueue(level, operation, label + " · " + text + " · " + reason_text, slot, base)
     elif item["origin"] == "monitor" and operation.startswith("restart."):

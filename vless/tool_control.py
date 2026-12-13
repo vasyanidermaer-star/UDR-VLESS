@@ -1,6 +1,7 @@
 """Fixed network operations for the capability-free panel, separate from the failover thread."""
 import json
 import os
+import re
 import socket
 from socketserver import StreamRequestHandler
 import struct
@@ -11,6 +12,7 @@ from . import bench, bulkcheck, chain, config, diagnostics, probes, profile_cont
 
 SOCKET = "network-tools.sock"
 FIELDS = {
+    "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
     "ping": {"profile", "role"}, "bulk": set(),
     "speed": {"profile", "role", "streams", "mib"}, "mtu": {"profile", "role", "confirm"},
@@ -29,6 +31,11 @@ def validate(action, fields):
         raise ValueError("Неверная сетевая операция.")
     if "role" in fields and (fields["role"] not in chain.ROLES or fields["profile"] not in chain.SLOTS):
         raise ValueError("Проверьте профиль и канал.")
+    if action in ("switch-check", "switch-test") and fields["profile"] not in chain.SLOTS:
+        raise ValueError("Проверьте профиль и канал.")
+    if action == "switch-test" and (not isinstance(fields["ticket"], str)
+                                    or not re.fullmatch("[0-9a-f]{24}", fields["ticket"])):
+        raise ValueError("Повторите проверку готовности.")
     if action == "speed" and (type(fields["streams"]) is not int or fields["streams"] not in bench.STREAMS
                               or type(fields["mib"]) is not int or fields["mib"] not in bench.SIZES):
         raise ValueError("Проверьте объём теста и число соединений.")
@@ -41,6 +48,11 @@ def validate(action, fields):
 
 def execute(action, fields, progress, base):
     validate(action, fields)
+    if action in ("switch-check", "switch-test"):
+        from . import switch_trial
+        if action == "switch-check":
+            return switch_trial.preview(fields["profile"])
+        return switch_trial.run(fields["profile"], fields["ticket"], progress)
     if action == "support":
         from . import support
         return support.cached("support", base)

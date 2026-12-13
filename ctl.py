@@ -398,12 +398,15 @@ def argument_parser():
     diagnosis = sub.add_parser("diagnose", help="Найти первую проблему и подсказать следующую команду")
     diagnosis.add_argument("--full", action="store_true", help="Добавить сетевые и системные проверки")
     diagnosis.add_argument("--json", action="store_true", help="Вернуть обезличенный JSON")
+    failover = sub.add_parser("failover-test", help="Проверить готовность к переключению на резерв", allow_abbrev=False)
+    failover.add_argument("--profile", choices=chain.SLOTS, default="primary")
+    failover.add_argument("--switch", action="store_true", help="Перевести трафик на резерв. Соединения могут прерваться")
     stats = sub.add_parser("stats", help="Сводка работы каналов за период")
     scope = stats.add_mutually_exclusive_group()
     scope.add_argument("--days", type=int, choices=reports.PERIODS, default=1)
     scope.add_argument("--channels", action="store_true", help="За последние 24 часовых интервала по каждому каналу")
     for name, help_text in (("ip", "Внешний IPv4 через VLESS, по умолчанию скрыта вторая половина"),
-                            ("probe", "Проверить HTTPS, UDP DNS и наличие внешнего IPv4"),
+                            ("probe", "Проверить HTTPS, UDP DNS, DoH, MTU и наличие внешнего IPv4"),
                             ("ping", "HTTPS через VLESS или ICMP с резервом TCP через WAN"),
                             ("translate", "Время загрузки HTML translate.google.com через VLESS"),
                             ("mtu", "Текущий MTU или пробный подбор на неактивном канале")):
@@ -1204,6 +1207,13 @@ def dispatch(args):
         print(inspection.explain(result) if human else json.dumps(result, indent=2, ensure_ascii=False))
         if not result["ok"]:
             raise SystemExit(1)
+    elif args.cmd == "failover-test":
+        from vless import switch_trial
+        result = switch_trial.preview(args.profile)
+        ticket = result.pop("ticket")
+        if args.switch:
+            result = switch_trial.run(args.profile, ticket, lambda line: print(line, file=sys.stderr, flush=True))
+        print(json.dumps(dict(result, profile=args.profile, ok=True), indent=2))
     elif args.cmd in ("ip", "ping", "translate", "mtu", "probe"):
         from vless import probes, diagnostics as channel_tools
         if args.cmd == "ip":
@@ -1212,7 +1222,8 @@ def dispatch(args):
             role, _ = probes.selected(args.role, args.profile)
             result = channel_tools.diagnose(role, args.profile)
             result.update(profile=args.profile, role=role, external_ip=bool(result["external_ip"]))
-            result["ok"] = result["https_ms"] is not None and result["udp_dns"] and result["external_ip"]
+            result["ok"] = result["https_ms"] is not None and all(
+                result[k] for k in ("udp_dns", "doh", "external_ip", "mtu_ok"))
         elif args.cmd == "ping":
             result = probes.ping(args.role, args.profile, args.count)
         elif args.cmd == "translate":

@@ -192,16 +192,17 @@ class ToolScope(unittest.TestCase):
         with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)) as snap, \
                 patch.object(monitor, "probe_result", return_value=(321, ["tls_handshake", "secret"])), \
                 patch.object(diagnostics, "external_ip", return_value="192.0.2.5"), \
+                patch.object(diagnostics, "doh_probe", return_value=True), \
                 patch.object(diagnostics, "dns_probe", return_value=True):
             result = inspection._live(("1", "extra1"))
-            self.assertEqual(result, dict(https_ms=321, mtu_ok=True, udp_dns=True,
+            self.assertEqual(result, dict(https_ms=321, mtu_ok=True, udp_dns=True, doh=True,
                                           failed_stages=["tls_handshake"], external_ip=True))
             self.assertNotIn("192.0.", json.dumps(result))
             snap.side_effect = [((1, 2, self.generation), 0), ((1, 3, self.generation), 0)]
             self.assertEqual(inspection._live(("1", "extra1")), {"error": "channel_state"})
 
     def test_full_checks_only_enabled_channels_and_reports_action(self):
-        sample = dict(https_ms=10, udp_dns=False, external_ip=True, mtu_ok=False)
+        sample = dict(https_ms=10, udp_dns=False, doh=False, external_ip=True, mtu_ok=False)
         profile = dict(enabled=True, active="main", diagnosis={"causes": [], "channels": {"extra1": {}}})
         report = dict(ok=True, system_issues=[], profiles={"1": profile, "2": dict(profile, enabled=False, diagnosis={"causes": [], "channels": {"main": {}}})})
         with patch.object(inspection.selftest, "report", return_value=report), \
@@ -210,6 +211,7 @@ class ToolScope(unittest.TestCase):
             result = inspection.inspect(True)
             live.assert_called_once_with(("1", "extra1"))
             self.assertFalse(result["ok"])
+            self.assertIn("doh", [row["code"] for row in inspection.issues(result)])
             self.assertEqual(result["first"]["command"], "udr-vless probe extra1 --profile 1")
             result["system_issues"] = ["service"]
             self.assertEqual(next(inspection.issues(result))["code"], "service")

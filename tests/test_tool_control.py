@@ -43,6 +43,21 @@ class NetworkToolsTest(unittest.TestCase):
     def request(self, action, fields, progress=lambda m: None):
         return tools.request(action, fields, progress, runtime=self.root)
 
+    def test_switch_endpoint_is_profile_only_and_requires_a_bound_ticket(self):
+        ticket = "d" * 24
+        with patch("vless.switch_trial.preview", return_value={"ticket": ticket}) as preview, \
+                patch("vless.switch_trial.run", return_value={"mode": "switched"}) as switch:
+            for action, fields in (("switch-check", {"profile": "9"}), ("switch-check", {"profile": "1", "role": "main"}),
+                                   ("switch-test", {"profile": "1"}), ("switch-test", {"profile": "1", "ticket": "../x"}),
+                                   ("switch-test", {"profile": "1", "ticket": ticket, "target": "wan"})):
+                with self.assertRaises(ValueError):
+                    self.request(action, fields)
+            self.assertEqual(self.request("switch-check", {"profile":"1"}), {"ticket":ticket})
+            self.assertEqual(self.request("switch-test", {"profile":"1", "ticket":ticket}), {"mode":"switched"})
+            preview.assert_called_once_with("1")
+            self.assertEqual(switch.call_count, 1)
+            self.assertEqual(switch.call_args.args[:2], ("1", ticket))
+
     def test_support_uses_only_fixed_local_checks(self):
         with patch("vless.support.cached", return_value={"schema":1}) as report:
             self.assertEqual(self.request("support", {}), {"schema":1})

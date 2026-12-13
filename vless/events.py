@@ -101,6 +101,8 @@ def cli_action(args):
         return None
     if command == "clients" and args.action == "active":
         return None
+    if command == "failover-test" and not args.switch:
+        return None
     if command == "mtu" and not args.test:
         return None
     if command == "subscriptions" and args.action == "check":

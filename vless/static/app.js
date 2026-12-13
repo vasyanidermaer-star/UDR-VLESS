@@ -252,6 +252,10 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("page-select").value = page;
   el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
   if (page === currentPage && !focus) return;
+  if (currentPage === "tools" && page !== "tools") {
+    el("switch-password").value = "";
+    el("switch-apply").disabled = true;
+  }
   if (currentPage === "settings" && page !== "settings") el("access-panel").open = false;
   if (currentPage === "logs" && page !== "logs") el("events-panel").open = false;
   if (currentPage === "clients" && page !== "clients") el("active-clients-panel").open = false;
@@ -439,14 +443,14 @@ function showMetrics(data) {
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
   const reason = {emergency:"аварийный WAN без VLESS", loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
-    temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала",
+    temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала", test:"проверка переключения",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
     new Date(e.time * 1000).toLocaleString(locale) + "  " + (e.from || "нет") + " → " +
       (e.to || "блок") + " · " + (reason[e.reason] || e.preferred)
   ).join("\n") || "Нет событий.";
 }
-let toolTargets = {};
+let toolTargets = {}, switchPreview = null;
 function setToolTargets(targets) {
   toolTargets = targets;
   const select = el("tool-profile"), selected = select.value;
@@ -465,26 +469,36 @@ function toolButtons() {
   const secondary = slot === "primary" ? null : toolTargets[slot];
   channelOptions(el("tool-role"), secondary ? secondary.roles || ["main","backup"] : primaryRoles(latest));
   const role = el("tool-role").value;
-  el("tool-role-label").hidden = kind === "bulk";
+  const checkSwitch = kind === "switch-check";
+  el("tool-role-label").hidden = kind === "bulk" || checkSwitch;
+  const ready = checkSwitch && switchPreview?.profile === slot && !el("tools").hidden && !toolRunning;
+  el("switch-preview").hidden = !ready;
+  if (!ready) el("switch-password").value = "";
+  el("switch-apply").disabled = !ready || occupied() || !el("switch-password").value;
+  el("tool-start").textContent = checkSwitch ? "Проверить готовность" : "Запустить";
   el("tool-profile-label").hidden = kind === "bulk";
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
   const active = secondary ? secondary.active : roleByDevice(latest?.active);
   const activeOK = secondary ? secondary.active_ok : latest?.[active]?.ok;
   const channelReady = secondary ? secondary.enabled : latest?.[role]?.host;
-  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !channelReady) ||
+  el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !checkSwitch && !channelReady) ||
     (kind === "mtu" && (!active || active === role || !activeOK));
-  el("tool-hint").textContent = kind === "mtu" ?
+  el("tool-hint").textContent = checkSwitch ?
+    "Сначала проверим приоритетный канал, резерв и защиту маршрута. Трафик продолжит идти как обычно." :
+    kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
     kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый канал." :
     kind === "translate" ? "Три загрузки HTML translate.google.com на одном IPv4 через выбранный канал. Без cookies, перенаправлений и выполнения JavaScript. До 6 МиБ." :
     kind === "ping" ? "Три независимых запроса HTTPS через VLESS. Время включает TCP, TLS и ответ сервера." :
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
-    "UDP DNS проверяется запросом к 1.1.1.1:53, отдельно от HTTPS и внешнего IP.";
+    "Два DNS-запроса к 1.1.1.1 через выбранный канал. Отдельно проверяются UDP, DNS-over-HTTPS, внешний IPv4 и соответствие MTU настройке.";
 }
 function showTool(job) {
   toolRunning = Boolean(job.running);
+  if (switchPreview?.confirmation !== job.confirmation) el("switch-password").value = "";
+  switchPreview = job.ok && job.kind === "switch-check" && job.confirmation ? job : null;
   if (job.targets) {
     setToolTargets(job.targets);
     showOtherProfiles(job.targets);
@@ -496,8 +510,18 @@ function showTool(job) {
   let lines = [job.message || ""];
   if (job.profile && names[job.role] && !(r && job.kind === "trace")) lines.push((job.profile === "primary" ? "Основной профиль" :
     "Профиль " + job.profile) + " · " + names[job.role]);
+  if (r && ["switch-check", "switch-test"].includes(job.kind)) {
+    const route = (job.profile === "primary" ? "Основной профиль" : "Профиль " + job.profile) +
+      " · " + names[r.source] + " → " + names[r.target];
+    lines.push(route, r.mode === "switched" ? "Маршрут через резерв и защита PBR подтверждены." :
+      "Резерв готов. Рабочий маршрут не изменялся.",
+      "Проверок до перехода · " + r.cycles,
+      "Восстановление · " + r.recover + " с · минимальный интервал · " + r.min_dwell + " с");
+    el("switch-route").textContent = route;
+  }
   if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс"),
-    "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "Внешний IPv4: " + (r.external_ip || "не получен"));
+    "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "DoH · " + (r.doh ? "OK" : "нет подтверждения"),
+    "Внешний IPv4: " + (r.external_ip || "не получен"), "MTU · " + (r.mtu ?? "—") + (r.mtu_ok ? " · OK" : " · проверьте настройку"));
   if (r && job.kind === "ping") {
     lines.push("HTTPS · " + r.received + " из " + r.samples_ms.length,
       r.samples_ms.map(ms => ms == null ? "сбой" : ms + " мс").join(" · "));
@@ -759,6 +783,7 @@ function signedOut() {
   el("copies-panel").open = false; resetCopies();
   el("transfer-panel").open = false; el("transfer-form").reset();
   el("transfer-target").options.length = 2; resetTransfer();
+  switchPreview = null; el("switch-password").value = ""; el("switch-preview").hidden = true; el("switch-route").textContent = "";
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
@@ -3858,13 +3883,29 @@ el("tools").oninput = toolButtons;
 el("tools").onsubmit = async event => {
   event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
   const kind = el("tool-kind").value, role = el("tool-role").value;
-  const request = kind === "bulk" ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :
+  const request = kind === "switch-check" ? {kind, profile:el("tool-profile").value} :
+    kind === "bulk" ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :
     {kind,role,profile:el("tool-profile").value,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
   if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
+  await startTool(request);
+};
+el("switch-password").oninput = toolButtons;
+el("switch-apply").onclick = async () => {
+  toolButtons();
+  if (el("switch-apply").disabled) return;
+  const {profile, confirmation} = switchPreview;
+  const password = el("switch-password").value;
+  el("switch-password").value = "";
+  toolButtons();
+  if (!confirm(el("switch-route").textContent + "\n" + "Перевести трафик на резерв сейчас? Соединения могут прерваться.")) return;
+  await startTool({kind:"switch-test", profile, confirmation, confirm:true, password});
+};
+async function startTool(request) {
+  switchPreview = null;
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   el("tool-result").textContent="Запускаю…";
   try {if(await api("tools/start",request)) toolRunning=true;}
   catch(e){el("tool-result").textContent=e.message;}
   finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
-};
+}
 refresh();

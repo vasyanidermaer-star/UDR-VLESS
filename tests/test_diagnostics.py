@@ -1,3 +1,4 @@
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +19,32 @@ class DiagnosticsTest(unittest.TestCase):
              patch("vless.diagnostics.safe", return_value=None):
             with self.assertRaises(ValueError):
                 diagnostics.diagnose("main")
+
+    def test_doh_is_bound_and_checks_the_actual_question_and_record(self):
+        query = diagnostics._question()
+        answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + query[12:]
+        record = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\xc0\x00\x02\x01"
+        with patch.object(diagnostics, "_question", return_value=query), \
+                patch.object(diagnostics.subprocess, "run") as call:
+            with self.assertRaises(ValueError):
+                diagnostics.doh_probe("eth3")
+            call.assert_not_called()
+            call.return_value.returncode = 0
+            call.return_value.stdout = answer + record
+            self.assertTrue(diagnostics.doh_probe("vlr1e1"))
+            args = call.call_args.args[0]
+            self.assertEqual(call.call_args.kwargs["input"], query)
+            self.assertEqual(args[args.index("--interface")+1], "if!vlr1e1")
+            self.assertNotIn("-k", args)
+            self.assertNotIn("--location", args)
+            self.assertEqual(args[-1], "https://1.1.1.1/dns-query")
+            for bad in (b"", answer, answer + record[:-1], answer + record.replace(b"\xc0\x0c", b"\xc0\x14"),
+                        bytes([answer[0]^1]) + answer[1:] + record, answer.replace(b"example", b"changed") + record):
+                call.return_value.stdout = bad
+                self.assertFalse(diagnostics.doh_probe("vlmain"))
+            call.return_value.stdout = answer + record
+            call.return_value.returncode = 28
+            self.assertFalse(diagnostics.doh_probe("vlbackup"))
 
     def test_sampler_rates_and_reset(self):
         with patch("vless.telemetry.time.monotonic", side_effect=[1, 3, 5]), \

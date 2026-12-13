@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, restart, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
@@ -539,6 +539,7 @@ def run(profile=None):
     ips = []
     windows = {name: ProbeWindow() for name in names}
     last_trial = last_identity = last_repair = None
+    drill = switch_trial.Trial()
     last_restart = time.monotonic()
     worker_error = None
     published_ips = None
@@ -627,6 +628,7 @@ def run(profile=None):
                 measured = set()
                 requested = priority.current(runtime, generation, start, cfg)
                 repair = repair_token(runtime)
+                trial_job = switch_trial.pending(runtime, generation, start)
                 restart_role, last_restart = restart.take(runtime, generation, last_restart, start)
                 limits = checks(cfg)
                 if cfg.get("main") and (primary or cfg.get("enabled")):
@@ -654,7 +656,7 @@ def run(profile=None):
                         last_trial = test_token
                     latency, probe_failures, measured = measure_pair(
                         pool, tunnels, configs, windows, last_active if last_active in names else None, start,
-                        force=bool(test_token or requested != previous_priority or restart_role
+                        force=bool(test_token or trial_job or requested != previous_priority or restart_role
                                    or repair != last_repair or last_error),
                         rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
                         max_age=limits["check_max_age"])
@@ -684,12 +686,20 @@ def run(profile=None):
                               min_dwell=0 if apply_now else limits["min_dwell"],
                               limit=0 if temporary else latency_limit(cfg),
                               loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
+                repairing = repair != last_repair
                 last_repair = repair
                 target = restart.prepare(policy, restart_role, latency) if test_token is None else None
                 # A later update must not remove rules from a running worker.
                 installing = installing and netfilter.installing(BASE)
                 forwarding = pbr.startup_policy(cfg, installing)
                 with netfilter.snapshots():
+                    if trial_job or drill.receipt:
+                        drill.step(trial_job, runtime=runtime, path=path, generation=generation, cfg=cfg,
+                                   active6=six.previous(cfg), policy=policy, preferred=preferred_name, latency=latency,
+                                   pids={n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None},
+                                   busy=bool(last_active != policy.active or installing or was_wan or test_token
+                                             or temporary or requested or restart_role or repairing or last_error
+                                             or set(names) != measured))
                     wan_until = wan_error = None
                     if (policy.active is None and not restart_role and
                             wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
@@ -778,6 +788,7 @@ def run(profile=None):
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
                                          "telemetry": telemetry_snapshot, "counter_ids": sampler.counter_ids(),
+                                         "switch_trial": drill.result(active, pbr_ok, guard),
                                          "mtu_test": test_token,
                                          "temporary_priority": temporary,
                                          "dns": dns_manager.status() if primary else None,
