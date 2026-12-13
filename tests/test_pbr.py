@@ -92,6 +92,48 @@ class PBRTest(unittest.TestCase):
         commit.start()
         self.addCleanup(commit.stop)
 
+    @patch.object(pbr.netfilter, "can_reject", return_value=True)
+    def test_vision_rejects_only_with_active_mark_and_route(self, available):
+        link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com&flow=xtls-rprx-vision"
+        cfg = dict(CFG, main=link % "192.0.2.2", backup=(link % "192.0.2.3") + "-udp443")
+        for dev, active6 in (("vlmain", None), ("vlmain", "vlmain"), ("vlbackup", "vlbackup"), (None, None)):
+            pbr.reconcile(cfg, dev, active6=active6)
+            self.assertTrue(pbr.kill_switch(cfg, dev, active6=active6))
+            for key, selected in ((FILTER, dev), (V6, active6)):
+                rules = self.r.chains[key]
+                rejected = [item for item in rules if "REJECT" in item]
+                self.assertEqual(len(rejected), int(selected == "vlmain"))
+                if rejected:
+                    self.assertEqual(rejected[0], rules[0])
+                    spec = pbr.split_comment(list(rules[0]))[1]
+                    self.assertEqual(spec, ["-o", "vlmain", "-p", "udp", "-m", "mark", "--mark", CFG["mark"],
+                                            "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with",
+                                            pbr.netfilter.UNREACHABLE[key[0]]])
+            self.r.changes.clear()
+            pbr.reconcile(cfg, dev, active6=active6)
+            self.assertFalse(self.r.changes)
+        self.assertNotIn("_vision", cfg)
+        available.return_value = False
+        pbr.reconcile(cfg, "vlmain", active6="vlmain")
+        self.assertTrue(pbr.kill_switch(cfg, "vlmain", active6="vlmain"))
+        self.assertFalse(any("REJECT" in r for k in (FILTER, V6) for r in self.r.chains[k]))
+
+    @patch.object(pbr.netfilter, "can_reject", return_value=True)
+    def test_vision_uses_the_selected_link_including_extra_standbys(self, available):
+        link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com"
+        cfg = dict(CFG, main=link % "192.0.2.2", backup=link % "192.0.2.3",
+                   standbys=[dict(link=link % "192.0.2.4" + "&flow=xtls-rprx-vision", ip="192.0.2.4", mtu=1400)])
+        names = ("vlr1m", "vlr1b", "vlr1e1")
+        for dev in (*names, None, pbr.WAN):
+            binding = pbr.firewall_policy(cfg, dev, names)
+            self.assertEqual(binding.get("_vision"), dev if dev == "vlr1e1" else None)
+            self.assertNotIn("vless://", str(binding))
+            rules = pbr.firewall_rules(binding, dev, names)[0][3]
+            self.assertEqual(any("REJECT" in spec for _, spec in rules), dev == "vlr1e1")
+        available.assert_called_once_with("iptables")
+        single = dict(CFG, main=cfg["standbys"][0]["link"], single=True)
+        self.assertEqual(pbr.firewall_policy(single, "vlmain", ("vlmain",))["_vision"], "vlmain")
+
     def test_second_profile_fails_over_without_changing_primary(self):
         self.r.rules += MORE
         route = pbr.detect("wgclt2")

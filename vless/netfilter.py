@@ -1,6 +1,7 @@
 """Short-lived, per-monitor-pass netfilter snapshots and scoped table transactions."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 import os
 import re
 import shutil
@@ -63,6 +64,22 @@ def read(run, tool, table, chain=None):
             prefix = "-A " + chain + " " if chain else ""
             return "\n".join(row for row in rows if row.startswith(prefix))
     return run(tool, "-w", "3", "-t", table, "-S", *((chain,) if chain else ()))
+
+
+UNREACHABLE = {"iptables": "icmp-port-unreachable", "ip6tables": "icmp6-port-unreachable"}
+
+
+@lru_cache(maxsize=2)
+def can_reject(tool):
+    """Check optional REJECT support once per family and process, without a commit."""
+    target = UNREACHABLE[tool]
+    payload = "*filter\n-A FORWARD -p udp -m udp --dport 443 -j REJECT --reject-with %s\nCOMMIT\n" % target
+    try:
+        proc = subprocess.run([tool + "-restore", "-w", "2", "--test", "--noflush"],
+                              input=payload, text=True, capture_output=True, timeout=4)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 def _safe_command(line):

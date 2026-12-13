@@ -60,6 +60,29 @@ def vpn_routes(cfg, base):
         manager.cleanup()
 
 
+def vision(cfg, names):
+    link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com&flow=xtls-rprx-vision"
+    selected = dict(cfg, main=link % "192.0.2.2", backup=(link % "192.0.2.3") + "-udp443")
+    for tool in netfilter.TOOLS:
+        original = pbr.rule_snapshot(tool, "filter", "FORWARD")
+        assert netfilter.can_reject(tool), tool
+        assert pbr.rule_snapshot(tool, "filter", "FORWARD") == original
+    for name in (names[0], names[1], names[0], None):
+        binding = pbr.firewall_policy(selected, name, names)
+        pbr._firewall(binding, name, tunnels=names, active6=name)
+        snapshot = selftest._firewall_snapshot()
+        for tool in netfilter.TOOLS:
+            forwarded = snapshot[(tool, "filter", "FORWARD")]
+            assert sum("REJECT" in rule for rule in forwarded) == int(name == names[0]), forwarded
+            assert not any("REJECT" in line for line in pbr.rule_snapshot(tool, "filter", "OUTPUT").splitlines())
+        checks = selftest._firewall_checks(binding, name, names, snapshot, active6=name)
+        assert all(checks.values()), (checks, snapshot)
+        with netfilter.snapshots(), patch.object(netfilter, "commit") as edits:
+            pbr._firewall(binding, name, tunnels=names, active6=name)
+            assert not edits.called, edits.call_args_list
+    print("Vision UDP/443 rejection, flow switches and both firewall families verified.")
+
+
 def scenario(parent):
     assert parent != os.readlink("/proc/self/ns/net")
     assert not pbr._run("ip", "-o", "link", "show", "up")
@@ -72,6 +95,7 @@ def scenario(parent):
     pbr._run(*prefix, "-A", "FORWARD", "-m", "comment", "--comment", "other", "-j", "TEST_UNIFI")
     pbr._run(*prefix, "-A", "TEST_UNIFI", "-j", "RETURN")
     untouched = pbr.rule_snapshot(*key)
+    vision(cfg, names)
     pbr._firewall(cfg, names[0], tunnels=names)
     original = pbr.rule_snapshot(*key)
     # First insertion would succeed alone. An exact old rule disappeared.

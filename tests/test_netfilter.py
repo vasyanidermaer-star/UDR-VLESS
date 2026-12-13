@@ -25,6 +25,20 @@ class Netfilter(unittest.TestCase):
         lookup.start()
         self.addCleanup(lookup.stop)
 
+    def test_reject_capability_check_never_commits_or_repeats(self):
+        nf.can_reject.cache_clear()
+        self.addCleanup(nf.can_reject.cache_clear)
+        with patch.object(nf.subprocess, "run", side_effect=[Mock(returncode=0), FileNotFoundError()]) as run:
+            for _ in range(2):
+                self.assertTrue(nf.can_reject("iptables"))
+                self.assertFalse(nf.can_reject("ip6tables"))
+            self.assertEqual(run.call_count, 2)
+            for call, tool in zip(run.call_args_list, nf.TOOLS):
+                self.assertEqual(call.args[0], [tool+"-restore", "-w", "2", "--test", "--noflush"])
+                self.assertIn("--reject-with " + nf.UNREACHABLE[tool], call.kwargs["input"])
+        with self.assertRaises(KeyError):
+            nf.can_reject("other")
+
     def test_scoped_snapshot_preserves_user_chain_and_order(self):
         run = Mock(return_value=SAVED)
         with nf.snapshots():
