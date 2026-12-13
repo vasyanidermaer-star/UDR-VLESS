@@ -235,7 +235,7 @@ def _apply(obj, spec, base, forward, *, repair=False):
         raise ValueError(STALE)
 
 
-def _probe(obj, base, new):
+def _probe(obj, base, new, verify=None):
     # Test the whole VLESS path directly from the UDR on each distinct WAN.
     tried = set()
     for item in obj["targets"]:
@@ -243,7 +243,7 @@ def _probe(obj, base, new):
             continue
         _current(item, base)
         tried.add(item["wan"])
-        vps.verify_link(base, obj["new"] if new else item["old"], item["wan"])
+        (verify or vps.verify_link)(base, obj["new"] if new else item["old"], item["wan"])
 
 
 def _match(obj, spec, base, installed):
@@ -282,7 +282,7 @@ def _same_targets(obj, spec, base, *, forward):
         raise ValueError(STALE)
 
 
-def execute(fields, record, base, runtime=config.RUN, progress=lambda message: None):
+def execute(fields, record, base, runtime=config.RUN, progress=lambda message: None, *, verify=None):
     """Called under both installation and fleet locks for the complete operation."""
     action = fields.get("operation")
     if (action not in ACTIONS or set(fields) != {"operation", "id", "ssh_password", "confirm"}
@@ -306,7 +306,7 @@ def execute(fields, record, base, runtime=config.RUN, progress=lambda message: N
         raise ValueError(vps.ERRORS["CURRENT"])
     moved = []
     try:
-        _probe({"targets": targets}, base, False)
+        _probe({"targets": targets}, base, False, verify)
         progress("Проверяю маршруты и доступность резервов…")
         _divert(targets, base, runtime, moved)
         obj = dict(id=fields["id"], operation=action, token=secrets.token_hex(16),
@@ -318,7 +318,7 @@ def execute(fields, record, base, runtime=config.RUN, progress=lambda message: N
             obj["new"] = _remote(spec, action, obj["token"], expected, base)
             config.save(base / FILE, obj)
             progress("Проверяю HTTPS через пробное подключение VLESS…")
-            _probe(obj, base, True)
+            _probe(obj, base, True, verify)
             _same_targets(obj, spec, base, forward=False)
             _apply(obj, spec, base, True)
             progress("Жду свежих проб Xray и сверки маршрутов на UDR…")

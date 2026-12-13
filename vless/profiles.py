@@ -217,6 +217,8 @@ def status(directory=None, runtime=None):
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
         result[profile]["active"] = (chain.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
+        result[profile]["active_ok"] = bool(result[profile]["active"] and state.get("pbr_ok") is True
+                                                and state.get("latency", {}).get(active) is not None)
         if fresh and entry["enabled"] and wan.leased(state):
             result[profile]["emergency_wan"] = True
         result[profile].update(config.checks(entry))

@@ -9,9 +9,10 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import chain, config, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
+from vless import chain, config, diagnostics, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
 
 wan.LEASE = 4
 
@@ -185,6 +186,28 @@ def scenario():
             assert len(config.read(state)["pids"]) == 4
             assert all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
             assert config.read(state)["mtu_actual"][names[3]] == 1350
+            # The worker must actually recreate only the tested Xray TUN and
+            # restore the saved MTU once the web/CLI request is removed.
+            before = config.read(state)["pids"]
+            saved = registry.read_bytes()
+            with patch.object(config, "resolve", return_value="192.0.2.1"), \
+                    patch.object(diagnostics, "CANDIDATES", (1350, 1380)), \
+                    patch.object(diagnostics, "dns_probe", return_value=True), \
+                    patch.object(diagnostics, "score", side_effect=[100, 120]):
+                trial = diagnostics.tune("extra2", profile="1")
+            assert trial["recommended"] == 1380 and registry.read_bytes() == saved
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                current = config.read(state)
+                assert current["active"] == names[0]
+                assert all(current["pids"][name] == before[name] for name in names[:3])
+                if current["mtu_test"] is None and current["mtu_actual"].get(names[3]) == 1350:
+                    assert current["pids"][names[3]] != before[names[3]]
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Standby MTU not restored")
+            wait_active(pair[0])
             (root / "fail-main").touch()
             wait_active(names[1], "unavailable")
             status = config.read(state)

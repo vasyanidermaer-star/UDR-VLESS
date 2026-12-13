@@ -399,6 +399,28 @@ def main():
     sub.add_parser("configure", allow_abbrev=False).add_argument("--single", action="store_true")
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    check.add_argument("--full", action="store_true", help="Свежие сетевые пробы и проверка прав, MTU и служб")
+    diagnosis = sub.add_parser("diagnose", help="Найти первую проблему и подсказать следующую команду")
+    diagnosis.add_argument("--full", action="store_true", help="Добавить сетевые и системные проверки")
+    diagnosis.add_argument("--json", action="store_true", help="Вернуть обезличенный JSON")
+    stats = sub.add_parser("stats", help="Сводка работы каналов за период")
+    stats.add_argument("--days", type=int, choices=reports.PERIODS, default=1)
+    for name, help_text in (("ip", "Внешний IPv4 через VLESS, по умолчанию скрыта вторая половина"),
+                            ("probe", "Проверить HTTPS, UDP DNS и наличие внешнего IPv4"),
+                            ("ping", "HTTPS через VLESS или ICMP с резервом TCP через WAN"),
+                            ("translate", "Время загрузки HTML translate.google.com через VLESS"),
+                            ("mtu", "Текущий MTU или пробный подбор на неактивном канале")):
+        command = sub.add_parser(name, help=help_text, allow_abbrev=False)
+        command.add_argument("role", nargs="?", default="active",
+                             choices=("active", *chain.ROLES) + (("wan",) if name == "ping" else ()))
+        command.add_argument("--profile", choices=chain.SLOTS, default="primary")
+        if name in ("ping", "translate"):
+            command.add_argument("--count", type=int, default=3)
+        if name == "ip":
+            command.add_argument("--show-address", action="store_true", help="Показать полный адрес")
+        if name == "mtu":
+            command.add_argument("--test", action="store_true",
+                                 help="Разрешить временные перезапуски и загрузку до 48 МиБ")
     chains = sub.add_parser("chain", help="Очередь резервных каналов VLESS")
     actions = chains.add_subparsers(dest="action", required=True)
     actions.add_parser("status")
@@ -1088,7 +1110,40 @@ def dispatch(args):
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if not result["ok"]:
             raise SystemExit(1)
-    elif args.cmd == "report" and args.days:
+    elif args.cmd == "diagnose" or args.cmd == "selftest" and args.full:
+        from vless import inspection
+        result = inspection.inspect(args.full)
+        human = not args.json if args.cmd == "diagnose" else args.explain
+        print(inspection.explain(result) if human else json.dumps(result, indent=2, ensure_ascii=False))
+        if not result["ok"]:
+            raise SystemExit(1)
+    elif args.cmd in ("ip", "ping", "translate", "mtu", "probe"):
+        from vless import probes, diagnostics as channel_tools
+        if args.cmd == "ip":
+            result = probes.ip(args.role, args.profile, args.show_address)
+        elif args.cmd == "probe":
+            role, _ = probes.selected(args.role, args.profile)
+            result = channel_tools.diagnose(role, args.profile)
+            result.update(profile=args.profile, role=role, external_ip=bool(result["external_ip"]))
+            result["ok"] = result["https_ms"] is not None and result["udp_dns"] and result["external_ip"]
+        elif args.cmd == "ping":
+            result = probes.ping(args.role, args.profile, args.count)
+        elif args.cmd == "translate":
+            result = probes.translate(args.role, args.profile, args.count)
+        else:
+            role, name = probes.selected(args.role, args.profile)
+            if args.test:
+                result = channel_tools.tune(role, lambda line: print(line, file=sys.stderr, flush=True),
+                                            profile=args.profile)
+            else:
+                entry, state, _, _ = channel_tools.channel(role, args.profile)
+                saved, actual = chain.mtu_for(entry, role), state.get("mtu_actual", {}).get(name)
+                result = dict(profile=args.profile, role=role, saved=saved, actual=actual,
+                              active=name == state.get("active"), ok=saved == actual)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        if result.get("ok") is False:
+            raise SystemExit(1)
+    elif args.cmd in ("stats", "report") and args.days:
         print(json.dumps(reports.report(args.days), indent=2))
     elif args.cmd == "router":
         print(json.dumps(dict(reports.report(1), processes=reports.processes()), indent=2))

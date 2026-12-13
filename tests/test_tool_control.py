@@ -1,0 +1,103 @@
+"""Network operations cross a private local socket. These tests make no outbound connections."""
+import json
+from pathlib import Path
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from vless import config, diagnostics, profile_control, subscriptions, tool_control as tools, vps
+
+
+class NetworkToolsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = patch.object(config, "BASE", self.root)
+        env.start()
+        self.addCleanup(env.stop)
+        stop = threading.Event()
+        worker = threading.Thread(target=tools.serve, args=(stop, self.root), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(stop.set)
+        self.path = self.root / tools.SOCKET
+        until = time.monotonic() + 2
+        while not self.path.exists() and time.monotonic() < until:
+            time.sleep(.01)
+        self.assertTrue(self.path.is_socket())
+
+    def request(self, action, fields, progress=lambda m: None):
+        return tools.request(action, fields, progress, runtime=self.root)
+
+    def test_isolated_socket_with_progress_and_fixed_targets(self):
+        def tune(role, progress, profile):
+            self.assertEqual((role, profile), ("extra1", "1"))
+            progress("MTU 1400")
+            progress("MTU 1350")
+            return {"recommended": 1350}
+        with patch.object(diagnostics, "tune", side_effect=tune):
+            out = []
+            self.assertEqual(self.request("mtu", dict(profile="1", role="extra1", confirm=True), out.append),
+                             {"recommended": 1350})
+            self.assertEqual(out, ["MTU 1400", "MTU 1350"])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertFalse((self.root / profile_control.SOCKET).exists())
+
+    def test_reject_unsupported_or_unconfirmed_requests(self):
+        pair = dict(profile="primary", role="main")
+        for action, fields in (("xray", {}), ("mtu", pair), ("mtu", dict(pair, confirm=1)),
+                               ("diagnose", dict(pair, role="wan")), ("ping", dict(pair, profile="9")),
+                               ("bulk", {"url": "https://example.com"}), ("translate", dict(pair, count=2)),
+                               ("speed", dict(pair, streams=True, mib=16)), ("verify-vps", {"wan": "eth3"}),
+                               ("subscription-refresh", {"name": []})):
+            with self.assertRaises(ValueError):
+                self.request(action, fields)
+
+    def test_controller_rechecks_stale_and_oversized_input(self):
+        fields = dict(profile="1", role="main")
+        with patch.object(diagnostics, "diagnose") as run:
+            for payload in (b"[]\n", b"a" * (profile_control.LIMIT + 1) + b"\n",
+                            profile_control._line(dict(action="diagnose", fields=fields, created=time.monotonic() - 10)),
+                            profile_control._line(dict(action="diagnose", created=time.monotonic(),
+                                                       fields=dict(fields, interface="eth3")))):
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(2)
+                    conn.connect(str(self.path))
+                    conn.sendall(payload)
+                    self.assertIn("error", json.loads(conn.recv(4096)))
+            run.assert_not_called()
+
+    def test_no_fallback_to_direct_when_controller_is_absent(self):
+        with patch.object(subscriptions, "refresh") as download, self.assertRaises(ValueError):
+            tools.request("subscription-refresh", {"name": "sample"}, runtime=self.root / "missing")
+        download.assert_not_called()
+
+    def test_subscription_secrets_are_not_echoed(self):
+        fields = dict(url="https://feed.example/?token=private", path="tunnel", name="example")
+        with patch.object(subscriptions, "set_source", return_value={"secret": "private"}) as download:
+            self.assertEqual(self.request("subscription-set", fields), {})
+            download.assert_called_once_with("example", fields["url"], "tunnel", self.root)
+        with patch.object(subscriptions, "refresh", side_effect=OSError("private")):
+            with self.assertRaises(ValueError) as raised:
+                self.request("subscription-refresh", {"name": "example"})
+            self.assertNotIn("private", str(raised.exception))
+
+    def test_vps_check_only_uses_known_wan_and_managed_link_format(self):
+        config.save(self.root / "config.json",
+                    dict(wan="eth3", rail="wgclt1", mark="0x21640000/0x3ffe0000", table=178))
+        url = vps.make_link(dict(ip="192.0.2.1", port=443, sni="example.com"),
+                            dict(uuid="12345678-1234-1234-1234-123456789abc", public_key="K" * 43,
+                                 short_id="0123456789abcdef"))
+        with patch.object(vps, "verify_link", return_value=345) as verify:
+            for wan, link in (("lo", url), ("eth3", url.replace("192.0.2.1", "example.com")),
+                              ("eth3", url.replace("192.0.2.1", "127.0.0.1"))):
+                with self.assertRaises(ValueError):
+                    self.request("verify-vps", {"wan": wan, "link": link})
+            verify.assert_not_called()
+            self.assertEqual(self.request("verify-vps", {"wan": "eth3", "link": url}), {"ms": 345})
+            verify.assert_called_once_with(self.root, url, "eth3")

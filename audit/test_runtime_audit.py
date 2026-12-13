@@ -29,7 +29,7 @@ class RuntimeAudit(unittest.TestCase):
             original = {"mtu": 1400}
             config.save(base / "config.json", original)
             generation = (base / "config.json").stat().st_mtime_ns
-            state = dict(generation=generation, active="vlmain", stamp=time.monotonic(),
+            state = dict(generation=generation, active="vlmain", pbr_ok=True, stamp=time.monotonic(),
                          latency={"vlmain": 13, "vlbackup": 22})
             config.save(runtime / "state.json", state)
             real_save = config.save
@@ -47,10 +47,12 @@ class RuntimeAudit(unittest.TestCase):
                     raise OSError(errno.EROFS, "Read-only file system", str(installed))
                 real_save(path, data)
 
-            def confirm(role, version, token, mtu):
+            def confirm(role, version, token, mtu, *, profile, active):
+                self.assertEqual((profile, active), ("primary", "vlmain"))
                 candidate, actual_token = monitor.transient_config(original, version, "vlmain")
                 self.assertEqual(actual_token, token)
                 self.assertEqual(config.mtu_for(candidate, role), mtu)
+                real_save(runtime / "state.json", dict(state, mtu_test=token, mtu_actual={"vlbackup": mtu}))
                 return state
 
             with patch.multiple(config, BASE=base, RUN=runtime), \

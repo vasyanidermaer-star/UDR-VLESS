@@ -199,7 +199,7 @@ def plan(data, old, directory=None):
     return prepared, ips
 
 
-def provision(data, directory=config.BASE, progress=lambda message: None):
+def provision(data, directory=config.BASE, progress=lambda message: None, *, verify=None):
     from . import fleet, maintenance
     with fleet.locked(directory):
         if maintenance.pending(directory):
@@ -221,7 +221,7 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
                 reply = ssh.deploy(spec, directory, script)
                 link = make_link(spec, reply)
                 progress(label + " сервер. Проверяю HTTPS через новый туннель…")
-                verify_link(directory, link, old["wan"])
+                (verify or verify_link)(directory, link, old["wan"])
                 items[role] = link
                 done.append(label)
             except ValueError as exc:

@@ -1,0 +1,185 @@
+"""Opt-in live checks and ordered operator guidance. Never print endpoints, paths from state or keys."""
+import shutil
+import stat
+from concurrent.futures import ThreadPoolExecutor
+
+from . import bench, chain, config, diagnostics, monitor, reports, selftest
+
+
+def private_state(base):
+    from . import upgrade
+
+    def protected(path, directory):
+        meta = path.lstat()
+        return (meta.st_uid == 0 and not meta.st_mode & 0o077
+                and (stat.S_ISDIR(meta.st_mode) if directory else
+                     stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1))
+
+    try:
+        # The public TLS certificate may be readable. The key must be private.
+        files = tuple(name for name in upgrade.CRITICAL if name != "web.crt")
+        return protected(base, True) and all(protected(path, folder)
+                                             for path, folder in upgrade._entries(base, files))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def system(base):
+    from . import boot
+
+    checks = reports.checks(base)
+    result = {"private_state": private_state(base), "clock": checks.get("clock"),
+              "space": shutil.disk_usage(base).free >= 512 * 2**20}
+    if (base / "web.json").is_file():
+        result["panel"] = checks.get("udr-vless-web")
+    for kind in ("oom", "io"):
+        result[kind] = checks[kind] == 0 if checks.get(kind) is not None else None
+    try:
+        boot.validate_install(base)
+        result["installation"] = True
+        result["units"] = all(boot.unit_state(base, boot.UNITS, name) == "match"
+                              and boot._enabled(name) for name in boot._required(base))
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        result["installation"] = False
+    return result
+
+
+def _live(pair):
+    slot, role = pair
+    try:
+        name = chain.device(slot, role)
+        before, _ = bench.snapshot(name)
+        ms, stages = monitor.probe_result(name)
+        dns = diagnostics.safe(diagnostics.dns_probe, name) is True
+        address = diagnostics.safe(diagnostics.external_ip, name)
+        cfg, state, generation, _ = diagnostics.channel(role, slot)
+        if generation != before[2] or bench.snapshot(name)[0] != before:
+            raise ValueError
+        saved = chain.mtu_for(cfg, role)
+        actual = state.get("mtu_actual", {}).get(name)
+        return dict(https_ms=ms, udp_dns=dns, external_ip=bool(address), mtu_ok=saved == actual,
+                    failed_stages=[stage for stage in stages if stage in selftest.STAGES][:2])
+    except (OSError, ValueError, RuntimeError):
+        return {"error": "channel_state"}
+
+
+def checks(report):
+    """Use a bounded pool. Do not mix checks of different profile revisions."""
+    targets = [(slot, role) for slot, data in report["profiles"].items() if data["enabled"]
+               for role in data["diagnosis"]["channels"]]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = dict(zip(targets, pool.map(_live, targets)))
+    host = system(config.BASE)
+    state = config.read(config.RUN / "state.json", {})
+    for field in ("routing", "dns"):
+        if isinstance(state.get(field), dict):
+            host[field] = not bool(state[field].get("error"))
+    for (slot, role), row in results.items():
+        report["profiles"][slot]["diagnosis"]["channels"][role]["live"] = row
+    report["system_checks"] = host
+
+
+EXPLANATIONS = {
+    "private_state": ("владелец или права закрытых настроек требуют проверки", "stat /data/udr-vless"),
+    "installation": ("файлы установки или Xray отличаются от проверенной версии", "udr-vless drift"),
+    "units": ("служба изменена или снята с автозапуска", "udr-vless drift"),
+    "panel": ("включённая панель не отвечает", "systemctl status udr-vless-web"),
+    "clock": ("системные часы не синхронизированы", "timedatectl status"),
+    "space": ("свободно менее 512 МиБ", "df -h /data"),
+    "oom": ("ядро сообщало о нехватке памяти за сутки", "udr-vless router"),
+    "io": ("ядро сообщало об ошибках хранилища за сутки", "udr-vless router"),
+    "dns": ("есть ошибка DNS роутера", "udr-vless dns"),
+    "routing": ("есть ошибка правил маршрутизации", "udr-vless drift"),
+    "duplicates": ("повторяются правила UDR-VLESS", "udr-vless dedup"),
+    "channel_state": ("нет стабильного снимка процесса Xray", "udr-vless dashboard --once"),
+    "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),
+    "udp_dns": ("нет ответа UDP DNS через канал", "udr-vless probe"),
+    "external_ip": ("нет подтверждения внешнего IPv4", "udr-vless ip"),
+    "mtu_ok": ("фактический MTU отличается от заданного", "udr-vless mtu"),
+}
+COMMANDS = {"service": "systemctl status udr-vless", "manifest": "udr-vless drift",
+            "xray": "udr-vless xray status", "missing_primary": "udr-vless setup --help",
+            "emergency_wan": "udr-vless wan-fallback status", "stale_monitor": "systemctl status udr-vless",
+            "no_active_channel": "udr-vless events", "ipv6_route": "udr-vless ipv6 status",
+            "ipv6_probe": "udr-vless ipv6 status"}
+
+
+def _issue(code, slot=None, role=None):
+    if code in EXPLANATIONS:
+        description, command = EXPLANATIONS[code]
+    else:
+        description = selftest.CAUSES[code]
+        command = COMMANDS.get(code, "udr-vless drift" if code in selftest.CHECKS
+                               or code in ("pbr_reconcile", "effective_route") else "udr-vless events")
+    if slot in chain.SLOTS and role in chain.ROLES:
+        if code in ("active_probe_failed", "standby_failed"):
+            command = "udr-vless probe " + role + " --profile " + slot
+        elif code in ("live_https", "udp_dns", "external_ip", "mtu_ok"):
+            command += " " + role + " --profile " + slot
+    return dict(code=code, reason=description, command=command, profile=slot, role=role)
+
+
+def issues(report):
+    for code in report["system_issues"]:
+        yield _issue(code)
+    for code, ok in report.get("system_checks", {}).items():
+        if ok is False:
+            yield _issue(code)
+    for slot, data in report["profiles"].items():
+        if any(data.get("duplicates", {}).values()):
+            yield _issue("duplicates", slot)
+        for cause in data["diagnosis"]["causes"]:
+            if cause in ("active_probe_failed", "standby_failed"):
+                role = next((name for name, row in data["diagnosis"]["channels"].items()
+                             if row["status"] == "failed" and (name == data["active"]) == (cause == "active_probe_failed")), None)
+                yield _issue(cause, slot, role)
+            else:
+                yield _issue(cause, slot)
+        for role, channel in data["diagnosis"]["channels"].items():
+            live = channel.get("live")
+            if not live:
+                continue
+            if live.get("error"):
+                yield _issue("channel_state", slot, role)
+                continue
+            if live["https_ms"] is None:
+                yield _issue("live_https", slot, role)
+            for code in ("udp_dns", "external_ip", "mtu_ok"):
+                if not live[code]:
+                    yield _issue(code, slot, role)
+
+
+def inspect(full=False):
+    report = selftest.report()
+    if full:
+        checks(report)
+    findings = list(issues(report))
+    report.update(findings=findings, first=findings[0] if findings else None,
+                  ok=report["ok"] and not findings)
+    return report
+
+
+def explain(report):
+    lines = [selftest.explain(report)]
+    for slot, data in report["profiles"].items():
+        for role, channel in data["diagnosis"]["channels"].items():
+            live = channel.get("live")
+            if not live:
+                continue
+            ms = live.get("https_ms")
+            parts = [slot + "/" + role, "HTTPS " + (str(ms) + " мс" if ms is not None else "—")]
+            for key, label in (("udp_dns", "UDP DNS"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
+                parts.append(label + (" OK" if live.get(key) else " —"))
+            lines.append(" · ".join(parts))
+    if "system_checks" in report:
+        unknown = [key for key, ok in report["system_checks"].items() if ok is None]
+        if unknown:
+            lines.append("Нет данных · " + ", ".join(unknown))
+    first = report["first"]
+    if first:
+        where = "/".join(x for x in (first["profile"], first["role"]) if x)
+        lines.append("Первая проблема · " + (where + " · " if where else "") + first["reason"])
+        lines.append("Следующий шаг · " + first["command"])
+    else:
+        lines.append("Выполненные проверки прошли.")
+    return "\n".join(lines)

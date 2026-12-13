@@ -435,10 +435,16 @@ def boot_id():
     return value
 
 
-def transient_config(cfg, generation, active):
+def mtu_request(base, slot):
+    if slot not in chain.SLOTS:
+        raise ValueError("Неизвестный профиль для подбора MTU.")
+    return base / ("mtu-test.json" if slot == "primary" else "mtu-test-" + slot + ".json")
+
+
+def transient_config(cfg, generation, active, slot="primary"):
     """Only the inactive TUN can receive a temporary, expiring MTU override."""
     try:
-        job = read(BASE / "mtu-test.json", {})
+        job = read(mtu_request(BASE, slot), {})
         role = job.get("role")
         if (role not in chain.ROLES or job.get("generation") != generation
                 or type(job.get("deadline")) not in (int, float)
@@ -447,8 +453,10 @@ def transient_config(cfg, generation, active):
                 or not re.fullmatch(r"[0-9a-f]{32}", job["token"])
                 or job.get("boot_id") != boot_id()):
             return cfg, None
-        name = chain.device("primary", role)
-        if active == name or active not in chain.names("primary", cfg):
+        name = chain.device(slot, role)
+        devices = chain.names(slot, cfg)
+        if (job.get("profile", "primary") != slot or name not in devices or active == name
+                or active not in devices or job.get("active", active) != active):
             return cfg, None
         candidate = chain.with_mtu(cfg, role, job.get("mtu"))
         return candidate, job["token"]
@@ -486,7 +494,7 @@ def run(profile=None):
     workers = profiles.Workers() if primary else None
     counter = mqtt_worker = report_worker = None
     if primary:
-        from . import accounting, backup_remote, backup_schedule, mqtt, reports, notify, bot, maintenance
+        from . import accounting, backup_remote, backup_schedule, mqtt, reports, notify, bot, maintenance, tool_control
 
         report_worker = _background(reports.run, stop, BASE, RUN)
         _background(notify.run, stop, BASE, RUN)
@@ -497,6 +505,7 @@ def run(profile=None):
         inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
         inspector.start()
         threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
+        _background(tool_control.serve, stop, RUN)
         _background(subscriptions.run_refreshes, stop)
         _background(backup_schedule.run_scheduled, stop, BASE, RUN)
         _background(backup_remote.run_scheduled, stop, BASE, RUN)
@@ -624,7 +633,7 @@ def run(profile=None):
                         published_ips = list(ips)
                     if dns_manager:
                         dns_manager.protect_endpoints(ips)
-                    effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)
+                    effective, test_token = transient_config(cfg, generation, last_active, profile or "primary")
                     configs = chain.render(effective, ips, names)
                     if test_token != last_trial:
                         windows = {name: ProbeWindow() for name in names}

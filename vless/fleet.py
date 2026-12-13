@@ -202,7 +202,7 @@ def _register(fields, rows, base):
     return {"id": server_id, "audit": report}
 
 
-def run(fields, base=config.BASE, *, progress=lambda message: None):
+def run(fields, base=config.BASE, *, progress=lambda message: None, verify=None):
     from . import maintenance
     operation = fields.get("operation")
     if operation == "list" and set(fields) == {"operation"}:
@@ -212,7 +212,7 @@ def run(fields, base=config.BASE, *, progress=lambda message: None):
     with locked(base):
         if operation in maintenance.ACTIONS:
             record = _get(records(base), fields.get("id"))
-            return maintenance.execute(fields, record, base, progress=progress)
+            return maintenance.execute(fields, record, base, progress=progress, verify=verify)
         if operation in ("register", "forget") and maintenance.pending(base):
             raise ValueError(maintenance.PENDING)
         if operation == "key" and set(fields) == {"operation"}:

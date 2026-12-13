@@ -40,8 +40,9 @@ class ProfileTest(unittest.TestCase):
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]
         self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms", "loss_limit_pct", "quality", "following",
-                                      "temporary_priority", *config.CHECK_BOUNDS})
+                                      "temporary_priority", "active_ok", *config.CHECK_BOUNDS})
         self.assertEqual(result["active"], "backup")
+        self.assertFalse(result["active_ok"])
         self.assertEqual(result["latency_limit_ms"], 0)
 
     def test_quality_setting_is_scoped_to_one_profile(self):

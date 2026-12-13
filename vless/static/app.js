@@ -262,37 +262,71 @@ function showMetrics(data) {
       (e.to || "блок") + " · " + (reason[e.reason] || e.preferred)
   ).join("\n") || "Нет событий.";
 }
+let toolTargets = {};
+function setToolTargets(targets) {
+  toolTargets = targets;
+  const select = el("tool-profile"), selected = select.value;
+  const entries = Object.entries(targets).filter(([, row]) => row.enabled);
+  const marker = JSON.stringify(entries.map(([id, row]) => [id, row.rail]));
+  if (select.dataset.options !== marker) {
+    select.dataset.options = marker;
+    select.replaceChildren(new Option("Основной профиль", "primary"),
+      ...entries.map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
+    if (entries.some(([id]) => id === selected)) select.value = selected;
+  }
+  toolButtons();
+}
 function toolButtons() {
   const kind = el("tool-kind").value, slot = el("tool-profile").value;
-  channelOptions(el("tool-role"), kind === "trace" && slot !== "primary" ?
-    profileView?.profiles[slot]?.roles || ["main","backup"] : primaryRoles(latest));
+  const secondary = slot === "primary" ? null : toolTargets[slot];
+  channelOptions(el("tool-role"), secondary ? secondary.roles || ["main","backup"] : primaryRoles(latest));
   const role = el("tool-role").value;
   el("tool-role-label").hidden = kind === "bulk";
-  el("tool-profile-label").hidden = kind !== "trace";
+  el("tool-profile-label").hidden = kind === "bulk";
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
-  const inactive = latest?.active && latest.active !== devices[role];
-  const profile = el("tool-profile").value;
-  const channelReady = kind === "trace" && profile !== "primary" ?
-    profileView?.profiles[profile]?.enabled : latest?.[role]?.host;
+  const active = secondary ? secondary.active : roleByDevice(latest?.active);
+  const activeOK = secondary ? secondary.active_ok : latest?.[active]?.ok;
+  const channelReady = secondary ? secondary.enabled : latest?.[role]?.host;
   el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !channelReady) ||
-    (kind === "mtu" && (!inactive || !latest?.[roleByDevice(latest?.active)]?.ok));
+    (kind === "mtu" && (!active || active === role || !activeOK));
   el("tool-hint").textContent = kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
     kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый основной и резервный канал." :
+    kind === "translate" ? "Три загрузки HTML translate.google.com на одном IPv4 через выбранный канал. Без cookies, перенаправлений и выполнения JavaScript. До 6 МиБ." :
+    kind === "ping" ? "Три независимых запроса HTTPS через VLESS. Время включает TCP, TLS и ответ сервера." :
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
     "UDP DNS проверяется запросом к 1.1.1.1:53, отдельно от HTTPS и внешнего IP.";
 }
 function showTool(job) {
   toolRunning = Boolean(job.running);
+  if (job.targets) setToolTargets(job.targets);
   const marker = JSON.stringify(job);
   if (marker === previousTool) return;
   previousTool = marker;
   const r = job.result;
   let lines = [job.message || ""];
+  if (job.profile && names[job.role] && !(r && job.kind === "trace")) lines.push((job.profile === "primary" ? "Основной профиль" :
+    "Профиль " + job.profile) + " · " + names[job.role]);
   if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс"),
     "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "Внешний IPv4: " + (r.external_ip || "не получен"));
+  if (r && job.kind === "ping") {
+    lines.push("HTTPS · " + r.received + " из " + r.samples_ms.length,
+      r.samples_ms.map(ms => ms == null ? "сбой" : ms + " мс").join(" · "));
+    if (r.median_ms != null) lines.push("Медиана " + r.median_ms + " мс");
+  }
+  if (r && job.kind === "translate") {
+    lines.push(r.target + " · DNS на UDR " + r.dns_ms + " мс");
+    for (const [i, sample] of r.samples.entries()) {
+      const http = sample.http ? "HTTP " + sample.http : "нет ответа";
+      lines.push((i + 1) + ". " + http + (sample.ok ? " · " + sample.bytes + " Б · " + sample.total_ms + " мс" :
+        sample.error === "timeout" ? " · таймаут" : " · сбой"));
+    }
+    const m = r.median;
+    if (r.received) lines.push("Медианы от начала запроса, мс", "TCP " + m.connect_ms + " · TLS " + m.tls_ms,
+      "Первый байт " + m.first_byte_ms + " · весь HTML " + m.total_ms);
+  }
   if (r && job.kind === "speed") {
     lines.push("MTU " + r.mtu + " · " + r.target + " · " + r.mib + " МиБ");
     r.samples.forEach(s => lines.push(s.streams + " соедин. · " + s.mbps + " Мбит/с · " + s.seconds + " с · CPU " + s.cpu + "%"));
@@ -544,7 +578,7 @@ function signedOut() {
   showSubscriptions({});
   el("sub-result").textContent="";
   profileView = null;
-  el("tool-profile").replaceChildren(new Option("Основной профиль", "primary"));
+  setToolTargets({});
   el("profiles-form").reset();
   el("profiles-panel").open = false;
   el("profile-id").replaceChildren();
@@ -707,12 +741,7 @@ async function loadProfiles() {
       .map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
   if (Array.from(sub.options).some(option => option.value === subId)) sub.value = subId;
   subscriptionButtons();
-  const traceProfile = el("tool-profile"), selected = traceProfile.value;
-  traceProfile.replaceChildren(new Option("Основной профиль", "primary"),
-    ...Object.entries(data.profiles).filter(([, row]) => row.enabled)
-      .map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
-  if (Array.from(traceProfile.options).some(option => option.value === selected)) traceProfile.value = selected;
-  toolButtons();
+  setToolTargets(data.profiles);
   showProfileSelection();
 }
 
@@ -2497,15 +2526,12 @@ el("dns-config").onsubmit = async event => {
   } catch(e) {saveError(e,"dns",dnsResult);}
   finally {busy=el("logout").disabled=false; buttons(); if(token) refresh();}
 };
-el("tools").oninput = () => {
-  toolButtons();
-  if (el("tool-kind").value === "trace" && !profileView) refreshProfiles();
-};
+el("tools").oninput = toolButtons;
 el("tools").onsubmit = async event => {
   event.preventDefault(); toolButtons(); if (el("tool-start").disabled) return;
   const kind = el("tool-kind").value, role = el("tool-role").value;
-  const request = kind === "bulk" ? {kind} : kind === "trace" ? {kind, role, profile:el("tool-profile").value} :
-    {kind,role,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
+  const request = kind === "bulk" ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :
+    {kind,role,profile:el("tool-profile").value,streams:Number(el("tool-streams").value),mib:Number(el("tool-mib").value),mode:el("tool-mode").value};
   if (kind === "mtu") {if (!confirm("Тест временно перезапустит неактивный туннель. При отказе активного канала возможен перерыв. Продолжить?")) return; request.confirm=true;}
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   el("tool-result").textContent="Запускаю…";
