@@ -1,4 +1,4 @@
-"""One supervisor, two Xray processes. All decisions are based on end-to-end HTTPS."""
+"""One supervisor per ordered chain. All decisions use end-to-end HTTPS."""
 import functools
 import ipaddress
 import os
@@ -16,8 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, pbr, wan, ipv6, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
+from . import events, restart, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from .config import BASE, RUN, NAMES, TUN_IP, read, save, resolve, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -61,9 +61,11 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False):
             latency[name], failures[name] = jobs[name].result()
     # Do not let a backoff postpone a hard failover, even for one cycle.
     if active and latency[active] is None:
-        for name in tunnels.keys() - jobs.keys():
-            jobs[name] = pool.submit(tunnels[name].measure, configs[name])
-            latency[name], failures[name] = jobs[name].result()
+        early = {name: pool.submit(tunnels[name].measure, configs[name])
+                 for name in tunnels.keys() - jobs.keys()}
+        jobs.update(early)
+        for name, result in early.items():
+            latency[name], failures[name] = result.result()
     for name in jobs:
         windows[name].observe(now, latency[name], failures[name])
     return latency, failures, set(jobs)
@@ -75,18 +77,17 @@ class Failover:
         self.active = None
         self.failed = 0
         self.degraded = 0
-        self.healthy_since = None
+        self.healthy_since = {}
         self.reason = None
 
     def reset_quality(self):
         self.degraded = 0
-        self.healthy_since = None
+        self.healthy_since = {}
 
     def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False):
-        main, backup = self.names
-        first, second = (backup, main) if preferred == backup else (main, backup)
-        first_ok = latency[first] is not None
-        second_ok = latency[second] is not None
+        first = preferred if preferred in self.names else self.names[0]
+        order = (first, *(name for name in self.names if name != first))
+        up = [name for name in order if latency.get(name) is not None]
         # A separate recovery threshold keeps a borderline channel from flapping.
         recovery_limit = limit * 4 // 5
         def loss_state(name):
@@ -99,35 +100,32 @@ class Failover:
             errors = stats["failed"] * 100
             return errors >= loss * n, errors <= loss * n * 4 // 5
 
-        first_good = (first_ok and not trial and (not limit or latency[first] <= recovery_limit)
-                      and loss_state(first)[1])
-        if not first_good:
-            self.healthy_since = None
-        elif self.healthy_since is None:
-            self.healthy_since = now
-
+        good = [name for name in up if not trial and (not limit or latency[name] <= recovery_limit)
+                and loss_state(name)[1]]
+        self.healthy_since = {name: self.healthy_since.get(name, now) for name in good}
         self.reason = None
-        if self.active is None:
-            self.active = first if first_ok else second if second_ok else None
+        if self.active not in order:
+            self.active = up[0] if up else None
             self.reason = "available"
             return self.active
 
-        other = second if self.active == first else first
-        current_ms, other_ms = latency[self.active], latency[other]
+        current_ms = latency[self.active]
         self.failed = self.failed + 1 if current_ms is None else 0
         losing = loss_state(self.active)[0]
         slow = limit and (current_ms is None or current_ms > limit)
-        quality_bad = (not trial and other_ms is not None and (not limit or other_ms <= recovery_limit)
-                       and loss_state(other)[1] and (slow or losing))
+        other = next((name for name in good if name != self.active), None)
+        quality_bad = other is not None and (slow or losing)
         self.degraded = self.degraded + 1 if quality_bad else 0
+        recovered = next((name for name in order[:order.index(self.active)]
+                          if name in good and now - self.healthy_since[name] >= recover), None)
         if self.failed >= FAILS:
-            self.active = other if other_ms is not None else None
+            self.active = next((name for name in up if name != self.active), None)
             self.reason = "unavailable"
         elif self.degraded >= FAILS:
             self.active = other
             self.reason = "loss" if losing else "quality"
-        elif self.active == second and first_good and now - self.healthy_since >= recover:
-            self.active = first
+        elif recovered:
+            self.active = recovered
             self.reason = "preferred"
         if self.reason:
             self.failed = self.degraded = 0
@@ -203,7 +201,7 @@ def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None
         label = server6
     else:
         ip = label = str(ipaddress.IPv4Address(target.hostname))
-    if (name not in NAMES and not re.fullmatch(r"vlr[1-8][mb]", name)
+    if (not chain.allowed(name)
             or target.scheme != "https" or target.port is not None):
         raise ValueError("Проверьте интерфейс и адрес проверки.")
     deadline = time.monotonic() + timeout
@@ -284,6 +282,8 @@ class Tunnel:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
+        if self.child:
+            (self.runtime / (self.name + ".json")).unlink(missing_ok=True)
         self.child = self.config = None
 
     def ensure(self, config):
@@ -346,8 +346,8 @@ def refresh(servers, ips, followed=False):
                 result[i] = candidate
         except ValueError:
             continue
-    if result[0] == result[1]:
-        print("DNS вернул один IP для двух серверов. Сохраняю прежнюю пару.", flush=True)
+    if len(set(result)) != len(result) or (len(result) > 2 and not chain.safe(result)):
+        print("DNS вернул недопустимое сочетание адресов. Сохраняю прежние IPv4.", flush=True)
         return ips
     return result
 
@@ -357,7 +357,13 @@ def updated_ips(cfg, candidate, ips):
     kept = [candidate["ips"][i] if cfg[role] != candidate[role] or
             cfg["ips"][i] != candidate["ips"][i] else ips[i]
             for i, role in enumerate(("main", "backup"))]
-    return kept if kept[0] != kept[1] else candidate["ips"]
+    prior = {row["link"]: (row["ip"], live) for row, live in zip(chain.items(cfg), ips[2:])}
+    for row in chain.items(candidate):
+        cached, live = prior.get(row["link"], (None, None))
+        kept.append(live if cached == row["ip"] else row["ip"])
+    if len(kept) == 2:
+        return kept if kept[0] != kept[1] else candidate["ips"]
+    return kept if chain.safe(kept) else chain.addresses(candidate)
 
 
 def boot_id():
@@ -373,18 +379,17 @@ def transient_config(cfg, generation, active):
     try:
         job = read(BASE / "mtu-test.json", {})
         role = job.get("role")
-        if (role not in ("main", "backup") or job.get("generation") != generation
+        if (role not in chain.ROLES or job.get("generation") != generation
                 or type(job.get("deadline")) not in (int, float)
                 or not 0 < job["deadline"] - time.monotonic() <= 240
                 or not isinstance(job.get("token"), str)
                 or not re.fullmatch(r"[0-9a-f]{32}", job["token"])
                 or job.get("boot_id") != boot_id()):
             return cfg, None
-        name, other = (MAIN, BACKUP) if role == "main" else (BACKUP, MAIN)
-        if active != other:
+        name = chain.device("primary", role)
+        if active == name or active not in chain.names("primary", cfg):
             return cfg, None
-        candidate = dict(cfg, **{"mtu_" + role: job.get("mtu")})
-        mtu_for(candidate, role)
+        candidate = chain.with_mtu(cfg, role, job.get("mtu"))
         return candidate, job["token"]
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return cfg, None
@@ -397,7 +402,7 @@ def run(profile=None):
         signal.signal(sig, lambda *_: stop.set())
     primary = profile is None
     names, addresses = (NAMES, TUN_IP) if primary else profiles.layout(profile)
-    main, backup = names
+    main = names[0]
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     six = ipv6.Manager(profile or "primary", runtime, base=BASE)
@@ -439,13 +444,13 @@ def run(profile=None):
     history = []
     ips = []
     windows = {name: ProbeWindow() for name in names}
-    last_trial = None
+    last_trial = last_identity = None
     last_restart = time.monotonic()
     worker_error = None
     published_ips = None
     was_wan = False
     cleanup_wan = (BASE / wan.FILE).exists()
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool:
         try:
             while not stop.is_set():
                 start = time.monotonic()
@@ -466,6 +471,29 @@ def run(profile=None):
                         break
                     if path.stat().st_mtime_ns != version:
                         continue
+                    next_names, next_addresses = chain.layout(profile or "primary", candidate)
+                    if next_names != names or chain.items(cfg or {}) != chain.items(candidate):
+                        # Withdraw the IPv6 route before retiring its device. Do
+                        # not restart unchanged Xray processes or the first pair.
+                        if was_wan:
+                            wan.revoke(cfg)
+                        if cfg and six.managed:
+                            six.close(cfg)
+                        for stale in set(names) - set(next_names):
+                            tunnels[stale].close()
+                        tunnels = {n: tunnels.get(n) or Tunnel(n, runtime, next_addresses[n]) for n in next_names}
+                        current = policy.active
+                        names = six.names = next_names
+                        addresses = {**addresses, **next_addresses}
+                        sampler = telemetry.Sampler(names)
+                        policy = Failover(names)
+                        if current in names[:2]:
+                            policy.active = current
+                        elif current:
+                            try:
+                                pbr.reconcile(candidate, None, names)
+                            except RuntimeError as exc:
+                                print("PBR ещё не готов.", exc, flush=True)
                     if cfg and cfg.get("main") and candidate.get("main"):
                         edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
                         changed = [k for k in ("main", "backup")
@@ -479,14 +507,14 @@ def run(profile=None):
                                 policy = Failover(names)
                         ips = updated_ips(cfg, candidate, ips)
                     else:
-                        ips = candidate.get("ips", [])
+                        ips = chain.addresses(candidate)
                     cfg, generation = candidate, version
                     if not primary and not cfg.get("enabled"):
                         policy = Failover(names)
                         for tunnel in tunnels.values():
                             tunnel.close()
                     if cfg.get("main"):
-                        servers = settings(cfg)
+                        servers = chain.servers(cfg)
                     dns, pending = start + 300, None
                     windows = {name: ProbeWindow() for name in names}
                     if last_active is None:
@@ -519,13 +547,13 @@ def run(profile=None):
                     if dns_manager:
                         dns_manager.protect_endpoints(ips)
                     effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)
-                    configs = render(effective, ips, names)
+                    configs = chain.render(effective, ips, names)
                     if test_token != last_trial:
                         windows = {name: ProbeWindow() for name in names}
                         policy.reset_quality()
                         last_trial = test_token
                     latency, probe_failures, measured = measure_pair(
-                        pool, tunnels, configs, windows, last_active, start,
+                        pool, tunnels, configs, windows, last_active if last_active in names else None, start,
                         force=test_token is not None or requested != previous_priority)
                     for n in measured:
                         if windows[n].failed and windows[n].failed % 12 == 0:
@@ -544,7 +572,7 @@ def run(profile=None):
                     priority_applied = False
                 preferred = preference(cfg)
                 role = temporary["role"] if temporary else preferred
-                preferred_name = backup if role == "backup" else main
+                preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else main
                 apply_now = (temporary is not None and not priority_applied and test_token is None
                              and latency[preferred_name] is not None)
                 policy.choose(latency, now, 0 if apply_now else cfg["recover"], preferred_name,
@@ -599,7 +627,7 @@ def run(profile=None):
                             wan.revoke(cfg)
                     except (OSError, RuntimeError):
                         problem = "Проверьте правила аварийного WAN."
-                if active != last_active or was_wan != bool(wan_until):
+                if active != last_active or was_wan != bool(wan_until) or (active and pid != last_identity):
                     if last_active and shutil.which("conntrack"):
                         # Evict only NAT state belonging to the previous TUN.
                         try:
@@ -613,11 +641,11 @@ def run(profile=None):
                                     "preferred": role,
                                     "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
-                    target = "wan" if wan_until else ("main" if active == main else "backup" if active else "blocked")
+                    target = "wan" if wan_until else (chain.role_for(names, active) or "blocked")
                     events.record("monitor", "switch." + target + "." + history[-1]["reason"],
                                   bool(active or wan_until), profile or "primary", BASE)
                     was_wan = bool(wan_until)
-                    last_active = active
+                    last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok,
@@ -643,7 +671,7 @@ def run(profile=None):
                 workers.close()
             if dns_manager:
                 dns_manager.close()
-            # Existing routing guards stay in place; closing both TUNs and
+            # Existing routing guards stay in place; closing all TUNs and
             # the PBR blackhole prevents forced traffic using the WAN.
             if cfg:
                 try:

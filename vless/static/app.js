@@ -1,6 +1,39 @@
 "use strict";
 const el = id => document.getElementById(id);
-const names = {main:"Основной", backup:"Резервный"};
+const extraRoles = Array.from({length:6}, (_, i) => "extra" + (i + 1));
+const names = {main:"Основной", backup:"Резервный",
+  ...Object.fromEntries(extraRoles.map((role, i) => [role, "Доп. резерв " + (i + 1)]))};
+const devices = {main:"vlmain", backup:"vlbackup",
+  ...Object.fromEntries(extraRoles.map((role, i) => [role, "vlex" + (i + 1)]))};
+const roleByDevice = dev => Object.keys(devices).find(key => devices[key] === dev);
+const primaryRoles = data => ["main", "backup", ...extraRoles.filter(key => data?.[key])];
+function channelOptions(select, roles, operator = false) {
+  const values = operator ? [...roles, "auto"] : roles;
+  if (Array.from(select.options, o => o.value).join(",") === values.join(",")) return;
+  const old = select.value;
+  select.replaceChildren(...values.map(key => new Option(key === "auto" ? "Отменить приоритет" :
+    names[key] + (operator ? " на 5 минут" : ""), key)));
+  if (values.includes(old)) select.value = old;
+}
+function syncStandbys(data) {
+  for (const key of extraRoles) {
+    const device = devices[key];
+    if (!data?.[key]) {
+      channels[key]?.remove(); delete channels[key];
+      el(device + "-rates")?.closest(".metric")?.remove();
+    } else if (!channels[key]) {
+      const card = el("channel").content.firstElementChild.cloneNode(true);
+      card.querySelector("h2").textContent = names[key];
+      channels[key] = card;
+      el("channels").append(card);
+      const sample = el("vlbackup-rates").closest(".metric"), graph = sample.cloneNode(true);
+      for (const element of graph.querySelectorAll("[id]")) element.id = element.id.replace("vlbackup", device);
+      graph.querySelector("h3").textContent = names[key] + " · " + device;
+      graph.querySelector("svg").setAttribute("aria-label", names[key] + " · скорость");
+      sample.parentElement.append(graph);
+    }
+  }
+}
 const channels = {}, sources = {};
 let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
@@ -190,7 +223,7 @@ function showMetrics(data) {
     Math.floor(t.uptime_seconds / 3600 % 24) + " ч " + Math.floor(t.uptime_seconds / 60 % 60) + " мин");
   el("storage-summary").textContent = stats.join(" · ");
   el("resource-summary").textContent = t ? "CPU UDR: " + (t.cpu ?? "—") + "% · RAM: " + mibText(t.memory?.used) + " / " + mibText(t.memory?.total) : "Нет свежих данных.";
-  for (const name of ["vlmain","vlbackup"]) {
+  for (const name of primaryRoles(data).map(key => devices[key])) {
     const row = t?.channels?.[name] || {}, points = t?.series || [];
     el(name+"-rates").textContent = "RX " + mbps(row.rx_bps) + " · TX " + mbps(row.tx_bps) +
       " · Xray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss);
@@ -217,17 +250,20 @@ function showMetrics(data) {
   ).join("\n") || "Нет событий.";
 }
 function toolButtons() {
-  const kind = el("tool-kind").value, role = el("tool-role").value;
+  const kind = el("tool-kind").value, slot = el("tool-profile").value;
+  channelOptions(el("tool-role"), kind === "trace" && slot !== "primary" ?
+    profileView?.profiles[slot]?.roles || ["main","backup"] : primaryRoles(latest));
+  const role = el("tool-role").value;
   el("tool-role-label").hidden = kind === "bulk";
   el("tool-profile-label").hidden = kind !== "trace";
   document.querySelectorAll(".speed-field").forEach(field => {field.hidden = kind !== "speed";});
   el("tools-fields").disabled = occupied();
-  const inactive = latest?.active && latest.active !== (role === "main" ? "vlmain" : "vlbackup");
+  const inactive = latest?.active && latest.active !== devices[role];
   const profile = el("tool-profile").value;
   const channelReady = kind === "trace" && profile !== "primary" ?
     profileView?.profiles[profile]?.enabled : latest?.[role]?.host;
   el("tool-start").disabled = occupied() || !latest?.running || (kind !== "bulk" && !channelReady) ||
-    (kind === "mtu" && (!inactive || !latest?.[role === "main" ? "backup" : "main"]?.ok));
+    (kind === "mtu" && (!inactive || !latest?.[roleByDevice(latest?.active)]?.ok));
   el("tool-hint").textContent = kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
@@ -438,7 +474,8 @@ function editor(key, name) {
   };
 }
 
-for (const [key, name] of Object.entries(names)) {
+for (const key of ["main","backup"]) {
+  const name = names[key];
   const card = el("channel").content.firstElementChild.cloneNode(true);
   card.querySelector("h2").textContent = name;
   channels[key] = card;
@@ -447,6 +484,7 @@ for (const [key, name] of Object.entries(names)) {
 }
 
 function clearSecrets() {
+  clearChainSecrets();
   for (const source of Object.values(sources)) {
     source.fields.password.value = source.link.value = "";
   }
@@ -497,7 +535,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6();
+  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6(); resetChain(); syncStandbys(null);
   el("login").hidden = false;
   el("password").focus();
 }
@@ -548,6 +586,8 @@ function profileButtons() {
 }
 
 function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
+  channelOptions(el(prefix + "-priority-role"), prefix === "primary" ? primaryRoles(latest) :
+    selectedProfile()?.roles || ["main","backup"]);
   const until = current ? observedAt + current.remaining_seconds * 1000 : 0;
   const temporary = until > Date.now();
   for (const control of ["role", "seconds", "set", "restart"]) el(prefix + "-priority-" + control).disabled = disabled;
@@ -593,7 +633,7 @@ function showProfileSelection() {
   el("profile-rail").replaceChildren(...rails.map(rail => new Option(rail, rail)));
   el("profile-latency").value = row?.latency_limit_ms ?? 0;
   el("profile-loss").value = row?.loss_limit_pct ?? 0;
-  el("profile-samples").textContent = ["main", "backup"].filter(role => row?.quality?.[role]?.samples)
+  el("profile-samples").textContent = Object.keys(names).filter(role => row?.quality?.[role]?.samples)
     .map(role => names[role] + " · " + probeSummary(row.quality[role])).join(" / ");
   el("profile-main").value = el("profile-backup").value = "";
   el("profile-status").textContent = row
@@ -792,7 +832,8 @@ function renderReport(data) {
   rows.replaceChildren();
   for (const [slot,row] of Object.entries(data.profiles).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))) {
     const tr = rows.insertRow();
-    for (const value of [readableProfile(slot),percent(row.up_pct),duration(row.main),duration(row.backup),duration(row.wan || 0),duration(row.blocked),
+    for (const value of [readableProfile(slot),percent(row.up_pct),duration(row.main),duration(row.backup),
+      duration(extraRoles.reduce((sum,key) => sum + (row[key] || 0), 0)),duration(row.wan || 0),duration(row.blocked),
                          duration(row.unknown),row.switches,mibText(row.rx),mibText(row.tx)]) tr.insertCell().textContent = value;
   }
   hourly = data.hours;
@@ -887,7 +928,7 @@ async function historyRequest(action) {
     revisions = data.versions;
     el("history-list").replaceChildren(...revisions.map(item => {
       const stamp = item.time ? new Date(item.time * 1000).toLocaleString("ru-RU") : "текущая";
-      return new Option([item.rail, stamp, item.main.host, item.backup.host].join(" · "), item.version);
+      return new Option([item.rail, stamp, item.main.host, item.backup.host + (item.standbys ? " +" + item.standbys : "")].join(" · "), item.version);
     }));
     result.textContent = action ? "Пара восстановлена." : revisions.length ? "" : "Пока нет сохранённых пар.";
   } catch (error) { result.textContent = error.message; }
@@ -996,7 +1037,8 @@ function display(data) {
   token = data.csrf;
   el("dashboard").hidden = el("logout").hidden = false;
   el("login").hidden = true;
-  const current = data.running && {vlmain:"main", vlbackup:"backup"}[data.active];
+  const current = data.running && roleByDevice(data.active);
+  syncStandbys(data);
   const limited = Boolean(data.role && data.role !== "admin");
   el("dashboard").toggleAttribute("data-limited", limited);
   el("limited-profiles").hidden = !limited;
@@ -1018,7 +1060,7 @@ function display(data) {
   el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
   for (const [key, card] of Object.entries(channels)) {
     const item = data[key];
-    sources[key].link.required = !item.host;
+    if (sources[key]) sources[key].link.required = !item.host;
     const ok = data.running ? item.ok : null;
     card.classList.toggle("active", current === key);
     const state = card.querySelector(".state");
@@ -1079,6 +1121,121 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let chainView = null, chainBusy = false, chainGeneration = 0;
+const chainActions = {append:"Добавить", replace:"Заменить", up:"Поднять", down:"Опустить", remove:"Удалить"};
+function clearChainSecrets() {
+  el("chain-link").value = el("chain-password").value = "";
+}
+function chainButtons() {
+  const row = chainView?.profiles[el("chain-profile").value], channels = row?.channels || [];
+  const selected = el("chain-role").value, index = channels.findIndex(c => c.role === selected);
+  const existing = index >= 2, locked = chainBusy || !row;
+  el("chain-refresh").disabled = chainBusy;
+  for (const id of ["profile","role","password","link","mtu"]) el("chain-" + id).disabled = locked;
+  el("chain-up").disabled = locked || index <= 2;
+  el("chain-down").disabled = locked || !existing || index === channels.length - 1;
+  el("chain-remove").disabled = el("chain-replace").disabled = locked || !existing;
+  el("chain-append").disabled = locked || existing || channels.length >= 8;
+  el("chain-append").hidden = existing;
+  for (const id of ["up","down","remove","replace"]) el("chain-" + id).hidden = !existing;
+}
+function chainSelection() {
+  clearChainSecrets();
+  const row = chainView?.profiles[el("chain-profile").value];
+  const entry = row?.channels.find(c => c.role === el("chain-role").value);
+  el("chain-mtu").value = entry?.mtu ?? row?.channels[0].mtu ?? 1400;
+  el("chain-result").textContent = "";
+  chainButtons();
+}
+function renderChain(prefer) {
+  const row = chainView?.profiles[el("chain-profile").value], channels = row?.channels || [];
+  el("chain-list").replaceChildren(...channels.map(c => {
+    const line = document.createElement("li"), heading = document.createElement("strong");
+    heading.textContent = names[c.role] + (c.active ? " · выбран" : "");
+    line.append(heading, " · " + c.host + ":" + c.port + " · MTU " + c.mtu + " · " +
+      (c.ms == null ? "нет свежей пробы" : c.ms + " мс"));
+    if (c.active) line.classList.add("current");
+    return line;
+  }));
+  const select = el("chain-role");
+  select.replaceChildren(...(channels.length < 8 ? [new Option("Новый резерв", "new")] : []),
+    ...channels.slice(2).map(c => new Option(names[c.role] + " · " + c.host, c.role)));
+  if ([...select.options].some(o => o.value === prefer)) select.value = prefer;
+  el("chain-note").textContent = !row ? "Сначала настройте пару VLESS." :
+    (row.enabled ? "" : "Профиль отключён. ") +
+    "Изменение списка сбросит разрешение аварийного WAN и временный приоритет. Если изменится активный резерв, соединения могут прерваться.";
+  chainSelection();
+}
+function resetChain() {
+  ++chainGeneration;
+  chainView = null; chainBusy = false;
+  el("chain-panel").open = false;
+  el("chain-profile").replaceChildren();
+  renderChain();
+}
+async function requestChain(action) {
+  if (chainBusy || !el("chain-panel").open) return;
+  const profile = el("chain-profile").value, role = el("chain-role").value;
+  const output = el("chain-result");
+  let body, prefer = role;
+  if (action) {
+    if (el("chain-" + action).disabled) return;
+    const row = chainView.profiles[profile];
+    const password = el("chain-password").value;
+    if (!password) { output.textContent = "Введите пароль администратора."; return; }
+    body = {action, profile, current:row.current, password};
+    if (action !== "append") body.role = role;
+    if (action === "append" || action === "replace") {
+      const mtu = Number(el("chain-mtu").value), link = el("chain-link").value.trim();
+      if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 1500 || !/^vless:\/\//i.test(link)) {
+        output.textContent = "Проверьте ссылку VLESS и MTU от 1280 до 1500."; return;
+      }
+      Object.assign(body, {mtu, link});
+    }
+    const index = row.channels.findIndex(c => c.role === role);
+    if (action === "up" || action === "down") prefer = row.channels[index + (action === "up" ? -1 : 1)].role;
+    if (action === "remove") prefer = "new";
+    if (!confirm(chainActions[action] + " " + (names[role] || "резерв") + " в профиле " + row.rail + "?")) return;
+  }
+  clearChainSecrets();
+  const id = ++chainGeneration;
+  chainBusy = true; chainButtons();
+  output.textContent = action ? "Проверяю конфигурации Xray…" : "Обновляю список…";
+  try {
+    const view = await api("chain", body);
+    if (!view || id !== chainGeneration || !el("chain-panel").open) return;
+    chainView = view;
+    const select = el("chain-profile");
+    select.replaceChildren(...Object.entries(view.profiles).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))
+      .map(([slot, row]) => new Option(readableProfile(slot) + " · " + row.rail, slot)));
+    if (view.profiles[profile]) select.value = profile;
+    renderChain(prefer);
+    if (action) {
+      output.textContent = "Сохранено. Дождитесь проверки HTTPS и обновите список.";
+      if (profile !== "primary" && profileView) {
+        const previous = profileView.profiles[profile];
+        if (previous && view.profiles[profile]) {
+          previous.roles = view.profiles[profile].channels.map(c => c.role);
+          previous.temporary_priority = null;
+          previous.quality = {};
+          previous.active = null;
+          profileButtons();
+        }
+      }
+      await refresh();
+    }
+  } catch (error) {
+    if (id === chainGeneration) output.textContent = error.message;
+  } finally {
+    if (id === chainGeneration) { chainBusy = false; chainButtons(); }
+  }
+}
+el("chain-panel").ontoggle = () => { if (el("chain-panel").open) requestChain(); else resetChain(); };
+el("chain-profile").onchange = () => renderChain("new");
+el("chain-role").onchange = chainSelection;
+el("chain-refresh").onclick = () => requestChain();
+for (const action of Object.keys(chainActions)) el("chain-" + action).onclick = () => requestChain(action);
+
 let ipv6View = null, ipv6Busy = false, ipv6Id = 0;
 const ipv6Statuses = {checking:"Идёт проверка HTTPS", waiting:"Ожидаем данные монитора", no_channel:"Нет доступного туннеля",
   blocked:"Блокировка", probe_failed:"Проверка HTTPS не прошла", route_error:"Ядро не подтвердило маршрут",
@@ -1526,13 +1683,15 @@ function resetAccess() {
 async function showLimited(state) {
   const view = await api("profiles");
   if (!view) return;
-  operatorEntries = {primary:{rail:state.rail, emergency_wan:state.emergency_wan, enabled:!!state.rail, active:({vlmain:"main", vlbackup:"backup"})[state.active]},
+  operatorEntries = {primary:{rail:state.rail, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
   el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " + (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала")).join("\n");
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
   if (operatorEntries[old]?.enabled) select.value = old;
+  select.onchange = () => channelOptions(el("operator-role"), operatorEntries[select.value]?.roles || ["main","backup"], true);
+  select.onchange();
 }
 el("operator-submit").onclick = async () => {
   const id = el("operator-profile").value, role = el("operator-role").value;

@@ -4,7 +4,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
-from . import config, integrations, pbr, profiles, routeconfig, routelists
+from . import chain, config, integrations, pbr, profiles, routeconfig, routelists
 
 TELEGRAM = "https://api.telegram.org/bot"
 PRIORITY = {"critical": "5", "warning": "4", "info": "3", "ok": "2"}
@@ -25,9 +25,8 @@ def paths(allow_wan, base=config.BASE, runtime=config.RUN):
     for slot, profile in snapshot["profiles"].items():
         if not profile["enabled"] or not profile["ready"]:
             continue
-        names = config.NAMES if slot == "primary" else profiles.layout(slot)[0]
-        for role, name in zip(config.ROLES, names):
-            row = profile["channels"][role]
+        for role, row in profile["channels"].items():
+            name = chain.device(slot, role)
             if row["up"]:
                 (ordered if profile["active"] == role else standby).append(name)
     result = ordered + standby

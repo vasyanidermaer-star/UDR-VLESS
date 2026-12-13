@@ -400,6 +400,23 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
             self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
 
+    def test_chain_admin_only_and_password_confirmed(self):
+        path = "/api/chain"
+        fields = dict(profile="1", current="b" * 64, action="append", mtu=1350, link="vless://fixture")
+        self.assertEqual(self.call(path)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = token
+        with patch("vless.chain.listing", return_value={}), patch("vless.chain.edit") as edit:
+            self.assertEqual(json.loads(self.call(path)[1]), {"profiles": {}})
+            self.assertEqual(self.call("/api/profiles/chain", fields)[0], 400)
+            self.assertEqual(self.call(path, fields)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, action="enable"))[0], 400)
+            edit.assert_not_called()
+            self.assertEqual(self.call(path, dict(fields, password=self.login_data["password"]))[0], 200)
+            edit.assert_called_once_with(fields, self.dir)
+        self.assertNotIn(b"fixture", (self.dir / "events.jsonl").read_bytes())
+
     def test_ipv6_modes_are_admin_only_and_password_confirmed(self):
         path = "/api/ipv6"
         fields = dict(profile="primary", mode="route", current="b" * 64)
@@ -475,6 +492,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
             self.assertEqual(self.call("/api/routing/router-preview")[0], 403)
+            self.assertEqual(self.call("/api/chain")[0], 403)
+            self.assertEqual(self.call("/api/chain", {})[0], 403)
             self.assertEqual(self.call("/api/ipv6")[0], 403)
             self.assertEqual(self.call("/api/ipv6", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)

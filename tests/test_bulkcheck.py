@@ -21,7 +21,8 @@ class BulkCheck(unittest.TestCase):
 
     def test_only_enabled_profiles_and_aggregate_result(self):
         registry = {"1": {"enabled": True}, "2": {"enabled": False}}
-        with patch("vless.bulkcheck.profiles.read_registry", return_value=registry), \
+        with patch("vless.bulkcheck.config.read", return_value={}), \
+                patch("vless.bulkcheck.profiles.read_registry", return_value=registry), \
                 patch("vless.bulkcheck.config.resolve", return_value="192.0.2.3") as resolve, \
                 patch("vless.bulkcheck._sample", side_effect=[{"ok": True}, {"ok": True}, {"ok": True},
                                                               {"ok": False}]) as sample:

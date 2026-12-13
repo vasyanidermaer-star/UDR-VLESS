@@ -99,6 +99,30 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="chain-panel">
+        <summary>Дополнительные резервы VLESS</summary>
+        <p>В каждом профиле можно добавить до шести каналов после основной пары. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
+        <div class="tuning-grid">
+          <label>Профиль<select id="chain-profile"></select></label>
+          <label>Канал<select id="chain-role"></select></label>
+        </div>
+        <ol id="chain-list"></ol>
+        <p id="chain-note"></p>
+        <div class="tuning-grid">
+          <label>Новая ссылка VLESS<input id="chain-link" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" placeholder="vless://"></label>
+          <label>MTU<input id="chain-mtu" type="number" min="1280" max="1500" value="1400"></label>
+          <label>Пароль администратора<input id="chain-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        </div>
+        <div class="row actions">
+          <button type="button" class="quiet" id="chain-refresh">Обновить</button>
+          <button type="button" class="quiet" id="chain-up" disabled>Выше</button>
+          <button type="button" class="quiet" id="chain-down" disabled>Ниже</button>
+          <button type="button" class="quiet" id="chain-remove" disabled>Удалить</button>
+          <button type="button" id="chain-replace" disabled>Заменить</button>
+          <button type="button" id="chain-append" disabled>Добавить</button>
+        </div>
+        <p id="chain-result" role="status"></p>
+      </details>
       <details class="box tuning" id="ipv6-panel">
         <summary>IPv6 через VLESS и проверка маршрутов</summary>
         <p>По умолчанию профиль блокирует IPv6 с меткой UniFi. Режим VLESS откроет его только после проверки HTTPS через активный туннель. Для адресов без метки продолжает действовать политика UniFi.</p>
@@ -336,7 +360,7 @@
           <div id="report-warning" role="status"></div>
           <div class="traffic-wrap">
             <table id="report-table">
-              <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>WAN</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
+              <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>Доп. резервы</th><th>WAN</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
               <tbody id="report-rows"></tbody>
             </table>
           </div>

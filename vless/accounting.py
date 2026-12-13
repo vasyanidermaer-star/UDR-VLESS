@@ -6,7 +6,7 @@ import secrets
 import subprocess
 import time
 
-from . import config, pbr, profiles, routecheck, routeconfig, routing
+from . import chain, config, pbr, profiles, routecheck, routeconfig, routing
 
 SETTINGS = "client-accounting.json"
 TOTALS = "client-traffic.json"
@@ -184,10 +184,10 @@ class Collector:
             batch.extend(f"del {name} {ip}" for ip in counts[direction].keys() - peers.keys())
             batch.extend(f"add {name} {ip}" for ip in peers.keys() - counts[direction].keys())
         _batch(batch)
-        tunnels = list(config.NAMES)
+        tunnels = list(chain.names("primary", config.read(self.base / "config.json", {})))
         for slot, profile in profiles.read_registry(self.base).items():
             if profile.get("enabled"):
-                tunnels.extend(profiles.layout(slot)[0])
+                tunnels.extend(chain.names(slot, profile))
         rules = []
         for name in tunnels:
             rules += [f"-o {name} -m set --match-set {sets['tx']} src -j RETURN",

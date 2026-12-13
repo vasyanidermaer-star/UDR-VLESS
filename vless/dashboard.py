@@ -52,6 +52,8 @@ def overview(snapshot, selected="primary"):
         rates = " / ".join(str(active.get(key) if active.get(key) is not None else "—")
                            for key in ("rx_bps", "tx_bps"))
         lines.append(head + f"{_channel(main):<21}{_channel(backup):<21}{rates}")
+        for role, channel in list(profile["channels"].items())[2:]:
+            lines.append(f"              {role} · {_channel(channel)}")
     return [" · ".join(resources), "", *lines, "", "* активный канал, рядом задержка и доля ошибок HTTPS"]
 
 
@@ -82,6 +84,7 @@ def run(once=False):
     original = termios.tcgetattr(fd)
     selected, page, pending, message = "primary", "c", None, ""
     roles = {"m": "main", "b": "backup", "a": "auto"}
+    selecting_extra = False
     try:
         tty.setcbreak(fd)
         print("\033[?1049h\033[?25l", end="")
@@ -91,8 +94,10 @@ def run(once=False):
                        if page == "d" else overview(metrics.snapshot(), selected))
             lines = ["UDR-VLESS  ·  " + time.strftime("%d.%m.%Y %H:%M:%S"), "", *content]
             prompt = (f"Профиль {selected} · {pending} · подтвердить Y, отменить N" if pending else message)
+            if selecting_extra:
+                prompt = "Дополнительный резерв 1–6 на 5 мин, отменить N"
             footer = ["", prompt, "0–8 профиль  c каналы  j события  d диагностика  q выход",
-                      "m основной на 5 мин  b резерв на 5 мин  a отменить приоритет"]
+                      "m основной  b резерв  e доп. резерв  (5 мин)  a автовыбор"]
             plain = ["".join(c if c.isprintable() else " " for c in line)[:max(1, width - 1)]
                      for line in [*lines[:max(1, height - 5)], *footer]]
             print("\033[H\033[2J" + "\n".join(plain), end="", flush=True)
@@ -102,7 +107,11 @@ def run(once=False):
             if key in ("q", "", "\x03"):
                 break
             message = ""
-            if pending:
+            if selecting_extra:
+                selecting_extra = False
+                if key in "123456":
+                    pending = "extra" + key
+            elif pending:
                 if key == "y":
                     try:
                         _priority(selected, pending)
@@ -112,6 +121,8 @@ def run(once=False):
                         events.record("cli", "dashboard.priority", False, selected)
                         message = "Изменение не подтверждено. Проверьте профиль и контроллер."
                 pending = None
+            elif key == "e":
+                selecting_extra = True
             elif key in ("c", "j", "d"):
                 page = key
             elif key in "012345678":

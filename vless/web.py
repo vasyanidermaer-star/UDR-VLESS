@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
+from . import chain, vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -63,7 +63,9 @@ def _public(data):
     result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following", "emergency_wan",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
-    for role in ("main", "backup"):
+    for role in chain.ROLES:
+        if role in chain.EXTRAS and role not in data:
+            continue
         item = data.get(role) or {}
         result[role] = {k: item.get(k) for k in ("host", "port", "type", "security", "ok", "ms", "mtu", "mtu_actual", "quality")}
     return result
@@ -178,13 +180,16 @@ class _Handler(BaseHTTPRequestHandler):
                 if role != "admin":
                     for key in ("dns", "routing", "dns_status", "routing_status"):
                         status.pop(key, None)
-                    for key in config.ROLES:
-                        status[key].update(host=None, port=None)
+                    for key in chain.ROLES:
+                        if key in status:
+                            status[key].update(host=None, port=None)
                 return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
                                   etag=config.policy_etag(status) if role == "admin" else None)
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/chain":
+                return self.reply(200, {"profiles": chain.listing(server.directory)})
             if not post and self.path == "/api/ipv6":
                 try:
                     return self.reply(200, profile_control.request("ipv6-status", {}, timeout=15))
@@ -265,6 +270,25 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path == "/api/chain":
+                fields = dict(data)
+                password = fields.pop("password", None)
+                try:
+                    chain.validate(fields)
+                    code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                    if code != 200:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    if not server.updating.acquire(blocking=False):
+                        return self.reply(409, {"error": "Дождитесь завершения операции."})
+                    try:
+                        chain.edit(fields, server.directory)
+                        return self.reply(200, {"profiles": chain.listing(server.directory)})
+                    finally:
+                        server.updating.release()
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Проверьте конфигурацию по SSH."})
             if post and self.path in ("/api/wan-fallback", "/api/ipv6"):
                 from . import ipv6, wan
                 is_ipv6 = self.path == "/api/ipv6"
@@ -489,12 +513,12 @@ class _Handler(BaseHTTPRequestHandler):
                 profile = data.get("profile")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
                 if kind == "trace":
-                    valid = (set(data) == {"kind", "profile", "role"} and role in config.ROLES
+                    valid = (set(data) == {"kind", "profile", "role"} and role in chain.ROLES
                              and profile in ("primary", *profiles.IDS))
                 elif kind == "bulk":
                     valid = set(data) == {"kind"}
                 else:
-                    valid = (kind in ("diagnose", "speed", "mtu") and role in config.ROLES
+                    valid = (kind in ("diagnose", "speed", "mtu") and role in chain.ROLES
                              and type(streams) is int and streams in bench.STREAMS
                              and type(mib) is int and mib in bench.SIZES and mode in ("", "bbr", "cubic")
                              and (kind != "mtu" or data.get("confirm") is True)

@@ -2,7 +2,7 @@
 import fcntl
 import time
 
-from . import config, profiles
+from . import config, profiles, chain
 
 FILE = "restart.json"
 COOLDOWN = 60
@@ -10,10 +10,11 @@ MAX_AGE = 20
 
 
 def request(slot, rail, role, directory=config.BASE, runtime=config.RUN):
-    if role not in config.ROLES:
+    if role not in chain.ROLES:
         raise ValueError("Выберите канал.")
     primary = slot == "primary"
-    names = config.NAMES if primary else profiles.layout(slot)[0]
+    if not primary:
+        profiles.layout(slot)
     worker = runtime if primary else runtime / ("profile-" + slot)
     path = directory / ("config.json" if primary else profiles.REGISTRY)
     with (directory / ".config.lock").open("a") as lock:
@@ -29,9 +30,12 @@ def request(slot, rail, role, directory=config.BASE, runtime=config.RUN):
             raise ValueError("Дождитесь следующей проверки каналов.")
         if now - config.read(worker / FILE, {}).get("time", -1e9) < COOLDOWN:
             raise ValueError("Разрешён один перезапуск профиля в минуту.")
-        other = names[1 - config.ROLES.index(role)]
-        if state.get("latency", {}).get(other) is None:
-            raise ValueError("Второй канал недоступен. Перезапуск отменён.")
+        names = chain.names(slot, item)
+        if role not in chain.roles(names):
+            raise ValueError("Канал отсутствует в этом профиле.")
+        if not any(n != names[chain.ROLES.index(role)] and state.get("latency", {}).get(n) is not None
+                   for n in names):
+            raise ValueError("Нет другого доступного канала. Перезапуск отменён.")
         config.save(worker / FILE, dict(role=role, time=now, generation=generation))
 
 
@@ -39,7 +43,7 @@ def take(runtime, generation, last, now):
     try:
         entry = config.read(runtime / FILE, {})
         stamp = entry.get("time", -1e9)
-        if (entry.get("generation") == generation and entry.get("role") in config.ROLES
+        if (entry.get("generation") == generation and entry.get("role") in chain.ROLES
                 and stamp > last and 0 <= now - stamp <= MAX_AGE):
             return entry["role"], stamp
     except (OSError, AttributeError, ValueError, TypeError):
@@ -49,11 +53,12 @@ def take(runtime, generation, last, now):
 
 def prepare(policy, requested, latency):
     """Prefer a tested alternative. The normal FIB check still has the final say."""
-    if requested not in config.ROLES:
+    if requested not in chain.roles(policy.names):
         return None
-    index = config.ROLES.index(requested)
-    other = policy.names[1 - index]
-    if latency.get(other) is None:
+    index = chain.ROLES.index(requested)
+    other = next((name for name in (policy.active, *policy.names)
+                  if name and name != policy.names[index] and latency.get(name) is not None), None)
+    if not other:
         return None
     policy.active = other
     policy.failed = 0

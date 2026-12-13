@@ -21,8 +21,8 @@ BACKUP_SFTP_KEY = "backup_ed25519"
 NAMES = ("vlmain", "vlbackup")
 ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
-TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/27")
-ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred")
+TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/25")
+ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred", "standbys")
 MAX_LATENCY_MS = 2000
 
 
@@ -57,7 +57,7 @@ def _validate_ip(value):
     except ValueError:
         raise ValueError("Недопустимый IPv4 сервера.") from None
     if (str(ip) != value or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
-            or ip.is_reserved or str(ip) in TUN_IP.values()):
+            or ip.is_reserved or ip in TUN_NETWORK):
         raise ValueError("Недопустимый IPv4 сервера.")
     return str(ip)
 
@@ -124,6 +124,9 @@ def render(cfg, ips, names=NAMES):
         raise ValueError("Нужны два IPv4-адреса серверов.")
     if ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
+    if cfg.get("standbys"):
+        from . import chain
+        chain.validate_endpoints(cfg, ips)
     configs = {}
     for role, name, server, ip in zip(ROLES, names, settings(cfg), ips):
         # The link parser accepts only canonical IPv4 or a non-numeric DNS name.
@@ -264,7 +267,11 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
             cfg["ips"] = ips
             if registry:
                 check_primary_endpoints(ips)
-            check(directory, render(cfg, ips))
+            if cfg.get("standbys"):
+                from . import chain
+                chain.check(directory, "primary", cfg)
+            else:
+                check(directory, render(cfg, ips))
         if rollback or main or backup:
             cfg.pop("follow", None)
         if follow:
@@ -372,15 +379,15 @@ def status(directory=BASE, runtime=RUN):
                dns_status=state.get("dns") if fresh else None,
                routing=routeconfig.normalize(cfg.get("routing")),
                routing_status=state.get("routing") if fresh else None)
-    from . import wan
+    from . import wan, chain
     out["emergency_wan"] = fresh and wan.leased(state)
-    servers = settings(cfg) if cfg.get("main") else ({}, {})
-    for role, name, server in zip(ROLES, NAMES, servers):
+    servers = chain.servers(cfg) if cfg.get("main") else ({}, {})
+    for role, name, server in zip(chain.ROLES, chain.names("primary", cfg), servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
         ms = state.get("latency", {}).get(name) if fresh else None
         view.update(ok=(ms is not None) if fresh and server else None, ms=ms,
                     quality=state.get("quality", {}).get(name) if fresh and server else None,
-                    mtu=mtu_for(cfg, role),
+                    mtu=chain.mtu_for(cfg, role),
                     mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view
     return out

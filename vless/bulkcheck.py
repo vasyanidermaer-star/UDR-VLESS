@@ -3,7 +3,7 @@
 import math
 import subprocess
 
-from . import bench, config, profiles
+from . import chain, bench, config, profiles
 
 SIZES = (1, 2, 3, 4)
 
@@ -52,8 +52,8 @@ def run(profile="all", mib=3, samples=2, timeout=12):
         raise ValueError("Проверьте профиль и размер загрузки.")
     config.integer(samples, 1, 4, "Число проб")
     config.integer(timeout, 4, 25, "Таймаут HTTPS")
-    enabled = {"primary": config.NAMES}
-    enabled.update({slot: profiles.layout(slot)[0]
+    enabled = {"primary": chain.names("primary", config.read(config.BASE / "config.json", {}))}
+    enabled.update({slot: chain.names(slot, entry)
                     for slot, entry in sorted(profiles.read_registry().items()) if entry.get("enabled")})
     if profile != "all":
         if profile not in enabled:
@@ -61,10 +61,10 @@ def run(profile="all", mib=3, samples=2, timeout=12):
         enabled = {profile: enabled[profile]}
     ip = config.resolve(bench.HOST)
     size = mib * bench.MIB
-    rows = {slot: {role: [] for role in config.ROLES} for slot in enabled}
+    rows = {slot: {role: [] for role in chain.roles(names)} for slot, names in enabled.items()}
     for iteration in range(samples):
         for slot, names in enabled.items():
-            channels = list(zip(config.ROLES, names))
+            channels = list(zip(chain.ROLES, names))
             for role, name in (reversed(channels) if iteration % 2 else channels):
                 rows[slot][role].append(_sample(name, ip, size, timeout))
     ok = all(probe["ok"] for channels in rows.values() for trials in channels.values() for probe in trials)

@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import time
 
-from . import config, pbr, profiles, wan, ipv6
+from . import chain, config, pbr, profiles, wan, ipv6
 
 
 def command(*args):
@@ -157,7 +157,7 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     result = dict.fromkeys(CHECKS, False)
     result.update(enabled=enabled, monitor=fresh, active=None, emergency_wan=emergency, effective_route=None, issues=[])
     if active in names:
-        result["active"] = config.ROLES[names.index(active)]
+        result["active"] = chain.role_for(names, active)
     try:
         route = pbr._validate(cfg)
         if not enabled and not pbr.rail_in_use(route):
@@ -231,7 +231,7 @@ def _profile(cfg, names, state, enabled, generation, snapshot):
     failures = state.get("probe_failures")
     latency = latency if isinstance(latency, dict) else {}
     failures = failures if isinstance(failures, dict) else {}
-    channels = {role: _channel(name, enabled, latency, failures) for role, name in zip(config.ROLES, names)}
+    channels = {role: _channel(name, enabled, latency, failures) for role, name in zip(chain.ROLES, names)}
     causes = view["issues"].copy()
     if state.get("pbr_ok") is False:
         causes.append("pbr_reconcile")
@@ -267,7 +267,7 @@ def explain(result):
         lines.append(label + " · " + status_text[diagnosis["status"]])
         lines.extend("  • " + CAUSES[cause] for cause in diagnosis["causes"])
         for role, channel in diagnosis["channels"].items():
-            parts = [roles[role], status_text[channel["status"]]]
+            parts = [roles.get(role, "Дополнительный резерв " + role[5:]), status_text[channel["status"]]]
             if view["active"] == role:
                 parts.append("выбран")
             if channel["latency_ms"] is not None:
@@ -298,13 +298,14 @@ def report(directory=config.BASE, runtime=config.RUN):
     snapshot = _firewall_snapshot()
     primary = directory / "config.json"
     if primary.is_file():
-        result["profiles"]["primary"] = _profile(config.read(primary), config.NAMES,
+        cfg = config.read(primary)
+        result["profiles"]["primary"] = _profile(cfg, chain.names("primary", cfg),
                                                  config.read(runtime / "state.json", {}), True,
                                                  primary.stat().st_mtime_ns, snapshot)
     registry = directory / profiles.REGISTRY
     for profile, entry in sorted(profiles.read_registry(directory).items()):
         state = runtime / ("profile-" + profile) / "state.json"
-        result["profiles"][profile] = _profile(entry, profiles.layout(profile)[0], config.read(state, {}),
+        result["profiles"][profile] = _profile(entry, chain.names(profile, entry), config.read(state, {}),
                                                entry["enabled"], registry.stat().st_mtime_ns, snapshot)
     result["system_issues"] = [cause for cause, passed in (
         ("service", result["service_active"]), ("manifest", result["manifest_ok"]),

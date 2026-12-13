@@ -92,7 +92,7 @@ class Policy(unittest.TestCase):
         self.assertIn("-d 1.1.1.1", marks)
         self.assertNotIn("-d 8.8.8.8", marks)
         self.assertIn("UDRVLESS_UI4", marks)
-        self.assertIn("! -s 198.18.253.0/30", marks)
+        self.assertIn("! -s 198.18.253.0/25", marks)
         out = " ".join(rules["iptables", "filter", "OUTPUT"])
         self.assertIn("! --mark 0x21660000/0x3ffe0000 -j DROP", out)
         self.assertNotIn("! -o vlbackup", out)

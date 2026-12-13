@@ -97,7 +97,7 @@ def backup_dir(base):
 
 def validate(base, stage):
     """Check existing config and auth without changing anything."""
-    from vless import backup_remote, backup_schedule, ipv6
+    from vless import backup_remote, backup_schedule, ipv6, chain
 
     access.records(base)
     certificates.read(base)
@@ -121,19 +121,18 @@ def validate(base, stage):
     dnswire.normalize(cfg.get("dns"))
     routeconfig.normalize(cfg.get("routing"))
     if cfg.get("main") or cfg.get("backup"):
-        config.check(stage, config.render(cfg, cfg["ips"]))
+        chain.check(stage, "primary", cfg)
     registry = profiles.read_registry(base)
     if registry:
         profiles.require_available(cfg, registry)
     for profile, entry in registry.items():
-        names, _ = profiles.layout(profile)
         pbr._validate(entry)
         ipv6.mode(entry)
         profiles.require_available(entry, registry, profile)
         config.integer(entry.get("recover", 60), 0, 86400, "Время возврата")
         config.latency_limit(entry)
         config.loss_limit(entry)
-        config.check(stage, config.render(entry, entry["ips"], names), names)
+        chain.check(stage, profile, entry)
     auth = base / "web.auth"
     if auth.exists() and len(auth.read_bytes()) != 48:
         raise ValueError("Повреждён web.auth. Задайте пароль командой passwd; обновление отменено.")

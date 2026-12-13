@@ -2,7 +2,7 @@
 import re
 import shutil
 
-from . import config, package
+from . import config, package, profiles
 
 POINTER = "app-previous.json"
 FOLDER = re.compile(r"pre-update-[0-9]{8}-[0-9]{6}-[a-zA-Z0-9_-]{6,12}")
@@ -48,6 +48,13 @@ def remember(base, release, backup):
     config.save(base / POINTER, dict(folder=backup.name, version=info["version"], sha256=info["sha256"]))
 
 
+def compatible(base, version):
+    """An older worker must not silently drop a configured channel."""
+    entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if package.number(version) < package.number("1.6.0-rc.34") and any(cfg.get("standbys") for cfg in entries):
+        raise ValueError("Этот выпуск не поддерживает дополнительные резервы. Сначала сохраните и удалите их.")
+
+
 def stage(base, kit, checksum):
     old = previous(base)
     if not old or old["sha256"] != checksum:
@@ -57,4 +64,5 @@ def stage(base, kit, checksum):
         raise ValueError("Небезопасный путь к локальному выпуску.")
     source = folder / "kit"
     info = package.verify(source, old["version"], old["sha256"])
+    compatible(base, info["version"])
     return copy(source, kit, info)

@@ -120,6 +120,7 @@ def run(action="status", *, selected=None, version=None, sha256=None, via="auto"
                 app_release.fetch(root, info, devices)
             stage = _prepare(base, runtime, root, info, via)
             with core._lock(base / ".config.lock"):
+                app_restore.compatible(base, info["version"])
                 upgrade.validate(base, stage)
             if action == "verify":
                 return dict(state, release=info, validated=True)

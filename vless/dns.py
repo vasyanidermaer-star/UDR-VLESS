@@ -11,14 +11,14 @@ import subprocess
 import threading
 import time
 
-from . import dnswire as wire, pbr
+from . import chain, dnswire as wire, pbr
 
 TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
 NO_BRIDGE = "No eligible UniFi LAN bridge."
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
 EGRESS = ("iptables", "mangle", "POSTROUTING")
-TUN_SOURCE = "198.18.253.0/30"
+TUN_SOURCE = "198.18.253.0/25"
 PORT = wire.PORT
 CHAINS = (
     ("iptables", "filter", "INPUT"),
@@ -359,7 +359,7 @@ class Manager:
             return
         needs_lan = d["intercept"] or d["block_dot"]
         bridges = bridge_names(cfg["wan"]) if needs_lan else []
-        protected = set(ips) | set(cfg.get("ips", []))
+        protected = set(ips) | set(chain.addresses(cfg))
         with self.lock:
             wan = cfg.get("wan")
             changed = (self.settings != d or self.active != active or self.wan != wan or self.bridges != bridges

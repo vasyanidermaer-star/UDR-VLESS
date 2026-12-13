@@ -9,7 +9,7 @@ import stat
 import subprocess
 import zipfile
 
-from . import config, integrations
+from . import chain, config, integrations
 
 API = "https://api.github.com/repos/XTLS/Xray-core/releases/"
 DOWNLOAD = "https://github.com/XTLS/Xray-core/releases/download/"
@@ -76,7 +76,7 @@ def interfaces(via, base, runtime):
     if via not in ("auto", "tunnel"):
         raise ValueError("Выберите способ загрузки.")
     profile = integrations.snapshot(base, runtime)["profiles"]["primary"]
-    devices = [config.NAMES[config.ROLES.index(profile["active"])]] if profile["active"] else []
+    devices = [chain.device("primary", profile["active"])] if profile["active"] else []
     if via == "auto":
         devices.append(None)
     if not devices:
@@ -97,7 +97,7 @@ def download(url, dest, limit, devices, origins, project):
                 "--connect-timeout", "10", "--max-time", "180", "--max-filesize", str(limit),
                 "--user-agent", "UDR-VLESS-release", "--output", str(dest), "--write-out", "%{http_code}"]
         if device is not None:
-            if device not in config.NAMES:
+            if not chain.primary(device):
                 raise ValueError("Выберите активный VLESS.")
             args.extend(["--interface", "if!" + device])
         try:

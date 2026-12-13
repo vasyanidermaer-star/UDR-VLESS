@@ -11,7 +11,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from . import config, countries, events, links, profiles, routeconfig, routelists, versions
+from . import chain, config, countries, events, links, profiles, routeconfig, routelists, versions
 
 REGISTRY = "subscriptions.json"
 PATHS = ("auto", "tunnel", "direct")
@@ -143,7 +143,7 @@ def fetch(url, active, path):
     if not ip:
         raise ValueError("У источника подписки нет публичного IPv4.")
     candidates = []
-    if path != "direct" and active in config.NAMES:
+    if path != "direct" and chain.primary(active):
         candidates.append(["--interface", "if!" + active])
     if path != "tunnel":
         candidates.append([])

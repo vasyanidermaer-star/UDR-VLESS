@@ -6,19 +6,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, profiles
+from . import chain, config, profiles
 
 HOST = "speed.cloudflare.com"
 MIB = 1024 * 1024
 STREAMS = (2, 4, 8)
 SIZES = (4, 8, 16, 32, 64)
-PROFILE_TUN = re.compile(r"vlr([1-8])[mb]")
+PROFILE_TUN = re.compile(r"vlr([1-8])(?:[mb]|e[1-6])")
 
 
 def _download_command(name, ip, size, timeout, fields):
     # A separate curl process for each connection prevents HTTP/2 pooling.
     # Pin the IPv4 address across all samples and require certificate verification.
-    if name not in config.NAMES and not PROFILE_TUN.fullmatch(name):
+    if not chain.allowed(name):
         raise ValueError("Неизвестный туннель.")
     return ["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
            "--resolve", "%s:443:%s" % (HOST, ip), "--http1.1", "--silent",
@@ -40,7 +40,7 @@ def download(name, ip, size):
 
 def snapshot(name):
     """Associate process CPU time with the same Xray process and settings throughout."""
-    if name in config.NAMES:
+    if chain.primary(name):
         runtime = config.RUN
         path = config.BASE / "config.json"
     elif match := PROFILE_TUN.fullmatch(name):
@@ -65,14 +65,12 @@ def snapshot(name):
 
 
 def run(role, streams=4, mib=16, profile=None):
-    if role not in config.ROLES or streams not in STREAMS or mib not in SIZES:
+    if role not in chain.ROLES or streams not in STREAMS or mib not in SIZES:
         raise ValueError("Проверьте канал, число соединений и объём теста.")
-    names = config.NAMES
     if profile is not None:
-        names, _ = profiles.layout(profile)
         if not profiles.read_registry().get(profile, {}).get("enabled"):
             raise ValueError("Профиль VLESS не включён.")
-    name = names[config.ROLES.index(role)]
+    name = chain.device("primary" if profile is None else profile, role)
     identity, _ = snapshot(name)
     ip = config.resolve(HOST)
     print("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %
