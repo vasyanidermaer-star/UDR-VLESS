@@ -156,11 +156,11 @@ details p {padding-left:16px}
 .country-picker input {flex:none;width:16px;height:16px;accent-color:var(--blue)}
 #rt-result[data-ok="false"],#rt-status[data-ok="false"] {color:var(--alert)}
 #rt-result[data-ok="true"] {color:var(--ok)}
-#dashboard[data-limited] :is(#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#dashboard[data-limited] :is(#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
 #notify-panel .row,#mqtt-panel .row {flex-wrap:wrap}
 #notify-list {white-space:pre-line;font-variant-numeric:tabular-nums;padding-bottom:14px}
 .notify-options {display:grid;gap:8px;margin:12px 0}
-#wan-warning {color:var(--alert)}
+#ipv6-warning,#wan-warning {color:var(--alert)}
 #wan-warning,.notify-options label,#mqtt-panel>label:has(input[type=checkbox]) {display:flex;align-items:center;gap:8px}
 #wan-ack,.notify-options input,#mqtt-panel input[type=checkbox] {width:17px;height:17px;flex-shrink:0;accent-color:var(--blue)}
 #factor-key {display:block;letter-spacing:1px;padding:12px;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px}

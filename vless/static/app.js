@@ -497,7 +497,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan();
+  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -1079,6 +1079,82 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let ipv6View = null, ipv6Busy = false, ipv6Id = 0;
+const ipv6Statuses = {checking:"Идёт проверка HTTPS", waiting:"Ожидаем данные монитора", no_channel:"Нет доступного туннеля",
+  blocked:"Блокировка", probe_failed:"Проверка HTTPS не прошла", route_error:"Ядро не подтвердило маршрут",
+  guard_error:"Не удалось проверить защиту", routed:"Маршрут изменился, обновите данные"};
+function ipv6Buttons() {
+  const row = ipv6View?.profiles[el("ipv6-profile").value];
+  el("ipv6-profile").disabled = el("ipv6-refresh").disabled = ipv6Busy;
+  el("ipv6-route").disabled = ipv6Busy || !row?.enabled || row.mode === "route";
+  el("ipv6-block").disabled = ipv6Busy || row?.mode !== "route";
+}
+function showIPv6() {
+  const row = ipv6View?.profiles[el("ipv6-profile").value];
+  for (const id of ["state","path","warning","result"]) el("ipv6-" + id).textContent = "";
+  el("ipv6-password").value = "";
+  ipv6Buttons();
+  if (!row) {
+    el("ipv6-state").textContent = "Нет настроенных профилей.";
+    return;
+  }
+  const route = {wan:"WAN",vless:"TUN",blocked:"нет маршрута",other:"другой интерфейс"};
+  el("ipv6-state").textContent = (row.mode === "route" ? "Выбран VLESS" : "Выбрана блокировка") + " · " +
+    (!row.enabled ? "Профиль выключен" : row.active ? "HTTPS через VLESS · " + row.latency_ms + " мс" :
+    ipv6Statuses[row.status] || "Нет данных");
+  el("ipv6-path").textContent = "Правило IPv6 " + (row.rule ? "найдено" : "отсутствует") +
+    " · Защита " + (row.guard ? "проверена" : "не подтверждена") +
+    " · Ядро до фильтрации, с меткой — " + route[row.marked_route] + ", без метки — " + route[row.unmarked_route] +
+    " · LAN с глобальным IPv6 — " + ipv6View.lan_global;
+  const warnings = [];
+  if (!row.guard) warnings.push("Не удалось подтвердить защиту IPv6. Проверьте правила UniFi.");
+  if (row.unmarked_route === "wan") warnings.push("Немаркированный IPv6 может идти через WAN. Проверьте правило для нужных клиентов.");
+  if (row.wan_global && !row.rule) warnings.push("На WAN есть глобальный IPv6, а у профиля нет IPv6-правила.");
+  el("ipv6-warning").textContent = warnings.join(" ");
+}
+function resetIPv6() {
+  ipv6View = null;
+  ipv6Busy = false;
+  ipv6Id++;
+  el("ipv6-panel").open = false;
+  el("ipv6-profile").replaceChildren();
+  showIPv6();
+}
+async function requestIPv6(mode) {
+  if (ipv6Busy || !el("ipv6-panel").open) return;
+  const profile = el("ipv6-profile").value, output = el("ipv6-result"), session = token;
+  let body = null;
+  if (mode) {
+    if (el("ipv6-" + mode).disabled) return;
+    const password = el("ipv6-password").value;
+    el("ipv6-password").value = "";
+    if (!password) { output.textContent = "Введите пароль администратора."; return; }
+    body = {profile, mode, current:ipv6View.profiles[profile].current, password};
+  }
+  const id = ++ipv6Id;
+  ipv6Busy = true; ipv6Buttons();
+  output.textContent = "Сверяем маршруты…";
+  try {
+    const view = await api("ipv6", body);
+    if (!view || id !== ipv6Id || session !== token || !el("ipv6-panel").open) return;
+    ipv6View = view;
+    const select = el("ipv6-profile");
+    select.replaceChildren(...Object.entries(view.profiles).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))
+      .map(([key,row]) => new Option(readableProfile(key) + " · " + row.rail, key)));
+    if (view.profiles[profile]) select.value = profile;
+    showIPv6();
+    if (mode) output.textContent = "Режим сохранён. Через несколько секунд снова сверьте маршруты.";
+  } catch (error) {
+    if (id === ipv6Id) output.textContent = error.message;
+  } finally {
+    if (id === ipv6Id) { ipv6Busy = false; ipv6Buttons(); }
+  }
+}
+el("ipv6-panel").ontoggle = () => { if (el("ipv6-panel").open) requestIPv6(); else resetIPv6(); };
+el("ipv6-refresh").onclick = () => requestIPv6();
+el("ipv6-profile").onchange = showIPv6;
+for (const mode of ["route","block"]) el("ipv6-" + mode).onclick = () => requestIPv6(mode);
+
 let wanRows = {}, wanBusy = false, wanRequest = 0;
 function wanButtons() {
   const item = wanRows[el("wan-profile").value];

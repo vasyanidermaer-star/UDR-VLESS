@@ -185,6 +185,11 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/ipv6":
+                try:
+                    return self.reply(200, profile_control.request("ipv6-status", {}, timeout=15))
+                except (OSError, ValueError):
+                    return self.reply(503, {"error": "Проверьте IPv6 в консоли UDR."})
             if not post and self.path == "/api/wan-fallback":
                 from . import wan
                 return self.reply(200, {"profiles": wan.listing(server.directory)})
@@ -260,21 +265,24 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
-            if post and self.path == "/api/wan-fallback":
-                from . import wan
+            if post and self.path in ("/api/wan-fallback", "/api/ipv6"):
+                from . import ipv6, wan
+                is_ipv6 = self.path == "/api/ipv6"
                 fields = dict(data)
                 password = fields.pop("password", None)
                 try:
-                    wan.validate(fields)
+                    (ipv6 if is_ipv6 else wan).validate(fields)
                     code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
                     if code != 200:
                         return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    if is_ipv6:
+                        return self.reply(200, profile_control.request("ipv6", fields, timeout=20))
                     profile_control.request("wan-fallback", fields, timeout=20)
                     return self.reply(200, {"profiles": wan.listing(server.directory)})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
-                    return self.reply(503, {"error": "Проверьте состояние аварийного WAN по SSH."})
+                    return self.reply(503, {"error": "Проверьте состояние маршрутов по SSH."})
             if post and self.path in ("/api/xray", "/api/update"):
                 from . import core_jobs, app_jobs
                 xray = self.path == "/api/xray"
