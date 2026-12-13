@@ -91,7 +91,15 @@ def scenario(root, lan):
         "-j", "MARK", "--set-xmark", cfg["mark"])
     pipes = {n: monitor.Tunnel(n, config.RUN) for n in config.NAMES}
     configs = config.render(cfg, cfg["ips"])
-    mgr = ipv6.Manager("primary", config.RUN)
+    class CheckedManager(ipv6.Manager):
+        def _apply(self, *args):
+            try:
+                return super()._apply(*args)
+            except Exception as exc:
+                print("IPv6 configuration:", repr(exc), flush=True)
+                raise
+
+    mgr = CheckedManager("primary", config.RUN)
 
     def test(expected, source="fd02:7::10"):
         observed = run("ip", "netns", "exec", lan, PY, SCRIPT, "client", source)
@@ -121,7 +129,14 @@ def scenario(root, lan):
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             for name in config.NAMES:
-                pipes[name].ensure(configs[name])
+                # Only this disposable fixture has synthetic credentials.
+                # Preserve Xray diagnostics here, never in the UDR service.
+                configs[name]["log"] = {"loglevel": "warning"}
+                spawn = subprocess.Popen
+                def visible(cmd, **kwargs):
+                    return spawn(cmd, **dict(kwargs, stdout=None, stderr=None))
+                with patch.object(subprocess, "Popen", visible):
+                    pipes[name].ensure(configs[name])
             tick("vlmain", "blocked")
             test("WAN", "fd02:7::11")
             test("BLOCK")
@@ -196,6 +211,9 @@ def main():
             ip(srv, "-6", "route", "add", "fd02:7::/64", "via", "2001:db8:7::1")
             ip(srv, "-6", "addr", "add", ipv6.TARGET + "/128", "dev", "lo", "nodad")
             ip(r, "addr", "add", "192.0.2.1/24", "dev", "wan6")
+            # Match the UDR underlay: an IPv4 default and a separate IPv6
+            # default. Neither test network has any external connectivity.
+            ip(r, "-4", "route", "add", "default", "via", "192.0.2.2")
             for addr in CFG["ips"]:
                 ip(srv, "addr", "add", addr + "/24", "dev", "eth0")
             run(*ns(r, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"))
