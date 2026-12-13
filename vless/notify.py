@@ -186,6 +186,11 @@ def on_event(item, base):
     elif item["origin"] == "monitor" and operation.startswith("restart."):
         text = "Перезапуск принят" if item["ok"] else "Перезапуск отменён"
         enqueue("info" if item["ok"] else "warning", operation, label + " · " + text, slot, base)
+    elif not item["ok"] and operation in ("backup.local", "backup.sftp", "backup.integrity"):
+        text = {"backup.local": "Ошибка резервного копирования. Проверьте расписание и свободное место.",
+                "backup.integrity": "Не прошла проверка контрольной суммы резервной копии.",
+                "backup.sftp": "SFTP не подтвердил резервную копию. Проверьте очередь отправки."}
+        enqueue("warning", operation, text[operation], base=base)
     elif operation == "priority.released":
         enqueue("warning", operation, label + " · ручной выбор снят, работает автовыбор", slot, base)
     elif operation == "reboot.request" and item["ok"]:

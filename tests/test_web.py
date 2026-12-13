@@ -572,6 +572,56 @@ class TestHTTPS(unittest.TestCase):
             check.assert_called_once_with("router-preview", {}, timeout=15)
             self.assertEqual(self.call(path, {})[0], 404)
 
+    def test_backup_rechecks_roles_password_and_certificate_before_worker(self):
+        from vless import backup_schedule as schedule, profile_control
+
+        path = "/api/backup"
+        pem = (self.dir / "web.crt").read_text()
+        fields = dict(action="set", hours=168, keep=7, expected="off", confirm=True,
+                      recipient=pem.replace("\n", "\r\n"), fingerprint=schedule._fingerprint(pem))
+        self.assertEqual(self.call(path)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = token
+        password = self.login_data["password"]
+        config.save(self.dir / "config.json",
+                    {"rail": "wgclt1", "table": 178, "mark": "0x21640000/0x3ffe0000", "wan": "eth3"})
+        runtime = self.dir / "run"
+        runtime.mkdir()
+        with patch.object(config, "BASE", self.dir), patch.object(config, "RUN", runtime), \
+                patch.object(profile_control, "request", side_effect=lambda op, args, **kw:
+                             profile_control._apply(op, args)) as worker:
+            self.assertEqual(self.call(path, dict(fields, password="invalid"))[0], 403)
+            for change in (dict(recipient=pem + "-----BEGIN PRIVATE KEY-----"),
+                           dict(recipient="/local/path"), dict(fingerprint="f" * 64),
+                           dict(confirm=1), dict(action="status"), dict(hours=True), dict(keep=91),
+                           dict(target="anything"), dict(key="secret")):
+                self.assertEqual(self.call(path, dict(fields, password=password, **change))[0], 400)
+            worker.assert_not_called()
+            self.assertFalse(json.loads(self.call(path)[1])["enabled"])
+            code, data = self.call(path, dict(fields, password=password))
+            self.assertEqual(code, 200, data)
+            self.assertNotIn(b"CERTIFICATE", data)
+            self.assertNotIn(b"directory", data)
+            self.assertNotIn(b"password", data)
+            self.assertEqual(worker.call_args.args, ("backup", fields))
+            active = json.loads(data)
+            self.assertEqual(active["recipient_sha256"], fields["fingerprint"])
+            self.assertEqual(active["hours"], 168)
+            run = dict(action="run", confirm=True, expected=active["revision"], password=password)
+            self.assertEqual(self.call(path, dict(run, expected="off"))[0], 400)
+            self.assertEqual(self.call(path, dict(run, confirm=False))[0], 400)
+            code, data = self.call(path, run)
+            self.assertEqual(code, 200, data)
+            self.assertTrue(json.loads(data)["verified_at_creation"])
+            code, data = self.call(path, dict(action="check", expected=active["revision"]))
+            self.assertEqual(code, 200, data)
+            self.assertRegex(json.loads(data)["check"]["sha256"], "^[0-9a-f]{64}$")
+            self.assertNotIn(str(self.dir).encode(), data)
+            self.assertEqual(self.call(path, dict(run, action="off", expected="off"))[0], 400)
+            self.assertFalse(json.loads(self.call(path, dict(run, action="off"))[1])["enabled"])
+            self.assertEqual(len(list((self.dir / "backups" / "scheduled").glob("*.cms"))), 1)
+
     def test_wan_requires_password_ack_and_csrf(self):
         path = "/api/wan-fallback"
         data = dict(profile="primary", current="b" * 64, allowed=True, confirm_direct=True)
@@ -615,6 +665,8 @@ class TestHTTPS(unittest.TestCase):
             self.headers["X-CSRF"] = status["csrf"]
             self.assertEqual(self.call("/api/history")[0], 403)
             self.assertEqual(self.call("/api/xray")[0], 403)
+            self.assertEqual(self.call("/api/backup")[0], 403)
+            self.assertEqual(self.call("/api/backup", {"action": "check"})[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
             self.assertEqual(self.call("/api/update")[0], 403)
             self.assertEqual(self.call("/api/update", {})[0], 403)

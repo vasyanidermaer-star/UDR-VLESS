@@ -196,6 +196,11 @@ class _Handler(BaseHTTPRequestHandler):
             csrf, role = identity["csrf"], identity["role"]
             if not access.permitted(role, post, self.path):
                 return self.reply(403, {"error": "Для этой операции нужен другой уровень доступа."})
+            if not post and self.path == "/api/backup":
+                try:
+                    return self.reply(200, profile_control.request("backup", {"action": "status"}, timeout=10))
+                except (ValueError, ConnectionError):
+                    return self.reply(503, {"error": "Не удалось получить состояние резервных копий."})
             if not post and self.path == "/api/status":
                 status = _public(server.status())
                 if role != "admin":
@@ -338,6 +343,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Проверьте конфигурацию по SSH."})
+            if post and self.path == "/api/backup":
+                return self.backup_action(data, ip, identity["user"])
             if post and self.path in ("/api/wan-fallback", "/api/ipv6"):
                 from . import ipv6, wan
                 is_ipv6 = self.path == "/api/ipv6"
@@ -680,6 +687,33 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {"error": str(exc)})
             return self.reply(202, result)
         return self.reply(404, {"error": "Операция API не найдена."})
+
+    def backup_action(self, data, ip, user):
+        from . import backup_panel
+
+        if not self.server.updating.acquire(blocking=False):
+            return self.reply(409, {"error": "Дождитесь завершения операции."})
+        try:
+            fields = dict(data)
+            action = fields.get("action")
+            if action not in backup_panel.ACTIONS:
+                raise ValueError(backup_panel.INVALID)
+            self.event = "backup.schedule." + action
+            password = fields.pop("password", None) if action != "check" else None
+            backup_panel.validate(fields)
+            if action != "check":
+                if not isinstance(password, str):
+                    raise ValueError(backup_panel.INVALID)
+                code, _ = self.server.auth.login(ip, user, password, check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+            return self.reply(200, profile_control.request("backup", fields))
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        except ConnectionError:
+            return self.reply(503, {"error": "Не удалось получить состояние резервных копий."})
+        finally:
+            self.server.updating.release()
 
     def transfer_action(self, csrf):
         # Called only after checking Host, Origin, cookie, role and CSRF.

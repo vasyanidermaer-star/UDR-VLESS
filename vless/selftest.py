@@ -269,6 +269,19 @@ def explain(result):
     roles = {"main": "Основной канал", "backup": "Резервный канал"}
     lines = ["UDR-VLESS" + ((" " + result["version"]) if result["version"] else "")]
     lines.extend("  • " + CAUSES[cause] for cause in result["system_issues"])
+    backup = result.get("backups")
+    if backup:
+        if backup.get("invalid"):
+            lines.append("Резервные копии · проверьте настройки по SSH")
+        else:
+            local = "выключено"
+            if backup["enabled"]:
+                local = "копий " + str(backup["copies"]) + (" · проверено при создании" if backup["verified_at_creation"]
+                                                         else " · нет отметки о проверке")
+            if backup["local_error"]:
+                local += " · проверьте расписание"
+            lines.append("Резервные копии · " + local + " · очередь SFTP " + str(backup["pending"])
+                         + (" · ошибка SFTP" if backup["remote_error"] else ""))
     for profile, view in result["profiles"].items():
         label = "Основной профиль" if profile == "primary" else "Профиль " + profile
         diagnosis = view["diagnosis"]
@@ -317,6 +330,11 @@ def report(directory=config.BASE, runtime=config.RUN):
         state = runtime / ("profile-" + profile) / "state.json"
         result["profiles"][profile] = _profile(entry, chain.names(profile, entry), config.read(state, {}),
                                                entry["enabled"], registry.stat().st_mtime_ns, snapshot)
+    # Backup faults are actionable but must not trigger a transport rollback.
+    from . import backup_panel
+    backups = backup_panel.health(directory, runtime)
+    if backups:
+        result["backups"] = backups
     result["system_issues"] = [cause for cause, passed in (
         ("service", result["service_active"]), ("manifest", result["manifest_ok"]),
         ("xray", result["xray"]), ("missing_primary", "primary" in result["profiles"])) if not passed]

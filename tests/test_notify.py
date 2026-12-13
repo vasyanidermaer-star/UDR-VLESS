@@ -46,6 +46,17 @@ class NotificationsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 notify.configure(key, fields(key, **changed), self.root)
 
+    def test_backup_failure_alerts_contain_no_paths_or_credentials(self):
+        notify.configure("telegram", fields("telegram"), self.root)
+        for action in ("backup.local", "backup.sftp", "backup.integrity"):
+            for ok in (True, False):
+                self.assertTrue(events.record("monitor", action, ok, directory=self.root))
+        jobs = config.read(self.root / notify.QUEUE)["jobs"]
+        self.assertEqual(len(jobs), 3)
+        self.assertTrue(all(j["event"]["level"] == "warning" for j in jobs))
+        for value in (str(self.root), "12345678", TOKEN, "vless://"):
+            self.assertNotIn(value, str(jobs))
+
     def test_no_old_jobs_after_rotation_and_opt_in_mute(self):
         self.assertFalse(notify.enqueue("info", "test", "hello", base=self.root))
         notify.configure("webhook", fields("webhook"), self.root)

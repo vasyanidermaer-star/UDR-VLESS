@@ -568,6 +568,7 @@ function signedOut() {
   el("events-panel").open = false; el("events-list").textContent = "";
   resetReport();
   el("history-result").textContent = ""; el("history-panel").open = false;
+  el("copies-panel").open = false; resetCopies();
   el("transfer-panel").open = false; el("transfer-form").reset();
   el("transfer-target").options.length = 2; resetTransfer();
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
@@ -618,7 +619,7 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked || !el("install-password").value : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons(); transferControls();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons(); transferControls(); copiesButtons();
 }
 
 const selectedProfile = () => profileView?.profiles[el("profile-id").value];
@@ -989,6 +990,126 @@ async function showEvents() {
 el("events-panel").ontoggle = () => { if (el("events-panel").open) showEvents(); };
 el("events-refresh").onclick = showEvents;
 let revisions = [];
+let copiesView = null, copiesSerial = 0;
+function copiesButtons() {
+  const operation = el("copies-action"), setup = operation.value === "set", enabled = copiesView?.enabled;
+  el("copies-refresh").disabled = occupied();
+  el("copies-check").disabled = occupied() || !enabled || !copiesView?.copies;
+  el("copies-fields").disabled = occupied() || !copiesView;
+  for (const option of operation.options) option.disabled = option.value !== "set" && !enabled;
+  el("copies-setup").hidden = !setup;
+  for (const key of ["hours","keep","recipient"]) el("copies-" + key).disabled = !setup;
+  el("copies-submit").textContent = operation.selectedOptions[0].text;
+}
+
+function resetCopies() {
+  copiesView = null; copiesSerial++;
+  el("copies-form").reset();
+  el("copies-info").textContent = el("copies-result").textContent = "";
+  copiesButtons();
+}
+
+function showCopies(data) {
+  copiesView = data;
+  const stamp = time => time ? new Date(time * 1000).toLocaleString(locale) : "—";
+  const issue = data.failed || data.overdue || data.remote.failed;
+  const lines = data.enabled ? [
+    "Сохранено копий" + " · " + data.copies + " / " + data.keep + " · " + data.hours + " ч",
+    "Последняя копия" + " · " + stamp(data.latest) + (data.latest ?
+      (data.verified_at_creation ? " · проверена при создании" : " · нет отметки о проверке") : ""),
+    "Следующая копия" + " · " + (data.latest ? stamp(data.next_due) : "в течение минуты"),
+    "Сертификат SHA-256" + " · " + data.recipient_sha256
+  ] : ["Расписание выключено."];
+  if (data.failed || data.overdue) lines.push("Ошибка или задержка копирования. Проверьте расписание и место на диске.");
+  if (data.remote.enabled) lines.push("Доставлено по SFTP" + " · " + data.remote.delivered + " · " + "В очереди" + " " + data.remote.pending);
+  if (data.remote.failed) lines.push("SFTP не подтвердил копию. Проверьте очередь по SSH.");
+  el("copies-info").textContent = lines.join("\n");
+  el("copies-info").dataset.ok = issue ? "false" : "";
+  el("copies-hours").value = data.hours || 24;
+  el("copies-keep").value = data.keep || 7;
+  el("copies-action").value = data.enabled ? "run" : "set";
+  copiesButtons();
+}
+
+async function refreshCopies() {
+  if (!token || !el("copies-panel").open) return;
+  resetCopies();
+  const id = copiesSerial, info = el("copies-info");
+  info.dataset.ok = ""; info.textContent = "Проверяем…";
+  try {
+    const data = await api("backup");
+    if (data && id === copiesSerial) showCopies(data);
+  } catch (e) {
+    if (id === copiesSerial) {info.textContent = e.message; info.dataset.ok = "false";}
+  }
+}
+
+async function readRecipient(file) {
+  const error = "Загрузите один открытый сертификат PEM без закрытого ключа.";
+  if (!file || file.size > 16384) throw new Error(error);
+  const recipient = (await file.text()).replace(/\r\n/g, "\n");
+  if (!/^-----BEGIN CERTIFICATE-----\n(?:[a-zA-Z0-9+/=]+\n)+-----END CERTIFICATE-----\n?$/.test(recipient))
+    throw new Error(error);
+  try {
+    const bytes = Uint8Array.from(atob(recipient.trim().split("\n").slice(1,-1).join("")), ch => ch.charCodeAt(0));
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const fingerprint = Array.from(hash, n => n.toString(16).padStart(2,"0")).join("");
+    return {recipient,fingerprint};
+  } catch {throw new Error(error);}
+}
+
+async function changeCopies(action) {
+  if (!token || occupied() || !copiesView) return;
+  const current = copiesView, session = token, output = el("copies-result");
+  const password = el("copies-password").value, file = el("copies-recipient").files[0];
+  const fields = {action,expected:current.revision};
+  const valid = () => token === session && el("copies-panel").open && copiesView === current;
+  el("copies-password").value = "";
+  sequence++; clearTimeout(timer);
+  busy = el("logout").disabled = true;
+  buttons();
+  output.textContent = ""; output.dataset.ok = "";
+  try {
+    if (action !== "check") {
+      let prompt = action === "run" ? "Создать и проверить новую копию? Старые копии сверх лимита будут удалены после проверки."
+        : "Отключить расписание? Уже созданные копии останутся на UDR.";
+      if (action === "set") {
+        Object.assign(fields, await readRecipient(file));
+        fields.hours = el("copies-hours").valueAsNumber;
+        fields.keep = el("copies-keep").valueAsNumber;
+        prompt = "Сохранить расписание для этого отпечатка? При следующем копировании старые копии сверх лимита будут удалены." +
+          "\nSHA-256 · " + fields.fingerprint + "\n" + fields.hours + " ч · " + fields.keep;
+      }
+      if (!valid() || !confirm(prompt)) return;
+      Object.assign(fields,{password,confirm:true});
+    }
+    output.textContent = "Проверяем…";
+    const data = await api("backup",fields);
+    if (!data || !valid()) return;
+    el("copies-recipient").value = "";
+    showCopies(data);
+    output.textContent = data.check ? "SHA-256 совпадает." + "\n" + data.check.sha256 :
+      action === "run" ? "Копия создана и проверена." :
+      action === "set" ? "Расписание сохранено." : "Расписание выключено.";
+    output.dataset.ok = "true";
+  } catch (e) {
+    if (valid()) {output.textContent = e.message; output.dataset.ok = "false";}
+  } finally {
+    busy = el("logout").disabled = false;
+    buttons();
+    if (token) refresh();
+  }
+}
+
+el("copies-panel").ontoggle = () => el("copies-panel").open ? refreshCopies() : resetCopies();
+el("copies-action").onchange = () => {
+  el("copies-recipient").value = el("copies-password").value = el("copies-result").textContent = "";
+  copiesButtons();
+};
+el("copies-refresh").onclick = refreshCopies;
+el("copies-check").onclick = () => changeCopies("check");
+el("copies-form").onsubmit = event => {event.preventDefault(); changeCopies(el("copies-action").value);};
+
 function transferControls() {
   const operation = el("transfer-action");
   const download = operation.value === "export";

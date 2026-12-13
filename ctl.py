@@ -529,7 +529,7 @@ def main():
     schedule_set.add_argument("--recipient", type=Path, required=True)
     schedule_set.add_argument("--hours", type=int, default=24)
     schedule_set.add_argument("--keep", type=int, default=7)
-    for action in ("status", "run", "off"):
+    for action in ("status", "run", "check", "off"):
         schedule_actions.add_parser(action)
     remote = actions_backup.add_parser("remote", help="Отправка и восстановление копий по SFTP")
     remote_actions = remote.add_subparsers(dest="remote_action", required=True)
@@ -840,6 +840,8 @@ def dispatch(args):
                 print("Расписание резервного копирования сохранено.")
             elif args.schedule_action == "status":
                 print(json.dumps(backup_schedule.status(), ensure_ascii=False))
+            elif args.schedule_action == "check":
+                print(json.dumps(backup_schedule.verify(), ensure_ascii=False))
             elif args.schedule_action == "run":
                 print("Зашифрованная копия сохранена в " + str(backup_schedule.run_now()))
             else:

@@ -417,6 +417,38 @@
         </form>
         <p id="history-result" role="status"></p>
       </details>
+      <details class="box tuning" id="copies-panel">
+        <summary>Резервные копии по расписанию</summary>
+        <p>UDR шифрует архивы CMS и проверяет их расшифровкой с одноразовым ключом. Для восстановления нужен ваш закрытый ключ и доступ по SSH. Храните ключ отдельно от UDR.</p>
+        <p id="copies-info" class="mtu-details"></p>
+        <div class="row actions tuning-actions">
+          <button type="button" class="quiet" id="copies-refresh">Обновить сведения</button>
+          <button type="button" class="quiet" id="copies-check" disabled>Сверить SHA-256 последней копии</button>
+        </div>
+        <form id="copies-form" method="post" autocomplete="off">
+          <fieldset id="copies-fields" disabled>
+            <div class="tuning-grid">
+              <label>Действие<select id="copies-action">
+                <option value="set">Сохранить расписание</option>
+                <option value="run" disabled>Создать копию сейчас</option>
+                <option value="off" disabled>Отключить расписание</option>
+              </select></label>
+              <label>Пароль администратора<input id="copies-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+            </div>
+            <div id="copies-setup">
+              <div class="tuning-grid">
+                <label>Интервал в часах<input id="copies-hours" type="number" min="1" max="720" value="24" required></label>
+                <label>Хранить копий<input id="copies-keep" type="number" min="1" max="90" value="7" required></label>
+              </div>
+              <p>24 часа — раз в сутки, 168 часов — раз в неделю. Количество копий учитывается отдельно для каждого сертификата.</p>
+              <label>Открытый сертификат получателя в PEM<input id="copies-recipient" type="file" accept=".pem,.crt,.cer" required></label>
+              <p>Загрузите один сертификат без закрытого ключа. Перед сохранением сверьте отпечаток SHA-256. Первую копию UDR создаст в течение минуты.</p>
+            </div>
+            <div class="row actions tuning-actions"><button type="submit" id="copies-submit">Сохранить расписание</button></div>
+          </fieldset>
+        </form>
+        <p id="copies-result" role="status" class="mtu-details"></p>
+      </details>
       <details class="box tuning" id="transfer-panel">
         <summary>Зашифрованный перенос настроек</summary>
         <p>Один файл содержит каналы одного профиля или общие настройки DNS и маршрутизации. Привязка UniFi, режим IPv6, доступ к панели и ключи SSH остаются на роутере. Полные архивы CMS восстанавливаются по SSH.</p>

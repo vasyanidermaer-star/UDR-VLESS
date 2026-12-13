@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from vless import backup, backup_schedule as schedule, config
+from vless import backup, backup_check, backup_schedule as schedule, config, events
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CMS required")
@@ -88,6 +89,79 @@ class ScheduledBackup(unittest.TestCase):
         self.assertFalse(existing.exists())
         self.assertIsNone(schedule.status(**self.options)["last_error"])
         self.assertTrue(succeeding.is_file())
+
+    def test_verified_copy_matches_owner_key_and_checked_bytes(self):
+        schedule.configure(self.cert, 24, 1, **self.options)
+        path = schedule.run_now(**self.options)
+        self.assertTrue(schedule.status(**self.options)["verified_at_creation"])
+        marker = backup_check.receipt(path)
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(schedule.verify(**self.options)["sha256"], digest)
+        self.assertEqual(backup.inspect(path, self.cert, self.key, base=self.base)["files"], 2)
+        self.assertEqual(events.recent(directory=self.base)[0]["operation"], "backup.local")
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "сумма"):
+            schedule.verify(**self.options)
+        self.assertEqual(events.recent(directory=self.base)[0]["operation"], "backup.integrity")
+        self.assertFalse(events.recent(directory=self.base)[0]["ok"])
+        self.assertTrue(schedule.status(**self.options)["last_error"])
+        path.write_bytes(data)
+        schedule.verify(**self.options)
+        self.assertFalse(schedule.status(**self.options)["last_error"])
+        replacement = schedule.run_now(**self.options)
+        self.assertFalse(marker.exists())
+        backup_check.receipt(replacement).unlink()
+        self.assertFalse(schedule.status(**self.options)["verified_at_creation"])
+        with self.assertRaisesRegex(ValueError, "отметки"):
+            schedule.verify(**self.options)
+        self.assertEqual(backup.inspect(replacement, self.cert, self.key, base=self.base)["files"], 2)
+
+    def test_bad_readback_and_failed_verification_never_rotate_a_good_copy(self):
+        schedule.configure(self.cert, 24, 1, **self.options)
+        previous = schedule.run_now(**self.options)
+        files = set(previous.parent.iterdir())
+        openssl = backup._openssl
+
+        def faulty(args, data, **kw):
+            if "-decrypt" in args:
+                return b"different data"
+            return openssl(args, data, **kw)
+
+        for failure in (patch.object(backup_check, "_read", return_value=b"damaged"),
+                        patch.object(backup, "_openssl", side_effect=faulty)):
+            with failure, self.assertRaisesRegex(ValueError, "проверка"):
+                schedule.run_now(**self.options)
+            self.assertEqual(files, set(previous.parent.iterdir()))
+            self.assertTrue(schedule.status(**self.options)["last_error"])
+        self.assertEqual([e["ok"] for e in events.recent(directory=self.base)], [False, True])
+        schedule.run_now(**self.options)
+        self.assertFalse(previous.exists())
+
+    def test_health_and_revision_guard_on_settings_change(self):
+        from vless import backup_panel, inspection, selftest
+
+        self.assertIsNone(backup_panel.health(self.base, self.runtime))
+        schedule.configure(self.cert, 24, 2, **self.options)
+        active = backup_panel.status(self.base, self.runtime)
+        self.assertFalse(active["overdue"])
+        self.assertFalse(active["failed"])
+        first = schedule.run_now(expected=active["revision"], **self.options)
+        schedule.configure(self.cert, 168, 1, expected=active["revision"], **self.options)
+        for method in (schedule.run_now, schedule.disable):
+            with self.assertRaisesRegex(ValueError, "изменилось"):
+                method(expected=active["revision"], **self.options)
+        self.assertTrue(first.exists())
+        old = time.time() - 170 * 3600
+        os.utime(first, (old, old))
+        report = {"version": "1", "system_issues": [], "profiles": {},
+                  "backups": backup_panel.health(self.base, self.runtime)}
+        self.assertTrue(report["backups"]["local_error"])
+        self.assertIn("проверьте расписание", selftest.explain(report))
+        self.assertEqual(next(inspection.issues(report))["command"], "udr-vless backup schedule status")
+        config.save(self.base / schedule.SCHEDULE, {"invalid": True})
+        self.assertTrue(backup_panel.health(self.base, self.runtime)["invalid"])
 
     def test_schedule_respects_install_lock(self):
         schedule.configure(self.cert, 24, 1, **self.options)
