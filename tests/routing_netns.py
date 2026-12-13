@@ -51,7 +51,7 @@ def client(ip,source,port=5300):
             print(sock.recv(1024).decode())
         except OSError as exc:
             print("Client socket:", str(exc), file=sys.stderr)
-            print("BLOCK")
+            print("REFUSED" if isinstance(exc, ConnectionRefusedError) and int(port)==443 else "BLOCK")
 
 
 def router(lan,extra,wireguard,base):
@@ -132,8 +132,8 @@ def router(lan,extra,wireguard,base):
             subprocess.run(["ip", "-s", "link", "show", "vlmain"])
         assert got == expected, (ip, got, expected, mgr.status())
 
-    def ask(ip,expected,src="10.77.0.10",ns=lan):
-        got=cmd("ip","netns","exec",ns,PY,SCRIPT,"client",ip,src,capture=True,timeout=5).strip()
+    def ask(ip,expected,src="10.77.0.10",ns=lan,port=5300):
+        got=cmd("ip","netns","exec",ns,PY,SCRIPT,"client",ip,src,str(port),capture=True,timeout=5).strip()
         if got!=expected:
             print("status:",mgr.status(),flush=True)
             print(cmd("iptables","-t","mangle","-S",capture=True),flush=True)
@@ -212,6 +212,20 @@ def router(lan,extra,wireguard,base):
         ask("8.8.4.4","WAN")
         ask("4.2.2.2","WAN")
         ask("8.8.8.8","MAIN")
+        # A listener exists on every egress. Only plain Vision should refuse a
+        # marked packet. A timeout, silent DROP or usable WAN path would fail.
+        vision = link.replace("security=none", "security=tls&sni=example.com&flow=xtls-rprx-vision")
+        selected = dict(cfg, main=vision % "192.0.2.2", backup=(vision % "192.0.2.3") + "-udp443")
+        for dev, result in (("vlmain", "REFUSED"), ("vlbackup", "BACKUP")):
+            apply(dev)
+            pbr._firewall(pbr.firewall_policy(selected, dev), dev)
+            assert pbr.kill_switch(selected, dev) is True
+            ask("8.8.8.8", result, port=443)
+            ask("8.8.8.8", "WAN", "10.77.0.11", port=443)
+            ask("8.8.8.8", "MAIN" if dev == "vlmain" else "BACKUP")
+        apply("vlmain")
+        ask("8.8.8.8", "MAIN", port=443)
+        print("Vision refuses UDP/443 on LAN only, direct WAN and explicit UDP/443 still reply.", flush=True)
         ask("9.9.9.9","WAN","10.77.0.11")
         ask("1.1.1.1","MAIN","10.77.0.11")
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"9.9.9.9"))

@@ -223,7 +223,8 @@ def inspect(base=config.BASE, runtime=config.RUN):
         status = state.get("ipv6", {}) if fresh else {}
         dev = status.get("active")
         marked = lookup(route["mark"])
-        guard = verified_guard(route, raw, dev if dev in names else None)
+        forwarding = pbr.startup_policy(cfg, fresh and state.get("vision_pending") is True)
+        guard = verified_guard(pbr.firewall_policy(forwarding, dev, names), raw, dev if dev in names else None)
         active = (dev in names and dev == state.get("active") and mode(cfg) == "route"
                   and guard and effective(route, dev))
         output[slot] = dict(current=revision(cfg), rail=cfg["rail"], mode=mode(cfg),
@@ -353,7 +354,7 @@ class Manager:
                 self.managed = True
             elif pbr._validate(config.read(self.marker)) != route:
                 raise RuntimeError("Обновите привязку маршрута IPv6.")
-            return self._apply(route, active, pid, pool)
+            return self._apply(pbr.firewall_policy(cfg, active, self.names), active, pid, pool)
         except (ValueError, KeyError, TypeError, RecursionError, RuntimeError, OSError):
             old, self.active = self.active, None
             self.latency = self.token = None

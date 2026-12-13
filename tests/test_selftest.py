@@ -9,11 +9,11 @@ from vless import config, pbr, selftest
 CFG = dict(rail="wgclt1", table=178, mark="0x21660000/0x3ffe0000", wan="eth3")
 
 
-def firewall(active="vlmain"):
+def firewall(active="vlmain", binding=CFG, active6=None):
     return {(tool, table, chain): [
         ["-m", "comment", "--comment", pbr.firewall_tag(CFG) + "0." + label, *spec.split()]
         for label, spec in specs]
-        for tool, table, chain, specs in pbr.firewall_rules(CFG, active)}
+        for tool, table, chain, specs in pbr.firewall_rules(binding, active, active6=active6)}
 
 
 class SelfTest(unittest.TestCase):
@@ -130,6 +130,43 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(tree["causes"], ["no_active_channel", "pbr_reconcile", "both_channels_failed"])
         self.assertEqual(tree["channels"]["main"]["failed_stages"], ["tunnel_setup"])
         self.assertEqual(tree["channels"]["backup"]["failed_stages"], ["tcp_connect", "http_status"])
+
+    @patch.object(pbr.netfilter, "can_reject", return_value=True)
+    def test_vision_response_requires_an_exact_live_firewall(self, available):
+        link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com&flow=xtls-rprx-vision"
+        cfg = dict(CFG, main=link % "192.0.2.2", backup=link % "192.0.2.3")
+        state = {"generation": 10, "stamp": 20, "active": "vlmain", "pbr_ok": True,
+                 "latency": {"vlmain": 55, "vlbackup": 85}}
+        binding = pbr.firewall_policy(cfg, "vlmain")
+        with patch.object(selftest.time, "monotonic", return_value=25), \
+                patch.object(pbr, "detect", return_value=CFG), \
+                patch.object(pbr, "inspect_defaults", return_value=(True, ["vlmain"])), \
+                patch.object(selftest, "_lookup", return_value=True):
+            view = selftest._profile(cfg, config.NAMES, state, True, 10, firewall(binding=binding))
+            self.assertTrue(view["ok"] and view["vision_reject_ipv4"])
+            self.assertNotIn("vision_reject_ipv6", view)
+            report = dict(version="test", system_issues=[], profiles={"primary":view})
+            self.assertIn("UDP/443 из LAN · IPv4 · быстрый отказ включён", selftest.explain(report))
+            with patch.object(selftest.ipv6, "effective", return_value=True):
+                dual = selftest._profile(dict(cfg, ipv6="route"), config.NAMES,
+                        dict(state, ipv6={"active":"vlmain"}), True, 10, firewall(binding=binding, active6="vlmain"))
+            self.assertTrue(dual["ok"] and dual["vision_reject_ipv4"] and dual["vision_reject_ipv6"])
+            missing = selftest._profile(cfg, config.NAMES, state, True, 10, firewall())
+            self.assertFalse(missing["vision_reject_ipv4"])
+            self.assertIn("forward_ipv4", missing["issues"])
+            during = dict(state, vision_pending=True)
+            plain = firewall()
+            live = selftest._profile(cfg, config.NAMES, during, True, 10, plain)
+            self.assertTrue(live["ok"] and live["guard_ipv4"] and live["vision_pending"])
+            self.assertNotIn("vision_reject_ipv4", live)
+            plain[("iptables", "filter", "FORWARD")].pop()
+            broken = selftest._profile(cfg, config.NAMES, during, True, 10, plain)
+            self.assertFalse(broken["ok"])
+            self.assertIn("guard_ipv4", broken["issues"])
+            available.return_value = False
+            fallback = selftest._profile(cfg, config.NAMES, state, True, 10, firewall())
+            self.assertTrue(fallback["ok"])
+            self.assertFalse(fallback["vision_reject_ipv4"])
 
     def test_selected_channel_failure_is_visible_during_failover_hold(self):
         state = {"generation": 10, "stamp": 20, "active": "vlmain", "pbr_ok": True,

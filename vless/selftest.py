@@ -188,7 +188,15 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     result["duplicates"] = duplicate_rules(route, snapshot)
     status6 = state.get("ipv6") or {}
     active6 = active if fresh and active in names and cfg.get("ipv6") == "route" and status6.get("active") == active else None
-    result.update(_firewall_checks(route, path, names, snapshot, active6=active6))
+    pending = fresh and state.get("vision_pending") is True
+    policy = pbr.firewall_policy(pbr.startup_policy(cfg, pending), path, names)
+    result.update(_firewall_checks(policy, path, names, snapshot, active6=active6))
+    if pending:
+        result["vision_pending"] = True
+    if policy.get("_vision"):
+        result["vision_reject_ipv4"] = bool(result["forward_ipv4"] and pbr.vision_rules(policy, path, "iptables"))
+        if active6:
+            result["vision_reject_ipv6"] = bool(result["guard_ipv6"] and pbr.vision_rules(policy, path, "ip6tables"))
     result["ipv6"] = {"mode": cfg.get("ipv6", "block"), "active": False}
     if cfg.get("ipv6") == "route" and enabled and active in names:
         if active6:
@@ -292,6 +300,11 @@ def explain(result):
         diagnosis = view["diagnosis"]
         lines.append(label + " · " + status_text[diagnosis["status"]])
         lines.extend("  • " + CAUSES[cause] for cause in diagnosis["causes"])
+        for family in ("ipv4", "ipv6"):
+            reject = view.get("vision_reject_" + family)
+            if reject is not None:
+                status = "быстрый отказ включён" if reject else "быстрый отказ не подтверждён"
+                lines.append(f"  Vision · UDP/443 из LAN · IP{family[2:]} · {status}")
         for role, channel in diagnosis["channels"].items():
             parts = [roles.get(role, "Дополнительный резерв " + role[5:]), status_text[channel["status"]]]
             if view["active"] == role:

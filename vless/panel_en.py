@@ -1952,6 +1952,7 @@ MESSAGES = {
     "Не заменяю символьную ссылку systemd:": "Cannot replace a systemd symbolic link",
     "Настройки изменились во время обновления.": "Settings changed during the update.",
     "Не запустилась прежняя активная служба": "Previously active service failed to start",
+    "Не удалось проверить маршруты установленной версии UDR-VLESS.": "Could not check the routes of the installed UDR-VLESS version.",
     "После обновления не восстановились маршруты и каналы VLESS.": "VLESS routes and channels did not recover after the update.",
     "Критические настройки изменились после запуска.": "Critical settings changed after startup.",
     "Прежняя служба не запустилась:": "Previous service failed to start",

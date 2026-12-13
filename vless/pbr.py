@@ -255,11 +255,44 @@ def lease_name(cfg):
     return "uvw_" + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
 
 
+def startup_policy(cfg, pending):
+    # Old installers compare the exact FORWARD chain after restarting us.
+    # Until their transaction commits, keep the full original guard and
+    # postpone only the new, optional UDP/443 acceleration.
+    if pending:
+        return dict(_validate(cfg), ipv6=cfg.get("ipv6", "block"), enabled=cfg.get("enabled", True))
+    return cfg
+
+
+def firewall_policy(cfg, active, tunnels=TUNNELS):
+    """Keep only the verified binding and the selected channel's transport restriction."""
+    route = _validate(cfg)
+    if active and active != WAN and active in tunnels and cfg.get("main"):
+        from . import chain
+        try:
+            server = chain.servers(cfg)[tunnels.index(active)]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return route
+        if server.get("flow") == "xtls-rprx-vision":
+            route["_vision"] = active
+    return route
+
+
+def vision_rules(cfg, active, tool):
+    # Plain Vision refuses UDP/443 in Xray. Answer the LAN client before
+    # sending the packet to the TUN. Never infer this from REALITY or TLS.
+    if not active or cfg.get("_vision") != active or not netfilter.can_reject(tool):
+        return []
+    return [("quic" + active, "-o %s -p udp -m mark --mark %s -m udp --dport 443 "
+             "-j REJECT --reject-with %s" % (active, cfg["mark"], netfilter.UNREACHABLE[tool]))]
+
+
 def forward6(cfg, active=None):
     marked = "-m mark --mark " + cfg["mark"]
     rules = []
     if active:
-        rules = [("out6" + active, "-o %s %s -j ACCEPT" % (active, marked)),
+        rules += vision_rules(cfg, active, "ip6tables")
+        rules += [("out6" + active, "-o %s %s -j ACCEPT" % (active, marked)),
                  ("in6" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active)]
     return rules + [("block6", marked + " -j DROP")]
 
@@ -277,6 +310,7 @@ def firewall_rules(cfg, active, tunnels=TUNNELS, *, active6=None):
                         (cfg["wan"], marked, lease_name(cfg))),
         ]
     elif active:
+        forward += vision_rules(cfg, active, "iptables")
         forward += [
             ("out" + active, "-o %s %s -j ACCEPT" % (active, marked)),
             ("in" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active),
@@ -349,7 +383,7 @@ def kill_switch(cfg, active, tunnels=TUNNELS, *, active6=None):
     if (active is not None and active not in tunnels) or active6 not in (None, active):
         return None
     try:
-        route = _validate(cfg)
+        route = firewall_policy(cfg, active, tunnels)
         blocked, current = _owned_defaults(route, tunnels)
         if not blocked or current != ([active] if active else []):
             return False
@@ -393,18 +427,18 @@ def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gatewa
 
 def reconcile(cfg, active, tunnels=TUNNELS, *, active6=None):
     """Вызывать до запуска (None), после каждой проверки и при остановке (None)."""
-    cfg = _validate(cfg)
+    binding = _validate(cfg)
     if active is not None and active not in tunnels:
         raise RuntimeError("Неверный интерфейс VLESS")
     try:
-        if detect(cfg["rail"]) != cfg:
+        if detect(binding["rail"]) != binding:
             raise RuntimeError("Изменились таблица, метка PBR или WAN. Повторите настройку.")
     except RuntimeError:
         # Не пишем маршруты в таблицу, которую UniFi мог отдать другому профилю.
-        _firewall(cfg, None, tunnels=tunnels)
+        _firewall(binding, None, tunnels=tunnels)
         raise
-    _firewall(cfg, active, tunnels=tunnels, active6=active6)
-    _routes(cfg, active, tunnels=tunnels)
+    _firewall(firewall_policy(cfg, active, tunnels), active, tunnels=tunnels, active6=active6)
+    _routes(binding, active, tunnels=tunnels)
 
 
 def reconcile_wan(cfg, tunnels, gateway):

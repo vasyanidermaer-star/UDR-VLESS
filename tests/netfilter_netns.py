@@ -1,4 +1,5 @@
 """Verify whole transactions in a clean network namespace. No external traffic."""
+import fcntl
 import os
 from pathlib import Path
 import shlex
@@ -60,6 +61,48 @@ def vpn_routes(cfg, base):
         manager.cleanup()
 
 
+def vision(cfg, names):
+    link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com&flow=xtls-rprx-vision"
+    selected = dict(cfg, main=link % "192.0.2.2", backup=(link % "192.0.2.3") + "-udp443")
+    for tool in netfilter.TOOLS:
+        original = pbr.rule_snapshot(tool, "filter", "FORWARD")
+        assert netfilter.can_reject(tool), tool
+        assert pbr.rule_snapshot(tool, "filter", "FORWARD") == original
+    # Exercise an older updater's strict before/after comparison. Delay
+    # acceleration while both locks are held. Keep both guards exact.
+    with tempfile.TemporaryDirectory() as root:
+        base = Path(root)
+        assert not netfilter.installing(base)
+        with (base / "install.lock").open("a") as outer, (base / ".config.lock").open("a") as inner:
+            fcntl.flock(outer, fcntl.LOCK_EX)
+            assert not netfilter.installing(base)
+            fcntl.flock(inner, fcntl.LOCK_EX)
+            pending = netfilter.installing(base)
+            assert pending
+            initial = pbr.startup_policy(selected, pending)
+            binding = pbr.firewall_policy(initial, names[0], names)
+            assert binding == cfg
+            pbr._firewall(binding, names[0], tunnels=names, active6=names[0])
+            checks = selftest._firewall_checks(cfg, names[0], names, selftest._firewall_snapshot(), active6=names[0])
+            assert all(checks.values()), checks
+        assert not netfilter.installing(base)
+        assert pbr.startup_policy(selected, False) is selected
+    for name in (names[0], names[1], names[0], None):
+        binding = pbr.firewall_policy(selected, name, names)
+        pbr._firewall(binding, name, tunnels=names, active6=name)
+        snapshot = selftest._firewall_snapshot()
+        for tool in netfilter.TOOLS:
+            forwarded = snapshot[(tool, "filter", "FORWARD")]
+            assert sum("REJECT" in rule for rule in forwarded) == int(name == names[0]), forwarded
+            assert not any("REJECT" in line for line in pbr.rule_snapshot(tool, "filter", "OUTPUT").splitlines())
+        checks = selftest._firewall_checks(binding, name, names, snapshot, active6=name)
+        assert all(checks.values()), (checks, snapshot)
+        with netfilter.snapshots(), patch.object(netfilter, "commit") as edits:
+            pbr._firewall(binding, name, tunnels=names, active6=name)
+            assert not edits.called, edits.call_args_list
+    print("Vision UDP/443 rejection, flow switches and both firewall families verified.")
+
+
 def scenario(parent):
     assert parent != os.readlink("/proc/self/ns/net")
     assert not pbr._run("ip", "-o", "link", "show", "up")
@@ -72,6 +115,7 @@ def scenario(parent):
     pbr._run(*prefix, "-A", "FORWARD", "-m", "comment", "--comment", "other", "-j", "TEST_UNIFI")
     pbr._run(*prefix, "-A", "TEST_UNIFI", "-j", "RETURN")
     untouched = pbr.rule_snapshot(*key)
+    vision(cfg, names)
     pbr._firewall(cfg, names[0], tunnels=names)
     original = pbr.rule_snapshot(*key)
     # First insertion would succeed alone. An exact old rule disappeared.
