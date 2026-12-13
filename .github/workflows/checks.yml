@@ -10,13 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify manifest and syntax
         run: |
+          sha256sum --strict -c install.sh.sha256
           bash install.sh --verify
           bash -n install.sh
+          bash -n tools/checksums.sh
+          shellcheck install.sh tools/checksums.sh
+          python3 -IB tools/check_release.py --shellcheck
+          bash tools/checksums.sh
+          git diff --exit-code -- install.sh.sha256 SHA256SUMS install.sh
           python3 -m compileall -q ctl.py vless tests audit
           node --check vless/static/app.js
           node --check vless/static/portable.js

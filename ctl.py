@@ -385,13 +385,8 @@ def check_options(parser):
     parser.add_argument("--check-max-age", type=int, help="Предельный возраст проверки при приёме трафика, 10–60 с")
 
 
-def main():
-    # UniFi SSH environments may advertise a non-UTF-8 locale. The client
-    # terminal should be configured to decode UTF-8.
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    os.umask(0o077)
+def argument_parser():
+    """Build the CLI grammar without reading the router or performing actions."""
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("run", "panel", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
@@ -757,7 +752,17 @@ def main():
     p.add_argument("--preferred", choices=("auto", "main", "backup"))
     p.add_argument("--loss-limit-pct", type=int, help="Доля неудачных проб HTTPS в процентах, 0 отключает")
     p.add_argument("--latency-limit-ms", type=int, help="Порог задержки HTTPS; 0 отключает")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    # UniFi SSH environments may advertise a non-UTF-8 locale. The client
+    # terminal should be configured to decode UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    os.umask(0o077)
+    args = argument_parser().parse_args()
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
     operation = events.cli_action(args)
