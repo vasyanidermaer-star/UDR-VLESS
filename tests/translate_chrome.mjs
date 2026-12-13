@@ -34,14 +34,16 @@ assert.deepEqual(warm.errors, ["skipped","network"]);
 assert.equal(warm.load_ms, 90);
 assert.equal(warm.paint_ms, null);
 assert.deepEqual(paired([
-  {mode:"direct", run:1, cold:{load_ms:410,input_ms:90}, warm:{load_ms:75}},
+  {mode:"direct", run:1, cold:{load_ms:410,input_ms:90,total_input_ms:590,total_load_ms:910}, warm:{load_ms:75}},
   {mode:"socks5", run:2, cold:{load_ms:215}, warm:{error:"status"}},
-  {mode:"socks5", run:1, cold:{load_ms:400,input_ms:130}, warm:{load_ms:80}},
+  {mode:"socks5", run:1, cold:{load_ms:400,input_ms:130,total_input_ms:230,total_load_ms:500}, warm:{load_ms:80}},
   {mode:"direct", run:2, cold:{load_ms:219}, warm:{load_ms:105}},
   {mode:"direct", run:3, cold:{load_ms:999}}
 ]), [
-  {other:"socks5", phase:"cold", pairs:2, direct_minus_other_ms:7, input_pairs:1, direct_minus_other_input_ms:-40},
-  {other:"socks5", phase:"warm", pairs:1, direct_minus_other_ms:-5, input_pairs:0, direct_minus_other_input_ms:null}
+  {other:"socks5", phase:"cold", pairs:2, direct_minus_other_ms:7, input_pairs:1, direct_minus_other_input_ms:-40,
+    total_pairs:1, direct_minus_other_total_input_ms:360, direct_minus_other_total_ms:410},
+  {other:"socks5", phase:"warm", pairs:1, direct_minus_other_ms:-5, input_pairs:0, direct_minus_other_input_ms:null,
+    total_pairs:0, direct_minus_other_total_input_ms:null, direct_minus_other_total_ms:null}
 ]);
 await assert.rejects(() => openingPair({}, "https://example.net/"), /target/);
 
@@ -50,6 +52,11 @@ const server = createServer((req, res) => {
   if (req.url.startsWith("/resource?")) {
     res.writeHead(200, {"Content-Type":"image/svg+xml","Cache-Control":"no-store"});
     setTimeout(() => res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 900);
+    return;
+  }
+  if (req.url === "/intermediate") {
+    res.writeHead(200, {"Content-Type":"text/html", "Cache-Control":"no-store"});
+    res.end('<!doctype html><meta http-equiv="refresh" content="1;url=/ok"><title>Wait</title>');
     return;
   }
   const page = req.url === "/ok";
@@ -73,6 +80,9 @@ try {
       assert.ok(timing.load_ms >= timing.first_byte_ms);
       assert.equal(timing.consent, false);
       assert.ok(timing.input_ms > 0);
+      assert.ok(timing.before_document_ms >= 0);
+      assert.equal(timing.total_input_ms, timing.before_document_ms + timing.input_ms);
+      assert.equal(timing.total_load_ms, timing.before_document_ms + timing.load_ms);
       assert.equal(timing.slowest_resource.type, "img");
       assert.ok(timing.last_resources.some(r => r.type === "img" && r.duration_ms >= 800));
       assert.ok(timing.last_resources.length <= 3);
@@ -80,6 +90,17 @@ try {
     assert.ok([pair.cold,pair.warm].some(t => t.load_ms > t.input_ms));
     assert.ok(!JSON.stringify(pair).includes("PRIVATE-FIXTURE"));
     assert.equal(visits, 2);
+    const intermediate = await openingPair(session, home + "/intermediate", 8000);
+    for (const timing of [intermediate.cold, intermediate.warm]) {
+      assert.ok(timing.before_document_ms >= 800, JSON.stringify(timing));
+      assert.ok(timing.total_input_ms >= timing.input_ms + 800);
+      assert.ok(timing.total_load_ms >= timing.load_ms + 800);
+    }
+    const [summary] = summarize([{mode:"direct", ...intermediate}]);
+    assert.equal(summary.total_input_ms, intermediate.cold.total_input_ms);
+    assert.equal(summary.total_load_ms, intermediate.cold.total_load_ms);
+    assert.equal(summary.before_document_ms, intermediate.cold.before_document_ms);
+    assert.equal(visits, 4);
     assert.ok(!JSON.stringify(pair).includes("This should never"));
     assert.deepEqual(await openingPair(session, home + "/error", 8000), {cold:{error:"http_503"}});
     assert.deepEqual(await openingPair(session, home + "/hidden", 2000), {cold:{error:"no_input"}});

@@ -47,7 +47,7 @@ class Router:
                 assert args[4:6] == ("default", "dev") and args[6] in names[table]
                 assert args[7:9] == ("metric", "5")
                 line = "default dev %s proto 196 scope 253 metric 5" % args[6]
-            if args[3] == "add":
+            if args[3] in ("add", "append"):
                 assert line not in routes
                 routes.append(line)
             else:
@@ -182,6 +182,17 @@ class PBRTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pbr.detect()
 
+    def test_only_global_default_capable_rules_are_eligible(self):
+        for suffix in (" suppress_prefixlength 0", " suppress_ifgroup 5", " goto 34000"):
+            self.r.rules = RULE.rstrip() + suffix
+            self.assertFalse(pbr.rails())
+            with self.assertRaises(RuntimeError):
+                pbr.detect("wgclt1")
+            self.assertTrue(pbr.rail_in_use(CFG))
+        self.r.rules = RULE.rstrip() + " proto static\n" + MORE.replace("from all", "from 192.0.2.0/24")
+        self.assertEqual(pbr.rails(), ["wgclt1"])
+        self.assertEqual(pbr.detect(), CFG)
+
     def test_refuse_bad_input_before_changes(self):
         for table in (0, -1, 253, 254, 255, "main", True, 2**32):
             with self.subTest(table=table), self.assertRaises(RuntimeError):
@@ -221,6 +232,24 @@ class PBRTest(unittest.TestCase):
         self.r.changes.clear()
         pbr.cleanup(CFG)
         self.assertFalse(self.r.changes)
+
+    def test_route_handover_keeps_old_path_on_rejection_or_disappearing_candidate(self):
+        pbr._routes(CFG, "vlmain")
+        prior = list(self.r.routes)
+        for reject in (True, False):
+            def refuse(*args):
+                if args[:4] == ("ip", "-4", "route", "append"):
+                    if reject:
+                        raise RuntimeError("kernel rejected")
+                    return ""
+                return self.r.run(*args)
+            with patch.object(pbr, "_run", side_effect=refuse), self.assertRaises(RuntimeError):
+                pbr._routes(CFG, "vlbackup")
+            self.assertEqual(self.r.routes, prior)
+        self.r.changes.clear()
+        pbr._routes(CFG, "vlbackup")
+        self.assertEqual([(args[3], args[6]) for args in self.r.changes], [("append", "vlbackup"), ("del", "vlmain")])
+        self.assertEqual(pbr.inspect_defaults(CFG, pbr.TUNNELS), (True, ["vlbackup"]))
 
     def test_kill_switch_checks_defaults_and_both_guard_bodies_read_only(self):
         for active in (None, "vlmain", "vlbackup"):

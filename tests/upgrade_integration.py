@@ -19,7 +19,7 @@ XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
 sys.path.insert(0,str(ROOT))
-from vless import config, upgrade, core, updates
+from vless import config, upgrade, core, profiles, updates
 from test_config import CFG, MAIN, BACKUP
 from test_upgrade import PASSWORD
 
@@ -69,6 +69,14 @@ def run():
                     mtu=1400,mtu_main=1380,mtu_backup=1450,recover=123,preferred="backup",
                     dns={"router":True,"mode":"doh"},routing={"mode":"geoip","countries":"cn","native_scope":"full"},
                     extra_future_field={"preserve":True}))
+        if OLD_VERSION == "1.6.0-rc.65":
+            # Validate every TUN on both rails, including an extra standby that
+            # never participates in the primary pair's ordinary checks.
+            secondary = dict(rail="wgclt1", table=178, mark="0x21640000/0x3ffe0000", wan="eth3",
+                             enabled=True, main=MAIN, backup=BACKUP, ips=["192.0.2.10","192.0.2.20"],
+                             mtu=1400, recover=60, standbys=[dict(ip="192.0.2.30", mtu=1390,
+                             link=MAIN.replace("192.0.2.10", "192.0.2.30"))])
+            config.save(base / profiles.REGISTRY, {"1": secondary})
         shutil.copyfile(base/"config.json",base/"previous.json")
         config.save(base/"web.json",dict(bind="192.168.84.1",port=4444))
         command(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -171,7 +179,21 @@ p.write_text(json.dumps(s))
             assert log.read_bytes()==operations
             assert upgrade.signature(base)==before
             (base/name).unlink()
-        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39", "1.6.0-rc.55"):
+        if OLD_VERSION == "1.6.0-rc.65":
+            # Refuse a table collision before either service is stopped.
+            path = base / profiles.REGISTRY
+            original = path.read_bytes()
+            config.save(path, {"1": dict(secondary, table=CFG["table"])})
+            snapshot = upgrade.signature(base)
+            prefix = len(log.read_bytes())
+            conflict = subprocess.run(["bash",kit/"install.sh","--update"], env=env, capture_output=True, timeout=60)
+            assert conflict.returncode and "уже заняты" in conflict.stderr.decode(), conflict.stderr
+            assert b"stop " not in log.read_bytes()[prefix:]
+            assert upgrade.signature(base) == snapshot
+            path.write_bytes(original)
+            assert upgrade.signature(base) == before
+            print("Two profiles, extra standby and refusal of a conflicting PBR table verified")
+        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39", "1.6.0-rc.55", "1.6.0-rc.65"):
             # Use only the temporary service executable, including during local
             # rollback. No host systemd or external downloads are needed.
             from unittest.mock import patch

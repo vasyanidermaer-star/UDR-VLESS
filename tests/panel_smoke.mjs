@@ -337,6 +337,8 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("el('rt-extra_subnets').value"), "10.8.0.0/24@wgsrv0\n10.9.0.2/32@tlprt0");
     const names = await ev("Array.from(document.querySelectorAll('#page-links a:not([hidden])'),x=>x.dataset.page)");
     assert.equal(names.length, 9);
+    assert.deepEqual(await ev("[duration(0),duration(60),duration(121)]"),
+      lang === "en" ? ["0 min", "1 h", "2 h 1 min"] : ["0 мин", "1 ч", "2 ч 1 мин"]);
     for (const width of [320,375,721,1004,1280]) {
       await viewport(width);
       for (const name of names) {
@@ -345,6 +347,12 @@ async function verify({call, ev, errors}) {
                       ";el('page-select').dispatchEvent(new Event('change'))");
         await loaded(name);
         assert.equal(await ev("document.querySelectorAll('.page:not([hidden])').length"), 1);
+        if (name === "overview") {
+          await wait(() => ev("document.querySelectorAll('#other-routes button').length===2"), "profile controls");
+          assert.ok(await ev("[...document.querySelectorAll('#other-routes button')].every(b=>" +
+            "b.clientWidth>=b.scrollWidth && b.clientHeight>=b.scrollHeight && b.clientHeight>=36)"),
+            [lang, width, "profile controls"].join(" "));
+        }
         assert.equal(await ev("document.documentElement.scrollWidth>document.documentElement.clientWidth"), false,
                      [lang, width, name].join(" "));
         assert.equal(await ev("el('notice').hidden"), true);

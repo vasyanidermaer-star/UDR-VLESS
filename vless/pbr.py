@@ -18,9 +18,12 @@ PROTO = "196"  # локальный номер для отличия своих 
 METRIC, BLOCK_METRIC = 5, 6
 WAN, WAN_METRIC, WAN_PROTO = "@wan", 4, "199"
 RAIL = re.compile(r"wgclt[0-9]{1,10}")
-RULE = re.compile(
+RAIL_PREFIX = re.compile(
     r"^\s*\d+:\s+from\s+all\s+fwmark\s+(\S+)\s+lookup\s+(\d+)\.(wgclt[0-9]+)(?:\s|$)"
 )
+# 'suppress_prefixlength 0' excludes the very default we need. Only accept
+# a global rule and optional iproute2 protocol metadata for route discovery.
+RULE = re.compile(RAIL_PREFIX.pattern + r"(?:\s*(?:proto|protocol)\s+\S+)?\s*$")
 IFNAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}")
 FIREWALL_LABEL = re.compile(r"udr-vless\.\d+\.0x[\da-f]+(?:-0x[\da-f]+)?\.\d+\.[\w.-]+")
 DNS_GUARD_LABEL = re.compile(r"udr-vless-dns\.\d+\.[0-9a-f]{16}")
@@ -395,6 +398,24 @@ def kill_switch(cfg, active, tunnels=TUNNELS, *, active6=None):
     return True
 
 
+def handover(change, current, active, read_defaults):
+    """Keep the previous TUN until the kernel confirms a new one and its stop route."""
+    if current and active and active not in current and WAN not in current and active != WAN:
+        # append keeps existing routes, including any concurrent foreign route.
+        # The forwarding guard is already restricted to the candidate (or closed).
+        change("append", active)
+        block, observed = read_defaults()
+        if not block or active not in observed or set(observed) - set(current) - {active}:
+            raise RuntimeError("Ядро не подтвердило новый маршрут VLESS и защиту таблицы.")
+        current = observed
+    # Emergency WAN must always be withdrawn before normal routing resumes.
+    for dev in current:
+        if dev != active:
+            change("del", dev)
+    if active and active not in current:
+        change("add", active)
+
+
 def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gateway=None):
     """Меняем только свои default. Никогда не заменяем чужой маршрут."""
     table = str(cfg["table"])
@@ -416,11 +437,7 @@ def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gatewa
 
     if not block and not remove:
         change("add", None)
-    for dev in current:
-        if dev != active:
-            change("del", dev)
-    if active and active not in current:
-        change("add", active)
+    handover(change, current, active, lambda: _owned_defaults(cfg, tunnels))
     if block and remove:
         change("del", None)
 
@@ -493,7 +510,7 @@ def rail_in_use(cfg):
             table = re.search(r"\blookup\s+(\S+)", line)
             if table and table[1].split(".", 1)[0] == str(cfg["table"]):
                 return True
-            match = RULE.match(line)
+            match = RAIL_PREFIX.match(line)
             if match and (match[3] == cfg["rail"] or marks_overlap(match[1], cfg["mark"])):
                 return True
     return False

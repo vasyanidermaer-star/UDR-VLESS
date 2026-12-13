@@ -1236,7 +1236,11 @@ const warningText = {
 };
 const readableProfile = slot => slot === "primary" ? "Основной" : "Профиль " + slot;
 const percent = value => value == null ? "—" : value.toFixed(1) + "%";
-const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + " ч " + minutes % 60 + " мин" : minutes + " мин";
+function duration(minutes) {
+  if (minutes < 60) return minutes + " мин";
+  const hours = Math.floor(minutes / 60) + " ч";
+  return minutes % 60 ? hours + " " + minutes % 60 + " мин" : hours;
+}
 function resetProtection() {
   el("protection-form").hidden = true;
   el("protection-password").value = "";
