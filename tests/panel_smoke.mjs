@@ -68,9 +68,9 @@ const server = createServer((req, res) => {
   res.end(bytes);
 });
 
-async function wait(test, description) {
+async function wait(test, description, attempts=120) {
   let last;
-  for (let i=0; i<120; i++) {
+  for (let i=0; i<attempts; i++) {
     try {
       const result = await test();
       if (result) return result;
@@ -94,11 +94,12 @@ try {
   let log = "";
   browser.stderr.setEncoding("utf8").on("data", data => { log = (log + data).slice(-1800); });
   await once(browser, "spawn");
+  // Cold Ubuntu runners can spend tens of seconds in Chrome setup before opening CDP.
   const port = await wait(async () => {
     // Some Windows launchers hand off the profile to Chrome and exit with code 0.
     if (browser.exitCode || browser.signalCode) return -1;
     return Number((await fs.readFile(join(folder, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]);
-  }, "Chrome").catch(error => { throw Error("Chrome startup failed: " + log, {cause:error}); });
+  }, "Chrome", 900).catch(error => { throw Error("Chrome startup failed: " + log, {cause:error}); });
   assert.ok(port > 0, "Chrome stopped (" + (browser.signalCode || browser.exitCode) + "): " + log);
   const tab = await wait(async () => (await (await fetch("http://127.0.0.1:" + port + "/json/list")).json())
     .find(x => x.type === "page"), "browser tab");
