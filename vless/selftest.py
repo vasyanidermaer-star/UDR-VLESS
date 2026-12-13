@@ -282,6 +282,9 @@ def explain(result):
                 local += " · проверьте расписание"
             lines.append("Резервные копии · " + local + " · очередь SFTP " + str(backup["pending"])
                          + (" · ошибка SFTP" if backup["remote_error"] else ""))
+            if backup.get("telegram_error") or backup.get("telegram_pending"):
+                lines.append("  Telegram · очередь " + str(backup["telegram_pending"]) +
+                             (" · проверьте отправку" if backup["telegram_error"] else ""))
     for profile, view in result["profiles"].items():
         label = "Основной профиль" if profile == "primary" else "Профиль " + profile
         diagnosis = view["diagnosis"]

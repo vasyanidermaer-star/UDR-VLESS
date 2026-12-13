@@ -307,6 +307,9 @@ def _restore_state(base, staged):
             started.append(name)
             upgrade.service("start", name)
         _wait_restored(base, active)
+        if previous.get(config.BACKUP_SCHEDULE) != expected.get(config.BACKUP_SCHEDULE):
+            from . import backup_schedule, backup_targets
+            backup_targets.reset(backup_schedule._directory(base))
     except BaseException:
         try:
             for name in reversed(started):

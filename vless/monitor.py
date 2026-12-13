@@ -494,7 +494,7 @@ def run(profile=None):
     workers = profiles.Workers() if primary else None
     counter = mqtt_worker = report_worker = None
     if primary:
-        from . import accounting, backup_remote, backup_schedule, mqtt, reports, notify, bot, maintenance, tool_control
+        from . import accounting, backup_remote, backup_schedule, backup_telegram, mqtt, reports, notify, bot, maintenance, tool_control
 
         report_worker = _background(reports.run, stop, BASE, RUN)
         _background(notify.run, stop, BASE, RUN)
@@ -509,6 +509,7 @@ def run(profile=None):
         _background(subscriptions.run_refreshes, stop)
         _background(backup_schedule.run_scheduled, stop, BASE, RUN)
         _background(backup_remote.run_scheduled, stop, BASE, RUN)
+        _background(backup_telegram.run_scheduled, stop, BASE, RUN)
         threading.Thread(target=maintenance.watch, args=(stop, BASE), daemon=True).start()
     path = BASE / ("config.json" if primary else profiles.REGISTRY)
     tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}

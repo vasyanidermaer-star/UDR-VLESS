@@ -129,7 +129,12 @@ class ScheduledBackup(unittest.TestCase):
                 return b"different data"
             return openssl(args, data, **kw)
 
-        for failure in (patch.object(backup_check, "_read", return_value=b"damaged"),
+        read = backup_check._read
+
+        def faulty_disk(path, limit):
+            return b"damaged" if path.name.startswith(".udr-backup-") else read(path, limit)
+
+        for failure in (patch.object(backup_check, "_read", side_effect=faulty_disk),
                         patch.object(backup, "_openssl", side_effect=faulty)):
             with failure, self.assertRaisesRegex(ValueError, "проверка"):
                 schedule.run_now(**self.options)

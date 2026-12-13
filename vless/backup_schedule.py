@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import backup, backup_check, backup_remote, config, events, upgrade
+from . import backup, backup_check, backup_remote, backup_targets as targets, config, events, upgrade
 
 SCHEDULE = config.BACKUP_SCHEDULE
 ERROR = "backup-schedule-error.json"
@@ -102,6 +102,10 @@ def configure(recipient, hours, keep, *, base=config.BASE, runtime=config.RUN, e
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
             _unchanged(base, expected)
+            old = settings(base)
+            if not old or old["fingerprint"] != _fingerprint(data["recipient"]):
+                with backup_remote._lock(base):
+                    targets.reset(_directory(base))
             config.save(base / SCHEDULE, data)
             upgrade._sync_dir(base)
         _clear_error(runtime)
@@ -111,6 +115,8 @@ def disable(*, base=config.BASE, runtime=config.RUN, expected=None):
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
             _unchanged(base, expected)
+            with backup_remote._lock(base):
+                targets.reset(_directory(base))
             (base / SCHEDULE).unlink(missing_ok=True)
             upgrade._sync_dir(base)
         _clear_error(runtime)
@@ -181,13 +187,19 @@ def _create(base, directory, plan):
     return destination
 
 
+def _pending(base, directory):
+    from . import backup_telegram
+    return backup_remote.pending_names(base, directory), backup_telegram.pending_names(base, directory)
+
+
 def _rotate(base, directory, plan, newest):
     older = [path for _, path in _archives(directory, plan["fingerprint"]) if path != newest]
-    pending = backup_remote.pending_names(base, directory)
+    pending = set.union(*_pending(base, directory))
     for path in older[plan["keep"] - 1:]:
         if path.name not in pending:
             path.unlink(missing_ok=True)
             backup_check.receipt(path).unlink(missing_ok=True)
+            targets.marker(path).unlink(missing_ok=True)
     upgrade._sync_dir(directory)
 
 
@@ -205,9 +217,14 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True, expected=None):
             if not force:
                 if archives and time.time() < archives[0][0] / 1e9 + plan["hours"] * 3600:
                     return None
-            pending = backup_remote.pending_names(base, directory)
+            pending, chat = _pending(base, directory)
+            if sum(path.name in chat for _, path in archives) >= plan["keep"]:
+                raise ValueError("Очередь Telegram достигла лимита копий. Проверьте отправку или отключите её.")
             if sum(path.name in pending for _, path in archives) >= plan["keep"]:
                 raise ValueError("Очередь SFTP достигла числа хранимых копий. Сначала завершите отправку.")
+            combined = pending | chat
+            if sum(path.name in combined for _, path in archives) >= plan["keep"]:
+                raise ValueError("Очереди доставки достигли лимита копий. Сначала завершите отправку.")
             destination = _create(base, _directory(base, create=True), plan)
         except OSError:
             error = RuntimeError("Не удалось записать копию. Проверьте свободное место и права каталога.")
@@ -217,8 +234,9 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True, expected=None):
             _record_error(base, runtime, error)
             raise
         try:
+            targets.enroll(destination, plan["fingerprint"])
             _rotate(base, directory, plan, destination)
-        except OSError:
+        except (OSError, ValueError):
             _record_error(base, runtime, RuntimeError("Копия сохранена. Не удалось завершить ротацию."))
         else:
             _clear_error(runtime)

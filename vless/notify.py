@@ -1,5 +1,5 @@
 """Opt-in notifications. Persist small, target-bound jobs, never credentials in the queue."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import re
 import secrets
@@ -93,7 +93,9 @@ def _state(base, rows, now):
 def configure(kind, fields, base=config.BASE):
     if kind not in KINDS:
         raise ValueError("Выберите получателя.")
-    with _locked(base):
+    from . import backup_schedule
+    guard = backup_schedule._schedule_lock(base) if kind == "telegram" else nullcontext()
+    with guard, _locked(base):
         rows = settings(base)
         now = int(time.time())
         if fields is None:
@@ -186,8 +188,9 @@ def on_event(item, base):
     elif item["origin"] == "monitor" and operation.startswith("restart."):
         text = "Перезапуск принят" if item["ok"] else "Перезапуск отменён"
         enqueue("info" if item["ok"] else "warning", operation, label + " · " + text, slot, base)
-    elif not item["ok"] and operation in ("backup.local", "backup.sftp", "backup.integrity"):
+    elif not item["ok"] and operation in ("backup.local", "backup.sftp", "backup.integrity", "backup.telegram"):
         text = {"backup.local": "Ошибка резервного копирования. Проверьте расписание и свободное место.",
+                "backup.telegram": "Не удалось доставить зашифрованную копию в личный чат Telegram.",
                 "backup.integrity": "Не прошла проверка контрольной суммы резервной копии.",
                 "backup.sftp": "SFTP не подтвердил резервную копию. Проверьте очередь отправки."}
         enqueue("warning", operation, text[operation], base=base)
