@@ -116,7 +116,8 @@ def message(cfg, snapshot):
         rail = profile["rail"]
         prefix = "p" + slot + "_"
         cmd = f"{topic}/cmd/{slot}/{rail}/"
-        add(prefix + "active", rail + " active", "sensor", profile["active"] or "none")
+        selected = "wan" if profile.get("emergency_wan") else profile["active"]
+        add(prefix + "active", rail + " active", "sensor", selected or "none")
         add(prefix + "up", rail + " online", "binary_sensor", "ON" if profile["active"] else "OFF",
             device_class="connectivity")
         if cfg["control"]:

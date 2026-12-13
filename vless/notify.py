@@ -170,12 +170,13 @@ def on_event(item, base):
     label = "Основной профиль" if slot in ("primary", None) else "Профиль " + slot
     if item["origin"] == "monitor" and operation.startswith("switch."):
         _, channel, reason = operation.split(".", 2)
-        text = {"main": "основной", "backup": "резервный", "blocked": "каналы недоступны"}.get(channel)
+        text = {"main": "основной", "backup": "резервный", "wan": "аварийный WAN без VLESS",
+                "blocked": "каналы недоступны"}.get(channel)
         reason_text = {"loss": "ошибки HTTPS", "quality": "задержка", "routing": "проверка PBR",
                        "preferred": "возврат на приоритетный", "available": "канал доступен",
                        "temporary": "временный приоритет", "restart": "перезапуск",
-                       "unavailable": "отказ канала"}.get(reason, "переключение")
-        level = ("critical" if channel == "blocked" else "info" if reason in ("temporary", "restart")
+                       "emergency": "все туннели недоступны", "unavailable": "отказ канала"}.get(reason, "переключение")
+        level = ("critical" if channel in ("blocked", "wan") else "info" if reason in ("temporary", "restart")
                  else "warning" if reason in ("quality", "loss", "unavailable", "routing") else "ok")
         enqueue(level, operation, label + " · " + text + " · " + reason_text, slot, base)
     elif item["origin"] == "monitor" and operation.startswith("restart."):
@@ -190,7 +191,7 @@ def report_text(data):
     for slot, row in data["profiles"].items():
         up = "—" if row["up_pct"] is None else str(row["up_pct"]) + "%"
         lines.append(f"{slot} · доступность {up} · основной {row['main']} мин · резерв {row['backup']} мин"
-                     f" · блокировка {row['blocked']} мин · RX/TX {row['rx']/2**20:.1f}/{row['tx']/2**20:.1f} МиБ")
+                     f" · WAN {row.get('wan', 0)} мин · блокировка {row['blocked']} мин · RX/TX {row['rx']/2**20:.1f}/{row['tx']/2**20:.1f} МиБ")
     return "\n".join(lines)
 
 

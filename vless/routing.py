@@ -393,6 +393,11 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         "UVR4H": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True, force_base=True),
         "UVR4B": [("! -o " + active + " " if active in config.NAMES else "") + "-j DROP"],
     }
+    if cfg.get("_wan_lease") is True and active is None:
+        # Keep the independent guard closed to unmarked traffic. Only a
+        # packet still marked for this profile may use the live WAN lease.
+        guard["UVR4B"].insert(0, "-o %s %s -m set --match-set %s dst -j RETURN" %
+                               (cfg["wan"], marked, pbr.lease_name(cfg)))
     # Independent IPv6 guard for explicit device/domain VPN selections.
     # No IPv6 VLESS transport is claimed. Native marked IPv6 stays blocked
     # by the existing PBR firewall; direct MAC override may clear our mark.

@@ -84,7 +84,8 @@ def _status(data, control):
         if not profile["enabled"]:
             continue
         name = "Основной" if slot == "primary" else "Профиль " + slot
-        lines.append(name + " · " + (profile["active"] or ("блокировка" if profile["ready"] else "нет данных")))
+        path = "WAN без VLESS" if profile.get("emergency_wan") else profile["active"]
+        lines.append(name + " · " + (path or ("блокировка" if profile["ready"] else "нет данных")))
         for key, channel in profile["channels"].items():
             ms = channel["latency_seconds"]
             lines.append(key + " · " + (str(round(ms * 1000)) + " мс" if ms is not None else "нет ответа"))

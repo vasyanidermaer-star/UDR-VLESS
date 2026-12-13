@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -10,7 +11,9 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, monitor, pbr, priority, profile_control, profiles, roles, selftest
+from vless import config, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
+
+wan.LEASE = 4
 
 ROUTE = dict(rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000", wan="wanlab")
 
@@ -157,8 +160,35 @@ def scenario():
             status = config.read(state)
             assert status["probe_failures"][names[0]] == ["tcp_connect"]
             assert status["probe_failures"][names[1]] == [] and status["pbr_ok"] is True
+            grant = dict(profile="1", current=wan.signature(profiles.read_registry(root)["1"]),
+                         allowed=True, confirm_direct=True)
+            profile_control.request("wan-fallback", grant, runtime=run, timeout=10)
+            assert wan.listing(root, run)["1"]["allowed"]
+            assert not wan.listing(root, run)["1"]["active"]
+            (root / "fail-backup").touch()
+            wait_active(None, "emergency")
+            assert wan.leased(config.read(state)) and wan.verify(ROUTE)
+            check = selftest._profile(record, names, config.read(state), True, registry.stat().st_mtime_ns,
+                                      selftest._firewall_snapshot())
+            assert check["diagnosis"]["status"] == "emergency" and not check["ok"], check
+            process.send_signal(signal.SIGSTOP)
+            try:
+                time.sleep(wan.LEASE + 1)
+                assert not wan.verify(ROUTE) and not wan.leased(config.read(state))
+            finally:
+                process.send_signal(signal.SIGCONT)
+            for _ in range(60):
+                if wan.leased(config.read(state)):
+                    break
+                time.sleep(.1)
+            assert wan.verify(ROUTE)
+            (root / "fail-backup").unlink()
+            wait_active(names[1])
+            assert not wan.leased(config.read(state))
+            assert pbr.lease_name(ROUTE) not in cmd("ipset", "list", "-n")
             action("disable")
             wait_active(None)
+            assert not wan.records(root)
             assert all(not (Path("/sys/class/net") / name).exists() for name in names)
             assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
         finally:
@@ -193,4 +223,4 @@ if __name__ == "__main__":
     else:
         subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
                         sys.executable, "-B", __file__, "scenario"],
-                       check=True, timeout=50)
+                       check=True, timeout=90)

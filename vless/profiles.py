@@ -119,6 +119,8 @@ def disable(profile, *, rail=None):
         registry = read_registry(base)
         entry = _entry(registry, profile, rail)
         if entry.get("enabled"):
+            from . import wan
+            wan.forget(base, profile, entry)
             entry["enabled"] = False
             config.save(base / REGISTRY, registry)
 
@@ -172,6 +174,8 @@ def remove(profile, *, rail=None):
         route = _entry(registry, profile, rail)
         if route["enabled"] or pbr.rail_in_use(route):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
+        from . import wan
+        wan.forget(base, profile, route)
         pbr.cleanup(route, names)
         versions.forget(base, profile)
         del registry[profile]
@@ -179,7 +183,7 @@ def remove(profile, *, rail=None):
 
 
 def status(directory=None, runtime=None):
-    from . import priority
+    from . import priority, wan
 
     directory = config.BASE if directory is None else directory
     runtime = config.RUN if runtime is None else runtime
@@ -198,6 +202,8 @@ def status(directory=None, runtime=None):
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
         result[profile]["active"] = (config.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
+        if fresh and entry["enabled"] and wan.leased(state):
+            result[profile]["emergency_wan"] = True
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
         result[profile]["following"] = bool(entry.get("follow"))

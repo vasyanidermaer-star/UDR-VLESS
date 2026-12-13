@@ -18,7 +18,7 @@ profiles/set profiles/priority profiles/quality profiles/swap profiles/disable p
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 history/export history/restore tools/start routing/check traffic/settings
 users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
-xray update notify/set notify/off notify/test notify/mute notify/bot
+xray update wan-fallback notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 
 

@@ -15,7 +15,7 @@ FOLDER = "router-reports"
 DAY = 86400
 PERIODS = (1, 7, 30)
 HOST_FIELDS = ("cpu_pct", "memory_pct", "disk_free_bytes", "temperature_c", "conntrack_pct")
-KINDS = ("main", "backup", "blocked", "unknown")
+KINDS = ("main", "backup", "wan", "blocked", "unknown")
 KNOWN = ("xray", "python3", "unifi-core", "dnsmasq", "java", "mongod", "postgres", "node",
          "suricata", "systemd", "ubios-udapi-ser", "redis-server", "nginx", "systemd-journal")
 
@@ -126,7 +126,8 @@ def observe(base, runtime):
         worker = runtime if primary else runtime / ("profile-" + slot)
         names = config.NAMES if primary else profiles.layout(slot)[0]
         state = config.read(worker / "state.json", {})
-        active = profile["active"] or ("blocked" if profile["ready"] else "unknown")
+        active = ("wan" if profile.get("emergency_wan") else profile["active"]
+                  or ("blocked" if profile["ready"] else "unknown"))
         endpoints = {}
         for role, name in zip(config.ROLES, names):
             row = profile["channels"][role]
@@ -152,7 +153,7 @@ def _mean(row, key):
 
 
 def _empty():
-    return dict(main=0, backup=0, blocked=0, unknown=0, switches=0, rx=0, tx=0)
+    return dict(main=0, backup=0, wan=0, blocked=0, unknown=0, switches=0, rx=0, tx=0)
 
 
 def accumulate(bucket, values, records, previous):
@@ -164,7 +165,7 @@ def accumulate(bucket, values, records, previous):
         row = rows.setdefault(slot, _empty())
         old = previous.get(slot, {})
         active = item["active"]
-        row[active] += 1
+        row[active] = row.get(active, 0) + 1
         if old.get("active") in config.ROLES and active in config.ROLES and old["active"] != active:
             row["switches"] += 1
         for role in config.ROLES:
@@ -234,7 +235,7 @@ def _combine(hours):
                     group[1] += sample[key][1]
     for row in output.values():
         running = row["main"] + row["backup"]
-        row["up_pct"] = ratio(running, running + row["blocked"])
+        row["up_pct"] = ratio(running, running + row["blocked"] + row["wan"])
         for role in config.ROLES:
             key = role + "_ms"
             row[key] = _mean(row, key)

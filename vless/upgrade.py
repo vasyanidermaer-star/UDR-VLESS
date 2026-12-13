@@ -15,12 +15,12 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import access, accounting, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, web
+from vless import access, accounting, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, certificates.FILE, "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
          profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE,
-         accounting.SETTINGS, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
+         accounting.SETTINGS, wan.FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
 CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
@@ -106,6 +106,7 @@ def validate(base, stage):
     notify.settings(base)
     bot.access(base)
     accounting.settings(base)
+    wan.records(base)
     backup_schedule.settings(base)
     backup_remote.settings(base)
     cfg = config.read(base / "config.json")

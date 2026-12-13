@@ -44,6 +44,9 @@ def overview(snapshot, selected="primary"):
         if not profile["enabled"] or not profile["ready"]:
             lines.append(head + ("Нет свежих данных" if profile["enabled"] else "Отключён"))
             continue
+        if profile.get("emergency_wan"):
+            lines.append(head + "Аварийный WAN · IPv4 без VLESS")
+            continue
         main, backup = (profile["channels"][role] for role in config.ROLES)
         active = profile["channels"].get(profile.get("active"), {})
         rates = " / ".join(str(active.get(key) if active.get(key) is not None else "—")

@@ -39,7 +39,14 @@ def _bound(cfg):
 
 def remember(directory, slot, before, after):
     """Call only under .config.lock immediately before committing a tested change."""
-    if not before.get("main") or not before.get("backup") or _payload(before) == _payload(after):
+    if not before.get("main") or not before.get("backup"):
+        return
+    from . import wan
+    # Invalidate consent even if the previous pair is restored later. The
+    # web panel has no CAP_NET_ADMIN. The worker withdraws the expiring lease.
+    if (directory / wan.FILE).exists() and wan.signature(before) != wan.signature(after):
+        wan.forget(directory, slot, before, flush=False)
+    if _payload(before) == _payload(after):
         return
     versions = config.read(directory / FILE, {})
     record = {"time": int(time.time()), "binding": _bound(before), "pair": _payload(before)}
