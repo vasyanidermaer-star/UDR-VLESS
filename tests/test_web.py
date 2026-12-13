@@ -217,6 +217,8 @@ class TestHTTPS(unittest.TestCase):
         from vless import integrations, notify
         self.assertEqual(self.call("/api/notify")[0], 401)
         self.assertEqual(self.call("/api/report/7")[0], 401)
+        self.assertEqual(self.call("/api/channels/history")[0], 401)
+        self.assertEqual(self.call("/api/v1/channels/history")[0], 401)
         self.headers["X-CSRF"] = self.login()
         settings = dict(url="https://notify.example/a-private-path", token="hidden_token", daily=False,
                         weekly=True, wan=False)
@@ -240,11 +242,13 @@ class TestHTTPS(unittest.TestCase):
         self.assertNotIn(telegram["token"].encode(), content)
         self.assertEqual(self.call("/api/notify/bot", dict(args, mode="off"))[0], 200)
         self.assertIn("processes", json.loads(self.call("/api/report/7")[1]))
+        self.assertEqual(json.loads(self.call("/api/channels/history")[1])["profiles"], {})
         self.cookie = ""
         token = integrations.issue("reader", "read", 1, self.dir)
         headers = {"Authorization": "Bearer " + token}
         self.assertNotIn("processes", json.loads(self.call("/api/v1/report/7", **headers)[1]))
         self.assertEqual(self.call("/api/v1/report/365", **headers)[0], 404)
+        self.assertEqual(json.loads(self.call("/api/v1/channels/history", **headers)[1])["step_seconds"], 3600)
         self.assertEqual(self.call("/api/notify", **headers)[0], 401)
 
     def test_mqtt_requires_admin_password_and_blocks_reboot(self):
@@ -748,6 +752,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
+            self.assertEqual(self.call("/api/channels/history")[0], 403)
+            self.assertEqual(self.call("/api/clients/active")[0], 403)
             self.assertEqual(self.call("/api/logs")[0], 403)
             self.assertEqual(self.call("/api/support")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)
@@ -764,6 +770,18 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/session/revoke", {"id": session["id"]})[0], 200)
         self.cookie = operator_cookie
         self.assertEqual(self.call("/api/status")[0], 401)
+
+    def test_admin_active_clients_only_fixed_read(self):
+        path = "/api/clients/active"
+        self.assertEqual(self.call(path)[0], 401)
+        self.login()
+        with patch("vless.profile_control.request", return_value=dict(time=123, groups=[], limited=False)) as request:
+            self.assertEqual(json.loads(self.call(path)[1])["devices"], 0)
+            request.assert_called_once_with("active-clients", {}, timeout=8)
+            request.side_effect = ValueError("private")
+            status, data = self.call(path)
+            self.assertEqual(status, 503)
+            self.assertNotIn(b"private", data)
 
     def test_admin_support_and_event_fallback(self):
         for endpoint in ("/api/logs", "/api/support"):

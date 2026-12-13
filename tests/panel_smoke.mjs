@@ -27,6 +27,14 @@ const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:tr
                   "2": {rail:"wgclt3", enabled:false}};
 const totals = {main:72, backup:3, blocked:0, unknown:0, up_pct:100, rx:512, tx:1200, switches:2};
 let role = "admin", setup = false, logins = 0, pendingQr, delaySupport = false, pendingSupport;
+const channelDay = (ms, up) => {
+  const reading = {minutes:2, active_minutes:1, up_pct:up, probes:10, failed:2, deferred:4,
+    loss_pct:20, ms, rx:1048576, tx:2097152, traffic_minutes:2};
+  return {total:reading, hours:Array(22).fill(null).concat([{...reading, ms:null, up_pct:0, failed:10}, reading])};
+};
+const dayView = {start:1799917200, until:1800000000, step_seconds:3600, fresh:true, profiles:{
+  primary:{main_pct:80, blocked_minutes:1, channels:{main:channelDay(124, 99.5), backup:channelDay(200, 90)}},
+  "1":{main_pct:60, wan_minutes:5, channels:{main:channelDay(800, 70), backup:channelDay(900, 85), extra1:channelDay(956, 96)}}}};
 const logView = {time:1800000000, journal:true, limited:true, events:[
   {time:1799999997, origin:"monitor", level:"error", operation:"switch.extra6.loss", profile:"1"},
   {time:1799999991, origin:"panel", level:"ok", operation:"update.verify", profile:"primary"},
@@ -56,10 +64,17 @@ function api(path) {
   if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles};
   if (path === "/api/events") return {events:[]};
   if (path === "/api/logs") return logView;
+  if (path === "/api/channels/history") return dayView;
+  if (path === "/api/clients/active") return {time:1800000000, devices:1, connections:5, limited:false,
+    clients:[{name:"Laptop <b>One</b>", mac:"aa:bb:cc:dd:ee:11", profile:"1", role:"backup", tcp:3, udp:2}]};
+  if (path === "/api/routing/devices") return {devices:[{mac:"aa:bb:cc:dd:ee:11", name:"Laptop", ip:"192.0.2.1"}]};
   if (path === "/api/support") return supportReport;
   if (path === "/api/traffic/7") return {enabled:false, running:false, clients:[], rx:0, tx:0};
   if (path === "/api/report/7") return {samples:75, warnings:[], profiles:{primary:totals,"1":totals},
-    hours:[],checks:{clock:true},processes:[],speeds:[]};
+    host:{cpu_pct:22,memory_pct:61,disk_free_bytes:5e9,disk_total_bytes:10e9,temperature_c:56,conntrack_pct:3},
+    hours:Array.from({length:24}, (_,i) => ({hour:1799917200+3600*i, samples:i===8 ? 0 : 10,
+      cpu_pct:i, memory_pct:61, disk_free_bytes:i===8 ? null : 5e9-i, temperature_c:56+i,conntrack_pct:3})),
+    checks:{clock:true},processes:[],speeds:[]};
   if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off"}};
   return {running:false};
 }
@@ -131,6 +146,55 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("document.querySelector('#other-routes').innerText.includes('wgclt3')"),false);
     assert.deepEqual(await ev("[el('primary-guard').dataset.ok,document.querySelector('#other-routes .guard').dataset.ok]"), ["true","false"]);
     assert.equal(await ev("el('primary-guard').textContent"), lang === "ru" ? "Kill Switch · проверен" : "Kill Switch · verified");
+    await wait(() => ev("!el('quality-content').hidden && el('quality-bars').childElementCount===1"),"channel day");
+    assert.deepEqual(await ev("[el('quality-profile').value,el('quality-role').value]"), ["primary","main"]);
+    assert.ok(await ev("el('quality-reading').textContent.includes('124')"));
+    await click("#channels .day-detail");
+    assert.equal(await ev("el('quality-metric').value"), "up_pct");
+    assert.equal(await ev("el('quality-bars').childElementCount"), 2);
+    const chooseDay = (id, value) => ev("el('quality-" + id + "').value='" + value +
+      "';el('quality-" + id + "').dispatchEvent(new Event('change'))");
+    await chooseDay("profile", "1");
+    await chooseDay("role", "extra1");
+    assert.ok(await ev("el('quality-reading').textContent.includes('956')"));
+    await chooseDay("metric", "traffic");
+    assert.equal(await ev("el('quality-bars').childElementCount"), 4);
+    await click("#quality-chart");
+    assert.ok(await ev("Math.abs(Number(el('quality-hour').value)-12)<=1"));
+    assert.ok(await ev("!el('quality-reading').textContent.includes('956')"));
+    await ev("el('quality-hour').value=23;el('quality-hour').dispatchEvent(new Event('input'))");
+    await chooseDay("metric", "loss_pct");
+    await click("#quality-reload");
+    await wait(() => ev("!el('quality-reload').disabled"),"hourly data refreshed");
+    assert.deepEqual(await ev("[el('quality-profile').value,el('quality-role').value]"), ["1","extra1"]);
+    assert.ok(await ev("el('quality-reading').textContent.includes('956')"));
+    await click("#client-activity");
+    await loaded("clients");
+    await wait(() => ev("el('active-clients-list').childElementCount===1"),"live clients");
+    assert.ok(await ev("el('active-clients-list').textContent.includes('TCP 3 · UDP 2')"));
+    assert.ok(await ev("!el('active-clients-list').querySelector('b')"));
+    await click("#active-clients-list button");
+    await loaded("routing");
+    await wait(() => ev("el('rt-device').childElementCount===1"),"linked device rule");
+    assert.equal(await ev("el('rt-device-search').value"), "aa:bb:cc:dd:ee:11");
+    assert.equal(await ev("el('rt-device').querySelector('input').checked"), false);
+    await click("[data-page=overview]");
+    await loaded("overview");
+    await click("[data-page=router]");
+    await loaded("router");
+    await wait(() => ev("el('host-meters').childElementCount===5"),"host resources");
+    assert.equal(await ev("document.querySelectorAll('#host-meters .fill').length"), 5);
+    for (const key of ["disk_free_bytes", "temperature_c", "conntrack_pct", "cpu_pct", "memory_pct"]) {
+      await click("#host-meters [data-key="+key+"]");
+      assert.equal(await ev("el('report-memory').getAttribute('d')"), "");
+      assert.equal(await ev("el('report-cpu').getAttribute('d').split('M').length-1"), key === "disk_free_bytes" ? 2 : 1);
+    }
+    await click("#host-chart");
+    assert.ok(await ev("Math.abs(Number(el('report-hour').value)-12)<=1"));
+    await click("#host-reset");
+    assert.ok(await ev("!!el('report-memory').getAttribute('d')"));
+    await click("[data-page=overview]");
+    await loaded("overview");
     await click("#other-routes [data-role=backup]");
     await loaded("tools");
     assert.deepEqual(await ev("[el('tool-role').value,el('tool-profile').value]"), ["backup","1"]);
@@ -288,7 +352,7 @@ async function verify({call, ev, errors}) {
     await click("[data-page=settings]");
     await loaded("settings");
     assert.equal(await ev("el('update-panel').getClientRects().length"),0);
-    assert.ok(await ev("['support-panel','events-panel'].every(id=>!el(id).getClientRects().length)"));
+    assert.ok(await ev("['support-panel','events-panel','quality-panel','active-clients-panel'].every(id=>!el(id).getClientRects().length)"));
   }
   setup = true;
   role = "admin";

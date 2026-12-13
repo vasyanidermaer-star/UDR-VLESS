@@ -85,6 +85,8 @@ udr-vless tokens revoke automation
 |---|---|---|
 | GET `/metrics`, GET `/api/metrics` | read, control, metrics-token | Prometheus и JSON |
 | GET `/api/v1/status` | read, control | Показатели, привязки и временный приоритет |
+| GET `/api/v1/report/1`, `/api/v1/report/7`, `/api/v1/report/30` | read, control | Сводка за 1, 7 или 30 календарных дней по UTC |
+| GET `/api/v1/channels/history` | read, control | 24 часовых интервала, статистика HTTPS, доступность и трафик TUN по профилям и каналам |
 | GET `/api/v1/events` | read, control | До ста последних событий без ссылок |
 | POST `/api/v1/priority` | control | Выбор `main` или `backup` на 60–3600 с, отмена через `auto` с нулевым сроком |
 | POST `/api/v1/restart` | control | Запрос перезапуска `main` или `backup`, максимум раз в минуту на профиль |
@@ -92,6 +94,7 @@ udr-vless tokens revoke automation
 ```sh
 base=https://192.168.10.1:4443
 curl --cacert web.crt -H "@$HOME/.udr-header" "$base/api/v1/status"
+curl --cacert web.crt -H "@$HOME/.udr-header" "$base/api/v1/channels/history"
 curl --cacert web.crt -H "@$HOME/.udr-header" -H 'Content-Type: application/json' \
   -d '{"id":"1","rail":"wgclt2","role":"backup","seconds":300}' "$base/api/v1/priority"
 curl --cacert web.crt -H "@$HOME/.udr-header" -H 'Content-Type: application/json' \

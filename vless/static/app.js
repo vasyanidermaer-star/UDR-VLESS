@@ -254,6 +254,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   if (page === currentPage && !focus) return;
   if (currentPage === "settings" && page !== "settings") el("access-panel").open = false;
   if (currentPage === "logs" && page !== "logs") el("events-panel").open = false;
+  if (currentPage === "clients" && page !== "clients") el("active-clients-panel").open = false;
   if (currentPage === "tools" && page !== "tools") el("support-panel").open = false;
   for (const item of pageLinks) {
     const active = item === link;
@@ -266,8 +267,9 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   title.textContent = link.textContent.trim();
   if (page === "settings" && el("dashboard").hasAttribute("data-limited")) el("access-panel").open = true;
   if (page === "logs") el("events-panel").open = true;
+  if (page === "overview" && !el("quality-panel").hidden) loadQuality();
   if (page === "router") el("report-panel").open = true;
-  if (page === "clients") el("traffic-panel").open = true;
+  if (page === "clients") el("active-clients-panel").open = el("traffic-panel").open = true;
   if (focus) {
     title.focus({preventScroll:true});
     window.scrollTo(0, 0);
@@ -380,7 +382,7 @@ function showOtherProfiles(targets) {
       return section;
     }));
   }
-  rows.forEach(([, row], i) => {
+  rows.forEach(([slot, row], i) => {
     const section = content.children[i];
     const state = section.querySelector(".state");
     showProtection(section.querySelector(".guard"), row);
@@ -389,7 +391,9 @@ function showOtherProfiles(targets) {
       (row.active_ok ? names[row.active] : "Требуется проверка");
     for (const button of section.querySelectorAll("button")) {
       const role = button.dataset.role, ms = row.latency_ms?.[role];
-      button.textContent = names[role] + " · " + (Number.isFinite(ms) ? ms + " мс" : "—");
+      const up = qualityView?.profiles?.[slot]?.channels?.[role]?.total.up_pct;
+      button.textContent = names[role] + " · " + (Number.isFinite(ms) ? ms + " мс" : "—") +
+        (up == null ? "" : " · " + percentDay(up) + " " + "за сутки");
       button.classList.toggle("selected", role === row.active && row.active_ok);
       button.disabled = toolRunning || running;
     }
@@ -745,9 +749,10 @@ function signedOut() {
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   revisions = [];
   el("history-list").replaceChildren(); el("history-form").reset();
-  el("traffic-panel").open = false; el("traffic-rows").replaceChildren();
+  el("traffic-panel").open = el("active-clients-panel").open = false;
+  clearActiveClients(); el("traffic-rows").replaceChildren();
   el("traffic-status").textContent = ""; counting = null;
-  clearDiagnostics();
+  clearDiagnostics(); clearQuality();
   resetReport();
   resetSecurity();
   el("history-result").textContent = ""; el("history-panel").open = false;
@@ -1024,6 +1029,60 @@ el("profile-remove").onclick = () => {
     changeProfile("remove", {}, "Профиль удалён.");
 };
 
+let activeSequence = 0;
+function clearActiveClients() {
+  activeSequence++;
+  el("active-clients-status").textContent = "";
+  el("active-clients-list").replaceChildren();
+  el("active-clients-refresh").disabled = false;
+}
+function activeClient(row) {
+  const item = document.createElement("article");
+  const device = document.createElement("strong"), hardware = document.createElement("small");
+  const route = document.createElement("span"), usage = document.createElement("span");
+  device.textContent = row.name || row.mac;
+  if (row.name) { hardware.textContent = row.mac; device.append(hardware); }
+  route.textContent = readableProfile(row.profile) + " · " + names[row.role];
+  usage.textContent = "TCP " + row.tcp + " · UDP " + row.udp;
+  item.append(device, route, usage);
+  if (!el("routing-config").hidden) {
+    const policy = document.createElement("button");
+    policy.className = "quiet";
+    policy.type = "button";
+    policy.textContent = "Правило по MAC";
+    policy.onclick = () => {
+      openPolicy("client-policy");
+      el("rt-device-search").value = row.mac;
+      filterDevices();
+      el("rt-discover").click();
+    };
+    item.append(policy);
+  }
+  return item;
+}
+
+async function showActiveClients() {
+  const button = el("active-clients-refresh"), status = el("active-clients-status");
+  if (button.disabled || !token || !el("active-clients-panel").open || el("dashboard").hasAttribute("data-limited")) return;
+  const id = ++activeSequence;
+  button.disabled = true;
+  el("active-clients-list").replaceChildren();
+  status.textContent = "Проверяем соединения…";
+  try {
+    const data = await api("clients/active");
+    if (!data || id !== activeSequence || !el("active-clients-panel").open) return;
+    const when = new Date(data.time*1000).toLocaleTimeString(locale);
+    const counts = ["Устройств " + data.devices, "Соединений " + data.connections, when];
+    status.textContent = counts.join(" · ") + (data.limited ? "\n" + "Данные неполные. Проверьте состояние профилей." : "");
+    el("active-clients-list").replaceChildren(...data.clients.map(activeClient));
+  } catch (error) {
+    if (id === activeSequence) status.textContent = error.message;
+  } finally { if (id === activeSequence) button.disabled = false; }
+}
+el("active-clients-panel").ontoggle = () => el("active-clients-panel").open ? showActiveClients() : clearActiveClients();
+el("active-clients-refresh").onclick = showActiveClients;
+el("client-activity").onclick = () => navigate("clients");
+
 let counting = null;
 async function showTraffic(toggle = false) {
   const button = el("traffic-toggle"), status = el("traffic-status"), days = el("traffic-days");
@@ -1267,10 +1326,178 @@ el("rt-router-connections").onclick = () => {
   else el("reconnect-panel").open = true;
   el("reconnect-panel").scrollIntoView({block:"start"});
 };
+let qualityView = null, qualityTime = -Infinity, qualitySequence = 0;
+const percentDay = value => Number.isFinite(value) ? value.toLocaleString(locale) + "%" : "—";
+const latencyDay = value => Number.isFinite(value) ? value.toLocaleString(locale) + " " + "мс" : "—";
+
+function clearQuality() {
+  qualitySequence++;
+  qualityView = null;
+  qualityTime = -Infinity;
+  el("quality-panel").hidden = el("quality-content").hidden = true;
+  el("quality-reload").disabled = false;
+  el("quality-hour").value = "23";
+  el("quality-metric").value = "ms";
+  for (const id of ["profile","role","notice","stats","usage","reading","bars","axis","scale"])
+    el("quality-" + id).replaceChildren();
+  for (const card of Object.values(channels)) {
+    const button = card.querySelector(".day-detail");
+    button.hidden = true;
+    button.textContent = "";
+  }
+}
+
+function dayButton(card, role) {
+  const button = card.querySelector(".day-detail");
+  const row = qualityView?.profiles?.primary?.channels?.[role]?.total;
+  button.hidden = !row || el("quality-panel").hidden;
+  if (button.hidden) return;
+  button.textContent = "Доступность за сутки" + " · " + percentDay(row.up_pct);
+  button.onclick = () => {
+    el("quality-panel").open = true;
+    el("quality-profile").value = "primary";
+    qualityRoles(role);
+    el("quality-metric").value = "up_pct";
+    drawQuality();
+    el("quality-role").focus({preventScroll:true});
+    el("quality-panel").scrollIntoView({block:"start"});
+  };
+}
+
+function qualityRoles(preferred) {
+  const slot = el("quality-profile").value;
+  const roles = Object.keys(qualityView?.profiles?.[slot]?.channels || {});
+  const active = slot === "primary" ? roleByDevice(latest?.active) : toolTargets[slot]?.active;
+  const menu = el("quality-role");
+  menu.replaceChildren(...roles.map(role => new Option(names[role], role)));
+  if (roles.includes(preferred)) menu.value = preferred;
+  else if (roles.includes(active)) menu.value = active;
+}
+
+function hourLabel(i, date = false) {
+  const time = new Date((qualityView.start + i * qualityView.step_seconds) * 1000);
+  return time.toLocaleString(locale, {hour:"2-digit", minute:"2-digit",
+    ...(date ? {day:"numeric", month:"short", timeZoneName:"short"} : {})});
+}
+
+function readQuality() {
+  const i = Number(el("quality-hour").value);
+  const channel = qualityView?.profiles?.[el("quality-profile").value]?.channels?.[el("quality-role").value];
+  if (!channel) return;
+  const row = channel.hours[i], when = hourLabel(i, true);
+  el("quality-hour").setAttribute("aria-valuetext", when);
+  el("quality-marker").setAttribute("x", String(i * 30 + .5));
+  const parts = [when];
+  if (row && (row.minutes || row.traffic_minutes || row.probes)) {
+    parts.push("Доступность" + " " + percentDay(row.up_pct), "HTTPS " + latencyDay(row.ms),
+      "Неудачные пробы" + " " + row.failed + "/" + row.probes + " (" + percentDay(row.loss_pct) + ")",
+      "RX " + mibText(row.rx), "TX " + mibText(row.tx), "Наблюдения" + " " + duration(row.minutes));
+  } else parts.push("Нет замеров за этот час.");
+  el("quality-reading").textContent = parts.join(" · ");
+}
+
+function drawQuality() {
+  const selected = el("quality-metric"), metric = selected.value;
+  const profile = qualityView?.profiles?.[el("quality-profile").value];
+  const channel = profile?.channels?.[el("quality-role").value];
+  el("quality-content").hidden = !channel;
+  if (!channel) return;
+  const {hours, total} = channel;
+  const stats = [["Доступность", percentDay(total.up_pct)], ["Задержка HTTPS", latencyDay(total.ms)],
+    ["Неудачные пробы", percentDay(total.loss_pct)]];
+  el("quality-stats").replaceChildren(...stats.map(([name, value]) => {
+    const group = document.createElement("div"), title = document.createElement("span");
+    const result = document.createElement("strong");
+    title.textContent = name;
+    title.className = "small";
+    result.textContent = value;
+    group.append(title, result);
+    return group;
+  }));
+  const time = ["На основном канале" + " " + percentDay(profile.main_pct) +
+    (profile.route_minutes ? " (" + duration(profile.route_minutes) + ")" : ""),
+    "Наблюдения" + " " + duration(total.minutes)];
+  if (profile.wan_minutes) time.push("Аварийный WAN" + " " + duration(profile.wan_minutes));
+  if (profile.blocked_minutes) time.push("Блокировка" + " " + duration(profile.blocked_minutes));
+  const details = ["Неудачные пробы" + " " + total.failed + "/" + total.probes,
+    "Отложено" + " " + total.deferred, "RX " + mibText(total.rx), "TX " + mibText(total.tx)];
+  el("quality-usage").textContent = time.join(" · ") + "\n" + details.join(" · ") +
+    (total.probes ? "" : "\n" + "Для расчёта задержки и потерь нужны два последовательных замера счётчиков.");
+  const chart = el("quality-chart"), bars = el("quality-bars");
+  const traffic = metric === "traffic";
+  const values = hours.flatMap(row => traffic ? [row?.rx, row?.tx] : [row?.[metric]]).filter(Number.isFinite);
+  const maximum = traffic ? Math.max(1048576, ...values) : metric === "ms" ? Math.max(1, Math.ceil(Math.max(0, ...values))) : 100;
+  const scale = traffic ? mibText(maximum) + " · RX / TX" : metric === "ms" ? latencyDay(maximum) : "100%";
+  const legend = selected.selectedOptions[0].textContent + " · " + (values.length ? "0–" + scale : "Нет данных.");
+  chart.setAttribute("aria-label", legend);
+  el("quality-scale").textContent = legend;
+  bars.replaceChildren();
+  function add(value, x, width, css) {
+    if (!Number.isFinite(value)) return;
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    const height = Math.max(2, 134 * value / maximum);
+    for (const [k,v] of Object.entries({x, y:141-height, width, height, rx:2, class:css}))
+      rect.setAttribute(k, String(v));
+    bars.append(rect);
+  }
+  hours.forEach((row, i) => {
+    if (traffic) {
+      add(row?.rx, i * 30 + 4, 10, "inbound");
+      add(row?.tx, i * 30 + 16, 10, "outbound");
+    } else add(row?.[metric], i * 30 + 4, 22,
+      metric === "up_pct" ? "healthy" : metric === "loss_pct" ? "loss" : "delay");
+  });
+  el("quality-axis").replaceChildren(...[0,6,12,18,23].map(i => {
+    const label = document.createElement("span");
+    label.textContent = hourLabel(i);
+    return label;
+  }));
+  readQuality();
+}
+
+async function loadQuality(force = false) {
+  const reload = el("quality-reload"), session = token;
+  if (!session || reload.disabled || el("quality-panel").hidden || el("dashboard").hasAttribute("data-limited")) return;
+  if (!force && performance.now() - qualityTime < 60000) return;
+  const id = ++qualitySequence;
+  qualityTime = performance.now();
+  reload.disabled = true;
+  const message = el("quality-notice");
+  try {
+    const data = await api("channels/history");
+    if (id !== qualitySequence || !data || session !== token) return;
+    qualityView = data;
+    const menu = el("quality-profile"), oldSlot = menu.value, oldRole = el("quality-role").value;
+    const slots = ["primary", ..."12345678"].filter(slot => data.profiles?.[slot]);
+    menu.replaceChildren(...slots.map(slot => new Option(readableProfile(slot), slot)));
+    if (slots.includes(oldSlot)) menu.value = oldSlot;
+    qualityRoles(menu.value === oldSlot ? oldRole : null);
+    message.textContent = !slots.length ? "Нет данных." : data.fresh ? "Данные обновляются раз в минуту." :
+      "Последние данные устарели. История сохранена.";
+    drawQuality();
+    for (const [key, card] of Object.entries(channels)) dayButton(card, key);
+    showOtherProfiles(toolTargets);
+  } catch (error) {
+    if (id === qualitySequence) message.textContent = "График не обновлён." + " " + error.message;
+  } finally { if (id === qualitySequence) reload.disabled = false; }
+}
+el("quality-profile").onchange = () => { qualityRoles(); drawQuality(); };
+el("quality-role").onchange = el("quality-metric").onchange = drawQuality;
+el("quality-hour").oninput = readQuality;
+el("quality-chart").onclick = event => {
+  const box = event.currentTarget.getBoundingClientRect();
+  el("quality-hour").value = Math.max(0, Math.min(23, Math.floor(24 * (event.clientX - box.left) / box.width)));
+  readQuality();
+};
+el("quality-reload").onclick = () => loadQuality(true);
+
 function resetReport() {
   el("reconnect-panel").open = false;
   resetReconnect();
-  hourly = [];
+  hourly = []; hostField = "";
+  el("host-meters").replaceChildren();
+  el("host-legend").replaceChildren();
+  el("host-axis").replaceChildren();
   el("report-panel").open = false;
   el("drift-status").textContent = "";
   for (const id of ["rows","status","warning","reading","checks","processes","speed"]) el("report-" + id).replaceChildren();
@@ -1297,7 +1524,11 @@ el("drift-check").onclick = async () => {
 };
 function readHour() {
   const idx = Number(el("report-hour").value), row = hourly[idx];
-  if (!row) return;
+  if (!row) {
+    el("report-reading").textContent = "Нет данных.";
+    el("report-marker").setAttribute("d","");
+    return;
+  }
   const stamp = new Date(row.hour * 1000).toLocaleString(locale,{day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
   el("report-marker").setAttribute("d","M" + (2 + 636 * idx / 23).toFixed(1) + " 0 V118");
   el("report-reading").textContent = stamp + " · " + (row.samples ?
@@ -1305,6 +1536,87 @@ function readHour() {
      (row.temperature_c ?? "—") + " °C", "свободно " + mibText(row.disk_free_bytes)].join(" · ") : "нет данных");
 }
 el("report-hour").oninput = readHour;
+const hostLabels = {cpu_pct:"CPU", memory_pct:"Память", disk_free_bytes:"Свободно в /data",
+  temperature_c:"Температура", conntrack_pct:"Соединения"};
+let hostField = "";
+function hostValue(field, n) {
+  if (!Number.isFinite(n)) return "—";
+  if (field === "temperature_c") return n.toLocaleString(locale) + " °C";
+  if (field === "disk_free_bytes") return mibText(n);
+  return percent(n);
+}
+
+function showHostMeters(data) {
+  const values = data.host || {}, warnings = data.warnings || [];
+  const space = "http://www.w3.org/2000/svg";
+  el("host-meters").replaceChildren(...Object.entries(hostLabels).map(([field, label]) => {
+    const button = document.createElement("button"), name = document.createElement("span");
+    button.type = "button";
+    button.dataset.key = field;
+    button.toggleAttribute("data-alert", warnings.includes(field) ||
+      (field === "disk_free_bytes" && warnings.some(w => w === "space" || w === "forecast")));
+    button.onclick = () => { hostField = field; drawHost(); };
+    const graphic = document.createElementNS(space, "svg");
+    graphic.setAttribute("viewBox", "0 0 64 64");
+    graphic.setAttribute("aria-hidden", "true");
+    const ring = document.createElementNS(space, "circle");
+    for (const [k,v] of Object.entries({cx:32,cy:32,r:26,pathLength:100,transform:"rotate(-90 32 32)"}))
+      ring.setAttribute(k, String(v));
+    graphic.append(ring);
+    const value = values[field], max = field === "disk_free_bytes" ? values.disk_total_bytes : 100;
+    if (Number.isFinite(value) && value > 0 && max > 0) {
+      const fill = ring.cloneNode();
+      fill.setAttribute("class","fill");
+      fill.setAttribute("stroke-dasharray", Math.min(100, 100*value/max) + " 100");
+      graphic.append(fill);
+    }
+    const current = document.createElement("strong");
+    current.textContent = hostValue(field, value);
+    name.textContent = label;
+    button.append(graphic, name, current);
+    return button;
+  }));
+}
+
+function drawHost() {
+  const keys = hostField ? [hostField] : ["cpu_pct","memory_pct"];
+  const values = hourly.flatMap(row => keys.map(k => row[k])).filter(Number.isFinite);
+  const ceiling = hostField === "disk_free_bytes" ? Math.max(1048576, ...values) :
+    hostField === "temperature_c" ? Math.ceil(Math.max(100, ...values)) : 100;
+  const legend = el("host-legend");
+  legend.replaceChildren(...keys.map((key,i) => {
+    const name = document.createElement("span");
+    name.className = i ? "tx-key" : "rx-key";
+    name.textContent = hostLabels[key];
+    return name;
+  }));
+  legend.append(values.length ? " · 0–" + hostValue(keys[0], ceiling) : " · " + "Нет данных.");
+  el("host-chart").setAttribute("aria-label", keys.map(k => hostLabels[k]).join(" · ") + " · " + "Последние 24 часа");
+  el("host-axis").replaceChildren(...[0,6,12,18,23].map(i => {
+    const label = document.createElement("span");
+    if (hourly[i]) label.textContent = new Date(hourly[i].hour*1000).toLocaleTimeString(locale, {hour:"2-digit", minute:"2-digit"});
+    return label;
+  }));
+  for (const item of el("host-meters").children) item.setAttribute("aria-pressed", String(keys.includes(item.dataset.key)));
+  for (const [i, name] of ["cpu","memory"].entries()) {
+    let path = "", last = false;
+    for (const [index, point] of hourly.entries()) {
+      const v = point[keys[i]];
+      if (!Number.isFinite(v)) { last = false; continue; }
+      const x = (2 + 636 * index / 23).toFixed(1), y = (118 - 116 * Math.min(v,ceiling) / ceiling).toFixed(1);
+      path += (last ? "L" : "M") + x + " " + y + " h0.8 ";
+      last = true;
+    }
+    el("report-" + name).setAttribute("d",path);
+  }
+  readHour();
+}
+el("host-reset").onclick = () => { hostField = ""; drawHost(); };
+el("host-chart").onclick = event => {
+  const box = event.currentTarget.getBoundingClientRect();
+  el("report-hour").value = Math.max(0, Math.min(23, Math.round(23 * (event.clientX - box.left) / box.width)));
+  readHour();
+};
 function renderReport(data) {
   el("report-status").textContent = "Отсчётов за период · " + data.samples +
     (data.last_sample ? " · последний " + new Date(data.last_sample * 1000).toLocaleString(locale) : "");
@@ -1318,18 +1630,9 @@ function renderReport(data) {
                          duration(row.unknown),row.switches,mibText(row.rx),mibText(row.tx)]) tr.insertCell().textContent = value;
   }
   hourly = data.hours;
-  for (const [name,key] of [["cpu","cpu_pct"],["memory","memory_pct"]]) {
-    let path = "", last = false;
-    hourly.forEach((point,i) => {
-      const v = point[key];
-      if (!Number.isFinite(v)) { last = false; return; }
-      const x = (2 + 636 * i / 23).toFixed(1), y = (118 - 116 * Math.min(v,100) / 100).toFixed(1);
-      path += (last ? "L" : "M") + x + " " + y + " h0.8 ";
-      last = true;
-    });
-    el("report-" + name).setAttribute("d",path);
-  }
-  el("report-hour").value = 23; readHour();
+  el("report-hour").value = 23;
+  showHostMeters(data);
+  drawHost();
   const c = data.checks, status = v => v == null ? "—" : v ? "да" : "нет";
   el("report-checks").textContent = [
     "Синхронизация часов · " + status(c.clock), "Служба активна · " + status(c["udr-vless"]),
@@ -2034,6 +2337,8 @@ function display(data) {
   latest = data; showTuning(data, setup); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
   showRouting(data);
+  el("quality-panel").hidden = limited || setup;
+  if (limited || setup) clearQuality();
   pageMenu(limited, setup);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   connectionHint();
@@ -2061,6 +2366,7 @@ function display(data) {
       (limited ? "" : " · " + timing.title));
     timing.onclick = () => openChannelTest("primary", key);
     card.querySelector(".probe-details").textContent = probeSummary(item.quality);
+    dayButton(card, key);
     const mtu = card.querySelector(".mtu-details");
     mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
     mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;
@@ -2107,6 +2413,7 @@ async function refresh() {
     if (state.role && state.role !== "admin") await showLimited(state);
     displayJob(job);
     showTool(tool);
+    if (currentPage === "overview" && !el("quality-panel").hidden) loadQuality();
     buttons();
   } catch (_) {
     if (n !== sequence) return;

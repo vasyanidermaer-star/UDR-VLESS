@@ -74,7 +74,8 @@ def _conntrack(text, sources, skip):
     return sorted(rows)
 
 
-def _records(sources, skip):
+def table_snapshot():
+    """Bounded local read. Callers immediately reduce rows to their specific view."""
     try:
         with Path("/proc/net/nf_conntrack").open("rb") as stream:
             raw = stream.read(_LIMIT + 1)
@@ -82,7 +83,11 @@ def _records(sources, skip):
         raw = pbr._run("conntrack", "-L", "-f", "ipv4", "-o", "extended").encode()
     if len(raw) > _LIMIT:
         raise ValueError("Таблица соединений слишком велика для безопасной проверки.")
-    return _conntrack(raw.decode(errors="replace"), sources, skip)
+    return raw.decode(errors="replace")
+
+
+def _records(sources, skip):
+    return _conntrack(table_snapshot(), sources, skip)
 
 
 def _sockets(proto, selector=()):

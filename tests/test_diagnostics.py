@@ -26,13 +26,16 @@ class DiagnosticsTest(unittest.TestCase):
              patch("vless.telemetry.interface", side_effect=[(1, 100, 200), None, (1, 200, 600), None, (2, 1, 1), None]), \
              patch("vless.telemetry.process", side_effect=[((1, "a"), 1, 100), ((1, "a"), 2, 100), ((2, "b"), 0, 100)]):
             s = telemetry.Sampler()
+            self.assertEqual(s.counter_ids(), {})
             s.sample({"vlmain": 1})
+            self.assertEqual(s.counter_ids(), {"vlmain":[1, 1, "a"]})
             current = s.sample({"vlmain": 1})
             self.assertEqual(current["cpu"], 70)
             self.assertEqual(current["channels"]["vlmain"]["rx_bps"], 400)
             self.assertEqual(current["channels"]["vlmain"]["tx_bps"], 1600)
             self.assertEqual(current["channels"]["vlmain"]["cpu"], 50)
             reset = s.sample({"vlmain": 2})
+            self.assertEqual(s.counter_ids(), {"vlmain":[2, 2, "b"]})
             self.assertIsNone(reset["channels"]["vlmain"]["rx_bps"])
             self.assertIsNone(reset["channels"]["vlmain"]["cpu"])
 

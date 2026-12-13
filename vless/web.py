@@ -212,6 +212,8 @@ class _Handler(BaseHTTPRequestHandler):
                             status[key].update(host=None, port=None)
                 return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
                                   etag=config.policy_etag(status) if role == "admin" else None)
+            if not post and self.path == "/api/channels/history":
+                return self.reply(200, reports.channels(server.directory))
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
@@ -273,6 +275,13 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(200, profile_control.request("router-preview", {}, timeout=15))
                 except (OSError, ValueError):
                     return self.reply(503, {"error": "Не удалось проверить назначения. Проверьте routing --router-preview по SSH."})
+            if not post and self.path == "/api/clients/active":
+                from . import active_clients
+                try:
+                    snapshot = profile_control.request("active-clients", {}, timeout=8)
+                    return self.reply(200, active_clients.report(snapshot, server.directory))
+                except (ValueError, RuntimeError, OSError):
+                    return self.reply(503, {"error": "Снимок недоступен. Повторите проверку или выполните udr-vless clients active по SSH."})
             if not post and self.path == "/api/routing/devices":
                 return self.reply(200, clients.snapshot(routecheck.devices(), directory=server.directory))
             if not post and self.path == "/api/routing/controller":
@@ -731,6 +740,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(200, integrations.snapshot(directory))
         if not post and self.path in ("/api/v1/report/1", "/api/v1/report/7", "/api/v1/report/30"):
             return self.reply(200, reports.report(int(self.path.rsplit("/", 1)[1]), directory))
+        if not post and self.path == "/api/v1/channels/history":
+            return self.reply(200, reports.channels(directory))
         if not post and self.path == "/api/v1/events":
             return self.reply(200, {"events": events.recent(100, directory)})
         if post and self.path in ("/api/v1/priority", "/api/v1/restart"):

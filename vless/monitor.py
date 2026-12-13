@@ -29,6 +29,8 @@ class ProbeWindow:
     """Bounded history of actual HTTPS checks for a single endpoint."""
     def __init__(self):
         self.samples = deque(maxlen=20)
+        self.started = time.monotonic_ns()
+        self.check_count = self.error_count = self.latency_sum = 0
         self.failed = 0
         self.retry_at = 0
         self.failures = []
@@ -39,12 +41,19 @@ class ProbeWindow:
     def observe(self, now, ms, failures):
         self.failures = failures
         self.samples.append((now, ms is None))
+        self.check_count += 1
+        self.error_count += int(ms is None)
+        self.latency_sum += ms or 0
         self.observed_ms = ms
         self.errors.append((now, tuple(failures), ms is None))
         self.failed = self.failed + 1 if ms is None else 0
         # Only failed standbys back off. The optional RX shortcut is independent.
         delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
         self.retry_at = now + delay
+
+    def counters(self):
+        # Cumulative completed HTTPS checks. Never sum overlapping 20-probe windows.
+        return [self.started, self.check_count, self.error_count, self.latency_sum, self.skipped]
 
     def stats(self, now):
         while self.samples and now - self.samples[0][0] > 120:
@@ -755,13 +764,16 @@ def run(profile=None):
                     was_wan = bool(wan_until)
                     last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
+                telemetry_snapshot = sampler.sample(pids)
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
+                                         "probe_totals": {n: window.counters() for n, window in windows.items()},
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
-                                         "telemetry": sampler.sample(pids), "mtu_test": test_token,
+                                         "telemetry": telemetry_snapshot, "counter_ids": sampler.counter_ids(),
+                                         "mtu_test": test_token,
                                          "temporary_priority": temporary,
                                          "dns": dns_manager.status() if primary else None,
                                          "routing": route_manager.status() if primary else None,

@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from . import chain, config, integrations, lanoffload, metrics, profiles, telemetry
+from . import chain, channel_history, config, lanoffload, metrics, profiles, telemetry
 
 FILE = "router-observations.json"
 FOLDER = "router-reports"
@@ -142,27 +142,32 @@ def warnings(latest, system, fill_days=None):
 
 
 def observe(base, runtime):
-    snapshot = integrations.snapshot(base, runtime)
+    sources = {}
+    snapshot = metrics.snapshot(base, runtime, sources=sources)
     host = snapshot["host"]
     table = conntrack()
     values = {"cpu_pct": ratio(host.get("cpu_ratio"), 1),
               "memory_pct": ratio(host.get("memory_used_bytes"), host.get("memory_total_bytes")),
-              "disk_free_bytes": host.get("disk_free_bytes"), "temperature_c": host.get("temperature_c"),
+              "disk_free_bytes": host.get("disk_free_bytes"), "disk_total_bytes": host.get("disk_total_bytes"),
+              "temperature_c": host.get("temperature_c"),
               "conntrack_pct": table["pct"]}
     records = {}
     for slot, profile in snapshot["profiles"].items():
         if not profile["enabled"]:
             continue
-        primary = slot == "primary"
-        worker = runtime if primary else runtime / ("profile-" + slot)
-        state = config.read(worker / "state.json", {})
+        entry, state = sources[slot]
+        keys = channel_history.identities(slot, entry)
         active = ("wan" if profile.get("emergency_wan") else profile["active"]
                   or ("blocked" if profile["ready"] else "unknown"))
         endpoints = {}
         for role, row in profile["channels"].items():
             name = chain.device(slot, role)
-            endpoints[role] = {"ms": row["latency_seconds"] * 1000 if row["up"] and not row.get("probe_rx") else None,
+            source = state.get("quality", {}).get(name, {}).get("source")
+            endpoints[role] = {"key": keys[role], "counters": state.get("probe_totals", {}).get(name),
+                               "available": row["up"] if source in ("https", "rx", "backoff") else None,
+                               "ms": row["latency_seconds"] * 1000 if row["up"] and not row.get("probe_rx") else None,
                                "rx": row["rx_bytes"], "tx": row["tx_bytes"],
+                               "counter_id": state.get("counter_ids", {}).get(name),
                                "pid": state.get("pids", {}).get(name)}
         records[slot] = {"active": active, "channels": endpoints}
     return values, records, table
@@ -201,12 +206,11 @@ def accumulate(bucket, values, records, previous):
         for role, channel in item["channels"].items():
             _add(row, role + "_ms", channel["ms"])
             prior = old.get("channels", {}).get(role, {})
-            if not channel["pid"] or channel["pid"] != prior.get("pid"):
-                continue
-            for key in ("rx", "tx"):
-                new, before = channel[key], prior[key]
-                if _number(new) and _number(before) and new >= before:
-                    row[key] += new - before
+            delta = channel_history.bytes_delta(channel, prior)
+            for key, value in delta.items():
+                row[key] += value
+            if channel.get("key"):
+                channel_history.accumulate(bucket, slot, role, channel, prior, active, delta)
 
 
 def path_for(base, day):
@@ -301,7 +305,8 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
                 continue
             bucket = data["hours"].get(str(i), {})
             if bucket and day >= last - days + 1:
-                hours.append(bucket)
+                # Retain only the aggregate columns for 30-day reports.
+                hours.append(dict(samples=bucket.get("samples", 0), profiles=bucket.get("profiles", {})))
             if stamp > last_hour - 24:
                 point = {k: _mean(bucket, k) for k in HOST_FIELDS}
                 point.update(hour=stamp * 3600, samples=bucket.get("samples", 0))
@@ -321,6 +326,25 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
               "warnings": warnings(current, checks_now, estimate) if fresh else ["stale"]}
     result["speeds"] = speed_history(base, result["from"], result["until"])
     return result
+
+
+def channels(base=config.BASE, runtime=config.RUN, *, now=None):
+    """The current UTC hour and the preceding 23 hourly intervals, without network probes."""
+    now = int(time.time()) if now is None else int(now)
+    today = now // DAY
+    current = _read(runtime / FILE)
+    final = now // 3600
+    data = {day: current if current.get("day") == day else _day(base, day) for day in (today - 1, today)}
+    timeline = [data[t // 24]["hours"].get(str(t % 24), {}) for t in range(final - 23, final + 1)]
+    entries = {"primary": config.read(base / "config.json", {}), **profiles.read_registry(base)}
+    series = {}
+    for slot, entry in entries.items():
+        if not entry.get("main") or (slot != "primary" and entry.get("enabled") is not True):
+            continue
+        series[slot] = channel_history.profile(slot, entry, timeline)
+    stamp = current.get("time")
+    return dict(start=(final - 23) * 3600, until=now, step_seconds=3600, profiles=series,
+                fresh=current.get("day") == today and type(stamp) is int and 0 <= now - stamp <= 150)
 
 
 def speed_history(base, start, end):

@@ -85,6 +85,42 @@
             <h2>Дополнительные профили</h2>
             <div id="other-routes"></div>
           </section>
+          <details id="quality-panel" class="box tuning" hidden open>
+            <summary>Качество каналов за сутки</summary>
+            <div class="quality-select">
+              <label>Профиль<select id="quality-profile"></select></label>
+              <label>Канал<select id="quality-role"></select></label>
+              <label>Показатель<select id="quality-metric">
+                <option value="ms">Задержка HTTPS</option>
+                <option value="up_pct">Доступность</option>
+                <option value="loss_pct">Неудачные пробы</option>
+                <option value="traffic">Трафик TUN</option>
+              </select></label>
+            </div>
+            <div class="row actions">
+              <button id="client-activity" type="button" class="quiet">Клиенты в туннелях</button>
+              <p id="quality-notice" class="small" role="status"></p>
+              <button id="quality-reload" type="button" class="quiet">Обновить график</button>
+            </div>
+            <div id="quality-content" hidden>
+              <div id="quality-stats"></div>
+              <p id="quality-usage"></p>
+              <div id="quality-scale" class="small"></div>
+              <svg id="quality-chart" viewBox="0 0 720 148" preserveAspectRatio="none" role="img" aria-label="Значения по часам" aria-describedby="quality-reading">
+                <g id="quality-bars"></g>
+                <rect id="quality-marker" x="690" y="1" width="30" height="146" rx="4"></rect>
+              </svg>
+              <div id="quality-axis" class="small"></div>
+              <label>Час на графике<input id="quality-hour" type="range" min="0" max="23" value="23"></label>
+              <p id="quality-reading" aria-live="polite"></p>
+              <details class="small">
+                <summary>Как читать график</summary>
+                <p>Текущий час и 23 предыдущих. Пустое место означает отсутствие замеров. Часы показаны в вашем часовом поясе.</p>
+                <p>Доступность рассчитана по минутным наблюдениям. Задержка усреднена по успешным проверкам HTTPS. Отложенные проверки не влияют на долю ошибок. После замены сервера учитываются данные только текущего подключения.</p>
+                <p>RX и TX включают служебный трафик TUN. Пропуски, перезапуск процесса и сброс счётчиков могут уменьшить итоговый объём.</p>
+              </details>
+            </div>
+          </details>
           <section id="metrics" class="box tuning" hidden>
             <h2>Трафик и ресурсы UDR</h2>
             <p id="resource-summary">Нет данных.</p>
@@ -282,6 +318,16 @@
             <h2>Устройства LAN</h2>
             <button id="client-routes" type="button" class="quiet">Имена и правила по MAC</button>
           </div>
+          <details class="box tuning" id="active-clients-panel">
+            <summary>Клиенты в туннелях</summary>
+            <p>Разовый снимок по таблице соединений UDR. Показаны установленные соединения TCP и двусторонние потоки UDP по IPv4. Сохранение статистики по MAC включать не нужно.</p>
+            <div class="row actions">
+              <p id="active-clients-status" role="status"></p>
+              <button id="active-clients-refresh" type="button" class="quiet">Обновить список</button>
+            </div>
+            <div id="active-clients-list"></div>
+            <p class="small">Соединение может оставаться открытым без передачи данных. Клиенты без записи в таблице соседей, IPv6 и прямой трафик сюда не входят.</p>
+          </details>
           <details class="box tuning" id="traffic-panel">
               <summary>Трафик устройств через VLESS</summary>
               <p>Учёт выключен по умолчанию. При включении сохраняются объёмы IPv4 по MAC-адресам за 30 дней. Границы суток по UTC. Адреса посещённых сайтов в отчёт не попадают.</p>
@@ -577,14 +623,20 @@
               </div>
               <p class="small">Один отсчёт в минуту. Доступность VLESS рассчитана по отсчётам с известным маршрутом. Время через WAN считается простоем VLESS. Короткие переключения видны в журнале. Сутки по UTC.</p>
               <h3>Последние 24 часа</h3>
-              <div class="chart-key"><span class="rx-key">CPU</span><span class="tx-key">Память</span> · от 0 до 100%</div>
-              <svg viewBox="0 0 640 120" class="traffic-chart" role="img" aria-label="Загрузка процессора и памяти по часам">
+              <p class="small">Выберите показатель, чтобы открыть его график. Кольца показывают последний замер.</p>
+              <div id="host-meters"></div>
+              <div class="row actions">
+                <div id="host-legend" class="chart-key"></div>
+                <button id="host-reset" type="button" class="quiet">CPU и память вместе</button>
+              </div>
+              <svg id="host-chart" viewBox="0 0 640 120" preserveAspectRatio="none" class="traffic-chart" role="img" aria-label="Загрузка процессора и памяти по часам" aria-describedby="report-reading">
                 <path class="axis" d="M1 0 V118 H639 M1 60 H639"/>
                 <path class="rx-line" id="report-cpu"/><path class="tx-line" id="report-memory"/>
                 <path class="axis" id="report-marker"/>
               </svg>
+              <div id="host-axis" class="small"></div>
               <label>Час на графике<input id="report-hour" type="range" min="0" max="23" value="23"></label>
-              <p id="report-reading"></p>
+              <p id="report-reading" aria-live="polite"></p>
               <p id="report-checks"></p>
               <details id="reconnect-panel">
                 <summary>Старые исходящие соединения UDR</summary>
@@ -955,6 +1007,7 @@
       <div class="row details"><span class="transport"></span><button type="button" class="ms quiet" disabled></button></div>
       <div class="mtu-details"></div>
       <div class="probe-details"></div>
+      <button class="day-detail quiet" type="button" hidden></button>
     </article>
   </template>
 </body>
