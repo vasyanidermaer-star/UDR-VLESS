@@ -124,6 +124,19 @@ class Transport(unittest.TestCase):
                 ssh.deploy(SPEC, self.base, SCRIPT, action="unknown")
             execute.assert_called_once()
 
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_maintenance_metadata_is_strict_and_secret_free(self, discover):
+        with patch.object(ssh, "_execute", return_value=(0, b'{"trial":{}}')) as execute:
+            params = dict(action="rotate", transaction="a" * 32, expected="b" * 64)
+            for value in (dict(params, transaction="a;bad"), dict(params, expected="c" * 65)):
+                with self.assertRaises(ValueError):
+                    ssh.deploy(SPEC, self.base, SCRIPT, **value)
+            self.assertFalse(execute.called)
+            self.assertEqual(ssh.deploy(SPEC, self.base, SCRIPT, **params), {"trial": {}})
+            args = execute.call_args.args[0]
+            self.assertEqual(args[-6:], ["maintain", "rotate", "a" * 32, "b" * 64, str(SPEC["port"]), SPEC["sni"]])
+            self.assertNotIn(SPEC["password"], str(args))
+
     def test_no_injection_or_raw_remote_errors(self):
         with patch("vless.ssh._execute") as run:
             for change in (dict(ip="-oProxyCommand=cmd"), dict(user="x;id"), dict(sni="a.org\nid"),

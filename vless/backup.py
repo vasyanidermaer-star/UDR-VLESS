@@ -14,14 +14,14 @@ import tarfile
 import tempfile
 import time
 
-from . import bot, config, controller, integrations, mqtt, notify, pbr, profiles, selftest, upgrade, wan
+from . import bot, config, controller, integrations, maintenance, mqtt, notify, pbr, profiles, selftest, upgrade, wan
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_MEMBERS = 256
 MAGIC_NAME = "UDR-VLESS-BACKUP"
 MAGIC = b"UDR-VLESS backup 1\n"
 AUTH_ENVELOPED = bytes.fromhex("060b2a864886f70d0109100117")
-PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE))
+PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, maintenance.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE))
 
 
 def _lock(path, mode):

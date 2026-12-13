@@ -43,6 +43,7 @@ class Installer(unittest.TestCase):
         self.dummy = self.tmp / "vendor"
         self.dummy.write_bytes(b"mock-core")
         items = dict(BASE=self.base, UNIT=self.service, LOCK=self.lock, TCP_SETTINGS=self.tmp,
+                     TRIAL=self.tmp / 'run' / '95-udr-vless-trial.conf',
                      BUILDS={platform.machine(): ("zip", "", remote.digest(self.dummy))})
         stack.enter_context(patch.multiple(remote, **items))
         for key, stub in (("platform_check", lambda: None), ("system", self.system),
@@ -54,6 +55,10 @@ class Installer(unittest.TestCase):
     def system(self, *args, **kwargs):
         self.calls.append(args)
         cmd = args[0]
+        if cmd == "show" and "DropInPaths" in args:
+            return proc()
+        if cmd == "stop" and args[-1].endswith(".timer"):
+            return proc()
         if cmd == "show":
             return proc(b"not-found\n")
         if cmd == "is-active":
@@ -68,6 +73,8 @@ class Installer(unittest.TestCase):
 
     def command(self, *args, **kwargs):
         self.calls.append(args)
+        if args[0] == "systemd-run":
+            return proc()
         if args[1] == "x25519":
             return proc(b"PrivateKey: " + b"X" * 43 + b"\nPassword (PublicKey): " + b"K" * 43 + b"\n")
         self.assertEqual(args[1:4], ("run", "-test", "-c"))
@@ -79,6 +86,112 @@ class Installer(unittest.TestCase):
         shutil.copyfile(self.dummy, dst)
         dst.chmod(0o755)
         return dst
+
+    def _trial(self, operation, client, token="a" * 32):
+        return remote.maintain(operation, token, remote.credential_hash(client), 443, SNI)
+
+    def test_trial_rotation_commit_cancel_and_structural_safety(self):
+        old = remote.install(443, SNI, logs=True, bbr=True)
+        token = "a" * 32
+        initial = {p.name: p.read_bytes() for p in self.base.iterdir()}
+        with self.assertRaisesRegex(remote.Failure, "CURRENT"):
+            self._trial("update", old)
+        with self.assertRaisesRegex(remote.Failure, "BINDING"):
+            self._trial("rotate", DATA)
+        with self.assertRaisesRegex(remote.Failure, "ARGUMENTS"):
+            self._trial("rotate", old, "../path")
+        (self.base / "foreign").write_text("untouched")
+        with self.assertRaisesRegex(remote.Failure, "CONFLICT"):
+            self._trial("rotate", old)
+        (self.base / "foreign").unlink()
+        next_client = self._trial("rotate", old)["trial"]
+        self.assertNotEqual(next_client["uuid"], old["uuid"])
+        self.assertNotEqual(next_client["short_id"], old["short_id"])
+        self.assertEqual({p.name: p.read_bytes() for p in self.base.iterdir()}, initial)
+        self.assertEqual(remote._trial_id(), token)
+        with self.assertRaisesRegex(remote.Failure, "BUSY"):
+            self._trial("cancel", old, "b" * 32)
+        with self.assertRaisesRegex(remote.Failure, "BUSY"):
+            remote.install(443, SNI)
+        with self.assertRaisesRegex(remote.Failure, "BINDING"):
+            self._trial("confirm", old)
+        self.assertEqual(self._trial("cancel", old)["installed"]["credential"], remote.credential_hash(old))
+        self.assertEqual(remote._trial_id(), "")
+        self.assertFalse(remote._stage(token).exists())
+        self.assertEqual({p.name: p.read_bytes() for p in self.base.iterdir()}, initial)
+        with self.assertRaisesRegex(remote.Failure, "STALE"):
+            self._trial("confirm", next_client)
+        next_client = self._trial("rotate", old)["trial"]
+        self.assertEqual(self._trial("confirm", next_client)["installed"]["credential"], remote.credential_hash(next_client))
+        self.assertEqual(remote.existing(443, SNI, True, True), (next_client, None))
+        self.assertFalse(remote.TRIAL.exists())
+        self.assertFalse(remote._stage(token).exists())
+        # A retry after a lost SSH acknowledgement must identify the committed server.
+        self.assertEqual(self._trial("cancel", old)["installed"]["credential"], remote.credential_hash(next_client))
+
+    def test_trial_prior_binary_can_be_updated_but_unknown_is_rejected(self):
+        old = remote.install(443, SNI)
+        exe = self.base / "xray"
+        exe.write_bytes(b"previous")
+        with self.assertRaisesRegex(remote.Failure, "CONFLICT"):
+            self._trial("update", old)
+        with patch.dict(remote.PREVIOUS, {platform.machine(): remote.digest(exe)}):
+            self.assertEqual(self._trial("update", old)["trial"], old)
+            self.assertEqual(exe.read_bytes(), b"previous")
+            self._trial("confirm", old)
+        self.assertEqual(exe.read_bytes(), self.dummy.read_bytes())
+        self.assertEqual(remote.existing(443, SNI)[0], old)
+
+    def test_trial_cannot_overwrite_concurrent_server_configuration(self):
+        old = remote.install(443, SNI)
+        candidate = self._trial("rotate", old)["trial"]
+        current = self.base / "server.json"
+        current.write_text(current.read_text() + " ")
+        with self.assertRaisesRegex(remote.Failure, "CONFLICT"):
+            self._trial("confirm", candidate)
+        self._trial("cancel", old)
+        self.assertTrue(current.read_text().endswith(" "))
+
+    def test_trial_rejects_changes_without_rollback_guard(self):
+        old = remote.install(443, SNI)
+        with patch.object(remote, "_arm", side_effect=remote.Failure("WATCHDOG")):
+            with self.assertRaisesRegex(remote.Failure, "WATCHDOG"):
+                self._trial("rotate", old)
+        self.assertEqual(remote.existing(443, SNI)[0], old)
+        self.assertFalse(remote.TRIAL.exists())
+        self.assertFalse(remote._stage("a" * 32).exists())
+
+    def test_failed_activation_and_commit_restore_prior_service(self):
+        old = remote.install(443, SNI)
+        for action in ("rotate", "confirm"):
+            current = self._trial("rotate", old)["trial"] if action == "confirm" else old
+            with patch.object(remote, "ready", side_effect=[None, remote.Failure("SERVICE"), None]):
+                with self.assertRaisesRegex(remote.Failure, "SERVICE"):
+                    self._trial(action, current)
+            self.assertFalse(remote.TRIAL.exists())
+            self.assertEqual(remote.existing(443, SNI)[0], old)
+            self.assertTrue(self.active)
+            self._trial("cancel", old)
+
+    def test_watchdog_recovers_without_router_and_preserves_unrelated_paths(self):
+        old = remote.install(443, SNI)
+        self._trial("rotate", old)
+        args = next(call for call in self.calls if call[0] == "systemd-run")
+        self.assertNotIn(old["uuid"], str(args))
+        self.assertIn("--on-active=300s", args)
+        command = list(args[args.index("/usr/bin/python3"):])
+        # Execute the real watchdog with a no-op stand-in for systemd.
+        command[3] = command[3].replace("/usr/bin/systemctl", "/bin/true")
+        stale = list(command)
+        stale[4] = "b" * 32
+        subprocess.run(stale, check=True, timeout=5)
+        self.assertTrue(remote.TRIAL.exists())
+        # Simulate SSH being killed just after removing the override.
+        remote.TRIAL.unlink()
+        subprocess.run(command, check=True, timeout=5)
+        self.assertFalse(remote.TRIAL.exists())
+        self.assertFalse(remote._stage("a" * 32).exists())
+        self.assertEqual(remote.existing(443, SNI)[0], old)
 
     def test_audit_has_no_side_effects_or_credentials(self):
         client = remote.install(443, SNI)

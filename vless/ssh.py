@@ -215,15 +215,24 @@ def _response(code, output, action="install"):
             return data
     if code:
         raise _Failure("Скрипт VPS не запущен. Нужны Python 3, root или sudo без пароля.")
-    expected = {"audit"} if action == "audit" else {"uuid", "public_key", "short_id"}
+    expected = {"uuid", "public_key", "short_id"}
+    if action == "audit":
+        expected = {"audit"}
+    elif action in ("rotate", "update"):
+        expected = {"trial"}
+    elif action in ("confirm", "cancel"):
+        expected = {"installed"}
     if not isinstance(data, dict) or set(data) != expected:
         raise _Failure(_BAD)
     return data
 
 
-def deploy(spec, directory, script, *, action="install"):
+def deploy(spec, directory, script, *, action="install", transaction="", expected=""):
     try:
-        if action not in ("install", "audit"):
+        if action in ("rotate", "update", "confirm", "cancel"):
+            if not re.fullmatch("[0-9a-f]{32}", transaction) or not re.fullmatch("[0-9a-f]{64}", expected):
+                raise _Failure("Некорректные данные операции VPS.")
+        elif action not in ("install", "audit"):
             raise _Failure("Неизвестная операция VPS.")
         ip, port = spec["ip"], spec["ssh_port"]
         _endpoint(ip, port)
@@ -268,6 +277,9 @@ def deploy(spec, directory, script, *, action="install"):
             if action == "audit":
                 args += ["audit", listen, sni]
                 return _response(*_execute(args, work, script, password, timeout=60), action=action)
+            if action != "install":
+                args += ["maintain", action, transaction, expected, listen, sni]
+                return _response(*_execute(args, work, script, password, timeout=160), action=action)
             args += [listen, sni, str(int(logs)), str(int(bbr))]
             return _response(*_execute(args, work, script, password))
     except _Failure:

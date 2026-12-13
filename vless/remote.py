@@ -189,8 +189,8 @@ def server_config(port, sni, private, client, logs=False, bbr=False):
     return {"log": log, "inbounds": [inbound], "outbounds": [outbound]}
 
 
-def prepare(directory, port, sni, logs=False, bbr=False):
-    exe = core(directory)
+def prepare(directory, port, sni, logs=False, bbr=False, *, local=False):
+    exe = directory / "xray" if local else core(directory)
     output = command(str(exe), "x25519", error="XRAY").stdout.decode("ascii")
     fields = dict(line.split(": ", 1) for line in output.splitlines() if ": " in line)
     private, public = fields.get("PrivateKey", ""), fields.get("Password (PublicKey)", "")
@@ -206,23 +206,24 @@ def prepare(directory, port, sni, logs=False, bbr=False):
     return client
 
 
-def existing(port, sni, logs=False, bbr=False, *, allow_previous=False):
+def existing(port, sni, logs=False, bbr=False, *, allow_previous=False, directory=None):
+    directory = BASE if directory is None else directory
     # Refuse partial installs, edits and foreign units. Never rotate a working
     # client's credentials merely because the router retried after a timeout.
     try:
-        for path in (BASE, UNIT, BASE / "xray", BASE / "server.json", BASE / "client.json"):
+        for path in (directory, UNIT, directory / "xray", directory / "server.json", directory / "client.json"):
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
                 raise Failure("CONFLICT")
         unit = UNIT.read_text()
         accepted = {BUILDS[platform.machine()][2]}
         if allow_previous:
             accepted.add(PREVIOUS[platform.machine()])
-        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(BASE / "xray") not in accepted
-                or (BASE / "server.json").stat().st_mode & 0o077
-                or (BASE / "client.json").stat().st_mode & 0o077):
+        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(directory / "xray") not in accepted
+                or (directory / "server.json").stat().st_mode & 0o077
+                or (directory / "client.json").stat().st_mode & 0o077):
             raise Failure("CONFLICT")
-        client = json.loads((BASE / "client.json").read_text())
-        saved = json.loads((BASE / "server.json").read_text())
+        client = json.loads((directory / "client.json").read_text())
+        saved = json.loads((directory / "server.json").read_text())
         private = saved["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"]
         if (set(client) != {"uuid", "short_id", "public_key"} or str(uuid.UUID(client["uuid"])) != client["uuid"]
                 or not re.fullmatch(r"[0-9a-f]{16}", client["short_id"])
@@ -274,6 +275,261 @@ def audit(port, sni):
         "auto_updates": check("apt-daily-upgrade.timer"),
         "free_mib": shutil.disk_usage(BASE).free // (1024 * 1024),
     }}
+
+
+# Only the override is active during a trial. Both it and the rollback
+# timer disappear on reboot, leaving the verified installation in place.
+TRIAL = Path("/run/systemd/system") / (SERVICE + ".d") / "95-udr-vless-trial.conf"
+TIMEOUT = 300
+FILES = ("xray", "client.json", "server.json")
+
+# Independent of SSH and of the router. No passwords, keys, config data or
+# user-provided paths in the systemd command line.
+WATCHDOG = """import fcntl, os, sys, subprocess
+from pathlib import Path
+token, lock, override, service, candidate = sys.argv[1:]
+with open(lock, 'a') as fd:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    path = Path(override)
+    flag = path.with_suffix('.state')
+    if flag.is_file() and not flag.is_symlink() and flag.read_text().splitlines()[0] == token:
+        if path.is_symlink() or (path.exists() and not path.read_text().startswith('# udr-vless ' + token + chr(10))):
+            raise SystemExit(1)
+        path.unlink(missing_ok=True)
+        for args in (['daemon-reload'], ['reset-failed', service], ['restart', service]):
+            result = subprocess.run(['/usr/bin/systemctl', *args], timeout=45)
+            if args[0] != 'reset-failed':
+                result.check_returncode()
+        flag.unlink()
+        directory = Path(candidate)
+        expected = {'xray', 'server.json', 'client.json'}
+        if (directory.is_dir() and not directory.is_symlink() and directory.stat().st_uid == os.geteuid()
+                and {p.name for p in directory.iterdir()} == expected
+                and all(p.is_file() and not p.is_symlink() and p.stat().st_uid == os.geteuid()
+                        for p in directory.iterdir())):
+            for name in expected:
+                (directory / name).unlink()
+            directory.rmdir()
+"""
+
+
+def _timer(token):
+    return "udr-vless-revert-" + token
+
+
+def _stage(token):
+    if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
+        raise Failure("ARGUMENTS")
+    return BASE.parent / (".udr-vless-trial-" + token)
+
+
+def _override(token):
+    stage = _stage(token)
+    return (f"# udr-vless {token}\n[Service]\nLoadCredential=trial.json:{stage}/server.json\n"
+            f"ExecStart=\nExecStart={stage}/xray run -c " + "${CREDENTIALS_DIRECTORY}/trial.json\n")
+
+
+def _snapshot(directory):
+    _strict(directory)
+    return hashlib.sha256(" ".join(digest(directory / n) for n in FILES).encode()).hexdigest()
+
+
+def _trial_id():
+    flag = TRIAL.with_suffix(".state")
+    if not os.path.lexists(flag) and not os.path.lexists(TRIAL):
+        return ""
+    if (flag.is_symlink() or not flag.is_file() or TRIAL.parent.is_symlink()
+            or flag.stat().st_uid != os.geteuid() or flag.stat().st_mode & 0o077):
+        raise Failure("CONFLICT")
+    value = flag.read_text()
+    if not re.fullmatch(r"[a-f0-9]{32}\n[a-f0-9]{64}\n[a-f0-9]{64}\n", value):
+        raise Failure("CONFLICT")
+    token = value.splitlines()[0]
+    if os.path.lexists(TRIAL) and (TRIAL.is_symlink() or not TRIAL.is_file() or TRIAL.read_text() != _override(token)):
+        raise Failure("CONFLICT")
+    return token
+
+
+def _strict(directory):
+    if (directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.geteuid()
+            or directory.stat().st_mode & 0o022 or {p.name for p in directory.iterdir()} != set(FILES)
+            or any(p.is_symlink() or not p.is_file() or p.stat().st_uid != os.geteuid()
+                   or p.stat().st_mode & 0o022 for p in directory.iterdir())):
+        raise Failure("CONFLICT")
+
+
+def _exchange(left, right):
+    """Atomic directory exchange on one filesystem. Both names always exist."""
+    import ctypes
+    try:
+        exchange = ctypes.CDLL(None, use_errno=True).renameat2
+        if exchange(-100, os.fsencode(left), -100, os.fsencode(right), 2):
+            raise Failure("EXCHANGE")
+    except (AttributeError, OSError):
+        raise Failure("EXCHANGE") from None
+
+
+def _discard(stage):
+    if stage.parent != BASE.parent or not re.fullmatch(r"\.udr-vless-trial-[0-9a-f]{32}", stage.name):
+        raise Failure("CONFLICT")
+    _strict(stage)
+    for name in FILES:
+        (stage / name).unlink()
+    stage.rmdir()
+
+
+def _prepare_trial(port, sni, token, operation, expected):
+    _strict(BASE)
+    client, _ = existing(port, sni, allow_previous=True)
+    if credential_hash(client) != expected:
+        raise Failure("BINDING")
+    if operation == "update" and digest(BASE / "xray") == BUILDS[platform.machine()][2]:
+        raise Failure("CURRENT")
+    saved = json.loads((BASE / "server.json").read_text())
+    logs = saved["log"]["loglevel"] != "none"
+    bbr = bool(saved["inbounds"][0]["streamSettings"].get("sockopt"))
+    stage = _stage(token)
+    if (UNIT.read_text() != (UNIT_TEXT if logs else QUIET_UNIT) or os.path.lexists(stage)
+            or system("show", "-p", "DropInPaths", "--value", SERVICE).stdout.strip()
+            or system("is-enabled", "--quiet", SERVICE, check=False).returncode):
+        raise Failure("CONFLICT")
+    ready(port)
+    with tempfile.TemporaryDirectory(prefix=".udr-vless-check-", dir=BASE.parent) as tmp:
+        work = Path(tmp)
+        # Reject unsupported filesystems before touching the running service.
+        (work / "left").mkdir()
+        (work / "right").mkdir()
+        _exchange(work / "left", work / "right")
+        candidate = work / "candidate"
+        candidate.mkdir()
+        if operation == "rotate":
+            os.link(BASE / "xray", candidate / "xray")
+            client = prepare(candidate, port, sni, logs, bbr, local=True)
+        else:
+            core(candidate)
+            for name in ("server.json", "client.json"):
+                shutil.copyfile(BASE / name, candidate / name)
+                (candidate / name).chmod(0o600)
+            command(str(candidate / "xray"), "run", "-test", "-c", str(candidate / "server.json"), error="XRAY")
+        _strict(candidate)
+        candidate.chmod(0o755)
+        candidate.rename(stage)
+    return client
+
+
+def _arm(token):
+    unit = _timer(token)
+    command("systemd-run", "--quiet", "--collect", "--unit=" + unit,
+            "--on-active=" + str(TIMEOUT) + "s", "--timer-property=AccuracySec=1s",
+            "/usr/bin/python3", "-I", "-c", WATCHDOG, token, str(LOCK), str(TRIAL),
+            SERVICE, str(_stage(token)), error="WATCHDOG")
+    system("is-active", "--quiet", unit + ".timer", error="WATCHDOG")
+
+
+def _stop_timer(token):
+    with contextlib.suppress(Failure):
+        system("stop", _timer(token) + ".timer", check=False)
+
+
+def _withdraw(port, token):
+    if _trial_id() != token:
+        raise Failure("STALE")
+    TRIAL.unlink(missing_ok=True)
+    try:
+        system("daemon-reload")
+        system("reset-failed", SERVICE, check=False)
+        system("restart", SERVICE)
+        ready(port)
+        TRIAL.with_suffix(".state").unlink()
+    except BaseException:
+        # Keep the independent watchdog armed and able to retry.
+        with TRIAL.open("x") as stream:
+            stream.write(_override(token))
+        raise
+    _stop_timer(token)
+
+
+def _begin(port, sni, token, operation, expected):
+    if _trial_id():
+        raise Failure("BUSY")
+    before = _snapshot(BASE)
+    client = _prepare_trial(port, sni, token, operation, expected)
+    try:
+        _arm(token)
+        TRIAL.parent.mkdir(exist_ok=True, mode=0o755)
+        if (TRIAL.parent.is_symlink() or TRIAL.parent.stat().st_mode & 0o022
+                or TRIAL.parent.stat().st_uid != os.geteuid()):
+            raise Failure("CONFLICT")
+        if before != _snapshot(BASE):
+            raise Failure("CONFLICT")
+        with TRIAL.with_suffix(".state").open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(token + "\n" + before + "\n" + _snapshot(_stage(token)) + "\n")
+        with TRIAL.open("x") as out:
+            out.write(_override(token))
+        system("daemon-reload")
+        system("restart", SERVICE)
+        ready(port)
+        system("is-active", "--quiet", _timer(token) + ".timer", error="WATCHDOG")
+        return {"trial": client}
+    except BaseException:
+        if _trial_id() == token:
+            _withdraw(port, token)
+        else:
+            _stop_timer(token)
+        _discard(_stage(token))
+        raise
+
+
+def _finish(port, sni, token, operation, expected):
+    stage = _stage(token)
+    current = _trial_id()
+    if current and current != token:
+        raise Failure("BUSY")
+    if operation == "confirm":
+        if not current:
+            raise Failure("STALE")
+        system("is-active", "--quiet", _timer(token) + ".timer", error="WATCHDOG")
+        if (not TRIAL.is_file() or TRIAL.with_suffix(".state").read_text().splitlines()
+                != [token, _snapshot(BASE), _snapshot(stage)]):
+            raise Failure("CONFLICT")
+        candidate, _ = existing(port, sni, allow_previous=True, directory=stage)
+        if credential_hash(candidate) != expected:
+            raise Failure("BINDING")
+        ready(port)
+        _exchange(BASE, stage)
+        try:
+            _withdraw(port, token)
+        except BaseException:
+            _exchange(BASE, stage)
+            if _trial_id() == token:
+                _withdraw(port, token)
+            raise
+    elif current:
+        _withdraw(port, token)
+    if stage.exists():
+        _discard(stage)
+    client, _ = existing(port, sni, allow_previous=True)
+    return {"installed": {"credential": credential_hash(client),
+                          "version": VERSION if digest(BASE / "xray") == BUILDS[platform.machine()][2]
+                          else "26.10.31"}}
+
+
+def maintain(operation, token, expected, port, sni):
+    validate(port, sni)
+    platform_check()
+    _stage(token)
+    if (operation not in ("rotate", "update", "confirm", "cancel") or not isinstance(expected, str)
+            or not re.fullmatch("[0-9a-f]{64}", expected)):
+        raise Failure("ARGUMENTS")
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("BUSY") from None
+        if operation in ("rotate", "update"):
+            return _begin(port, sni, token, operation, expected)
+        return _finish(port, sni, token, operation, expected)
 
 
 def available(port):
@@ -428,6 +684,8 @@ def install(port, sni, logs=False, bbr=False):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("BUSY") from None
+        if _trial_id():
+            raise Failure("BUSY")
         return deploy(port, sni, logs, bbr)
 
 
@@ -451,7 +709,12 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
-        if sys.argv[1:2] == ["audit"]:
+        if sys.argv[1:2] == ["maintain"]:
+            if len(sys.argv) != 7:
+                raise Failure("ARGUMENTS")
+            port, sni, _, _ = parse_args(sys.argv[5:])
+            result = maintain(*sys.argv[2:5], port, sni)
+        elif sys.argv[1:2] == ["audit"]:
             port, sni, _, _ = parse_args(sys.argv[2:])
             result = audit(port, sni)
         else:

@@ -836,6 +836,42 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(job["result"], result)
             trace.assert_called_once_with("1", "backup", directory=self.dir)
 
+    def test_managed_maintenance_requires_explicit_confirmation(self):
+        from vless import fleet
+        self.headers["X-CSRF"] = self.login()
+        secret = "one-time-ssh"
+        fields = {"operation": "rotate", "password": self.login_data["password"],
+                  "ssh_password": secret, "id": "vps-test"}
+        path = "/api/vps/manage"
+        self.assertEqual(self.call(path, fields)[0], 400)
+        self.assertEqual(self.call(path, dict(fields, confirm=1))[0], 400)
+        self.assertEqual(self.call(path, dict(fields, confirm=True, password="invalid"))[0], 403)
+        enter, finish = threading.Event(), threading.Event()
+
+        def run(data, base, progress):
+            self.assertNotIn("password", data)
+            self.assertEqual(data["ssh_password"], secret)
+            progress("Проверка")
+            enter.set()
+            finish.wait(7)
+            return {"profiles": 2, "applied": True}
+
+        with patch.object(fleet, "run", side_effect=run):
+            self.assertEqual(self.call(path, dict(fields, confirm=True))[0], 202)
+            try:
+                self.assertTrue(enter.wait(3))
+                reply = self.call("/api/vps/job")[1]
+                self.assertTrue(json.loads(reply)["maintenance"])
+                self.assertNotIn(secret.encode(), reply)
+                self.assertEqual(self.call(path, dict(fields, confirm=True))[0], 409)
+            finally:
+                finish.set()
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            final = self.call("/api/vps/job")[1]
+            self.assertTrue(json.loads(final)["ok"])
+            self.assertNotIn(secret.encode(), final)
+
     def test_managed_vps_admin_only_and_password_required(self):
         from vless import fleet
         path = "/api/vps/manage"

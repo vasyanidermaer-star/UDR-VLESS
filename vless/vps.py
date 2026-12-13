@@ -14,6 +14,11 @@ from . import config, links, monitor, ssh
 LABEL = {"main": "Основной", "backup": "Резервный"}
 DEFAULT_SNI = "www.microsoft.com"
 ERRORS = {
+    "CURRENT": "На VPS уже установлена закреплённая версия Xray.",
+    "BINDING": "Параметры VPS изменились. Проверьте привязки через аудит.",
+    "EXCHANGE": "Файловая система VPS не поддерживает атомарную замену каталогов.",
+    "WATCHDOG": "VPS не подтвердил запуск таймера автоматического возврата.",
+    "STALE": "Пробный запуск на VPS истёк. Проверьте состояние каналов.",
     "ROOT": "Требуются root или sudo без запроса пароля.",
     "SYSTEM": "Нужны Debian или Ubuntu с Python 3.9+ и systemd 247+.",
     "ARCH": "Для сервера поддерживаются amd64 и arm64.",
@@ -195,8 +200,10 @@ def plan(data, old, directory=None):
 
 
 def provision(data, directory=config.BASE, progress=lambda message: None):
-    from . import fleet
+    from . import fleet, maintenance
     with fleet.locked(directory):
+        if maintenance.pending(directory):
+            raise ValueError(maintenance.PENDING)
         old = config.read(directory / "config.json", {})
         items, ips = plan(data, old, directory)
         managed = fleet.records(directory)

@@ -106,6 +106,9 @@
           <div class="tuning-grid">
             <label>Действие<select id="fleet-action">
               <option value="audit">Проверить сервер</option>
+              <option value="rotate">Сменить ключи VLESS и REALITY</option>
+              <option value="update">Обновить Xray на VPS</option>
+              <option value="recover">Завершить восстановление</option>
               <option value="register">Подключить ранее установленный VPS</option>
               <option value="key">Показать или создать открытый ключ SSH</option>
               <option value="rename">Изменить подпись</option>
@@ -114,6 +117,11 @@
             <label id="fleet-id-box">Сервер<select id="fleet-id"></select></label>
           </div>
           <p id="fleet-summary" class="small"></p>
+          <p id="fleet-pending" class="small" role="status" hidden></p>
+          <div id="fleet-maintenance" hidden>
+            <p class="dns-note" id="fleet-warning"></p>
+            <label><input id="fleet-confirm" type="checkbox"> Это мой VPS. Подтверждаю обслуживание и возможный перерыв VLESS.</label>
+          </div>
           <div id="fleet-register" hidden>
             <label>Канал с вашего VPS<select id="fleet-channel"></select></label>
             <div class="tuning-grid">
@@ -135,6 +143,7 @@
           </div>
         </fieldset>
         <p id="fleet-result" role="status"></p>
+        <p id="fleet-job" role="status"></p>
       </details>
       <details class="box tuning" id="chain-panel">
         <summary>Резервные каналы VLESS</summary>

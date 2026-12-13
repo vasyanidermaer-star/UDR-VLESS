@@ -46,6 +46,9 @@ jobs:
           sudo -n chown "$(id -u):$(id -g)" "$broker_root"
           MQTT_TEST_ROOT="$broker_root" python3 -B tests/mqtt_broker.py
 
+      - name: Managed Xray REALITY trial, key rotation and rollback
+        run: sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/vps_trial.py
+
       - name: Routing and failover packet path
         run: |
           sudo -n python3 tests/routing_netns.py
