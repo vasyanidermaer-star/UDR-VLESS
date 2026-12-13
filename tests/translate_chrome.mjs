@@ -3,13 +3,17 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {once} from "node:events";
 import {withChrome} from "../tools/chrome_session.mjs";
-import {parse, order, openingPair, summarize, paired} from "../tools/translate_chrome.mjs";
+import {parse, order, openingPair, measurePath, summarize, paired} from "../tools/translate_chrome.mjs";
 
 assert.equal(parse([]), null);
 assert.equal(parse(["--help"]), null);
 assert.deepEqual(parse(["--direct","--runs","1","--json"]), {modes:["direct"], runs:1, json:true});
 const options = parse(["--socks5","192.168.10.1:1079","--include-tcp"]);
 assert.equal(options.runs, 4);
+assert.ok(parse(["--socks5","127.0.0.1:1079","--returning"]).returning);
+assert.ok(parse(["--returning","--direct"]).returning);
+assert.throws(() => parse(["--direct","--returning","--returning"]), /arguments/);
+await assert.rejects(measurePath({returning:true}, "https://example.net/"), /target/);
 assert.ok(!options.json);
 assert.equal(options.proxy, "192.168.10.1:1079");
 for (const s of ["10.0.0.1:1","127.0.0.1:9000","172.16.0.1:65535","172.31.0.1:5000"]) {
@@ -64,9 +68,33 @@ const stages = summarize([{mode:"direct", ...measured}]);
 assert.equal(stages[0].consent_seen_ms,500);
 assert.equal(stages[0].consent_load_ms,475);
 assert.equal(stages[1].consent_load_ms,null);
+assert.equal(stages[0].after_consent_ms,400);
+assert.equal(stages[1].after_consent_ms,null);
+const consentAgain = [[10,100],
+  {origin:"https://consent.google.com", start:110, observed:490, ready:false, timing:{load_ms:475}}];
+assert.deepEqual(await openingPair({call:async () => ({}), ev:async () => consentAgain.shift()},
+  undefined, 2000, true), {cold:{error:"consent_again"}});
+assert.equal(consentAgain.length,0);
 
-let visits = 0;
+let visits = 0, cachedResources = 0;
+const cookies = [], sockets = [];
 const server = createServer((req, res) => {
+  if (req.url === "/returning") {
+    cookies.push(req.headers.cookie || "");
+    sockets.push(req.socket);
+    res.writeHead(200, {
+      "Content-Type":"text/html", "Cache-Control":"no-store",
+      "Set-Cookie":"fixture=TEMPORARY-ONLY; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"
+    });
+    res.end('<!doctype html><textarea></textarea><img alt="" src="/cached">');
+    return;
+  }
+  if (req.url === "/cached") {
+    cachedResources++;
+    res.writeHead(200, {"Content-Type":"image/svg+xml","Cache-Control":"public,max-age=3600"});
+    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>');
+    return;
+  }
   if (req.url.startsWith("/resource?")) {
     res.writeHead(200, {"Content-Type":"image/svg+xml","Cache-Control":"no-store"});
     setTimeout(() => res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 900);
@@ -99,6 +127,7 @@ try {
       assert.equal(timing.consent, false);
       assert.equal(timing.consent_seen_ms, null);
       assert.equal(timing.consent_load_ms, null);
+      assert.equal(timing.after_consent_ms, null);
       assert.ok(timing.input_ms > 0);
       assert.ok(timing.before_document_ms >= 0);
       assert.equal(timing.total_input_ms, timing.before_document_ms + timing.input_ms);
@@ -125,7 +154,23 @@ try {
     assert.deepEqual(await openingPair(session, home + "/error", 8000), {cold:{error:"http_503"}});
     assert.deepEqual(await openingPair(session, home + "/hidden", 2000), {cold:{error:"no_input"}});
   });
-  console.log("LAN timing test passed: paired navigations, visible input, status, medians and local proxy validation");
+  const restored = await measurePath({returning:true}, home + "/returning", 8000);
+  assert.deepEqual(restored.preparation, {declined:false});
+  assert.equal(restored.cold.http, 200);
+  assert.equal(restored.warm.http, 200);
+  assert.ok(!JSON.stringify(restored).includes("TEMPORARY-ONLY"));
+  assert.deepEqual(cookies, ["", "fixture=TEMPORARY-ONLY", "fixture=TEMPORARY-ONLY"]);
+  assert.notEqual(sockets[0], sockets[1]);
+  // One resource in preparation, one after the restart. The revisit uses cache.
+  assert.equal(cachedResources, 2);
+  assert.deepEqual(await measurePath({returning:true}, home + "/error", 8000),
+    {cold:{error:"prepare_http_503"}});
+  const fresh = await measurePath({}, home + "/returning", 8000);
+  assert.equal(fresh.cold.http, 200);
+  assert.equal(cookies[3], "");
+  assert.equal(cachedResources, 3);
+  assert.ok(!("preparation" in fresh));
+  console.log("LAN timing test passed: paired visits, consent stages, fresh process, cache clearing and profile isolation");
 } finally {
   server.closeAllConnections();
   server.close();

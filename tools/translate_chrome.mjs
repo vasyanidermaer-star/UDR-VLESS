@@ -8,10 +8,11 @@ import {withChrome} from "./chrome_session.mjs";
 const site = "https://translate.google.com/";
 const usage = [
   "Проверка загрузки Google Переводчика с компьютера в LAN. Нужны Chrome и Node.js 22+.",
-  "node tools/translate_chrome.mjs --socks5 192.168.10.1:1079 [--runs 4] [--include-tcp] [--json]",
-  "node tools/translate_chrome.mjs --direct [--runs 4] [--include-tcp] [--json]",
+  "node tools/translate_chrome.mjs --socks5 192.168.10.1:1079 [--runs 4] [--include-tcp] [--returning] [--json]",
+  "node tools/translate_chrome.mjs --direct [--runs 4] [--include-tcp] [--returning] [--json]",
   "Сравнение с SOCKS5 требует адрес в локальной сети без логина и пароля.",
   "Число серий от 1 до 8. Каждая пара открытий использует новый временный профиль.",
+  "Флаг --returning сначала проходит экран согласия и перезапускает Chrome с очищенным HTTP-кэшем.",
   "Флаг --include-tcp добавляет прямое подключение без QUIC. --json выводит все замеры."
 ].join("\n");
 
@@ -37,6 +38,7 @@ export function parse(argv) {
     } else if (key === "--runs" && /^[1-8]$/.test(argv[i+1])) {
       options.runs = Number(argv[++i]);
     } else if (key === "--include-tcp") options.modes.push("tcp");
+    else if (key === "--returning") options.returning = true;
     else if (key === "--json") options.json = true;
     else throw Error("arguments");
   }
@@ -100,7 +102,7 @@ function declineOptional() {
 
 class VisitError extends Error {}
 
-async function visit({call, ev}, url, deadlineMs) {
+async function visit({call, ev}, url, deadlineMs, returning=false) {
   // timeOrigin + now gives a shared browser clock across documents. Keep the
   // final navigation timing separate from any intermediate consent page.
   const [previous, entered] = await ev("[performance.timeOrigin, performance.timeOrigin + performance.now()]");
@@ -127,6 +129,7 @@ async function visit({call, ev}, url, deadlineMs) {
     if (sample.ready && input === null) input = sample.observed;
     if (!sample.timing) continue;
     if (sample.origin === "https://consent.google.com" && url === site) {
+      if (returning) throw new VisitError("consent_again");
       // Only decline optional cookies. A consent screen is never a successful visit.
       if (!consent) {
         consentSeen = Math.max(0, Math.round(sample.start - entered + sample.observed));
@@ -147,26 +150,51 @@ async function visit({call, ev}, url, deadlineMs) {
     }
     const before = Math.max(0, Math.round(sample.start - entered));
     return {...sample.timing, input_ms:input, consent, consent_seen_ms:consentSeen, consent_load_ms:consentLoad,
+      after_consent_ms:consent ? Math.max(0, before - consentSeen) : null,
       before_document_ms:before,
       total_input_ms:before + input, total_load_ms:before + sample.timing.load_ms};
   }
   throw new VisitError(missing ? "no_input" : "timeout");
 }
 
-export async function openingPair(session, url=site, deadlineMs=30000) {
+function checkSite(url) {
   // Loopback is used only by the offline test. The CLI exposes no URL option.
   if (url !== site && !/^http:\/\/127\.0\.0\.1:\d+\/[a-z]*$/.test(url)) throw Error("target");
+}
+
+export async function openingPair(session, url=site, deadlineMs=30000, returning=false) {
+  checkSite(url);
   const row = {};
   await session.call("Page.enable");
   for (const phase of ["cold","warm"]) {
     try {
-      row[phase] = await visit(session, url, deadlineMs);
+      row[phase] = await visit(session, url, deadlineMs, returning);
     } catch (error) {
       row[phase] = {error:error instanceof VisitError ? error.message : "browser"};
       break; // a revisit requires a successful first load
     }
   }
   return row;
+}
+
+export async function measurePath({proxy, tcp, returning=false}, url=site, deadlineMs=30000) {
+  checkSite(url);
+  let preparation;
+  const prepare = async session => {
+    await session.call("Page.enable");
+    const first = await visit(session, url, deadlineMs);
+    preparation = {declined:first.consent};
+  };
+  try {
+    const pair = await withChrome(client => openingPair(client, url, deadlineMs, returning),
+      {proxy, tcp, prepare:returning ? prepare : undefined});
+    return returning ? {preparation, ...pair} : pair;
+  } catch (error) {
+    // Don't store browser logs, machine paths, proxy addresses or cookies.
+    const reason = error instanceof VisitError ? error.message : "chrome";
+    const failed = {cold:{error:returning && !preparation ? "prepare_" + reason : reason}};
+    return preparation ? {preparation, ...failed} : failed;
+  }
 }
 
 function median(samples) {
@@ -183,7 +211,7 @@ export function summarize(rows) {
       const successes = group.filter(r => r && !r.error);
       const metrics = {};
       for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms",
-                         "consent_seen_ms","consent_load_ms","before_document_ms","total_input_ms","total_load_ms"]) {
+                         "consent_seen_ms","consent_load_ms","after_consent_ms","before_document_ms","total_input_ms","total_load_ms"]) {
         metrics[key] = median(successes.map(r => r[key]));
       }
       const errors = group.filter(r => !r || r.error).map(r => r?.error || "skipped");
@@ -234,21 +262,17 @@ async function main(argv) {
   for (let i=0; i<options.runs; i++) {
     for (const mode of order(options.modes, i)) {
       if (!options.json) console.error("Серия " + (i + 1) + "/" + options.runs + " · " + mode);
-      const opts = {proxy:mode === "socks5" ? options.proxy : null, tcp:mode === "tcp"};
-      try {
-        const pair = await withChrome(client => openingPair(client), opts);
-        rows.push({mode, run:i+1, ...pair});
-      } catch {
-        // Do not export browser logs, machine paths or proxy addresses.
-        rows.push({mode, run:i+1, cold:{error:"chrome"}});
-      }
+      const pair = await measurePath({proxy:mode === "socks5" ? options.proxy : null,
+        tcp:mode === "tcp", returning:options.returning});
+      rows.push({mode, run:i+1, ...pair});
     }
   }
   const summary = summarize(rows), comparisons = paired(rows);
-  const declined = rows.filter(r => r.cold?.consent || r.warm?.consent).length;
+  const declined = rows.filter(r => r.preparation?.declined || r.cold?.consent || r.warm?.consent).length;
   if (options.json) {
-    console.log(JSON.stringify({site, runs:options.runs, summary, comparisons, declined, rows}));
+    console.log(JSON.stringify({site, runs:options.runs, returning:!!options.returning, summary, comparisons, declined, rows}));
   } else {
+    if (options.returning) console.log("После предварительного посещения · новый процесс Chrome и пустой HTTP-кэш");
     console.log("Страница переводчика · медианы успешных открытий, мс");
     console.table(summary.map(s => ({
       "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
@@ -261,7 +285,8 @@ async function main(argv) {
     console.log("От начала перехода с учётом промежуточных страниц · медианы, мс");
     console.table(summary.map(s => ({
       "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
-      "До экрана согласия":s.consent_seen_ms ?? "—", "До страницы":s.before_document_ms ?? "—",
+      "До экрана согласия":s.consent_seen_ms ?? "—", "После экрана":s.after_consent_ms ?? "—",
+      "До страницы":s.before_document_ms ?? "—",
       "До поля ввода":s.total_input_ms ?? "—",
       "До полной загрузки":s.total_load_ms ?? "—"
     })));
