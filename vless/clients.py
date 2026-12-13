@@ -1,8 +1,11 @@
 """Local UniFi LAN labels and transactional MAC policy edits."""
+import fcntl
 from pathlib import Path
 import time
 
-from . import config, routeconfig as policy
+from . import config, controller, routeconfig as policy
+
+LABELS = "client-names.json"
 
 LEASES = (Path("/run/dnsmasq.lease"), Path("/data/udapi-config/dnsmasq.lease"),
           Path("/var/lib/misc/dnsmasq.leases"))
@@ -60,19 +63,72 @@ def attach_names(devices, leases=LEASES, hosts=HOSTS):
     return devices
 
 
-def inventory(devices, query="", directory=config.BASE):
+def _check_label(mac, label):
+    if (not isinstance(mac, str) or not policy.MAC.fullmatch(mac)
+            or not isinstance(label, str) or not label.isprintable()
+            or len(label) > 80 or label.strip() in ("-", "*")):
+        raise ValueError("Укажите MAC и подпись длиной до 80 символов.")
+
+
+def labels(directory=config.BASE):
+    rows = config.read(directory / LABELS, {})
+    if not isinstance(rows, dict) or len(rows) > 1024:
+        raise ValueError("Проверьте список подписей устройств.")
+    for mac, label in rows.items():
+        _check_label(mac, label)
+        if mac != mac.lower() or not label or label.strip() != label:
+            raise ValueError("Проверьте подписи устройств.")
+    return rows
+
+
+def rename(mac, label, directory=config.BASE):
+    _check_label(mac, label)
+    mac = mac.lower()
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = labels(directory)
+        if label.strip():
+            rows[mac] = label.strip()
+        else:
+            rows.pop(mac, None)
+        if len(rows) > 1024:
+            raise ValueError("Сохранено максимальное число подписей.")
+        config.save(directory / LABELS, rows)
+
+
+def snapshot(devices, query="", directory=config.BASE):
     cfg = config.read(directory / "config.json", {})
     routes = policy.device_map(policy.normalize(cfg.get("routing"))["devices"])
+    saved = labels(directory)
+    names, status = controller.view(directory)
     result = []
     seen = set()
     for row in devices:
-        seen.add(row["mac"])
-        result.append(dict(row, mode=routes.get(row["mac"], "auto")))
-    for mac in routes.keys() - seen:
-        result.append({"mac": mac, "mode": routes[mac], "ip": "", "interface": ""})
+        mac = row["mac"]
+        seen.add(mac)
+        address, name = names.get(mac, (None, ""))
+        if address and address != row["ip"]:
+            name = ""
+        device = dict(row, mode=routes.get(mac, "auto"))
+        if name or mac in saved:
+            device["local"] = row.get("name", "")
+            device["unifi"] = name
+            device["name"] = saved.get(mac, name)
+            device["source"] = "manual" if mac in saved else "unifi"
+        result.append(device)
+    for mac in (routes.keys() | saved.keys()) - seen:
+        device = {"mac": mac, "mode": routes.get(mac, "auto"), "ip": "", "interface": ""}
+        if mac in saved:
+            device.update(name=saved[mac], source="manual")
+        result.append(device)
     query = query.strip().casefold()
-    return sorted((row for row in result if query in " ".join(row.values()).casefold()),
+    rows = sorted((row for row in result if query in " ".join(row.values()).casefold()),
                   key=lambda r: (r.get("name", "").casefold(), r["mac"]))
+    return {"devices": rows, "controller": status}
+
+
+def inventory(devices, query="", directory=config.BASE):
+    return snapshot(devices, query, directory)["devices"]
 
 
 def edit(macs, mode, directory=config.BASE):

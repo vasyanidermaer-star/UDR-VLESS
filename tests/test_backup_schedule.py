@@ -21,6 +21,9 @@ class ScheduledBackup(unittest.TestCase):
         self.base.mkdir()
         self.runtime = self.root / "run"
         self.runtime.mkdir()
+        runtime = patch.object(config, "RUN", self.runtime)
+        runtime.start()
+        self.addCleanup(runtime.stop)
         self.options = {"base": self.base, "runtime": self.runtime}
         config.save(self.base / "config.json",
                     {"rail": "wgclt1", "table": 178, "mark": "0x21640000/0x3ffe0000", "wan": "eth3"})

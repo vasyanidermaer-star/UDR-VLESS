@@ -461,7 +461,7 @@
             <label>IP / CIDR напрямую<textarea id="rt-direct_subnets" rows="4" maxlength="8192"></textarea></label>
             <label>IP / CIDR через VLESS<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
           </div>
-          <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет; IPv6 через VLESS не поддерживается.</p>
+          <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет. Политика по IPv4 не распространяется на IPv6. Выберите режим IPv6 отдельно в профиле.</p>
           <label>IPv4 / CIDR для принудительного VLESS по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
           <details>
             <summary>Маршруты устройств (MAC)</summary>
@@ -478,7 +478,30 @@
               </div>
               <p class="small" id="rt-device-count" role="status"></p>
               <div id="rt-device" class="country-picker" role="group" aria-label="Устройства LAN" hidden></div>
-              <p class="small">Имена взяты из локальных записей DHCP и DNS UniFi. Изменения вступят в силу после сохранения политики.</p>
+              <p class="small">Правила вступят в силу после сохранения политики. Локальная подпись сохраняется сразу и влияет только на отображение имени.</p>
+              <div id="device-editor" hidden>
+                <label>Подпись выбранного устройства <span id="label-mac"></span><input id="label-value" maxlength="80" autocomplete="off"></label>
+                <div class="row actions">
+                  <button type="button" class="quiet" id="label-save">Сохранить подпись</button>
+                  <button type="button" class="quiet" id="label-clear">Снять подпись</button>
+                </div>
+              </div>
+              <p class="small" role="status" id="label-result"></p>
+              <details id="controller-panel">
+                <summary>Имена из UniFi Network</summary>
+                <p class="small">По умолчанию используются имена DHCP и DNS. Для подписей контроллера нужен ключ с доступом на чтение списка клиентов. Ключ хранится на этом UDR. Запросы отправляются только на локальный API.</p>
+                <p class="small" role="status" id="controller-status"></p>
+                <div class="tuning-grid">
+                  <label>Ключ API UniFi<input type="password" maxlength="512" id="controller-key" autocomplete="new-password"></label>
+                  <label>UUID площадки, если их несколько<input maxlength="36" id="controller-site" spellcheck="false" autocomplete="off"></label>
+                  <label>Пароль панели<input type="password" id="controller-password" autocomplete="current-password"></label>
+                </div>
+                <div class="row actions">
+                  <button type="button" class="quiet" id="controller-enable">Проверить и сохранить</button>
+                  <button type="button" class="quiet" id="controller-refresh" disabled>Обновить имена</button>
+                  <button type="button" class="quiet" id="controller-off" disabled>Отключить и забыть ключ</button>
+                </div>
+              </details>
             </div>
             <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
           </details>

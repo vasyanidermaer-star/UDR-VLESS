@@ -518,6 +518,8 @@ function signedOut() {
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
+  el("controller-panel").open=false; el("controller-status").textContent=el("label-result").textContent="";
+  el("controller-refresh").disabled=el("controller-off").disabled=true;
   el("rt-router-report").textContent="";
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
   el("sub-create").reset(); el("sub-follow").checked = false;
@@ -775,7 +777,7 @@ async function showTraffic(toggle = false) {
     rows.replaceChildren();
     for (const row of data.clients) {
       const tr = rows.insertRow();
-      for (const value of [row.mac, mibText(row.rx), mibText(row.tx)]) tr.insertCell().textContent = value;
+      for (const value of [row.name ? row.name + " · " + row.mac : row.mac, mibText(row.rx), mibText(row.tx)]) tr.insertCell().textContent = value;
     }
   } catch (error) { status.textContent = error.message; }
   finally { refresh.disabled = days.disabled = false; button.disabled = counting === null; }
@@ -2015,22 +2017,32 @@ function filterDevices() {
     "Найдено " + visible + " из " + devicesLAN.length + " · выбрано " + selected : "Список пуст";
   el("rt-select-devices").disabled = !visible;
   el("rt-add-device").disabled = !selected;
+  const device = selected === 1 ? devicesLAN.find(item => item.input.checked).row : null;
+  const editor = el("device-editor");
+  editor.hidden = !device;
+  if (editor.dataset.mac !== (device?.mac || "")) {
+    editor.dataset.mac = el("label-mac").textContent = device?.mac || "";
+    el("label-value").value = device?.source === "manual" ? device.name : "";
+    el("label-clear").disabled = device?.source !== "manual";
+  }
   el("rt-select-devices").textContent = visible && devicesLAN.every(item => item.label.hidden || item.input.checked)
     ? "Снять выбор найденных" : "Выбрать найденные";
 }
-function showDevices(rows) {
+function showDevices(rows, selected = new Set()) {
+  el("device-editor").dataset.mac = "-";
   const list = el("rt-device");
   list.replaceChildren(); list.hidden = !rows.length;
   devicesLAN = rows.map(row => {
     const label = document.createElement("label"), input = document.createElement("input");
     const text = document.createElement("span");
-    input.type = "checkbox"; input.value = row.mac;
+    input.type = "checkbox"; input.value = row.mac; input.checked = selected.has(row.mac);
     const mode = {vpn:"VLESS",direct:"напрямую",auto:"общая политика"}[row.mode] || "общая политика";
-    text.textContent = [row.name || row.ip || "Сохранённое правило", mode].join(" · ") +
+    const source = {manual:"подпись",unifi:"UniFi"}[row.source];
+    text.textContent = [row.name || row.ip || "Сохранённое правило", source, mode].filter(Boolean).join(" · ") +
       "\n" + [row.name && row.ip, row.mac, row.interface].filter(Boolean).join(" · ");
     label.append(input, text); list.append(label);
     input.onchange = filterDevices;
-    return {input, label, search:text.textContent.toLocaleLowerCase()};
+    return {input, label, row, search:[text.textContent, row.unifi, row.local].join(" ").toLocaleLowerCase()};
   });
   filterDevices();
 }
@@ -2041,12 +2053,77 @@ el("rt-select-devices").onclick = () => {
   for (const {input} of visible) input.checked = select;
   filterDevices();
 };
+function showController(view) {
+  if (!view) return;
+  el("controller-status").textContent = view.error || (!view.enabled ? "Доступ отключён" :
+    "Площадка " + view.site + (view.count == null ? "" : " · имён в UniFi " + view.count));
+  el("controller-off").disabled = el("controller-refresh").disabled = !view.enabled;
+}
+async function loadDevices() {
+  const d = await api("routing/devices");
+  if (!d) return;
+  const checked = new Set(devicesLAN.filter(item => item.input.checked).map(item => item.row.mac));
+  showDevices(d.devices, checked);
+  showController(d.controller);
+  if (d.controller?.error) el("label-result").textContent = d.controller.error;
+}
 el("rt-discover").onclick=async()=>{
   if(occupied()||rtBusy)return;
   rtBusy=true;buttons();
-  try{const d=await api("routing/devices");if(d)showDevices(d.devices);}
+  el("label-result").textContent="";
+  try{await loadDevices();}
   catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();}
+};
+for (const action of ["save","clear"]) el("label-"+action).onclick = async () => {
+  const mac = el("device-editor").dataset.mac, out = el("label-result"), session = token;
+  if (!mac || occupied() || rtBusy) return;
+  const name = action === "clear" ? "" : el("label-value").value.trim();
+  if (action === "save" && !name) {out.textContent = "Введите подпись.";return;}
+  rtBusy = true; buttons();
+  try {
+    if (await api("routing/label",{mac,name})) {
+      out.textContent = name ? "Подпись сохранена." : "Подпись снята.";
+      await loadDevices();
+    }
+  } catch(e) {if (token === session) out.textContent = e.message;}
+  finally {rtBusy = false; buttons();}
+};
+el("lan-picker").onkeydown = event => {
+  if (event.key === "Enter" && event.target.tagName === "INPUT") {
+    event.preventDefault();
+    if (event.target.id === "label-value") el("label-save").click();
+  }
+};
+let controllerSeq = 0;
+el("controller-panel").ontoggle = async () => {
+  const seq = ++controllerSeq;
+  if (!el("controller-panel").open) {
+    el("controller-password").value = el("controller-key").value = "";
+    return;
+  }
+  try {
+    const data = await api("routing/controller");
+    if (seq === controllerSeq) showController(data);
+  } catch(e) {if (seq === controllerSeq) el("controller-status").textContent = e.message;}
+};
+for (const operation of ["enable","refresh","off"]) el("controller-"+operation).onclick = async () => {
+  if (occupied() || rtBusy) return;
+  const payload = {operation}, session = token, out = el("controller-status");
+  if (operation === "enable") Object.assign(payload, {key:el("controller-key").value, site:el("controller-site").value.trim()});
+  if (operation !== "refresh") payload.password = el("controller-password").value;
+  el("controller-password").value = el("controller-key").value = "";
+  controllerSeq++; rtBusy = true; buttons(); out.textContent = "Проверяю…";
+  el("label-result").textContent = "";
+  try {
+    const data = await api("routing/controller",payload);
+    if (data) {
+      showController(data);
+      el("controller-site").value = "";
+      await loadDevices();
+    }
+  } catch(e) {if (token === session) out.textContent = e.message;}
+  finally {rtBusy = false; buttons();}
 };
 el("rt-router-preview").onclick=async()=>{
   const output=el("rt-router-report"), button=el("rt-router-preview"), session=token;
