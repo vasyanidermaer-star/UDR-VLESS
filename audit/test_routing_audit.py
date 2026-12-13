@@ -35,6 +35,7 @@ class FirewallAudit(unittest.TestCase):
         cfg = dict(CFG, dns={"intercept": True})
         chain = ("iptables", "mangle", "FORWARD")
         with patch.object(pbr, "_run", side_effect=router.run), \
+             patch.object(pbr.netfilter, "commit", side_effect=router.commit), \
              patch.object(resolver, "listeners"), \
              patch.object(dns, "bridge_names", return_value=["br0"]), \
              patch.object(dns, "_destroy_set"):
