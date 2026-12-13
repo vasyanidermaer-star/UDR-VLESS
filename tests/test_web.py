@@ -367,6 +367,8 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call(path, fields)[0], 403)
         self.headers["X-CSRF"] = csrf
         with patch("vless.profile_control.request") as request:
+            self.assertEqual(self.call("/api/profiles/xray", fields)[0], 400)
+            self.assertEqual(self.call("/api/profiles/drift", {})[0], 400)
             self.assertEqual(self.call(path, fields)[0], 403)
             self.assertEqual(self.call(path, dict(fields, archive="/etc/passwd"))[0], 400)
             self.assertEqual(self.call(path, dict(fields, operation="recover"))[0], 400)
@@ -378,6 +380,15 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(fields, operation="latest", version=None))[0], 202)
         with patch("vless.core_jobs.status", return_value={"pending": True}):
             self.assertTrue(json.loads(self.call(path)[1])["pending"])
+
+    def test_drift_is_an_admin_read_only_operation(self):
+        path = "/api/drift"
+        self.assertEqual(self.call(path)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        with patch("vless.profile_control.request", return_value={"ok": True}) as request:
+            self.assertEqual(json.loads(self.call(path)[1]), {"ok": True})
+            request.assert_called_once_with("drift", {}, timeout=10)
+            self.assertEqual(self.call(path, {"repair": True})[0], 404)
 
     def test_https_roles_and_session_revocation(self):
         admin_csrf = self.login()
@@ -397,6 +408,7 @@ class TestHTTPS(unittest.TestCase):
             self.headers["X-CSRF"] = status["csrf"]
             self.assertEqual(self.call("/api/history")[0], 403)
             self.assertEqual(self.call("/api/xray")[0], 403)
+            self.assertEqual(self.call("/api/drift")[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)

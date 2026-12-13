@@ -748,9 +748,29 @@ const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + " ч " + 
 function resetReport() {
   hourly = [];
   el("report-panel").open = false;
+  el("drift-status").textContent = "";
   for (const id of ["rows","status","warning","reading","checks","processes","speed"]) el("report-" + id).replaceChildren();
   for (const id of ["cpu","memory","marker"]) el("report-" + id).setAttribute("d","");
 }
+el("drift-check").onclick = async () => {
+  const button = el("drift-check"), output = el("drift-status"), session = token;
+  button.disabled = true;
+  output.textContent = "Проверяю службы и правила…";
+  try {
+    const data = await api("drift");
+    if (session !== token || !data) return;
+    const differences = [];
+    if (data.application.length) differences.push("UDR-VLESS · " + data.application.join(", "));
+    if (data.unifi.length) differences.push("UniFi · " + data.unifi.join(", "));
+    if (data.ok) differences.push("Службы, файлы и маршруты соответствуют настройкам.");
+    const hook = {enabled:"подключено", inactive:"нет права запуска", foreign:"неизвестный файл",
+      unavailable:"нет защищённого каталога on_boot.d", off:"выключено"};
+    differences.push("Восстановление при загрузке · " + (hook[data.boot.hook] || "неизвестно"));
+    output.textContent = differences.join(" · ");
+  } catch (error) {
+    if (session === token) output.textContent = error.message;
+  } finally { button.disabled = false; }
+};
 function readHour() {
   const idx = Number(el("report-hour").value), row = hourly[idx];
   if (!row) return;

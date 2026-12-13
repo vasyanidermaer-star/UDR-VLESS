@@ -26,6 +26,8 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "drift" and fields == {}:
+        return
     if action == "xray":
         from . import core_jobs
         return core_jobs.validate(fields)
@@ -57,6 +59,9 @@ def validate(action, fields):
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "drift":
+        from . import boot
+        return boot.drift()
     if action == "xray":
         from . import core_jobs
         return core_jobs.launch(fields)
@@ -104,6 +109,7 @@ def request(action, fields, runtime=config.RUN, timeout=75):
         raise ValueError(reply["error"])
     if not isinstance(reply, dict) or reply.get("ok") is not True:
         raise ConnectionError("Контроллер не подтвердил операцию. Перечитайте список профилей.")
+    return reply.get("result")
 
 
 class _Handler(StreamRequestHandler):
@@ -121,8 +127,10 @@ class _Handler(StreamRequestHandler):
             now = time.monotonic()
             if type(job["created"]) not in (int, float) or not now - 5 < job["created"] <= now:
                 raise ValueError("Команда устарела. Обновите список и повторите.")
-            _apply(job["action"], job["fields"])
+            result = _apply(job["action"], job["fields"])
             reply = {"ok": True}
+            if result is not None:
+                reply["result"] = result
         except BlockingIOError:
             reply = {"error": "Профиль ещё останавливается. Обновите список и повторите."}
         except json.JSONDecodeError:

@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.28
-MANIFEST=ef43095a1ddb98c03ed9525f562b0fcb3de50e01aa3f5544989454d5e45d7493
+VERSION=1.6.0-rc.29
+MANIFEST=6c8c3abbb59952e0940378609544886febd9d8ae0652a06ba6c9aaba2da98a95
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -115,6 +115,7 @@ uninstall() {
         if [[ -e "$UNITS/$unit.service" ]]; then systemctl disable --now "$unit"; fi
     done
     /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" cleanup
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" unlink
     rm -f "$UNITS/udr-vless.service" "$UNITS/udr-vless-web.service"
     systemctl daemon-reload
     echo "Службы и правила UDR-VLESS удалены. Настройки в $BASE сохранены."
@@ -127,14 +128,26 @@ case "${1:-}" in
     --help|-h)
         echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps]'
         echo 'bash install.sh --update | --rail-file | --restore | --uninstall | --verify'
+        echo 'bash install.sh --dry-run [--rail wgcltN] [--web LAN_IP]'
+        echo 'Для новой установки можно указать --record FILE или --answers FILE [--secrets FILE].'
         echo 'Дополнительно: --socks5 HOST:PORT или --proxy socks5h://HOST:PORT (DNS через прокси)'
         echo 'Можно задать UDR_VLESS_PROXY=socks5h://HOST:PORT; обычные curl proxy-переменные тоже поддерживаются.'
+        exit 0 ;;
+    --dry-run)
+        [[ $EUID == 0 ]] || die "Запустите проверку по SSH от root на UDR."
+        KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+        [[ -s "$KIT/SHA256SUMS" ]] || die "Выполните проверку из распакованного архива."
+        verify_kit "$KIT"
+        /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup "$@"
         exit 0 ;;
     --verify)
         verify_kit "$(dirname -- "${BASH_SOURCE[0]}")"
         echo "Контрольные суммы UDR-VLESS совпадают."
         exit 0 ;;
 esac
+for option in "$@"; do
+    [[ "$option" != --dry-run && "$option" != --validate-only ]] || die "Для предварительной проверки укажите --dry-run первым аргументом."
+done
 [[ $EUID == 0 ]] || die "Запустите по SSH от root на UDR."
 [[ -d /data && -d /run/systemd/system && -c /dev/net/tun ]] || die "Нужны UniFi OS с /data, systemd и /dev/net/tun."
 [[ ! -L "$BASE" ]] || die "$BASE не должен быть ссылкой."
@@ -150,9 +163,12 @@ case "${1:-}" in
         [[ -s "$BASE/config.json" && -x "$BASE/xray" && -d "$BASE/app" && -x "$BASE/udr-vless" ]] ||
             die "Нет полной установленной версии UDR-VLESS." ;;
     --uninstall) uninstall; exit 0 ;;
-    --restore)
+    --restore|--boot-restore)
         [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку."
-        register_services; exit 0 ;;
+        mode=manual
+        if [[ "$1" == --boot-restore ]]; then mode=boot; fi
+        /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" "$mode"
+        exit 0 ;;
     --rail-file) ;;
     *)
         if [[ -e "$BASE/config.json" || -L "$BASE/config.json" ]]; then
@@ -177,6 +193,9 @@ verify_kit "$KIT"
 if [[ "${1:-}" == --rail-file ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" rail
     exit 0
+fi
+if [[ "${1:-}" != --update ]]; then
+    /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
 fi
 [[ $(df -Pm "$BASE" | awk 'NR==2 {print $4}') -ge 85 ]] || die "Освободите 85 МБ в /data."
 if [[ "${1:-}" == --update && ( -e "$BASE/xray-selected.json" || -L "$BASE/xray-selected.json" ) ]]; then
@@ -203,7 +222,7 @@ case "${1:-}" in
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
         # Restore and Xray maintenance acquire their own installer lock.
-        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" ]]; then
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-} ${2:-}" != "drift repair" ]]; then
             exec 8>"$BASE/install.lock"
             flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
         fi
@@ -213,6 +232,7 @@ CMD
 chmod 700 "$TMP/udr-vless"
 if [[ "${1:-}" == --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$TMP/app/vless/upgrade.py" "$BASE" "$TMP" "$UNITS"
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
     exit 0
 fi
 if [[ -e "$BASE/app" ]]; then mv "$BASE/app" "$TMP/old-app"; fi
@@ -221,4 +241,5 @@ mv -f "$TMP/xray" "$BASE/xray"
 mv -f "$TMP/udr-vless" "$BASE/udr-vless"
 /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" setup "$@"
 register_services
+/usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
 if ! command -v ssh >/dev/null; then echo 'Для автоматической установки на VPS нужен клиент OpenSSH. Ссылки vless:// можно вводить без него.'; fi
