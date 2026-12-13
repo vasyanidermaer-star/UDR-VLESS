@@ -1,6 +1,23 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Код проверки порта": "Port verification code",
+    "Откройте ссылку с этого устройства и в течение двух минут введите код с проверочной страницы.": "Open the link on this device and enter the code from the verification page within two minutes.",
+    "Отменить проверку": "Cancel check",
+    "Порт HTTPS": "HTTPS port",
+    "Порт изменён. Войдите по адресу https://": "Port changed. Sign in at https://",
+    "Порт панели": "Dashboard port",
+    "Проверить порт": "Check port",
+    "Проверка откроет временную страницу на том же адресе LAN. Старый порт работает до подтверждения. После смены порта войдите заново.": "A temporary verification page will open at the same LAN address. The current port stays active until you confirm. Sign in again after the change.",
+    "Проверка порта завершилась. Запустите её заново.": "The port check has ended. Start a new check.",
+    "Проверьте адрес панели.": "Check the dashboard address.",
+    "Сменить порт и завершить сеансы": "Change port and end sessions",
+    "· действует до": "· valid until",
+    "Временно используется локальный сертификат. Когда UniFi станет доступен, панель вернётся к выбранному имени.": "Temporarily using the local certificate. The dashboard will switch back to the selected name when UniFi is available.",
+    "Используется локальный сертификат.": "Using the local certificate.",
+    "Не удалось прочитать выбор сертификата. Проверьте настройки по SSH.": "Could not read the certificate selection. Check the settings over SSH.",
+    "Новый сертификат UniFi не прошёл проверку. Сохранена текущая пара. Повтор через 5 минут.": "The new UniFi certificate failed validation. Keeping the current pair and retrying in 5 minutes.",
+    "Сертификат UniFi проверяется каждые 5 минут. После обновления войдите заново.": "The UniFi certificate is checked every 5 minutes. Sign in again after renewal.",
     "Для расчёта задержки и потерь нужны два последовательных замера счётчиков.": "Latency and loss require two consecutive counter readings.",
     "CPU и память вместе": "CPU and memory together",
     "Выберите показатель, чтобы открыть его график. Кольца показывают последний замер.": "Select a metric to see its chart. Rings show the latest reading.",
@@ -1134,6 +1151,14 @@ UI = {
 }
 
 MESSAGES = {
+    "Перед сменой порта проверьте сертификат панели.": "Check the dashboard certificate before changing the port.",
+    "Проверка порта завершилась. Запустите её заново.": "The port check has ended. Start a new check.",
+    "Укажите другой порт от 1024 до 65535.": "Choose a different port between 1024 and 65535.",
+    "Не удалось открыть порт. Проверьте, свободен ли он.": "Could not open this port. Check that it is available.",
+    "Не удалось запустить проверку порта.": "Could not start the port check.",
+    "Откройте проверочную страницу и введите код с неё.": "Open the verification page and enter the code shown there.",
+    "Проверьте параметры смены порта.": "Check the port change parameters.",
+    "Не удалось изменить порт панели.": "Could not change the dashboard port.",
     "Снимок недоступен. Повторите проверку или выполните udr-vless clients active по SSH.": "Snapshot unavailable. Retry or run udr-vless clients active over SSH.",
     "Недостаточно места в /data. Проверьте df -h /data и df -i /data.": "Not enough space on /data. Check df -h /data and df -i /data.",
     "Не удалось записать файл обновления. Проверьте место и права записи в /data.": "Could not write an update file. Check free space and write permissions on /data.",

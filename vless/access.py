@@ -174,9 +174,10 @@ class Auth:
 
     def reset_origin(self, origin):
         with self.lock:
+            store = web_sessions.Store(self.directory, origin)
             self.sessions.clear()
             self._save()
-            self.store = web_sessions.Store(self.directory, origin)
+            self.store = store
 
     def refresh(self):
         users = identities(self.directory)

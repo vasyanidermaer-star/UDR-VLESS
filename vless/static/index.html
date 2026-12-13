@@ -755,7 +755,19 @@
                 <code id="api-token-secret"></code>
                 <button type="button" id="api-token-hide" class="quiet">Скрыть</button>
               </div>
+              <h3>Порт панели</h3>
+              <p>Проверка откроет временную страницу на том же адресе LAN. Старый порт работает до подтверждения. После смены порта войдите заново.</p>
+              <label>Порт HTTPS<input id="panel-port" type="number" min="1024" max="65535" step="1" required></label>
+              <button type="button" class="quiet" id="port-check">Проверить порт</button>
+              <div id="port-trial" hidden>
+                <p>Откройте ссылку с этого устройства и в течение двух минут введите код с проверочной страницы.</p>
+                <a id="port-link" target="_blank" rel="noopener noreferrer"></a>
+                <label>Код проверки порта<input id="port-pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required></label>
+                <button type="button" id="port-confirm">Сменить порт и завершить сеансы</button>
+                <button type="button" id="port-cancel" class="quiet">Отменить проверку</button>
+              </div>
               <h3>Сертификат HTTPS</h3>
+              <p id="cert-status" role="status"></p>
               <p>Для UniFi укажите имя в сертификате, которое в вашей сети ведёт на этот роутер. Проверьте доверие к сертификату на клиенте. После смены адреса потребуется войти заново.</p>
               <div class="tuning-grid">
                 <label>Сертификат<select id="cert-mode"><option value="local">Локальный по IP</option><option value="unifi">UniFi Core</option><option value="unifi-direct">UniFi Direct</option></select></label>

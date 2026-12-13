@@ -219,6 +219,8 @@ details p {padding-left:16px}
 .node-checks p:empty {display:none}
 #notify-list {white-space:pre-line;font-variant-numeric:tabular-nums;padding-bottom:14px}
 .notify-options {display:grid;gap:8px;margin:12px 0}
+#port-link {color:var(--text);font-weight:600;overflow-wrap:anywhere;text-decoration:underline}
+#port-trial {padding:4px 12px 12px;border-left:3px solid var(--dim)}
 #ipv6-warning,#wan-warning {color:var(--alert)}
 #wan-warning,.notify-options label,#mqtt-panel>label:has(input[type=checkbox]) {display:flex;align-items:center;gap:8px}
 #wan-ack,.notify-options input,#mqtt-panel input[type=checkbox] {width:17px;height:17px;flex-shrink:0;accent-color:var(--blue)}

@@ -216,6 +216,20 @@ class MqttTest(unittest.TestCase):
             mqtt.handle("reboot", {}, self.root, self.root)
             call.assert_called_once_with("mqtt", self.root)
 
+    def test_concurrent_disable_at_settings_read_is_an_orderly_stop(self):
+        mqtt.configure(settings(), self.root)
+        read = config.read
+
+        def disable(path):
+            mqtt.configure(None, self.root)
+            return read(path)
+
+        with patch.object(config, "read", side_effect=disable):
+            self.assertIsNone(mqtt.settings(self.root))
+        with patch.object(config, "read", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                mqtt.settings(self.root)
+
     def test_malformed_and_retained_packets(self):
         left, right = socket.socketpair()
         with left, right:
@@ -303,8 +317,8 @@ class MqttTest(unittest.TestCase):
                     mqtt.session(stop, self.root, self.root, cfg)
                 finally:
                     thread.join(10)
-                    if errors:
-                        raise errors[0]
+                if errors:
+                    raise errors[0]
                 self.assertFalse(thread.is_alive())
                 op.assert_called_once_with("mqtt", "priority",
                     dict(id="primary", rail="wgclt1", role="backup", seconds=300), self.root, self.root)

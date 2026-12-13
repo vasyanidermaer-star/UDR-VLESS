@@ -18,7 +18,7 @@ profiles/set profiles/priority profiles/quality profiles/swap profiles/disable p
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 transfer/export transfer/preview transfer/apply
 history/export history/restore router/reboot routing/router-reconnect tools/start routing/check traffic/settings routing/label routing/controller
-users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
+users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate port/check port/confirm port/cancel tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 xray update wan-fallback ipv6 chain security/unban notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 

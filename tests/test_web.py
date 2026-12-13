@@ -487,6 +487,190 @@ class TestHTTPS(unittest.TestCase):
                 self.assertEqual(self.call(url, dict(args, hostname="", mode="local"))[0], 200)
                 self.assertEqual(self.panel.host, original_host)
 
+    @staticmethod
+    def _issue(root, name="router.example"):
+        subprocess.run(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-x509", "-nodes", "-days", "1", "-subj", "/CN=" + name, "-addext",
+                        "subjectAltName=DNS:" + name, "-keyout", "unifi-core-direct.key",
+                        "-out", "unifi-core-direct.crt"], cwd=root, check=True, capture_output=True)
+
+    def test_automatic_unifi_renewal_rotates_only_after_validating_the_full_pair(self):
+        import socket
+        from vless import certificates
+        root = self.dir / "core"
+        root.mkdir()
+        self._issue(root)
+        cert, key = root / "unifi-core-direct.crt", root / "unifi-core-direct.key"
+        local_pair = tuple((self.dir / f).read_bytes() for f in ("web.key", "web.crt"))
+        selected = certificates.choice("unifi-direct", "router.example")
+        addr = socket.getaddrinfo("127.0.0.1", self.panel.server_port, type=socket.SOCK_STREAM)
+        with patch.object(certificates, "DIRECTORY", root), patch.object(socket, "getaddrinfo", return_value=addr):
+            self.panel.change_certificate(selected)
+            self.headers["Origin"] = "https://" + self.panel.host
+            self.tls = ssl.create_default_context(cafile=str(cert))
+            self.login()
+            first = self.panel.tls
+            self.panel._renew_certificate()
+            self.assertIs(self.panel.tls, first)
+            self.assertEqual(self.call("/api/status")[0], 200)
+            metadata = json.loads(self.call("/api/access")[1])["certificate_status"]
+            self.assertEqual(metadata["state"], "active")
+            self.assertGreater(metadata["expires"], 0)
+            self.assertEqual(metadata["selected"], selected)
+
+            old_key = key.read_bytes()
+            self._issue(root, "other.example")
+            self.panel._renew_certificate()
+            self.assertEqual(self.panel.certificate_state, "retry")
+            self._issue(root)
+            next_key = key.read_bytes()
+            key.write_bytes(old_key)
+            self.panel._renew_certificate()
+            self.assertIs(self.panel.tls, first)
+            self.assertEqual(self.call("/api/status")[0], 200)
+            key.write_bytes(next_key)
+            held = http.client.HTTPSConnection(self.panel.host, context=self.tls, timeout=5)
+            self.addCleanup(held.close)
+            held.connect()
+            self.panel._renew_certificate()
+            self.assertNotEqual(self.panel.tls.udr_fingerprint, first.udr_fingerprint)
+            held.request("GET", "/api/status")
+            self.assertEqual(held.getresponse().status, 421)
+            self.tls = ssl.create_default_context(cafile=str(cert))
+            self.assertEqual(self.call("/api/status")[0], 401)
+            self.assertFalse(self.panel.auth.sessions)
+            self.assertFalse(self.panel.auth.store.file.exists())
+            self.login()
+            self.assertEqual(tuple((self.dir / f).read_bytes() for f in ("web.key", "web.crt")), local_pair)
+
+    def test_recover_unifi_after_start_and_avoid_stale_renewal(self):
+        from vless import certificates
+        root = self.dir / "core"
+        root.mkdir()
+        selected = certificates.choice("unifi-direct", "router.example")
+        config.save(self.dir / certificates.FILE, selected)
+        with patch.object(certificates, "DIRECTORY", root), \
+                web._Panel("127.0.0.1", 0, self.dir, self.status, self.configure) as second:
+            self.assertEqual(second.certificate_state, "fallback")
+            self.assertEqual(second.certificate["mode"], "local")
+            self._issue(root)
+            second.certificate_check = 0
+            second.service_actions()
+            second.certificate_worker.join(6)
+            self.assertFalse(second.certificate_worker.is_alive())
+            self.assertEqual(second.certificate, selected)
+            self.assertEqual(second.certificate_state, "active")
+            self.assertTrue(second.host.startswith("router.example:"))
+            previous = second.tls
+            self._issue(root)
+            config.save(self.dir / certificates.FILE, certificates.choice("local"))
+            second._renew_certificate()
+            self.assertIs(second.tls, previous)
+            self.assertEqual(certificates.read(self.dir)["mode"], "local")
+            second.change_certificate(certificates.choice("local"))
+            worker = second.certificate_worker
+            second.certificate_check = 0
+            second.service_actions()
+            self.assertIs(second.certificate_worker, worker)
+
+    @staticmethod
+    def _port():
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def _read_port(self, host, path="/", **headers):
+        probe = http.client.HTTPSConnection(host, context=self.tls, timeout=5)
+        try:
+            probe.request("GET", path, headers=headers)
+            response = probe.getresponse()
+            self.assertIsNone(response.headers.get("Set-Cookie"))
+            return response.status, response.read()
+        finally:
+            probe.close()
+
+    def test_change_port_requires_a_code_obtained_from_the_new_listener(self):
+        import socket
+        old = self.panel.server_port
+        previous = dict(bind="127.0.0.1", port=old)
+        config.save(self.dir / "web.json", previous)
+        self.headers["X-CSRF"] = self.login()
+        port = self._port()
+        fields = dict(port=port, password=self.login_data["password"])
+        self.assertEqual(self.call("/api/port/check", dict(fields, password="wrong"))[0], 403)
+        for role in ("viewer", "operator"):
+            for action in ("check", "cancel", "confirm"):
+                self.assertFalse(web.access.permitted(role, True, "/api/port/" + action))
+        config.save(self.dir / web.certificates.FILE, web.certificates.choice("unifi", "router.example"))
+        self.assertEqual(self.call("/api/port/check", fields)[0], 400)
+        config.save(self.dir / web.certificates.FILE, web.certificates.choice("local"))
+        self.assertEqual(self.call("/api/port/check", fields, **{"X-CSRF":""})[0], 403)
+        self.assertEqual(self.call("/api/port/check", dict(fields, bind="0.0.0.0"))[0], 400)
+        for invalid in (old, 80, 65536, True, "8443"):
+            self.assertEqual(self.call("/api/port/check", dict(fields, port=invalid))[0], 400)
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", port))
+            busy.listen(1)
+            self.assertEqual(self.call("/api/port/check", fields)[0], 400)
+        status, content = self.call("/api/port/check", fields)
+        self.assertEqual(status, 200)
+        reply = json.loads(content)
+        self.assertEqual(set(reply), {"host", "seconds"})
+        host = reply["host"]
+        self.assertEqual(host, f"127.0.0.1:{port}")
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.assertFalse(self.panel.port_trial.verify_request(None, ("127.0.0.2", 1234)))
+        self.assertEqual(self._read_port(host, "/api/status")[0], 404)
+        self.assertEqual(self._read_port(host, Host=self.panel.host)[0], 404)
+        trial = self.panel.port_trial
+        self.assertEqual(self.call("/api/port/confirm", {"code":trial.pin})[0], 400)
+        code, proof = self._read_port(host)
+        self.assertEqual(code, 200)
+        self.assertRegex(proof, rb"^[0-9]{6}\n$")
+        self.assertEqual(config.read(self.dir / "web.json"), previous)
+        self.assertEqual(self.call("/api/port/confirm", {"code":proof.decode().strip()})[0], 200)
+        self.assertEqual(self.panel.host, host)
+        self.headers["Origin"] = "https://" + host
+        self.assertEqual(self.call("/api/status")[0], 401)
+        self.assertEqual(config.read(self.dir / "web.json"), dict(previous, port=port))
+        self.login()
+        self.assertEqual(json.loads(self.call("/api/access")[1])["port"], port)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", old), timeout=1).close()
+
+    def test_port_expiry_cancel_and_conflicting_updates_keep_the_current_listener(self):
+        old = self.panel.host
+        target = self.dir / "web.json"
+        previous = dict(bind="127.0.0.1", port=self.panel.server_port)
+        config.save(target, previous)
+        self.headers["X-CSRF"] = self.login()
+        for case in ("cancel", "expiry", "conflict", "attempts", "session"):
+            fields = dict(port=self._port(), password=self.login_data["password"])
+            status, content = self.call("/api/port/check", fields)
+            self.assertEqual(status, 200)
+            trial = self.panel.port_trial
+            host = json.loads(content)["host"]
+            proof = self._read_port(host)[1].decode().strip()
+            if case == "cancel":
+                self.assertEqual(self.call("/api/port/cancel", {})[0], 200)
+            elif case == "expiry":
+                trial.deadline = 0
+            elif case == "conflict":
+                config.save(target, dict(previous, port=9999))
+            elif case == "attempts":
+                for _ in range(3):
+                    self.assertEqual(self.call("/api/port/confirm", {"code":"invalid"})[0], 400)
+            elif case == "session":
+                self.headers["X-CSRF"] = self.login()
+            self.assertEqual(self.call("/api/port/confirm", {"code":proof})[0], 400)
+            self.assertEqual(self.panel.host, old)
+            if case == "conflict":
+                self.assertEqual(config.read(target)["port"], 9999)
+                config.save(target, previous)
+            self.assertEqual(config.read(target), previous)
+            self.assertEqual(self.call("/api/status")[0], 200)
+
     def test_xray_jobs_are_confirmed_and_have_no_arbitrary_paths(self):
         path = "/api/xray"
         fields = {"operation": "update", "expected": "a" * 64, "version": "27.1.1"}
