@@ -224,6 +224,11 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/wan-fallback":
                 from . import wan
                 return self.reply(200, {"profiles": wan.listing(server.directory)})
+            if not post and self.path == "/api/security":
+                try:
+                    return self.reply(200, profile_control.request("security", {}, timeout=12))
+                except (ValueError, OSError):
+                    return self.reply(503, {"error": "Контроллер недоступен. Выполните udr-vless security по SSH."})
             if not post and self.path == "/api/drift":
                 try:
                     result = profile_control.request("drift", {}, timeout=10)

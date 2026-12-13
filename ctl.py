@@ -475,6 +475,9 @@ def main():
         if action in ("check", "update"):
             task.add_argument("--version")
     sub.add_parser("router", help="Ресурсы, службы и диагностика UDR")
+    security = sub.add_parser("security", help="Проверить правила WAN, журналы SSH и состояние защиты UniFi")
+    security.add_argument("action", choices=("status",), default="status", nargs="?")
+    security.add_argument("--json", action="store_true", help="Вывести результат в JSON")
     audit = sub.add_parser("audit", help="Проверить программу, процессы, TUN, защиту и права файлов")
     audit.add_argument("--json", action="store_true", help="Вывести результат в JSON")
     audit.add_argument("--history-stdin", action="store_true", help="Проверить переданную историю на ссылки VLESS")
@@ -768,6 +771,10 @@ def main():
 def dispatch(args):
     if args.cmd == "dashboard":
         dashboard.run(args.once, args.page)
+    elif args.cmd == "security":
+        from vless import security
+        result = security.inspect()
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(security.lines(result)))
     elif args.cmd == "audit":
         from vless import host_audit
         if args.history_stdin and sys.stdin.isatty():

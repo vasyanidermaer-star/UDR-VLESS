@@ -38,7 +38,7 @@ def validate(action, fields):
     if action == "app-update":
         from . import app_jobs
         return app_jobs.validate(fields)
-    if action in ("drift", "router-preview", "ipv6-status", "router-reboot") and fields == {}:
+    if action in ("drift", "security", "router-preview", "ipv6-status", "router-reboot") and fields == {}:
         return
     if action == "xray":
         from . import core_jobs
@@ -103,6 +103,9 @@ def _apply(action, fields):
     if action == "router-preview":
         from . import router_policy
         return router_policy.preview(config.BASE, config.RUN)
+    if action == "security":
+        from . import security
+        return security.cached()
     if action == "drift":
         from . import boot
         return boot.drift()
