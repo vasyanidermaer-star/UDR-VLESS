@@ -16,6 +16,7 @@ WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup vps/manage
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
+transfer/export transfer/preview transfer/apply
 history/export history/restore router/reboot tools/start routing/check traffic/settings routing/label routing/controller
 users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 xray update wan-fallback ipv6 chain notify/set notify/off notify/test notify/mute notify/bot

@@ -679,6 +679,64 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call(path + "/restore", dict(data, current="stale"))[0], 400)
         self.assertEqual(self.call(path + "/restore", dict(data, current=version))[0], 400)
 
+    def test_encrypted_settings_transfer_requires_reauth_and_fresh_review(self):
+        from test_versions import MAIN, BACKUP, UUID, CFG
+        def declared(path, size):
+            # Reject on headers alone. Sending a large body concurrently with
+            # the early response can race socket closure on slower systems.
+            conn = http.client.HTTPSConnection(self.panel.host, context=self.tls, timeout=5)
+            try:
+                conn.putrequest("POST", path)
+                for key, value in self.headers.items():
+                    conn.putheader(key, value)
+                if self.cookie:
+                    conn.putheader("Cookie", self.cookie)
+                conn.putheader("Content-Length", str(size))
+                conn.endheaders()
+                response = conn.getresponse()
+                response.read()
+                return response.status
+            finally:
+                conn.close()
+
+        base = "/api/transfer/"
+        export = {"target": "primary", "password": self.login_data["password"]}
+        self.assertEqual(self.call(base+"export", export)[0], 401)
+        self.assertIn(b"portableFile", self.call("/portable.js")[1])
+        self.assertEqual(declared(base+"preview", 600000), 401)
+        with patch.object(config, "check"):
+            old = config.update(MAIN, BACKUP, route=CFG, directory=self.dir)
+            csrf = self.login()
+            self.assertEqual(self.call(base+"export", export)[0], 403)
+            self.headers["X-CSRF"] = csrf
+            for role in ("viewer", "operator"):
+                for path in web.transfer.PATHS:
+                    self.assertFalse(web.access.permitted(role, True, path))
+            self.assertEqual(self.call(base+"export", dict(export, password="wrong"))[0], 403)
+            code, raw = self.call(base+"export", export)
+            self.assertEqual(code, 200)
+            self.assertIn(UUID.encode(), raw)
+            self.assertNotIn(self.login_data["password"].encode(), raw)
+            self.assertNotIn(b"wgclt", raw)
+            self.assertEqual(self.received["Cache-Control"], "no-store")
+            bundle = json.loads(raw)
+            bundle["channels"][1]["mtu"] = 1312
+            request = {"target":"primary", "bundle":bundle}
+            self.assertEqual(declared(base+"preview", 600000), 413)
+            self.assertEqual(self.call(base+"preview", dict(request, extra="x"*40000))[0], 400)
+            self.assertEqual(declared("/api/tuning", 40000), 413)
+            code, raw = self.call(base+"preview", request)
+            self.assertEqual(code, 200)
+            self.assertNotIn(UUID.encode(), raw)
+            self.assertEqual(config.read(self.dir / "config.json"), old)
+            data = dict(request, ticket=json.loads(raw)["ticket"], confirm=True)
+            self.assertEqual(self.call(base+"apply", data)[0], 400)
+            self.assertEqual(self.call(base+"apply", dict(data, password="bad"))[0], 403)
+            data["password"] = self.login_data["password"]
+            self.assertEqual(self.call(base+"apply", data)[0], 200)
+            self.assertEqual(self.call(base+"apply", data)[0], 409)
+            self.assertEqual(config.read(self.dir / "config.json")["mtu_backup"], 1312)
+
     def test_subscription_check_is_admin_only_with_csrf_and_no_new_server_fields(self):
         path = "/api/subscriptions/check"
         data = {"node": "demo/" + "a" * 24, "profile": "1"}
