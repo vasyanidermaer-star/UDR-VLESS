@@ -26,6 +26,9 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "wan-fallback":
+        from . import wan
+        return wan.validate(fields)
     if action == "app-update":
         from . import app_jobs
         return app_jobs.validate(fields)
@@ -62,6 +65,9 @@ def validate(action, fields):
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "wan-fallback":
+        from . import wan
+        return wan.configure(fields, config.BASE)
     if action == "app-update":
         from . import app_jobs
         return app_jobs.launch(fields)

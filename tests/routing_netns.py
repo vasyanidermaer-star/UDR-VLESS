@@ -10,7 +10,7 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import accounting, config, pbr, routing, routeconfig as policy, routelists, wantrace
+from vless import accounting, config, pbr, routing, routeconfig as policy, routelists, wan, wantrace
 from test_routing import query, answer
 
 PY=sys.executable
@@ -52,11 +52,11 @@ def client(ip,source):
             print("BLOCK")
 
 
-def router(lan,extra,base):
+def router(lan,extra,wireguard,base):
     cfg=dict(rail="wgclt1",table=179,mark="0x200000/0x3ffe0000",wan="wan0",
              routing=dict(mode="geoip",countries="cn",direct_domains="direct.example",
                           tunnel_domains="tunnel.example",direct_subnets="4.2.2.2",
-                          extra_subnets="10.88.0.0/24",extra_mode="policy"))
+                          extra_subnets="10.88.0.0/24\n10.89.0.0/24",extra_mode="policy"))
     p=Path(base)
     trace_dir = p / "trace"
     trace_dir.mkdir()
@@ -69,7 +69,8 @@ def router(lan,extra,base):
     assert "address" not in trace["hops"][0], trace
     config.save(p/"config.json", cfg)
     assert routing.discover_vpn_subnets(p) == [
-        {"cidr":"10.88.0.0/24","interface":"tlprt0","configured":True,"kind":"teleport"}
+        {"cidr":"10.88.0.0/24","interface":"tlprt0","configured":True,"kind":"teleport"},
+        {"cidr":"10.89.0.0/24","interface":"wgsrv0","configured":True,"kind":"wireguard"}
     ]
     mgr=routing.Manager(p,p)
     cmd("iptables","-t","mangle","-N","UBIOS_PREROUTING_PBR")
@@ -83,6 +84,7 @@ def router(lan,extra,base):
     cmd("ipset","create","UBIOS_local_network","hash:net","family","inet")
     cmd("ipset","add","UBIOS_local_network","10.77.0.0/24")
     cmd("ipset","add","UBIOS_local_network","10.88.0.0/24")
+    cmd("ipset","add","UBIOS_local_network","10.89.0.0/24")
     src=["-m","set","--match-set","UBIOS_trafficroute_net4_1","src"]
     mark=["-j","MARK","--set-xmark","0x210000/0x3fff0000"]
     broad=src+["-m","set","!","--match-set","UBIOS_local_network","dst"]
@@ -171,9 +173,12 @@ def router(lan,extra,base):
         print("GeoIP, direct CIDR/domain, forced domain and native explicit route: OK",flush=True)
         ask("8.8.8.8","WAN","10.88.0.2",extra)
         ask("9.9.9.9","MAIN","10.88.0.2",extra)
+        ask("8.8.8.8","WAN","10.89.0.2",wireguard)
+        ask("9.9.9.9","MAIN","10.89.0.2",wireguard)
         cfg["routing"]["extra_mode"]="all"
         apply("vlmain")
         ask("8.8.8.8","MAIN","10.88.0.2",extra)
+        ask("8.8.8.8","MAIN","10.89.0.2",wireguard)
         cfg["routing"]["extra_mode"]="policy"
         cfg["routing"]["devices"]="02:00:00:00:00:10 direct"
         apply("vlmain")
@@ -194,7 +199,51 @@ def router(lan,extra,base):
         ask("8.8.8.8","WAN")
         ask("9.9.9.9","BLOCK","10.77.0.11")
         ask("9.9.9.9","BLOCK","10.88.0.2",extra)
+        ask("9.9.9.9","BLOCK","10.89.0.2",wireguard)
         print("Failover and both-down fail-closed except explicit direct traffic: OK",flush=True)
+        pair = dict(cfg, main=link % "192.0.2.2", backup=link % "192.0.2.3")
+        config.save(p / "config.json", pair)
+        generation = (p / "config.json").stat().st_mtime_ns
+        args = (pair, "primary", config.NAMES, p, generation)
+        assert wan.activate(*args) is None
+        consent = dict(profile="primary", current=wan.signature(pair), allowed=True, confirm_direct=True)
+        with patch("vless.pbr.detect", return_value=pbr._validate(cfg)), patch("vless.wan.LEASE", 6):
+            wan.configure(consent, p)
+            assert wan.activate(*args)
+            mgr.reconcile(dict(cfg, _wan_lease=True), None, [])
+            assert wan.verify(cfg), mgr.status()
+            ask("9.9.9.9","WAN")
+            ask("1.0.0.1","WAN")
+            ask("9.9.9.9","WAN","10.88.0.2",extra)
+            ask("9.9.9.9","WAN","10.89.0.2",wireguard)
+            # Even with a valid lease, router-originated packets cannot
+            # follow the emergency forwarding route.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, int(cfg["mark"].split("/")[0], 16))
+                sock.settimeout(.5)
+                try:
+                    sock.sendto(b"test", ("9.9.9.9", 5300))
+                    sock.recv(32)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("Emergency route was used by the router itself")
+            assert wan.activate(*args)
+            time.sleep(wan.LEASE + 1)
+            assert not wan.verify(cfg)
+            ask("9.9.9.9","BLOCK")
+            ask("1.0.0.1","BLOCK")
+            ask("8.8.8.8","WAN")
+            assert wan.activate(*args)
+            ask("9.9.9.9","WAN")
+            wan.configure(dict(consent, allowed=False, confirm_direct=False), p)
+            ask("9.9.9.9","BLOCK")
+            assert not wan.activate(*args)
+            apply("vlmain")
+            wan.cleanup(cfg)
+            assert pbr.lease_name(cfg) not in cmd("ipset","list","-n",capture=True)
+            ask("9.9.9.9","MAIN")
+        print("Emergency WAN, kernel expiry, revocation, Teleport and WireGuard Server paths: OK",flush=True)
         cfg["routing"].update(mode="blocked",list_urls="https://example.com/list")
         cache(["9.9.9.9/32"])
         apply("vlbackup")
@@ -230,7 +279,7 @@ def router(lan,extra,base):
 
 def run():
     token=secrets.token_hex(3)
-    r,c,x,m,b,w=["uvr-"+token+"-"+n for n in "rcxmbw"]
+    r,c,x,g,m,b,w=["uvr-"+token+"-"+n for n in "rcxgmbw"]
     processes,names,interfaces=[],[],[]
     def ip(ns,*args): return cmd("ip","-n",ns,*args)
     def ns(ns,*args): return cmd("ip","netns","exec",ns,*args)
@@ -253,7 +302,7 @@ def run():
         if not ready or proc.stdout.readline().strip()!="READY":
             raise RuntimeError("echo server did not start")
     try:
-        for s in (r,c,x,m,b,w):
+        for s in (r,c,x,g,m,b,w):
             cmd("ip","netns","add",s);names.append(s)
             ip(s,"link","set","lo","up")
             ns(s,"sysctl","-qw","net.ipv4.conf.all.rp_filter=0","net.ipv4.conf.default.rp_filter=0")
@@ -261,16 +310,18 @@ def run():
         ip(c,"link","set","eth0","address","02:00:00:00:00:10")
         ip(c,"addr","add","10.77.0.11/24","dev","eth0")
         link(2,r,"tlprt0","10.88.0.1/24",x,"eth0","10.88.0.2/24")
+        link(6,r,"wgsrv0","10.89.0.1/24",g,"eth0","10.89.0.2/24")
         link(3,r,"vlmain","198.18.253.1/32",m,"eth0","203.0.113.1/32")
         link(4,r,"vlbackup","198.18.253.2/32",b,"eth0","203.0.113.1/32")
         link(5,r,"wan0","192.0.2.1/24",w,"eth0","192.0.2.2/24")
         ns(r,"sysctl","-qw","net.ipv4.ip_forward=1")
         ip(c,"route","add","default","via","10.77.0.1")
         ip(x,"route","add","default","via","10.88.0.1")
+        ip(g,"route","add","default","via","10.89.0.1")
         ip(r,"route","add","default","via","192.0.2.2")
         ip(m,"route","add","198.18.253.1/32","dev","eth0","scope","link")
         ip(b,"route","add","198.18.253.2/32","dev","eth0","scope","link")
-        for net in ("10.77.0.0/24","10.88.0.0/24"):
+        for net in ("10.77.0.0/24","10.88.0.0/24","10.89.0.0/24"):
             ip(w,"route","add",net,"via","192.0.2.1")
         for space,marker in ((m,"MAIN"),(b,"BACKUP"),(w,"WAN")):
             for dest in IPS:
@@ -279,7 +330,7 @@ def run():
         with tempfile.TemporaryDirectory() as tmp:
             # The router runs the entire scenario, including many fresh
             # Python processes and expected packet timeouts under emulation.
-            cmd("ip","netns","exec",r,PY,SCRIPT,"router",c,x,tmp,timeout=160)
+            cmd("ip","netns","exec",r,PY,SCRIPT,"router",c,x,g,tmp,timeout=200)
     finally:
         for proc in processes:
             proc.terminate()

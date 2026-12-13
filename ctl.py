@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
-from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard
+from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, wan as emergency
 from vless.config import BASE, read, save
 
 
@@ -277,6 +277,8 @@ def _install_route(route, old, changing):
         if changing:
             routing.cleanup()
             dns.cleanup()
+            if (BASE / emergency.FILE).exists():
+                emergency.cleanup(old)
             pbr.cleanup(old)
         return config.update(route=route, expected=old)
     except (Exception, KeyboardInterrupt):
@@ -380,6 +382,15 @@ def main():
         sub.add_parser(name)
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    failopen = sub.add_parser("wan-fallback", help="Явно разрешить или запретить аварийный прямой выход")
+    fallback = failopen.add_subparsers(dest="action", required=True)
+    fallback.add_parser("status")
+    for mode in ("on", "off"):
+        change = fallback.add_parser(mode, allow_abbrev=False)
+        change.add_argument("--profile", choices=("primary", *profiles.IDS), required=True)
+        if mode == "on":
+            change.add_argument("--allow-direct", required=True, action="store_true",
+                                help="Разрешить открытый выход IPv4 при недоступности VLESS")
     boot = sub.add_parser("boot", help="Восстановление после обновления прошивки")
     boot.add_argument("action", choices=("status", "enable", "disable"), default="status", nargs="?")
     drift = sub.add_parser("drift", help="Сверить файлы, службы и привязки UniFi")
@@ -641,6 +652,12 @@ def dispatch(args):
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "wan-fallback":
+        if args.action != "status":
+            entry = versions.current(BASE, args.profile)
+            emergency.configure(dict(profile=args.profile, current=emergency.signature(entry),
+                                     allowed=args.action == "on", confirm_direct=getattr(args, "allow_direct", False)))
+        print(json.dumps(emergency.listing(), indent=2))
     elif args.cmd in ("boot", "drift"):
         from vless import boot, core
         if args.cmd == "boot":
@@ -943,8 +960,13 @@ def dispatch(args):
         routing.cleanup()
         dns.cleanup()
         if (BASE / "config.json").exists():
-            pbr.cleanup(read(BASE / "config.json"))
+            cfg = read(BASE / "config.json")
+            if (BASE / emergency.FILE).exists():
+                emergency.cleanup(cfg)
+            pbr.cleanup(cfg)
         for profile_id, entry in profiles.read_registry(BASE).items():
+            if (BASE / emergency.FILE).exists():
+                emergency.cleanup(entry)
             pbr.cleanup(entry, profiles.layout(profile_id)[0])
     elif args.cmd == "certificate":
         selected = certificates.read() if args.mode == "status" else certificates.choice(args.mode, args.hostname)

@@ -372,6 +372,8 @@ def status(directory=BASE, runtime=RUN):
                dns_status=state.get("dns") if fresh else None,
                routing=routeconfig.normalize(cfg.get("routing")),
                routing_status=state.get("routing") if fresh else None)
+    from . import wan
+    out["emergency_wan"] = fresh and wan.leased(state)
     servers = settings(cfg) if cfg.get("main") else ({}, {})
     for role, name, server in zip(ROLES, NAMES, servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}

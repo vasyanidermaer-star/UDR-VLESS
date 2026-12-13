@@ -206,7 +206,7 @@ function showMetrics(data) {
     }
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
-  const reason = {loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
+  const reason = {emergency:"аварийный WAN без VLESS", loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
     temporary:"временный приоритет", restart:"перезапуск канала",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
@@ -494,7 +494,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications(); resetCore(); resetUpdate();
+  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan();
   el("login").hidden = false;
   el("password").focus();
 }
@@ -594,7 +594,7 @@ function showProfileSelection() {
     .map(role => names[role] + " · " + probeSummary(row.quality[role])).join(" / ");
   el("profile-main").value = el("profile-backup").value = "";
   el("profile-status").textContent = row
-    ? (row.enabled ? "Включён · " + (row.active ? "Канал: " + names[row.active] : "Ожидает туннель") :
+    ? (row.enabled ? "Включён · " + (row.emergency_wan ? "WAN без VLESS" : row.active ? "Канал: " + names[row.active] : "Ожидает туннель") :
       "Отключён. Для удаления сначала снимите связанное правило PBR в UniFi.")
     : rails.length ? "Свободный ID" : "Создайте отдельное правило PBR в UniFi и обновите список.";
   profileButtons();
@@ -789,7 +789,7 @@ function renderReport(data) {
   rows.replaceChildren();
   for (const [slot,row] of Object.entries(data.profiles).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))) {
     const tr = rows.insertRow();
-    for (const value of [readableProfile(slot),percent(row.up_pct),duration(row.main),duration(row.backup),duration(row.blocked),
+    for (const value of [readableProfile(slot),percent(row.up_pct),duration(row.main),duration(row.backup),duration(row.wan || 0),duration(row.blocked),
                          duration(row.unknown),row.switches,mibText(row.rx),mibText(row.tx)]) tr.insertCell().textContent = value;
   }
   hourly = data.hours;
@@ -1008,7 +1008,7 @@ function display(data) {
   el("hint").textContent = setup
     ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
     : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
-  el("active").textContent = setup ? "Нужна настройка" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
+  el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без VLESS" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
   el("active").dataset.ok = setup ? "" : Boolean(current);
   el("rail").textContent = data.rail || "—";
   el("wan").textContent = data.wan || "—";
@@ -1076,6 +1076,71 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let wanRows = {}, wanBusy = false, wanRequest = 0;
+function wanButtons() {
+  const item = wanRows[el("wan-profile").value];
+  el("wan-profile").disabled = wanBusy;
+  el("wan-refresh").disabled = wanBusy;
+  el("wan-warning").hidden = !item?.enabled || Boolean(item?.allowed);
+  el("wan-enable").disabled = wanBusy || !item?.enabled || item.allowed || !el("wan-ack").checked;
+  el("wan-disable").disabled = wanBusy || !item?.allowed;
+}
+function showWan() {
+  el("wan-password").value = "";
+  el("wan-ack").checked = false;
+  el("wan-result").textContent = "";
+  const item = wanRows[el("wan-profile").value];
+  el("wan-view").textContent = !item ? "Нет настроенных профилей." : !item.enabled ? "Профиль отключён." :
+    item.active ? "Сейчас IPv4 идёт через WAN без VLESS." :
+    item.allowed ? "Аварийный выход разрешён. Сейчас не используется." : "Аварийный выход запрещён.";
+  wanButtons();
+}
+function resetWan() {
+  wanRequest++;
+  wanBusy = false;
+  wanRows = {};
+  el("wan-panel").open = false;
+  el("wan-profile").replaceChildren();
+  showWan();
+}
+async function requestWan(allowed) {
+  if (wanBusy || !el("wan-panel").open) return;
+  const profile = el("wan-profile").value, output = el("wan-result"), item = wanRows[profile];
+  let body = null;
+  if (allowed !== undefined) {
+    if (!item || el(allowed ? "wan-enable" : "wan-disable").disabled) return;
+    const password = el("wan-password").value;
+    el("wan-password").value = "";
+    if (!password) { output.textContent = "Введите пароль администратора."; return; }
+    body = {profile, current:item.current, allowed, confirm_direct:allowed && el("wan-ack").checked, password};
+  }
+  const id = ++wanRequest, session = token;
+  wanBusy = true;
+  wanButtons();
+  output.textContent = "Проверяем настройки…";
+  try {
+    const view = await api("wan-fallback", body);
+    if (!view || id !== wanRequest || session !== token || !el("wan-panel").open) return;
+    wanRows = view.profiles;
+    const select = el("wan-profile");
+    select.replaceChildren(...Object.entries(wanRows).sort(([a],[b]) => Number(b === "primary") - Number(a === "primary"))
+      .map(([key,row]) => new Option(readableProfile(key) + " · " + row.rail, key)));
+    if (wanRows[profile]) select.value = profile;
+    showWan();
+    if (body) output.textContent = "Настройки сохранены.";
+  } catch (error) {
+    if (id === wanRequest) { showWan(); output.textContent = error.message; }
+  } finally {
+    if (id === wanRequest) { wanBusy = false; wanButtons(); }
+  }
+}
+el("wan-panel").ontoggle = () => { if (el("wan-panel").open) requestWan(); else resetWan(); };
+el("wan-refresh").onclick = () => requestWan();
+el("wan-profile").onchange = showWan;
+el("wan-ack").onchange = wanButtons;
+el("wan-enable").onclick = () => requestWan(true);
+el("wan-disable").onclick = () => requestWan(false);
+
 let updateState = null, updateTimer = null, updateBusy = false;
 const updateActions = ["channel","check","verify","apply","rollback"];
 function resetUpdate() {
@@ -1382,10 +1447,10 @@ function resetAccess() {
 async function showLimited(state) {
   const view = await api("profiles");
   if (!view) return;
-  operatorEntries = {primary:{rail:state.rail, enabled:!!state.rail, active:({vlmain:"main", vlbackup:"backup"})[state.active]},
+  operatorEntries = {primary:{rail:state.rail, emergency_wan:state.emergency_wan, enabled:!!state.rail, active:({vlmain:"main", vlbackup:"backup"})[state.active]},
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
-  el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " + (names[item.active] || "нет канала")).join("\n");
+  el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " + (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала")).join("\n");
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
   if (operatorEntries[old]?.enabled) select.value = old;

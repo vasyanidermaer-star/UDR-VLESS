@@ -1,6 +1,7 @@
 """Одно выделенное правило UniFi PBR. Основа: awg-detect.sh, failover.sh и
 guard.sh из stebasha/UDR-Amnezia. Таблицы main и правил ip rule не меняем.
 """
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ PROTO = "196"  # локальный номер для отличия своих 
 # В таблице UniFi встречается default dev wgcltN metric 37. Оба наших
 # маршрута обязаны быть приоритетнее, в том числе при исчезновении TUN.
 METRIC, BLOCK_METRIC = 5, 6
+WAN, WAN_METRIC, WAN_PROTO = "@wan", 4, "199"
 RAIL = re.compile(r"wgclt[0-9]{1,10}")
 RULE = re.compile(
     r"^\s*\d+:\s+from\s+all\s+fwmark\s+(\S+)\s+lookup\s+(\d+)\.(wgclt[0-9]+)(?:\s|$)"
@@ -187,18 +189,31 @@ def firewall_tag(cfg):
     return "udr-vless.%d.%s." % (cfg["table"], cfg["mark"].replace("/", "-"))
 
 
+def lease_name(cfg):
+    return "uvw_" + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
+
+
 def firewall_rules(cfg, active, tunnels=TUNNELS):
     mark = cfg["mark"]
     marked = "-m mark --mark " + mark
     forward = []
-    if active:
+    if active == WAN:
+        # Permit only the leased egress. Leave UniFi's ordinary forwarding
+        # and NAT policy in control, without a broad ACCEPT on the WAN.
+        forward += [
+            ("other", "! -o %s %s -j DROP" % (cfg["wan"], marked)),
+            ("expired", "-o %s %s -m set ! --match-set %s dst -j DROP" %
+                        (cfg["wan"], marked, lease_name(cfg))),
+        ]
+    elif active:
         forward += [
             ("out" + active, "-o %s %s -j ACCEPT" % (active, marked)),
             ("in" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active),
         ]
     # Последнее правило ставится первым. Срабатывает и при смене WAN, и
     # при пропавшей таблице PBR. Защита касается только метки этого профиля.
-    forward.append(("block", marked + " -j DROP"))
+    if active != WAN:
+        forward.append(("block", marked + " -j DROP"))
     mss, nat = [], []
     for dev in tunnels:
         nat.append((dev, "-o %s -j MASQUERADE" % dev))
@@ -238,6 +253,10 @@ def _owned_defaults(cfg, tunnels, ignore_foreign=False):
             block = True
         elif own and metric == METRIC and fields[:2] == ["default", "dev"] and fields[2] in tunnels:
             current.append(fields[2])
+        elif (fields[0] == "default" and metric == WAN_METRIC and "proto" in fields
+              and fields[fields.index("proto") + 1] == WAN_PROTO and "dev" in fields
+              and fields[fields.index("dev") + 1:fields.index("dev") + 2] == [cfg["wan"]]):
+            current.append(WAN)
         elif not ignore_foreign and metric <= BLOCK_METRIC:
             raise RuntimeError("Посторонний default с метрикой ≤ %d в таблице %s. "
                                "Нужен отдельный профиль PBR." % (BLOCK_METRIC, table))
@@ -248,8 +267,8 @@ def inspect_defaults(cfg, tunnels):
     return _owned_defaults(_validate(cfg), tunnels)
 
 
-def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False):
-    """Меняем только свои два default. Никогда не заменяем чужой маршрут."""
+def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gateway=None):
+    """Меняем только свои default. Никогда не заменяем чужой маршрут."""
     table = str(cfg["table"])
     block, current = _owned_defaults(cfg, tunnels, ignore_foreign=remove)
 
@@ -257,6 +276,12 @@ def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False):
         return
 
     def change(op, dev):
+        if dev == WAN:
+            via = ("via", gateway) if gateway and op == "add" else ()
+            flags = ("onlink",) if via else ()
+            _run("ip", "-4", "route", op, "default", *via, "dev", cfg["wan"],
+                 "metric", str(WAN_METRIC), "proto", WAN_PROTO, "table", table, *flags)
+            return
         spec = ("default", "dev", dev) if dev else ("blackhole", "default")
         _run("ip", "-4", "route", op, *spec, "metric", str(METRIC if dev else BLOCK_METRIC),
              "proto", PROTO, "table", table)
@@ -288,9 +313,18 @@ def reconcile(cfg, active, tunnels=TUNNELS):
     _routes(cfg, active, tunnels=tunnels)
 
 
-def effective_route(cfg, active):
+def reconcile_wan(cfg, tunnels, gateway):
+    cfg = _validate(cfg)
+    if detect(cfg["rail"]) != cfg:
+        raise RuntimeError("Выбранный WAN или профиль PBR изменился.")
+    _firewall(cfg, WAN, tunnels=tunnels)
+    _routes(cfg, WAN, tunnels=tunnels, gateway=gateway)
+
+
+def effective_route(cfg, active, gateway=None):
     """Ask the kernel which route a marked packet would use, without sending it."""
-    raw = _run("ip", "-j", "-4", "-N", "route", "get", "192.0.2.1",
+    target = "1.1.1.1" if active == WAN else "192.0.2.1"
+    raw = _run("ip", "-j", "-4", "-N", "route", "get", target,
                "mark", cfg["mark"].split("/", 1)[0], "fibmatch")
     try:
         routes = json.loads(raw)
@@ -299,6 +333,11 @@ def effective_route(cfg, active):
     if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
         return False
     entry = routes[0]
+    if active == WAN:
+        return (entry.get("dev") == cfg["wan"] and entry.get("dst") == "default"
+                and str(entry.get("table")) == str(cfg["table"])
+                and str(entry.get("protocol")) == WAN_PROTO and entry.get("metric") == WAN_METRIC
+                and entry.get("gateway") == gateway)
     return (entry.get("dev") == active and entry.get("dst") == "default"
             and str(entry.get("table")) == str(cfg["table"])
             and str(entry.get("protocol")) == PROTO and entry.get("metric") == METRIC)

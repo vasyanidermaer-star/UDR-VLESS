@@ -99,6 +99,22 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="wan-panel">
+        <summary>Аварийный выход через WAN</summary>
+        <p>По умолчанию профиль блокирует трафик при отказе обоих каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>
+        <div class="tuning-grid">
+          <label>Профиль<select id="wan-profile"></select></label>
+          <label>Пароль администратора<input id="wan-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        </div>
+        <p id="wan-view"></p>
+        <label id="wan-warning"><input type="checkbox" id="wan-ack">Разрешаю прямой выход без VLESS при отказе всех каналов этого профиля</label>
+        <div class="row actions">
+          <button type="button" class="quiet" id="wan-refresh">Обновить состояние</button>
+          <button type="button" class="quiet" id="wan-enable" disabled>Разрешить WAN</button>
+          <button type="button" id="wan-disable" disabled>Запретить WAN</button>
+        </div>
+        <p id="wan-result" role="status"></p>
+      </details>
       <details class="box tuning" id="update-panel">
         <summary>Обновление UDR-VLESS</summary>
         <p id="update-view"></p>
@@ -303,11 +319,11 @@
           <div id="report-warning" role="status"></div>
           <div class="traffic-wrap">
             <table id="report-table">
-              <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
+              <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>WAN</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
               <tbody id="report-rows"></tbody>
             </table>
           </div>
-          <p class="small">Один отсчёт в минуту. Доступность рассчитана по отсчётам с известным маршрутом. Короткие переключения видны в журнале. Сутки по UTC.</p>
+          <p class="small">Один отсчёт в минуту. Доступность VLESS рассчитана по отсчётам с известным маршрутом. Время через WAN считается простоем VLESS. Короткие переключения видны в журнале. Сутки по UTC.</p>
           <h3>Последние 24 часа</h3>
           <div class="chart-key"><span class="rx-key">CPU</span><span class="tx-key">Память</span> · от 0 до 100%</div>
           <svg viewBox="0 0 640 120" class="traffic-chart" role="img" aria-label="Загрузка процессора и памяти по часам">

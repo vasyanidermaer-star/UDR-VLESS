@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, pbr, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, restart, pbr, wan, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
@@ -426,6 +426,8 @@ def run(profile=None):
     last_trial = None
     last_restart = time.monotonic()
     worker_error = None
+    was_wan = False
+    cleanup_wan = (BASE / wan.FILE).exists()
     with ThreadPoolExecutor(max_workers=3) as pool:
         try:
             while not stop.is_set():
@@ -531,7 +533,20 @@ def run(profile=None):
                 repair = repair_token(runtime)
                 restart_role, last_restart = restart.take(runtime, generation, last_restart, now)
                 target = restart.prepare(policy, restart_role, latency) if test_token is None else None
-                active, pbr_ok, problem = apply_route(cfg, policy, latency)
+                wan_until = wan_error = None
+                if (policy.active is None and not restart_role and
+                        wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
+                    try:
+                        wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)
+                    except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
+                        wan_error = "Не удалось подтвердить аварийный WAN. Прямой выход заблокирован."
+                if wan_until:
+                    active, pbr_ok, problem = None, True, None
+                    policy.reason = "emergency"
+                else:
+                    active, pbr_ok, problem = apply_route(cfg, policy, latency)
+                    problem = problem or wan_error
+                    cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
                 if restart_role:
                     safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
                     if safe:
@@ -549,9 +564,18 @@ def run(profile=None):
                     if policy.reason in ("preferred", "available"):
                         policy.reason = "temporary"
                 if primary:
-                    route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
+                    route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until)), active, ips, pbr_ok=pbr_ok)
                     dns_manager.reconcile(cfg, active, ips)
-                if active != last_active:
+                if cleanup_wan and not wan_until:
+                    try:
+                        if pbr_ok:
+                            wan.cleanup(cfg)
+                            cleanup_wan = False
+                        else:
+                            wan.revoke(cfg)
+                    except (OSError, RuntimeError):
+                        problem = "Проверьте правила аварийного WAN."
+                if active != last_active or was_wan != bool(wan_until):
                     if last_active and shutil.which("conntrack"):
                         # Evict only NAT state belonging to the previous TUN.
                         try:
@@ -559,17 +583,19 @@ def run(profile=None):
                                            capture_output=True, timeout=3)
                         except (OSError, subprocess.TimeoutExpired):
                             pass
-                    print("Активный канал", active or "отсутствует", flush=True)
-                    history.append({"time": int(time.time()), "from": last_active, "to": active,
+                    label = "WAN" if wan_until else active
+                    print("Активный канал", label or "отсутствует", flush=True)
+                    history.append({"time": int(time.time()), "from": "WAN" if was_wan else last_active, "to": label,
                                     "preferred": role,
                                     "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
-                    target = ("main" if active == main else "backup" if active else "blocked")
+                    target = "wan" if wan_until else ("main" if active == main else "backup" if active else "blocked")
                     events.record("monitor", "switch." + target + "." + history[-1]["reason"],
-                                  bool(active), profile or "primary", BASE)
+                                  bool(active or wan_until), profile or "primary", BASE)
+                    was_wan = bool(wan_until)
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
-                save(runtime / "state.json", {"active": active, "latency": latency,
+                save(runtime / "state.json", {"active": active, "wan_until": wan_until, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
@@ -598,7 +624,9 @@ def run(profile=None):
             if cfg:
                 try:
                     pbr.reconcile(cfg, None, names)
-                except RuntimeError as exc:
+                    if was_wan:
+                        wan.cleanup(cfg)
+                except (RuntimeError, OSError) as exc:
                     print("Не удалось проверить блокировку PBR.", exc, flush=True)
             for tunnel in tunnels.values():
                 tunnel.close()

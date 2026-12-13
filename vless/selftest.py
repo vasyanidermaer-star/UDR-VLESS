@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import time
 
-from . import config, pbr, profiles
+from . import config, pbr, profiles, wan
 
 
 def command(*args):
@@ -41,6 +41,7 @@ CAUSES = {
     "missing_primary": "отсутствуют настройки основного профиля",
     "stale_monitor": "нет свежего снимка монитора для текущих настроек",
     "no_active_channel": "монитор не выбрал активный канал",
+    "emergency_wan": "разрешён прямой выход IPv4 через аварийный WAN",
     "both_channels_failed": "проверки обоих каналов завершились сбоем",
     "active_probe_failed": "последняя проверка выбранного канала завершилась сбоем",
     "standby_failed": "проверка второго канала завершилась сбоем",
@@ -149,8 +150,10 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     fresh = (state.get("generation") == generation and type(stamp) in (int, float)
              and 0 <= time.monotonic() - stamp <= 25)
     active = state.get("active") if fresh else None
+    emergency = bool(fresh and enabled and wan.leased(state))
+    path = pbr.WAN if emergency else active if active in names else None
     result = dict.fromkeys(CHECKS, False)
-    result.update(enabled=enabled, monitor=fresh, active=None, effective_route=None, issues=[])
+    result.update(enabled=enabled, monitor=fresh, active=None, emergency_wan=emergency, effective_route=None, issues=[])
     if active in names:
         result["active"] = config.ROLES[names.index(active)]
     try:
@@ -169,17 +172,19 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     try:
         block, defaults = pbr.inspect_defaults(route, names)
         result["blackhole"] = block
-        result["selected_route"] = defaults == ([active] if active in names else [])
+        result["selected_route"] = defaults == ([path] if path else [])
     except (RuntimeError, ValueError):
         pass
-    if active in names:
+    if path:
         try:
-            result["effective_route"] = _lookup(route, active)
+            result["effective_route"] = wan.verify(route) if emergency else _lookup(route, active)
         except (RuntimeError, ValueError):
             result["effective_route"] = False
     result["duplicates"] = duplicate_rules(route, snapshot)
-    result.update(_firewall_checks(route, active if active in names else None, names, snapshot))
-    if enabled and not result["active"]:
+    result.update(_firewall_checks(route, path, names, snapshot))
+    if emergency:
+        result["issues"].append("emergency_wan")
+    elif enabled and not result["active"]:
         result["issues"].append("no_active_channel" if fresh else "stale_monitor")
     result["issues"].extend(key for key in CHECKS if not result[key])
     if result["effective_route"] is False:
@@ -225,7 +230,9 @@ def _profile(cfg, names, state, enabled, generation, snapshot):
         causes.append("active_probe_failed")
     elif view["active"] and failed:
         causes.append("standby_failed")
-    if not view["ok"]:
+    if view.get("emergency_wan") and view["issues"] == ["emergency_wan"]:
+        status = "emergency"
+    elif not view["ok"]:
         status = "unavailable"
     elif not enabled:
         status = "disabled"
@@ -236,7 +243,7 @@ def _profile(cfg, names, state, enabled, generation, snapshot):
 
 
 def explain(result):
-    status_text = {"healthy": "проверки пройдены", "degraded": "есть замечания",
+    status_text = {"emergency": "аварийный WAN без VLESS", "healthy": "проверки пройдены", "degraded": "есть замечания",
                    "unavailable": "не пройдена самопроверка", "disabled": "отключён",
                    "up": "доступен", "failed": "проверка не прошла", "unknown": "нет свежих данных"}
     roles = {"main": "Основной канал", "backup": "Резервный канал"}

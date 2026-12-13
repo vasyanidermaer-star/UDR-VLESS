@@ -60,7 +60,7 @@ def verify_password(directory, password):
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following", "emergency_wan",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in ("main", "backup"):
@@ -185,6 +185,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/wan-fallback":
+                from . import wan
+                return self.reply(200, {"profiles": wan.listing(server.directory)})
             if not post and self.path == "/api/drift":
                 try:
                     result = profile_control.request("drift", {}, timeout=10)
@@ -252,6 +255,21 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path == "/api/wan-fallback":
+                from . import wan
+                fields = dict(data)
+                password = fields.pop("password", None)
+                try:
+                    wan.validate(fields)
+                    code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                    if code != 200:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    profile_control.request("wan-fallback", fields, timeout=20)
+                    return self.reply(200, {"profiles": wan.listing(server.directory)})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Проверьте состояние аварийного WAN по SSH."})
             if post and self.path in ("/api/xray", "/api/update"):
                 from . import core_jobs, app_jobs
                 xray = self.path == "/api/xray"

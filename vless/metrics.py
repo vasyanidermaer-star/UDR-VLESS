@@ -7,13 +7,14 @@ import re
 import secrets
 import time
 
-from . import config, profiles
+from . import config, profiles, wan
 
 TOKEN_FILE = "metrics.auth"
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43})")
 _PROFILE = (
     ("enabled", "profile_enabled", "Profile configured and enabled."),
     ("ready", "profile_ready", "Profile has a current worker snapshot."),
+    ("emergency_wan", "emergency_wan", "Profile has a temporary direct WAN route."),
 )
 _CHANNEL = (
     ("active", "channel_active", "Channel selected for routing."),
@@ -112,7 +113,7 @@ def _profile(enabled, state, names):
             "rss_bytes": _number(row.get("rss")),
             "cpu_ratio": _number(row.get("cpu"), 100),
         }
-    return {"enabled": enabled, "ready": bool(state),
+    return {"enabled": enabled, "ready": bool(state), "emergency_wan": bool(enabled and wan.leased(state)),
             "active": next((role for role, row in channels.items() if row["active"]), None),
             "channels": channels}
 
