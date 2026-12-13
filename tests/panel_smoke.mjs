@@ -88,12 +88,18 @@ try {
   await once(server, "listening");
   const home = "http://127.0.0.1:" + server.address().port;
   browser = spawn(chromePath, ["--headless", "--disable-gpu", "--disable-background-networking",
-    "--disable-crash-reporter", "--no-first-run", "--no-default-browser-check",
+    "--disable-crash-reporter", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
     "--user-data-dir=" + folder, "--remote-debugging-port=0", "about:blank"],
-    {stdio:"ignore", windowsHide:true});
+    {stdio:["ignore","ignore","pipe"], windowsHide:true});
+  let log = "";
+  browser.stderr.setEncoding("utf8").on("data", data => { log = (log + data).slice(-1800); });
   await once(browser, "spawn");
-  const port = await wait(async () =>
-    Number((await fs.readFile(join(folder, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]), "Chrome");
+  const port = await wait(async () => {
+    // Some Windows launchers hand off the profile to Chrome and exit with code 0.
+    if (browser.exitCode || browser.signalCode) return -1;
+    return Number((await fs.readFile(join(folder, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]);
+  }, "Chrome").catch(error => { throw Error("Chrome startup failed: " + log, {cause:error}); });
+  assert.ok(port > 0, "Chrome stopped (" + (browser.signalCode || browser.exitCode) + "): " + log);
   const tab = await wait(async () => (await (await fetch("http://127.0.0.1:" + port + "/json/list")).json())
     .find(x => x.type === "page"), "browser tab");
   ws = new WebSocket(tab.webSocketDebuggerUrl);
