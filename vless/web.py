@@ -112,10 +112,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        self.send_reply(*self.dispatch())
+        self.dispatch()
 
     def do_POST(self):
-        self.send_reply(*self.dispatch())
+        self.dispatch()
 
     def body(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -131,6 +131,9 @@ class _Handler(BaseHTTPRequestHandler):
         return obj
 
     def dispatch(self):
+        self.send_reply(*self._dispatch())
+
+    def _dispatch(self):
         self.event = self.event_profile = None
         server, ip = self.server, self.client_address[0]
         post = self.command == "POST"
