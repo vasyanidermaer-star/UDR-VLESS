@@ -427,6 +427,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(json.loads(response)["expires_in"], 300)
             self.assertIn("no-store", self.received["Cache-Control"])
             self.assertIn(b"totpMatrix", self.call("/totp.js")[1])
+            self.assertIn(b"VlessDraft", self.call("/link_editor.js")[1])
             self.assertNotIn(secret.encode(), self.call("/api/access")[1])
             def fresh():
                 return access.totp(secret, int(now.return_value) // 30)
@@ -711,6 +712,38 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(data, operation="check", version=None, sha256=None))[0], 202)
         with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
             self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
+
+    def test_link_preview_is_admin_only_read_only_and_redacted(self):
+        from vless import access
+
+        path = "/api/links/preview"
+        link = "vless://11111111-2222-3333-4444-555555555555@node.test:443?security=tls&path=/private#secret"
+        request = dict(profile="primary", role="main", link=link)
+        self.assertEqual(self.call(path, request)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call(path, request)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call(path, request, Origin="null")[0], 403)
+        self.assertEqual(self.call(path)[0], 404)
+        code, result = self.call(path, request)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.received["Cache-Control"], "no-store")
+        self.assertEqual(json.loads(result)["draft"]["host"], "node.test")
+        for value in (b"secret", b"private", b"555555555555", b"vless://"):
+            self.assertNotIn(value, result)
+        for data in (dict(request, link="vless://secret@a:b"), dict(request, role=[]),
+                     dict(request, profile={}), dict(request, apply=True), dict(request, link="x" * 8193)):
+            code, result = self.call(path, data)
+            self.assertEqual(code, 400)
+            self.assertNotIn(b"secret", result)
+        for role in ("viewer", "operator"):
+            pwd = "subscriber-test-01"
+            access.set_user(role, role, pwd, self.dir)
+            self.assertEqual(self.call("/api/login", dict(user=role, password=pwd))[0], 200)
+            self.cookie = self.received["Set-Cookie"].split(";")[0]
+            self.headers["X-CSRF"] = json.loads(self.call("/api/status")[1])["csrf"]
+            self.assertEqual(self.call(path, request)[0], 403)
+        self.configure.assert_not_called()
 
     def test_single_configure_is_explicit(self):
         self.headers["X-CSRF"] = self.login()

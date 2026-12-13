@@ -19,6 +19,7 @@ const assets = new Map([
   ["/app-en.js", ["text/javascript", english("app.js")]],
   ["/portable.js", ["text/javascript", await fs.readFile("vless/static/portable.js")]],
   ["/totp.js", ["text/javascript", await fs.readFile("vless/static/totp.js")]],
+  ["/link_editor.js", ["text/javascript", await fs.readFile("vless/static/link_editor.js")]],
   ["/app.css", ["text/css", await fs.readFile("vless/static/app.css")]],
   ["/icon.svg", ["image/svg+xml", await fs.readFile("vless/static/icon.svg")]]
 ]);
@@ -44,7 +45,8 @@ const supportReport = {schema:1, audit:{version:"1.6.0-rc.59", xray:"26.11.9", o
   profiles:{primary:{enabled:true, checks:{route:true}, channels:{main:{https:true}}}}},
   profiles:{primary:{ready:true, kill_switch:true, active:"main", channels:{main:{ms:728, loss_pct:0}}}},
   logs:{journal:false, limited:false, sources:{}}};
-const writes = [], touches = [];
+const writes = [], touches = [], previews = [];
+let delayPreview = false, pendingPreview;
 let readiness = null;
 function api(path) {
   const hidden = setup || role !== "admin";
@@ -60,6 +62,8 @@ function api(path) {
     {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
     {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"}
   ]};
+  if (path === "/api/chain") return {profiles:{primary:{enabled:true,rail:"wgclt1",current:"fixture",
+    channels:["main","backup"].map((role,i) => ({role, mtu:1400, port:443, host:"edge-" + i + ".example"}))}}};
   if (path === "/api/profiles") return {profiles, rails:[]};
   if (path === "/api/vps") return {servers:[{id:"vps-synthetic", name:"Server", ip:"192.0.2.1",
     port:443, ssh_port:22, user:"example", fingerprint:"test-pin", bindings:[{role:"main",profile:"primary"}]}], channels:[]};
@@ -88,6 +92,27 @@ function api(path) {
 }
 const server = createServer((req, res) => {
   const path = req.url;
+  if (path === "/api/links/preview" && req.method === "POST") {
+    assert.equal(req.headers["x-csrf"], "test-session");
+    assert.equal(role,"admin");
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const fields = JSON.parse(body);
+      previews.push(fields);
+      const send = () => {
+        pendingPreview = null;
+        delayPreview = false;
+        const url = new URL(fields.link);
+        const draft = {host:url.hostname, port:Number(url.port), type:"ws", security:"tls",flow:"",encrypted:false};
+        res.writeHead(200, {"Content-Type":"application/json","Cache-Control":"no-store"});
+        res.end(JSON.stringify({current:{...draft, host:"old.example",port:443}, draft, changed:["transport"]}));
+      };
+      if (delayPreview) pendingPreview = send;
+      else send();
+    });
+    return;
+  }
   if (req.method !== "GET") {
     if (path === "/api/session/touch") touches.push(req.headers["x-csrf"]);
     else writes.push(path);
@@ -408,6 +433,122 @@ async function verify({call, ev, errors}) {
     assert.deepEqual(writes.splice(0), Array(3).fill("/api/totp/begin"));
     await click("[data-page=tunnels]");
     await loaded("tunnels");
+    const sample = "vless://11111111-2222-3333-4444-555555555555@next.example:443" +
+                   "?type=WebSocket&security=tls&path=%252Ftoken&label=keep%2b#Demo";
+    const drop = (id, value) => ev("(() => {const dt=new DataTransfer();" +
+      "dt.items.add(new File([" + JSON.stringify(value) + "],'draft.txt',{type:'text/plain'}));" +
+      "return !el('" + id + "').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,cancelable:true,bubbles:true}));})()");
+    const edit = (id, value) => ev("el('" + id + "').value=" + JSON.stringify(value) +
+      ";el('" + id + "').dispatchEvent(new Event('input',{bubbles:true}))");
+    const approved = () => wait(() => ev("!el('link-use').disabled"),"draft checked");
+    const erasedDraft = () => ev("!el('link-dialog').open && !el('draft-raw').value && !el('draft-uuid').value && " +
+      "!el('draft-path').value && !el('link-review').childElementCount && el('link-use').disabled");
+    await click("#main-draft");
+    assert.ok(await ev("el('link-dialog').open && !el('draft-uuid').value && el('link-check').disabled"));
+    assert.ok(await drop("link-drop", sample + "\n" + sample));
+    await wait(() => ev("el('link-status').textContent.includes('UTF-8')"), "reject two links");
+    assert.ok(await ev("el('link-use').disabled && !el('main').value"));
+    await click("#link-cancel");
+    assert.ok(await erasedDraft());
+    await click("#main-draft");
+    await ev("window.originalRead = File.prototype.arrayBuffer; File.prototype.arrayBuffer = () => new Promise(resolve => window.finishRead=resolve)");
+    assert.ok(await drop("link-drop", sample));
+    await wait(() => ev("!!window.finishRead"), "file read pending");
+    await click("#link-cancel");
+    await click("#main-draft");
+    await ev("File.prototype.arrayBuffer=window.originalRead; window.finishRead(new TextEncoder().encode(" + JSON.stringify(sample) + "));delete window.finishRead;delete window.originalRead");
+    assert.ok(await ev("!el('draft-raw').value && !el('draft-uuid').value && el('link-check').disabled"));
+    await click("#link-cancel");
+    assert.ok(await drop("main", "\ufeff" + sample + "\r\n"));
+    await wait(() => ev("el('draft-raw').value===" + JSON.stringify(sample)), "file import");
+    assert.deepEqual(await ev("[el('draft-type').value,el('draft-path').value]"), ["ws","%2Ftoken"]);
+    assert.equal(previews.length,0);
+    assert.equal(await ev("el('draft-raw').type"),"password");
+    await click("#link-show");
+    assert.equal(await ev("el('draft-raw').type"),"text");
+    await click("#link-options > summary");
+    await edit("draft-port","8443");
+    const updated = sample.replace(":443",":8443");
+    assert.equal(await ev("el('draft-raw').value"),updated);
+    await click("#link-check");
+    await approved();
+    assert.deepEqual(previews.shift(), {profile:"primary",role:"main",link:updated});
+    assert.ok(await ev("!el('main').value && el('link-review').innerText.includes('next.example') && " +
+      "!el('link-review').innerText.includes('token') && el('link-review').querySelector('.changed')"));
+    await viewport(320);
+    await click("#link-more > summary");
+    assert.ok(await ev("el('link-dialog').scrollWidth<=el('link-dialog').clientWidth && document.documentElement.scrollWidth<=320"));
+    await edit("draft-port","443");
+    assert.ok(await ev("el('link-use').disabled && !el('link-review').childElementCount"));
+    delayPreview = true;
+    await click("#link-check");
+    await wait(() => pendingPreview,"delayed preview");
+    await edit("draft-port","8443");
+    pendingPreview();
+    await wait(() => ev("performance.getEntriesByType('resource').filter(r=>r.name.endsWith('/links/preview')).length>=2"),"stale response");
+    assert.ok(await ev("el('link-use').disabled && !el('link-review').childElementCount"));
+    assert.equal(previews.shift().link,sample);
+    await click("#link-check");
+    await approved();
+    assert.equal(previews.shift().link,updated);
+    await click("#link-use");
+    assert.ok(await erasedDraft());
+    assert.equal(await ev("el('main').value"),updated);
+    assert.equal(await ev("el('draft-raw').type"),"password");
+    assert.ok(await ev("!el('apply').disabled && !el('backup').value"));
+    await viewport(1280);
+    await click("#main-draft");
+    await edit("draft-raw",sample);
+    await call("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+    await call("Input.dispatchKeyEvent",{type:"keyUp",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+    await wait(erasedDraft,"escape cancels VLESS draft");
+    assert.equal(await ev("el('main').value"),updated);
+    await edit("main","");
+    await click("#backup-draft");
+    await click("#link-options > summary");
+    await edit("draft-address","next.example");
+    await edit("draft-uuid","11111111-2222-3333-4444-555555555555");
+    assert.equal(await ev("el('draft-security').value"),"tls");
+    await click("#link-check");
+    await approved();
+    assert.equal(previews.shift().role,"backup");
+    await click("#link-cancel");
+    assert.ok(await erasedDraft());
+    await click("#main-draft");
+    await edit("draft-raw",sample);
+    await ev("navigate('routing')");
+    await loaded("routing");
+    assert.ok(await erasedDraft());
+    await click("[data-page=tunnels]");
+    await loaded("tunnels");
+    await click("#chain-panel summary");
+    await wait(() => ev("!el('chain-link-draft').disabled && el('chain-role').value==='new'"),"standby ready");
+    assert.ok(await drop("chain-link",sample));
+    await wait(() => ev("!el('link-check').disabled"),"standby link");
+    await click("#link-check");
+    await approved();
+    assert.deepEqual(previews.shift(),{profile:"primary",role:"new",link:sample});
+    await ev("el('chain-role').value='backup';el('chain-role').dispatchEvent(new Event('change'))");
+    await click("#link-use");
+    assert.ok(await erasedDraft());
+    assert.ok(await ev("!el('chain-link').value && el('chain-link-draft').disabled"));
+    await click("#chain-panel summary");
+    await click("[data-page=routing]");
+    await loaded("routing");
+    await ev("el('profiles-panel').open=true");
+    await wait(() => ev("!el('profile-fields').disabled && el('profile-id').value==='1'"),"profile ready");
+    await click("#profile-backup-draft");
+    await edit("draft-raw",sample);
+    await click("#link-check");
+    await approved();
+    assert.deepEqual(previews.shift(),{profile:"1",role:"backup",link:sample});
+    await click("#link-use");
+    assert.equal(await ev("el('profile-backup').value"),sample);
+    assert.ok(await ev("!el('profile-main').value && !el('backup').value"));
+    await edit("profile-backup","");
+    assert.deepEqual(writes,[]);
+    await click("[data-page=tunnels]");
+    await loaded("tunnels");
     await click("#fleet-panel summary");
     await wait(() => ev("!fleetBusy && el('fleet-id').value==='vps-synthetic'"), "fleet ready");
     await ev("el('fleet-action').value='protect-check';el('fleet-action').dispatchEvent(new Event('change'))");
@@ -488,6 +629,7 @@ async function verify({call, ev, errors}) {
     assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","settings"]);
     assert.equal(await ev("el('operator-controls').hidden"),role !== "operator");
     assert.equal(await ev("el('other-profiles').hidden"),true);
+    assert.ok(await ev("el('main-draft').click();!el('link-dialog').open"));
     await wait(() => ev("el('path-profile').options.length===2 && el('path-test').hidden"),"limited path");
     assert.equal(await ev("document.querySelector('#channels .ms').disabled"),true);
     await click("[data-page=settings]");
@@ -521,7 +663,7 @@ async function verify({call, ev, errors}) {
   assert.equal(await ev("el('dashboard').hidden"),true);
   assert.ok(await ev("!el('path-profile').childElementCount && !el('path-rail').textContent"));
   assert.deepEqual(errors, []);
-  console.log("Chrome passed: 9 sections, RU/EN, drafts, profiles, history, roles, first run, sign out");
+  console.log("Chrome passed: 9 sections, RU/EN, VLESS file drops, fields, redacted comparisons, stale drafts, profiles, history, roles, first run, sign out");
 }
 try {
   server.listen(0, "127.0.0.1");

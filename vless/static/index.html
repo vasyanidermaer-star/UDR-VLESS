@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/app.css">
   <script src="/portable.js" defer></script>
   <script src="/totp.js" defer></script>
+  <script src="/link_editor.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -27,6 +28,67 @@
       <label>Код TOTP, если включён<input id="login-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></label>
       <button type="submit">Войти</button>
     </form>
+    <dialog class="box" id="link-dialog" aria-labelledby="link-title">
+      <form method="post" id="link-form" autocomplete="off" novalidate>
+        <div class="row">
+          <h2 id="link-title">Редактор ссылки VLESS</h2>
+          <button type="button" class="quiet" id="link-cancel" autofocus>Отмена</button>
+        </div>
+        <strong id="link-target"></strong>
+        <p>Вставьте одну ссылку, перетащите текстовый файл или заполните поля. Сохранённые ключи остаются на роутере.</p>
+        <div id="link-drop">
+          <label>Ссылка VLESS<input id="draft-raw" type="password" spellcheck="false" autocomplete="new-password" placeholder="vless://" autocapitalize="off"></label>
+          <label id="link-visibility"><input type="checkbox" id="link-show"> Показать ссылку черновика</label>
+          <input type="file" id="link-file" accept=".txt,.vless,.conf,text/plain" hidden>
+          <div class="row">
+            <button type="button" id="link-browse" class="quiet">Выбрать файл</button>
+            <span>UTF-8 · до 32 КиБ</span>
+          </div>
+        </div>
+        <details id="link-options">
+          <summary>Параметры подключения</summary>
+          <div class="pair">
+            <label>Сервер<input id="draft-address" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="vpn.example.org"></label>
+            <label>Порт<input id="draft-port" type="text" spellcheck="false" autocomplete="off" inputmode="numeric"></label>
+          </div>
+          <label>UUID<input id="draft-uuid" type="password" spellcheck="false" autocomplete="new-password"></label>
+          <div class="tuning-grid">
+            <label>Транспорт<select id="draft-type"><option value="tcp">TCP</option><option value="ws">WebSocket</option><option value="grpc">gRPC</option><option value="xhttp">XHTTP</option><option value="httpupgrade">HTTPUpgrade</option></select></label>
+            <label>Защита<select id="draft-security"><option value="tls">TLS</option><option value="reality">REALITY</option><option value="none">Без TLS</option></select></label>
+            <label>SNI<input id="draft-sni" type="text" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+            <label>Flow<select id="draft-flow"><option value="">—</option><option value="xtls-rprx-vision">Vision</option><option value="xtls-rprx-vision-udp443">Vision · UDP 443</option></select></label>
+          </div>
+          <div class="tuning-grid" id="draft-reality">
+            <label>REALITY · pbk<input id="draft-pbk" type="password" spellcheck="false" autocomplete="new-password"></label>
+            <label>REALITY · shortId<input id="draft-sid" type="password" spellcheck="false" autocomplete="new-password"></label>
+          </div>
+          <details id="link-more">
+            <summary>Расширенные параметры</summary>
+            <div class="tuning-grid">
+              <label>Fingerprint · fp<input id="draft-fp" type="text" spellcheck="false" autocomplete="off" placeholder="chrome"></label>
+              <label>ALPN<input id="draft-alpn" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>Host<input id="draft-host" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>Path<input id="draft-path" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>gRPC · serviceName<input id="draft-serviceName" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>gRPC · authority<input id="draft-authority" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>gRPC / XHTTP · mode<input id="draft-mode" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>VLESS Encryption<input id="draft-encryption" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>REALITY · spx<input id="draft-spx" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>REALITY · pqv<input id="draft-pqv" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>TLS · pcs<input id="draft-pcs" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>TLS · vcn<input id="draft-vcn" type="password" spellcheck="false" autocomplete="new-password"></label>
+            </div>
+          </details>
+        </details>
+        <p>Проверка сравнит черновик с каналом на UDR без подключения к серверу. Изменения вступят в силу после сохранения в основной форме.</p>
+        <div id="link-review"></div>
+        <p id="link-status" role="status"></p>
+        <div class="row actions">
+          <button type="submit" id="link-check">Проверить</button>
+          <button type="button" id="link-use" disabled>Вставить в форму</button>
+        </div>
+      </form>
+    </dialog>
     <dialog class="box" id="reboot-dialog" aria-labelledby="reboot-title">
       <form method="post" id="reboot-form">
         <h2 id="reboot-title">Перезагрузить UDR?</h2>

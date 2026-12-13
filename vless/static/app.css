@@ -61,7 +61,27 @@ button:focus-visible,input:focus,select:focus {outline:2px solid var(--focus); o
 #result {font-size:14px}
 #notice,#reboot-progress {text-align:center}
 #reboot-dialog {width:min(430px,92%);color:var(--text)}
-#reboot-dialog::backdrop {background:#08163199}
+#reboot-dialog::backdrop,#link-dialog::backdrop {background:#08163199}
+.link-tools {min-width:0}
+.link-tools .quiet,#link-browse {color:var(--focus-ink);padding:7px 0;font-size:14px;text-decoration:underline;text-underline-offset:3px}
+#link-dialog {color:var(--text);width:min(580px,95vw);max-width:95vw;max-height:90vh;max-height:90dvh;overscroll-behavior:contain}
+#link-dialog .row {flex-wrap:wrap}
+#link-dialog p,#link-drop span {font-size:14px}
+#link-target {display:block;font-size:14px;color:var(--dim)}
+#link-dialog label {display:block;min-width:0}
+#link-drop {border:1px dashed var(--dim);border-radius:10px;padding:12px 14px 5px}
+#link-drop span {color:var(--dim)}
+#link-dialog #link-visibility {display:flex;align-items:center;gap:7px;margin:9px 0 2px;color:var(--dim)}
+#link-show {flex:none;width:17px;height:17px;margin:0;padding:0}
+#link-dialog .tuning-grid,#link-options>label,#link-dialog .pair {margin:12px 0}
+#link-dialog summary {cursor:pointer;font-weight:600;padding:12px 0}
+#link-more summary {font-size:14px}
+#link-status:empty {display:none}
+#link-review table {width:100%;table-layout:fixed;border-collapse:collapse;font-size:14px;overflow-wrap:anywhere}
+#link-review th,#link-review td {padding:6px 4px;text-align:left;border-bottom:1px solid var(--line)}
+#link-review tr.changed {background:var(--bg);font-weight:600}
+#link-review p {margin:10px 0}
+@media(max-width:480px){#link-dialog.box {padding:16px} #link-form .actions button {width:100%}}
 #reboot-dialog .row,.overview-tools,.heading {flex-wrap:wrap}
 #reboot-submit {background:#ae2136}
 #reboot-result {color:var(--alert)}

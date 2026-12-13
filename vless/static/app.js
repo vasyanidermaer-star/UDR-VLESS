@@ -252,6 +252,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("page-select").value = page;
   el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
   if (page === currentPage && !focus) return;
+  if (page !== currentPage && el("link-dialog").open) linkEditor.close();
   if (currentPage === "router" && page !== "router") resetServices();
   if (currentPage === "tunnels" && page !== "tunnels" && el("fleet-panel").open) resetFleet();
   if (currentPage === "tools" && page !== "tools") {
@@ -705,11 +706,268 @@ async function api(path, body, etag) {
   }
 }
 
+// Drafts are local until an explicit, read-only comparison. Never prefill from
+// saved credentials. Invalidate pending file reads and replies on every edit.
+const linkEditor = (() => {
+  const dialog = el("link-dialog"), form = el("link-form"), raw = el("draft-raw");
+  const use = el("link-use"), check = el("link-check"), status = el("link-status");
+  const file = el("link-file"), review = el("link-review"), options = el("link-options");
+  const keys = Object.keys(VlessDraft.parse("").values);
+  const field = key => el("draft-" + key);
+  const invalid = "Нужна одна ссылка vless:// до 8192 символов или текстовый файл UTF-8 до 32 КиБ.";
+  let target = null, base = null, approved = "", revision = 0;
+
+  function reset(note = "") {
+    ++revision;
+    approved = "";
+    use.disabled = true;
+    check.disabled = false;
+    status.textContent = note;
+    status.dataset.ok = "false";
+    review.replaceChildren();
+  }
+  function close() {
+    reset();
+    target = base = null;
+    form.reset();
+    raw.type = "password";
+    el("link-target").textContent = "";
+    options.open = el("link-more").open = false;
+    if (dialog.open) dialog.close();
+  }
+  function active() {
+    if (!target || !dialog.open) return false;
+    const {input, where, source, session, snapshot} = target;
+    const now = where();
+    return token === session && latest?.role === "admin" && !input.matches(":disabled") &&
+      !input.closest("[hidden]") && !occupied() && input.value === snapshot &&
+      now.profile === source.profile && now.role === source.role && now.current === source.current;
+  }
+  function unchanged(id) {
+    if (id !== revision) return false;
+    if (active()) return true;
+    close();
+    return false;
+  }
+  function reality() {
+    el("draft-reality").hidden = field("security").value !== "reality" &&
+      !field("pbk").value && !field("sid").value;
+  }
+  function fill(parsed) {
+    base = parsed;
+    const values = (base || VlessDraft.parse("")).values;
+    for (const key of keys) field(key).value = values[key];
+    reality();
+    check.disabled = !base || !base.link;
+  }
+  function fromText() {
+    reset();
+    try { fill(VlessDraft.parse(raw.value)); }
+    catch {
+      fill(null);
+      status.textContent = invalid;
+    }
+  }
+  function build() {
+    if (!base) throw new Error("VLESS");
+    const values = Object.fromEntries(keys.map(key => [key,field(key).value]));
+    // Unknown select values must not silently fall back to another protocol.
+    if ([...options.querySelectorAll("select")].some(s => s.selectedIndex < 0)) throw new Error("VLESS");
+    return VlessDraft.build(base, values);
+  }
+  function fromFields() {
+    reset();
+    reality();
+    try {
+      raw.value = build();
+    } catch {
+      check.disabled = true;
+      raw.value = "";
+      status.textContent = base ? "Проверьте сервер, порт, UUID и выбранные параметры." : invalid;
+    }
+  }
+  async function importFile(files) {
+    if (!active()) return;
+    reset();
+    check.disabled = true;
+    const id = revision;
+    raw.type = "password";
+    el("link-show").checked = false;
+    try {
+      const parsed = await VlessDraft.fromFiles(files);
+      if (!unchanged(id)) return;
+      raw.value = parsed.link;
+      fill(parsed);
+    } catch {
+      if (!unchanged(id)) return;
+      status.textContent = invalid;
+    }
+  }
+  function show(view) {
+    const {current, draft, changed, unreadable, duplicate} = view;
+    const table = document.createElement("table");
+    function row(values, heading = false, change = false) {
+      const tr = table.insertRow();
+      if (change) tr.className = "changed";
+      values.forEach((v, i) => {
+        const cell = document.createElement(heading || !i ? "th" : "td");
+        if (heading || !i) cell.scope = heading ? "col" : "row";
+        cell.textContent = v || "—";
+        tr.append(cell);
+      });
+    }
+    function display(server, key) {
+      if (!server) return "";
+      if (key === "encrypted") return server.encrypted ? "Да" : "Нет";
+      if (key === "type" || key === "security" || key === "flow") {
+        return [...field(key).options].find(o => o.value === server[key])?.textContent || server[key];
+      }
+      return server[key];
+    }
+    row(["Параметр", "Сейчас", "Черновик"], true);
+    for (const [key,label] of Object.entries({host:"Сервер",port:"Порт", type:"Транспорт",
+           security:"Защита",flow:"Flow",encrypted:"VLESS Encryption"})) {
+      row([label, display(current,key), display(draft,key)], false, current && current[key] !== draft[key]);
+    }
+    review.append(table);
+    const note = (text, warn=false) => {
+      const p = document.createElement("p");
+      p.textContent = text;
+      if (warn) p.dataset.ok = "false";
+      review.append(p);
+    };
+    if (current) {
+      const groups = {credentials:"UUID и ключи", handshake:"параметры TLS и REALITY", transport:"параметры транспорта"};
+      note(changed.length ? "Изменены скрытые параметры — " + changed.map(key => groups[key]).join(", ") :
+        "Скрытые параметры совпадают.");
+    }
+    if (unreadable) note("Часть сохранённых ссылок не удалось сравнить.", true);
+    if (duplicate) note("Такой сервер уже есть в этом профиле. Для каналов нужны разные адреса.", true);
+    if (!draft.encrypted && draft.security === "none") note("Нет TLS, REALITY или VLESS Encryption. Туннель не шифрует трафик.", true);
+  }
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (!active() || check.disabled) return;
+    reset();
+    let link;
+    try {
+      link = build();
+      if (!link || link !== raw.value.trim()) throw new Error("VLESS");
+    } catch {
+      status.textContent = invalid;
+      return;
+    }
+    const {profile,role} = target.source, id = revision;
+    check.disabled = true;
+    status.textContent = "Проверка…";
+    status.removeAttribute("data-ok");
+    try {
+      const view = await api("links/preview", {profile,role,link});
+      if (!view || !unchanged(id)) return;
+      show(view);
+      approved = link;
+      use.disabled = false;
+      status.textContent = "Ссылка проверена. Настройки на UDR не изменены.";
+      status.dataset.ok = "true";
+      review.scrollIntoView({block:"nearest"});
+    } catch (error) {
+      if (!unchanged(id)) return;
+      reset(error.status ? error.message : "Ошибка запроса.");
+    } finally {
+      if (id === revision) check.disabled = false;
+    }
+  };
+  use.onclick = () => {
+    if (!approved || !active()) return close();
+    try {
+      if (approved !== raw.value.trim() || approved !== build()) return reset(invalid);
+    } catch { return reset(invalid); }
+    const input = target.input;
+    input.value = approved;
+    close();
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+    input.focus();
+  };
+  el("link-cancel").onclick = close;
+  dialog.oncancel = event => { event.preventDefault(); close(); };
+  window.addEventListener("pagehide", close);
+  dialog.onclose = () => { if (!dialog.open && target) close(); };
+  raw.oninput = fromText;
+  el("link-show").onchange = () => {
+    raw.type = active() && el("link-show").checked ? "text" : "password";
+  };
+  raw.onpaste = event => {
+    const text = event.clipboardData?.getData("text/plain");
+    if (text && /[\r\n]/.test(text)) {
+      event.preventDefault();
+      raw.value = text.trim();
+      if (/[\r\n]/.test(text.trim())) {
+        raw.value = "";
+        reset(invalid);
+        fill(null);
+      } else fromText();
+    }
+  };
+  options.oninput = fromFields;
+  el("link-browse").onclick = () => file.click();
+  file.onchange = () => {
+    const files = Array.from(file.files);
+    file.value = "";
+    if (files.length) importFile(files);
+  };
+  function dropZone(element, open) {
+    element.ondragover = event => {
+      if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+    };
+    element.ondrop = event => {
+      event.preventDefault();
+      if (event.dataTransfer.files.length && open()) importFile(Array.from(event.dataTransfer.files));
+    };
+  }
+  dropZone(dialog, active);
+  function bind(input, where) {
+    const button = document.createElement("button"), box = document.createElement("div");
+    button.type = "button";
+    button.className = "quiet";
+    button.id = input.id + "-draft";
+    button.setAttribute("aria-haspopup", "dialog");
+    button.textContent = "Файл и редактор";
+    const label = input.parentElement;
+    button.setAttribute("aria-label", button.textContent + " · " + label.textContent.trim());
+    box.className = "link-tools";
+    if (label.classList.contains("link-block")) {
+      label.classList.remove("link-block");
+      box.classList.add("link-block");
+    }
+    label.replaceWith(box);
+    box.append(label,button);
+    const open = () => {
+      if (dialog.open || !token || latest?.role !== "admin" || occupied() ||
+          input.matches(":disabled") || input.closest("[hidden]")) return false;
+      const source = where();
+      if (!source.profile || !source.role) return false;
+      target = {input, where, source, snapshot:input.value, session:token};
+      const profile = source.profile === "primary" ? "Основной профиль" : readableProfile(source.profile);
+      const channel = {main:"Основной канал", backup:"Резервный канал"}[source.role] || names[source.role];
+      el("link-target").textContent = profile + " · " + (channel || "Новый резерв");
+      raw.value = input.value;
+      fromText();
+      dialog.showModal();
+      dialog.scrollTop = 0;
+      return true;
+    };
+    button.onclick = open;
+    dropZone(box, open);
+  }
+  return {bind, close};
+})();
+
 function editor(key, name) {
   const block = el("source").content.firstElementChild.cloneNode(true);
   const get = css => block.querySelector(css);
   const link = get(".link-block input"), ssh = get(".ssh");
   link.id = key;
+  linkEditor.bind(link, () => ({profile:"primary",role:key}));
   block.id = key + "-editor";
   get("legend").textContent = name;
   get(".switch").setAttribute("aria-label", "Способ подключения · " + name);
@@ -819,7 +1077,16 @@ for (const key of ["main","backup"]) {
   sources[key] = editor(key, name);
 }
 
+for (const role of ["main","backup"]) {
+  linkEditor.bind(el("profile-" + role), () => ({profile:el("profile-id").value, role}));
+}
+linkEditor.bind(el("chain-link"), () => {
+  const profile = el("chain-profile").value;
+  return {profile, role:el("chain-role").value, current:chainView?.profiles[profile]?.current};
+});
+
 function clearSecrets() {
+  linkEditor.close();
   el("install-password").value = "";
   clearFleetSecrets(); clearChainSecrets();
   for (const source of Object.values(sources)) {
@@ -938,7 +1205,7 @@ function profileButtons() {
   el("profile-single-label").hidden = Boolean(row && row.roles?.length !== 1);
   const single = el("profile-single").checked;
   el("profile-main").required = !row;
-  el("profile-backup").disabled = single;
+  el("profile-backup-draft").disabled = el("profile-backup").disabled = single;
   el("profile-backup").required = !single && (!row || row.roles?.length === 1);
   const hasLinks = ["main", "backup"].some(role => el("profile-" + role).value.trim());
   el("profile-save").disabled = disabled || !el("profile-rail").value || (row?.enabled && !hasLinks);
@@ -2506,6 +2773,7 @@ function connectionHint() {
 }
 
 function display(data) {
+  if (el("link-dialog").open && (token !== data.csrf || data.role !== "admin")) linkEditor.close();
   token = data.csrf;
   el("dashboard").hidden = el("logout").hidden = false;
   el("login").hidden = true;
@@ -2889,6 +3157,7 @@ function chainButtons() {
   el("chain-remove").hidden = !existing;
   for (const id of ["up","down","replace"]) el("chain-" + id).hidden = index < 2;
   if (index === 1) el("chain-link").disabled = el("chain-mtu").disabled = true;
+  el("chain-link-draft").disabled = el("chain-link").disabled;
 }
 function chainSelection() {
   clearChainSecrets();
