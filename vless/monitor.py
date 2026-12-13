@@ -718,6 +718,10 @@ def run(profile=None):
                     child = tunnels[active].child if active else None
                     pid = child.pid if child and child.poll() is None else None
                     status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)
+                    guard = None
+                    if pbr_ok:
+                        guard = pbr.kill_switch(cfg, pbr.WAN if wan_until else active, names,
+                                                active6=status6.get("active"))
                     if primary:
                         route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
                                                 active, ips, pbr_ok=pbr_ok)
@@ -752,7 +756,7 @@ def run(profile=None):
                     last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
-                                         "probe_failures": probe_failures, "pbr_ok": pbr_ok,
+                                         "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
                                          "pids": pids, "history": history,

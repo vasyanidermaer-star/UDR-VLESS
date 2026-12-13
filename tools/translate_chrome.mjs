@@ -52,17 +52,28 @@ export function order(modes, index) {
   return row;
 }
 
-// Executed in the temporary tab. Only timings, status and visibility leave it.
+// Executed in the temporary tab. Do not copy any resource URL, name, headers or input.
 function navigation() {
   const n = performance.getEntriesByType("navigation")[0];
   const elapsed = (start, end) => start > 0 && end > start ? Math.round(end - start) : null;
   const ms = value => value > 0 ? Math.round(value) : null;
   const ready = Array.from(document.querySelectorAll("textarea")).some(input => {
     const box = input.getBoundingClientRect();
-    return !input.disabled && box.width > 0 && box.height > 0 && getComputedStyle(input).visibility === "visible";
+    return !input.matches(":disabled, [readonly]") && !input.closest("[inert]") &&
+      box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
+      box.top < innerHeight && box.left < innerWidth &&
+      input.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
   });
-  const result = {origin:location.origin, start:performance.timeOrigin, ready};
-  if (n?.loadEventEnd > 0) result.timing = {
+  const result = {origin:location.origin, start:performance.timeOrigin, ready, observed:ms(performance.now())};
+  if (!n?.loadEventEnd) return result;
+  const types = ["script", "link", "img", "iframe", "css", "fetch", "xmlhttprequest", "beacon"];
+  const resources = performance.getEntriesByType("resource")
+    .filter(r => r.responseEnd > 0 && r.responseEnd <= n.loadEventEnd)
+    .map(r => ({
+      type:types.includes(r.initiatorType) ? r.initiatorType : "other",
+      start_ms:Math.round(r.startTime), duration_ms:Math.round(r.duration), end_ms:Math.round(r.responseEnd)
+    }));
+  result.timing = {
     http:n.responseStatus, protocol:n.nextHopProtocol || null,
     dns_ms:elapsed(n.domainLookupStart, n.domainLookupEnd),
     tcp_ms:elapsed(n.connectStart, n.secureConnectionStart || n.connectEnd),
@@ -70,7 +81,9 @@ function navigation() {
     first_byte_ms:ms(n.responseStart), html_ms:ms(n.responseEnd),
     paint_ms:ms(performance.getEntriesByName("first-contentful-paint")[0]?.startTime),
     interactive_ms:ms(n.domInteractive), load_ms:ms(n.loadEventEnd),
-    resources:performance.getEntriesByType("resource").length
+    resources:performance.getEntriesByType("resource").length,
+    last_resources:resources.sort((a,b) => b.end_ms - a.end_ms).slice(0,3),
+    slowest_resource:resources.sort((a,b) => b.duration_ms - a.duration_ms)[0] ?? null
   };
   return result;
 }
@@ -92,7 +105,7 @@ async function visit({call, ev}, url, deadlineMs) {
   const deadline = performance.now() + deadlineMs;
   const response = await call("Page.navigate", {url});
   if (response.errorText) throw new VisitError("network");
-  let consent = false, missing = false;
+  let consent = false, missing = false, observedPage = null, input = null;
   while (performance.now() < deadline) {
     await delay(80);
     let sample;
@@ -101,7 +114,15 @@ async function visit({call, ev}, url, deadlineMs) {
     } catch {
       continue; // execution context is replaced on a redirect
     }
-    if (!sample || sample.start === previous || !sample.timing) continue;
+    if (!sample || sample.start === previous) continue;
+    // Do not attribute a timestamp from a redirect or the consent page to the translator.
+    if (observedPage !== sample.start) {
+      observedPage = sample.start;
+      input = null;
+      missing = false;
+    }
+    if (sample.ready && input === null) input = sample.observed;
+    if (!sample.timing) continue;
     if (sample.origin === "https://consent.google.com" && url === site) {
       // Only decline optional cookies. A consent screen is never a successful visit.
       if (!consent && !await ev("(" + declineOptional.toString() + ")()")) throw new VisitError("consent");
@@ -117,7 +138,7 @@ async function visit({call, ev}, url, deadlineMs) {
       missing = true;
       continue;
     }
-    return {...sample.timing, consent};
+    return {...sample.timing, input_ms:input, consent};
   }
   throw new VisitError(missing ? "no_input" : "timeout");
 }
@@ -151,7 +172,7 @@ export function summarize(rows) {
       const group = rows.filter(r => r.mode === mode).map(r => r[phase]);
       const successes = group.filter(r => r && !r.error);
       const metrics = {};
-      for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","load_ms"]) {
+      for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms"]) {
         metrics[key] = median(successes.map(r => r[key]));
       }
       const errors = group.filter(r => !r || r.error).map(r => r?.error || "skipped");
@@ -168,12 +189,15 @@ export function paired(rows) {
     if (!rows.some(row => row.mode === other)) continue;
     const peers = new Map(rows.filter(r => r.mode === other).map(r => [r.run,r]));
     for (const phase of ["cold","warm"]) {
-      const differences = [];
+      const differences = [], inputs = [];
       for (const row of rows.filter(r => r.mode === "direct")) {
         const a = row[phase], b = peers.get(row.run)?.[phase];
-        if (Number.isFinite(a?.load_ms) && Number.isFinite(b?.load_ms)) differences.push(a.load_ms - b.load_ms);
+        if (a?.error || b?.error || !Number.isFinite(a?.load_ms) || !Number.isFinite(b?.load_ms)) continue;
+        differences.push(a.load_ms - b.load_ms);
+        if (Number.isFinite(a.input_ms) && Number.isFinite(b.input_ms)) inputs.push(a.input_ms - b.input_ms);
       }
-      output.push({other, phase, pairs:differences.length, direct_minus_other_ms:median(differences)});
+      output.push({other, phase, pairs:differences.length, direct_minus_other_ms:median(differences),
+        input_pairs:inputs.length, direct_minus_other_input_ms:median(inputs)});
     }
   }
   return output;
@@ -213,14 +237,15 @@ async function main(argv) {
       "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
       "Успех":s.passed + "/" + s.total, "Протокол":s.protocols.join(", ") || "—",
       "Первый байт":s.first_byte_ms ?? "—", "HTML":s.html_ms ?? "—",
-      "Отрисовка":s.paint_ms ?? "—", "Загрузка":s.load_ms ?? "—",
+      "Отрисовка":s.paint_ms ?? "—", "Поле ввода":s.input_ms ?? "—", "Загрузка":s.load_ms ?? "—",
       "Ошибки":s.errors.join(", ") || "—"
     })));
     if (declined) console.log("Профилей с отказом от необязательных cookie — " + declined + ". Время выбора исключено.");
     for (const pair of comparisons) {
       const phase = pair.phase === "cold" ? "первое" : "повторное";
       console.log("Медиана разницы за " + pair.pairs + " пар · " + phase + " · direct − " + pair.other +
-        " · " + (pair.direct_minus_other_ms ?? "—") + " мс");
+        " · поле ввода " + (pair.direct_minus_other_input_ms ?? "—") +
+        " мс · полная загрузка " + (pair.direct_minus_other_ms ?? "—") + " мс");
     }
   }
   if (summary.some(s => s.passed !== s.total)) process.exitCode = 1;

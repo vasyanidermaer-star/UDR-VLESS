@@ -8,6 +8,7 @@
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/app.css">
   <script src="/portable.js" defer></script>
+  <script src="/totp.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -63,7 +64,7 @@
         <section id="page-overview" class="page" hidden>
           <div class="box overview">
             <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
-            <div><span>Профиль PBR</span><strong id="rail"></strong></div>
+            <div><span>Профиль PBR</span><strong id="rail"></strong><small id="primary-guard" class="guard"></small></div>
             <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
             <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
           </div>
@@ -640,8 +641,10 @@
               <button type="button" id="factor-disable" class="quiet" hidden>Отключить TOTP</button>
             </div>
             <div id="factor-secret" hidden>
-              <p>Добавьте этот секрет в приложение-аутентификатор. Не передавайте его другим людям. Подтвердите код в течение пяти минут.</p>
+              <p>Отсканируйте QR-код в приложении-аутентификаторе или введите ключ вручную. Не передавайте их другим людям. Подтвердите код в течение пяти минут.</p>
+              <canvas id="factor-qr" width="245" height="245" role="img" aria-label="QR-код для подключения TOTP" hidden></canvas>
               <code id="factor-key"></code>
+              <button type="button" class="quiet" id="factor-hide">Скрыть QR-код и ключ</button>
             </div>
             <label id="factor-code-wrap" hidden>Одноразовый код<input id="factor-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
             <button type="button" id="factor-finish" hidden>Подтвердить код</button>

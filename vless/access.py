@@ -187,6 +187,9 @@ class Auth:
             self.sessions.clear()
         for digest, session in list(self.sessions.items()):
             name = session["user"]
+            pending = session.get("pending")
+            if pending and (pending[1] <= now or pending[2] >= 5):
+                session.pop("pending", None)
             if self.users.get(name) != users.get(name) or web_sessions.expired(session, settings, now):
                 del self.sessions[digest]
         self.users = users
@@ -286,7 +289,7 @@ class Auth:
                 raise ValueError("Другой сеанс не найден.")
             if action == "totp/finish":
                 pending = session.get("pending")
-                if not pending or pending[1] < time.monotonic() or pending[2] >= 5:
+                if not pending or pending[1] <= time.monotonic() or pending[2] >= 5:
                     raise ValueError("Начните подключение TOTP заново.")
                 pending[2] += 1
                 factor(user, pending[0], data.get("code"), self.directory, expected=self.users[user])
@@ -298,7 +301,7 @@ class Auth:
             if action == "totp/begin" and "totp" not in self.users[user]:
                 key = new_secret()
                 session["pending"] = [key, time.monotonic() + 300, 0]
-                return {"secret": key}
+                return {"secret": key, "user": user, "expires_in": 300}
             if action == "totp/disable":
                 if session.get("factor_failures", 0) >= 5:
                     self.sessions.pop(digest, None)

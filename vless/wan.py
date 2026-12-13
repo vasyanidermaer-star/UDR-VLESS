@@ -109,6 +109,17 @@ def leased(state):
             and type(deadline) in (float, int) and 0 < deadline - time.monotonic() <= LEASE)
 
 
+def protection(state):
+    """Expose only a confirmed observation from a current worker snapshot."""
+    if leased(state):
+        return False
+    value = state.get("kill_switch")
+    if (state.get("pbr_ok") is True and not state.get("wan_until")
+            and isinstance(value, bool)):
+        return value
+    return None
+
+
 def eligible(cfg, windows, latency, fails, *, trial=False):
     return bool(config.configured(cfg) and cfg.get("enabled", True) and not trial
                 and len(windows) == len(config.base_roles(cfg)) + len(cfg.get("standbys", [])) and windows.keys() == latency.keys()

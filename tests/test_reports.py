@@ -118,6 +118,22 @@ class ReportsTest(unittest.TestCase):
         self.assertIsNone(row["backup_ms"])
         self.assertEqual(row["rx"], 0)
 
+    def test_host_summary_matches_dashboard_and_disk_forecast(self):
+        for day in (20998, 20999):
+            bucket = {}
+            reports.accumulate(bucket, dict(disk_free_bytes=(21006-day) * 2**30), {}, {})
+            reports.persist(self.root, dict(day=day, hours={"23": bucket}))
+        collector = reports.Collector(self.root, self.runtime)
+        values = dict(cpu_pct=40, memory_pct=40, disk_free_bytes=6 * 2**30, conntrack_pct=20)
+        with patch.object(reports, "observe", return_value=(values, sample(), {})), \
+                patch.object(reports, "checks", return_value={"clock": False, "io": 0}), \
+                patch.object(time, "time", return_value=ORIGIN+30), patch.object(time, "monotonic", return_value=100):
+            collector.tick()
+        summary = config.read(self.runtime / reports.metrics.HEALTH_FILE)
+        self.assertEqual(summary, dict(stamp=100, time=ORIGIN+30, complete=True, warnings=2))
+        self.assertEqual(reports.report(1, self.root, self.runtime, now=ORIGIN+50)["warnings"],
+                         ["forecast", "clock"])
+
     def test_utc_rollover_persistence_gaps_and_restart(self):
         collector = reports.Collector(self.root, self.runtime)
         now = ORIGIN + DAY - 120

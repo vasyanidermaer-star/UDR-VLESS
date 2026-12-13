@@ -110,6 +110,22 @@ def scenario(parent):
         dns._sync(item, rules[item])
         after = [line for line in pbr.rule_snapshot(*item).splitlines() if dns.TAG in line]
         assert len(after) == len(rules[item]) and all(line.endswith("-j DROP") for line in after)
+    # The last pass has no usable channel. The blackhole and both DROP
+    # rules must still be present, including their order relative to UniFi.
+    pbr._routes(cfg, None, tunnels=names)
+    assert pbr.kill_switch(cfg, None, names) is True
+    for tool in ("iptables", "ip6tables"):
+        command = (tool, "-w", "3", "-t", "filter")
+        row = next(line for line in pbr.rule_snapshot(tool, "filter", "FORWARD").splitlines()
+                   if pbr.firewall_tag(cfg) in line and line.endswith("-j DROP"))
+        args = shlex.split(row)[2:]
+        pbr._run(*command, "-R", "FORWARD", "1", *args[:-1], "ACCEPT")
+        with netfilter.snapshots():
+            assert pbr.kill_switch(cfg, None, names) is False
+            pbr._firewall(cfg, None, tunnels=names)
+            assert pbr.kill_switch(cfg, None, names) is True
+    pbr._routes(cfg, None, remove=True, tunnels=names)
+    assert pbr.kill_switch(cfg, None, names) is False
     for item in dns.CHAINS:
         dns._sync(item, [])
     pbr._firewall(cfg, None, remove=True, tunnels=names)

@@ -69,6 +69,10 @@ def run(root):
             doc = json.loads(get(discovery))
             assert doc["components"]["p1_priority"]["command_topic"] == topic + "/cmd/1/wgclt2/priority"
             assert "reboot" not in doc["components"]
+            for key, platform in (("health", "sensor"), ("issues", "sensor"),
+                                  ("pprimary_kill_switch", "binary_sensor"), ("p1_kill_switch", "binary_sensor")):
+                assert doc["components"][key]["platform"] == platform
+                assert doc["components"][key]["value_template"] == "{{ value_json." + key + " }}"
             op.assert_not_called()
             publish("backup")
             for _ in range(50):

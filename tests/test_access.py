@@ -48,6 +48,26 @@ class AccessTest(unittest.TestCase):
             self.assertIsNone(self.auth.get(IP, session))
             self.assertEqual(self.auth.login(IP, "admin", PWD)[0], 200)
 
+    def test_expired_and_exhausted_enrollment_forgets_pending_material(self):
+        _, old = self.auth.login(IP, "admin", PWD)
+        with patch.object(access.time, "monotonic", return_value=access.time.monotonic()) as clock:
+            result = self.auth.change(old, "totp/begin", {"password": PWD})
+            session = self.auth.sessions[web_sessions.key(old)]
+            self.assertEqual((result["user"], result["expires_in"]), ("admin", 300))
+            self.assertIn("pending", session)
+            clock.return_value += 300
+            self.auth.refresh()
+            self.assertNotIn("pending", session)
+            with self.assertRaises(ValueError):
+                self.auth.change(old, "totp/finish", {"code": "000000"})
+            self.auth.change(old, "totp/begin", {"password": PWD})
+            for _ in range(5):
+                with self.assertRaises(ValueError):
+                    self.auth.change(old, "totp/finish", {"code": "invalid"})
+            self.auth.refresh()
+            self.assertNotIn("pending", session)
+            self.assertFalse((self.base / access.USERS).exists())
+
     def test_secondary_access_and_revocation(self):
         access.set_user("guest", "viewer", PWD, self.base)
         self.assertEqual((self.base / access.USERS).stat().st_mode & 0o777, 0o600)

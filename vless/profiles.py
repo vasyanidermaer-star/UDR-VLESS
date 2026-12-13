@@ -213,7 +213,7 @@ def status(directory=None, runtime=None):
         names = chain.names(profile, entry)
         active = state.get("active")
         fresh = (state.get("generation") == generation
-                 and 0 <= time.monotonic() - state.get("stamp", -1e9) < 30)
+                 and 0 <= time.monotonic() - state.get("stamp", -1e9) <= 25)
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
         result[profile]["active"] = (chain.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
@@ -223,6 +223,7 @@ def status(directory=None, runtime=None):
             ms = latency.get(name)
             timings[role] = ms if type(ms) in (int, float) and 0 <= ms < float("inf") else None
         result[profile]["latency_ms"] = timings
+        result[profile]["kill_switch"] = wan.protection(state) if fresh and entry["enabled"] else None
         result[profile]["active_ok"] = bool(state.get("pbr_ok") is True
                                             and timings.get(result[profile]["active"]) is not None)
         if fresh and entry["enabled"] and wan.leased(state):

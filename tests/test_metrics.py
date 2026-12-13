@@ -66,6 +66,48 @@ class TestMetrics(unittest.TestCase):
             config.save(run / "profile-1" / "state.json", state)
             self.assertFalse(metrics.snapshot(root, run)["profiles"]["1"]["ready"])
 
+    def test_kill_switch_and_health_cannot_stay_green_across_revisions_or_missing_readings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            settings = path / "config.json"
+            config.save(settings, dict(main="private-link", rail="wgclt1"))
+            now, wall = time.monotonic(), time.time()
+            data = dict(generation=settings.stat().st_mtime_ns, stamp=now, pbr_ok=True, active="vlmain",
+                        latency=dict(vlmain=105, vlbackup=400), kill_switch=True)
+            health = dict(complete=True, warnings=0, stamp=now, time=wall)
+
+            def read(**kwargs):
+                config.save(path / "state.json", dict(data, **kwargs))
+                return metrics.snapshot(path, path)
+
+            self.assertIsNone(read()["health"]["issues"])
+            config.save(path / metrics.HEALTH_FILE, health)
+            ok = read()
+            self.assertEqual(ok["health"], dict(complete=True, healthy=True, issues=0, status="ok"))
+            self.assertIn('udr_vless_kill_switch{profile="primary"} 1', metrics.prometheus(ok))
+            self.assertIn("udr_vless_issues 0", metrics.prometheus(ok))
+            self.assertEqual(read(kill_switch=False)["health"]["status"], "critical")
+            for changes in (dict(stamp=now-26), dict(generation=1), dict(kill_switch="yes"),
+                            dict(pbr_ok=False), dict(wan_until=now-5)):
+                state = read(**changes)
+                self.assertIsNone(state["profiles"]["primary"]["kill_switch"])
+                self.assertNotIn("udr_vless_kill_switch{", metrics.prometheus(state))
+                self.assertEqual(state["health"]["status"], "unknown")
+                self.assertIsNone(state["health"]["healthy"])
+            wan = read(active=None, wan_until=now+12)
+            self.assertIs(wan["profiles"]["primary"]["kill_switch"], False)
+            self.assertEqual(wan["health"], dict(complete=True, healthy=False, issues=1, status="critical"))
+            down = read(active=None, latency={})
+            self.assertIs(down["profiles"]["primary"]["kill_switch"], True)
+            self.assertEqual(down["health"]["issues"], 2)
+            self.assertEqual(down["health"]["status"], "critical")
+            config.save(path / metrics.HEALTH_FILE, dict(health, warnings=2, complete=False))
+            self.assertEqual(read(latency=dict(vlmain=250))["health"],
+                             dict(complete=False, healthy=False, issues=3, status="warning"))
+            for changes in (dict(stamp=now+90), dict(time=wall-152), dict(warnings=True), dict(warnings=-1)):
+                config.save(path / metrics.HEALTH_FILE, dict(health, **changes))
+                self.assertEqual(read()["health"], dict(complete=False, healthy=None, issues=None, status="unknown"))
+
     def test_secondary_sampler_reads_secondary_interfaces(self):
         names, _ = profiles.layout("1")
         with patch.object(telemetry, "interface", return_value=(2, 100, 200)) as interface, \

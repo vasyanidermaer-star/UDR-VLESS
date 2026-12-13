@@ -22,9 +22,10 @@ def settings(**overrides):
 
 def snapshot():
     channel = dict(up=True, latency_seconds=.126, probe_loss_ratio=.05, rx_bps=1200, tx_bps=800)
-    profile = dict(rail="wgclt1", enabled=True, active="backup", temporary_priority=None,
+    profile = dict(rail="wgclt1", enabled=True, active="backup", ready=True, kill_switch=True, temporary_priority=None,
                    channels={"main": channel, "backup": channel})
-    return dict(profiles={"primary": profile, "1": dict(profile, rail="wgclt2")}, host={"cpu_ratio": .485})
+    return dict(profiles={"primary": profile, "1": dict(profile, rail="wgclt2")}, host={"cpu_ratio": .485},
+                health=dict(status="ok", issues=0))
 
 
 class MqttTest(unittest.TestCase):
@@ -74,8 +75,8 @@ class MqttTest(unittest.TestCase):
         cfg = settings(node="a" * 23, reboot=True)
         discovery, values, commands = mqtt.message(cfg, sample)
         topic, config_topic = mqtt.topics(cfg["node"])
-        self.assertEqual(len(discovery["components"]), 465)
-        self.assertEqual(len(values), 392)
+        self.assertEqual(len(discovery["components"]), 476)
+        self.assertEqual(len(values), 403)
         self.assertEqual(len(commands), 226)
         self.assertEqual(discovery["state_topic"], topic + "/state")
         self.assertTrue(all("state_topic" not in spec for spec in discovery["components"].values()))
@@ -161,9 +162,27 @@ class MqttTest(unittest.TestCase):
                     wire.publish_config(left, "topic", b"data", 261)
                 wire.receive(right)
 
+    def test_stale_guard_and_channel_do_not_imply_a_working_connection(self):
+        sample = snapshot()
+        sample["health"] = {"status": "unknown", "issues": None}
+        sample["profiles"]["primary"].update(ready=False)
+        sample["profiles"]["1"].update(kill_switch=False)
+        discovery, values, commands = mqtt.message(settings(control=False), sample)
+        self.assertEqual(values["health"], "unknown")
+        self.assertIsNone(values["issues"])
+        self.assertEqual(values["pprimary_active"], "unknown")
+        for key in ("pprimary_kill_switch", "pprimary_up", "pprimary_main_up"):
+            self.assertIsNone(values[key])
+            self.assertEqual(discovery["components"][key]["platform"], "binary_sensor")
+        self.assertEqual(values["p1_kill_switch"], "OFF")
+        self.assertFalse(commands)
+
     def test_discovery_no_keys_or_unknown_actions(self):
         discovery, values, commands = mqtt.message(settings(), snapshot())
         self.assertEqual(values["cpu_ratio"], 48.5)
+        self.assertEqual(values["pprimary_kill_switch"], "ON")
+        self.assertEqual(values["health"], "ok")
+        self.assertEqual(values["issues"], 0)
         self.assertEqual(values["p1_backup_latency"], 126)
         self.assertEqual(values["pprimary_main_loss"], 5)
         self.assertEqual(values["p1_priority"], "auto")

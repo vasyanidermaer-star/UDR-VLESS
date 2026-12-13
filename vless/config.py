@@ -434,6 +434,7 @@ def status(directory=BASE, runtime=RUN):
                routing_status=state.get("routing") if fresh else None)
     from . import wan, chain
     out["emergency_wan"] = fresh and wan.leased(state)
+    out["kill_switch"] = wan.protection(state) if fresh else None
     if cfg.get("single"):
         out["single"] = True
         out["backup"] = {"host": None, "mtu": mtu_for(cfg, "backup"), "ok": None}

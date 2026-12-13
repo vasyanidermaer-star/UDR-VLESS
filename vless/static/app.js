@@ -331,6 +331,18 @@ function openChannelTest(id, role) {
   el("tool-kind").focus();
 }
 
+function protectionText(profile) {
+  if (profile.emergency_wan) return "Kill Switch · аварийный WAN";
+  if (profile.kill_switch === true) return "Kill Switch · проверен";
+  if (profile.kill_switch === false) return "Kill Switch · сбой";
+  return "Kill Switch · нет данных";
+}
+
+function showProtection(node, profile) {
+  node.textContent = profile.rail ? protectionText(profile) : "";
+  node.dataset.ok = profile.emergency_wan ? "false" : String(profile.kill_switch ?? "");
+}
+
 function showOtherProfiles(targets) {
   const panel = el("other-profiles"), content = el("other-routes");
   const rows = Object.entries(targets).filter(([, row]) => row.enabled);
@@ -349,6 +361,8 @@ function showOtherProfiles(targets) {
       heading.textContent = "Профиль " + id + " · " + row.rail;
       const active = document.createElement("span");
       active.className = "state";
+      const guard = document.createElement("small");
+      guard.className = "guard";
       const links = document.createElement("div");
       links.className = "route-latency";
       for (const role of row.roles || ["main", "backup"]) {
@@ -360,13 +374,14 @@ function showOtherProfiles(targets) {
         button.title = "Открыть диагностику канала";
         links.append(button);
       }
-      section.append(heading, active, links);
+      section.append(heading, active, guard, links);
       return section;
     }));
   }
   rows.forEach(([, row], i) => {
     const section = content.children[i];
     const state = section.querySelector(".state");
+    showProtection(section.querySelector(".guard"), row);
     state.dataset.ok = Boolean(row.active_ok && !row.emergency_wan);
     state.textContent = row.emergency_wan ? "WAN без VLESS" : !row.active ? "Нет канала" :
       (row.active_ok ? names[row.active] : "Требуется проверка");
@@ -1873,6 +1888,7 @@ function display(data) {
   el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без VLESS" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
   el("active").dataset.ok = setup ? "" : Boolean(current && data[current]?.ok && !data.emergency_wan);
   el("rail").textContent = data.rail || "—";
+  showProtection(el("primary-guard"), data);
   el("wan").textContent = data.wan || "—";
   el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
   for (const [key, card] of Object.entries(channels)) {
@@ -2715,11 +2731,55 @@ function clearApiToken() {
   el("api-token-secret").textContent = "";
   el("api-token-output").hidden = true;
 }
+let accessGeneration = 0, refreshAccess = false, enrollmentExpiry;
+function hideEnrollment() {
+  const canvas = el("factor-qr");
+  canvas.hidden = el("factor-secret").hidden = true;
+  canvas.width = canvas.width; // Reset the bitmap, including the backing pixels.
+  el("factor-key").textContent = "";
+}
+function endEnrollment() {
+  clearTimeout(enrollmentExpiry);
+  hideEnrollment();
+  if (!el("factor-finish").hidden) {
+    el("factor-finish").hidden = el("factor-code-wrap").hidden = true;
+    el("factor-code").value = "";
+  }
+}
+function beginEnrollment(updated, started) {
+  endEnrollment();
+  const remaining = Math.min(300, updated.expires_in || 300) * 1000 - (performance.now() - started);
+  if (!(remaining > 0)) throw new Error("Начните подключение TOTP заново.");
+  const canvas = el("factor-qr");
+  try {
+    const grid = totpMatrix(updated.user, updated.secret);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#000";
+    for (let y=0; y<grid.length; y++) for (let x=0; x<grid.length; x++) {
+      if (grid[y][x]) ctx.fillRect(5*(x+4), 5*(y+4), 5, 5);
+    }
+    canvas.hidden = false;
+  } catch {
+    // Manual enrollment remains available without Canvas support.
+    hideEnrollment();
+  }
+  el("factor-secret").hidden = el("factor-code-wrap").hidden = el("factor-finish").hidden = false;
+  el("factor-key").textContent = updated.secret;
+  el("factor-code").focus({preventScroll:true});
+  enrollmentExpiry = setTimeout(() => {
+    endEnrollment();
+    el("access-result").textContent = "Начните подключение TOTP заново.";
+  }, remaining);
+}
 function clearAccessInputs() {
   clearApiToken();
   for (const id of ["factor-code", "access-password", "access-new", "access-repeat"]) el(id).value = "";
 }
 function resetAccess() {
+  accessGeneration++;
+  endEnrollment();
   clearAccessInputs();
   operatorEntries = {};
   el("access-panel").open = false;
@@ -2738,11 +2798,11 @@ function resetAccess() {
 async function showLimited(state) {
   const view = await api("profiles");
   if (!view) return;
-  operatorEntries = {primary:{rail:state.rail, temporary_priority:state.temporary_priority, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
+  operatorEntries = {primary:{rail:state.rail, kill_switch:state.kill_switch, temporary_priority:state.temporary_priority, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
   el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " +
-    (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала") +
+    (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала") + " · " + protectionText(item) +
     (item.temporary_priority?.until_failure ? " · ручной выбор до отказа" : "")).join("\n");
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
@@ -2791,9 +2851,8 @@ function showAccounts(data) {
   el("cert-host-wrap").hidden = el("cert-mode").value === "local";
   el("factor-begin").hidden = data.totp;
   el("factor-disable").hidden = !data.totp;
+  endEnrollment();
   el("factor-code-wrap").hidden = !data.totp;
-  el("factor-secret").hidden = el("factor-finish").hidden = true;
-  el("factor-key").textContent = "";
   el("user-list").replaceChildren(...data.users.filter(row => row.role !== "admin").map(row =>
     accountLine([row.name,roleNames[row.role],row.totp ? "TOTP" : ""].filter(Boolean).join(" · "), "Удалить", () => {
       if (confirm("Удалить пользователя " + row.name + "?")) changeAccess("users/remove", {name:row.name});
@@ -2809,8 +2868,14 @@ function showAccounts(data) {
       "Завершить", row.current ? null : () => changeAccess("session/revoke", {id:row.id}))));
 }
 async function changeAccess(action = "", data = {}) {
-  if (accessBusy) return;
+  if (accessBusy) {
+    if (!action) refreshAccess = true;
+    return;
+  }
   accessBusy = true;
+  const generation = accessGeneration, started = performance.now();
+  const visible = () => generation === accessGeneration && token && el("access-panel").open;
+  if (action && action !== "totp/finish") endEnrollment();
   const result = el("access-result");
   result.textContent = "";
   if (action && !["totp/finish","session/revoke"].includes(action)) data.password = el("access-password").value;
@@ -2820,7 +2885,7 @@ async function changeAccess(action = "", data = {}) {
     if (action) {
       const updated = await api(action, data);
       if (!updated) return;
-      if (action === "tokens/issue" && updated.token && token && el("access-panel").open) {
+      if (action === "tokens/issue" && updated.token && visible()) {
         el("api-token-secret").textContent = updated.token;
         el("api-token-output").hidden = false;
         el("api-token-scope").value = "read";
@@ -2835,21 +2900,35 @@ async function changeAccess(action = "", data = {}) {
           "Настройки TOTP изменены. Войдите заново со следующим кодом, если он включён.");
         return;
       }
-      if (updated.secret) {
-        el("factor-secret").hidden = el("factor-code-wrap").hidden = el("factor-finish").hidden = false;
-        el("factor-key").textContent = updated.secret; el("factor-code").focus(); return;
+      if (!visible()) return;
+      if (action === "totp/begin" && updated.secret) {
+        beginEnrollment(updated, started);
+        return;
       }
       result.textContent = "Сохранено.";
     }
     const view = await api("access");
-    if (view) showAccounts(view);
-  } catch (error) { result.textContent = error.message; }
-  finally { accessBusy = false; }
+    if (view && visible()) showAccounts(view);
+  } catch (error) { if (visible()) result.textContent = error.message; }
+  finally {
+    accessBusy = false;
+    if (refreshAccess) {
+      refreshAccess = false;
+      if (el("access-panel").open && token) changeAccess();
+    }
+  }
 }
+function clearAccessSecrets() {
+  accessGeneration++;
+  clearAccessInputs();
+  endEnrollment();
+}
+el("factor-hide").onclick = hideEnrollment;
 el("access-panel").ontoggle = () => {
   if (el("access-panel").open) changeAccess();
-  else {clearAccessInputs(); el("factor-key").textContent = "";}
+  else clearAccessSecrets();
 };
+window.addEventListener("pagehide", clearAccessSecrets);
 el("api-token-hide").onclick = clearApiToken;
 el("api-token-issue").onclick = () => {
   const scope = el("api-token-scope").value;

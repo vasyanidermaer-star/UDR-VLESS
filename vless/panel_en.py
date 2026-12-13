@@ -1,6 +1,14 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Kill Switch · проверен": "Kill Switch · verified",
+    "Kill Switch · сбой": "Kill Switch · failed",
+    "Kill Switch · нет данных": "Kill Switch · unknown",
+    "Kill Switch · аварийный WAN": "Kill Switch · emergency WAN",
+    "Отсканируйте QR-код в приложении-аутентификаторе или введите ключ вручную. Не передавайте их другим людям. Подтвердите код в течение пяти минут.": "Scan the QR code in your authenticator app or enter the key manually. Keep both private. Confirm the code within five minutes.",
+    "QR-код для подключения TOTP": "TOTP enrollment QR code",
+    "Скрыть QR-код и ключ": "Hide QR code and key",
+    "Начните подключение TOTP заново.": "Restart TOTP enrollment.",
     "Эта подсеть уже привязана к другому интерфейсу. Проверьте запись перед заменой.": "This subnet is bound to another interface. Check the entry before replacing it.",
     "Привязка добавлена в форму. Сохраните изменения для применения.": "Binding added to the form. Save the changes to apply it.",
     "Обход TSO IPv4 на LAN ·": "Wired LAN IPv4 TSO workaround ·",
@@ -212,7 +220,6 @@ UI = {
     "Ваш текущий пароль для изменения доступа": "Your current password to change access settings",
     "Подключить TOTP": "Set up TOTP",
     "Отключить TOTP": "Disable TOTP",
-    "Добавьте этот секрет в приложение-аутентификатор. Не передавайте его другим людям. Подтвердите код в течение пяти минут.": "Add this secret to your authenticator app. Keep it private. Confirm the code within five minutes.",
     "Одноразовый код": "One-time code",
     "Подтвердить код": "Confirm code",
     "Дополнительные пользователи": "Additional users",

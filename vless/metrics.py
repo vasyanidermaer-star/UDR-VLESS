@@ -10,10 +10,16 @@ import time
 from . import chain, config, profiles, wan
 
 TOKEN_FILE = "metrics.auth"
+HEALTH_FILE = "router-health.json"
+_HEALTH = (
+    ("healthy", "healthy", "All monitored checks and enabled channels are healthy."),
+    ("issues", "issues", "Current observed system, channel and protection issues."),
+)
 _BEARER = re.compile(r"(?i:Bearer) ([A-Za-z0-9_-]{43})")
 _PROFILE = (
     ("enabled", "profile_enabled", "Profile configured and enabled."),
     ("ready", "profile_ready", "Profile has a current worker snapshot."),
+    ("kill_switch", "kill_switch", "IPv4 blackhole and marked IPv4 and IPv6 forwarding guards verified."),
     ("ipv6_active", "ipv6_active", "Selected VLESS channel forwards marked IPv6."),
     ("emergency_wan", "emergency_wan", "Profile has a temporary direct WAN route."),
 )
@@ -126,6 +132,7 @@ def _profile(enabled, state, names):
         }
     ipv6_active = bool(enabled and active in names and _row(state.get("ipv6")).get("active") == active)
     return {"enabled": enabled, "ready": bool(state), "ipv6_active": ipv6_active, "emergency_wan": bool(enabled and wan.leased(state)),
+            "kill_switch": wan.protection(state) if enabled else None,
             "active": next((role for role, row in channels.items() if row["active"]), None),
             "channels": channels}
 
@@ -136,6 +143,42 @@ def primary_state(directory, runtime):
     generation = _version(path)
     entry = _row(config.read(path, {}))
     return entry, _state(path, generation, runtime) if entry.get("main") else {}
+
+
+def _health(runtime, rows):
+    """Merge the collector's small, bounded summary with current per-profile readings."""
+    try:
+        sample = _row(config.read(runtime / HEALTH_FILE, {}))
+    except (OSError, ValueError, RecursionError):
+        sample = {}
+    stamp, wall = _number(sample.get("stamp")), _number(sample.get("time"))
+    count = sample.get("warnings")
+    fresh = (stamp is not None and 0 <= time.monotonic() - stamp <= 150
+             and wall is not None and 0 <= time.time() - wall <= 150
+             and type(count) is int and 0 <= count <= 64)
+    issues = count if fresh else 0
+    complete = fresh and sample.get("complete") is True
+    enabled = [row for row in rows.values() if row["enabled"]]
+    critical = False
+    for row in enabled:
+        if not row["ready"]:
+            complete = False
+            continue
+        if row["kill_switch"] is None:
+            complete = False
+        elif row["kill_switch"] is False:
+            issues += 1
+            critical = True
+        failed = sum(not ch["up"] for ch in row["channels"].values())
+        issues += failed
+        if not row["active"]:
+            critical = True
+            if not failed and not row["emergency_wan"]:
+                issues += 1
+    complete = bool(enabled and complete)
+    status = "critical" if critical else "warning" if issues else "ok" if complete else "unknown"
+    return {"status": status, "complete": complete, "healthy": status == "ok" if status != "unknown" else None,
+            "issues": issues if issues or complete else None}
 
 
 def snapshot(directory=config.BASE, runtime=config.RUN):
@@ -152,7 +195,7 @@ def snapshot(directory=config.BASE, runtime=config.RUN):
         if not host:
             host = _row(state.get("telemetry"))
     memory = _row(host.get("memory"))
-    return {"profiles": result, "host": {
+    return {"profiles": result, "health": _health(runtime, result), "host": {
         "cpu_ratio": _number(host.get("cpu"), 100),
         "memory_total_bytes": _number(memory.get("total")),
         "memory_used_bytes": _number(memory.get("used")),
@@ -166,6 +209,7 @@ def snapshot(directory=config.BASE, runtime=config.RUN):
 def prometheus(data):
     rows = {
         _HOST: [("", data["host"])],
+        _HEALTH: [("", data["health"])],
         _PROFILE: [(f'{{profile="{profile}"}}', row) for profile, row in data["profiles"].items()],
         _CHANNEL: [(f'{{profile="{profile}",role="{role}"}}', channel)
                    for profile, row in data["profiles"].items()

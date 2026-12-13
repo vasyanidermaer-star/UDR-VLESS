@@ -15,6 +15,7 @@ from . import transfer, chain, vps, config, diagnostics, bench, tool_control, ro
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
            "/portable.js": ("portable.js", "text/javascript"),
+           "/totp.js": ("totp.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
@@ -60,7 +61,7 @@ def verify_password(directory, password):
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "single",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "kill_switch", "single",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in chain.ROLES:
@@ -296,7 +297,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
                 targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
-                                                          "emergency_wan", "latency_ms") if k in row}
+                                                          "emergency_wan", "kill_switch", "latency_ms") if k in row}
                            for slot, row in profiles.status(server.directory).items() if row["enabled"]}
                 return self.reply(200, dict(server.tool_job, targets=targets))
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
