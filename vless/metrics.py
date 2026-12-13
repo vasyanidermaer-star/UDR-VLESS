@@ -26,7 +26,8 @@ _PROFILE = (
 _CHANNEL = (
     ("active", "channel_active", "Channel selected for routing."),
     ("up", "channel_up", "Channel passed the latest health probe."),
-    ("latency_seconds", "channel_latency_seconds", "Health probe latency in seconds."),
+    ("latency_seconds", "channel_latency_seconds", "Last successful HTTPS target latency in seconds."),
+    ("probe_duration_seconds", "channel_probe_duration_seconds", "Last HTTPS check including failed targets, in seconds."),
     ("probe_loss_ratio", "channel_probe_loss_ratio", "Fraction of failed HTTPS checks in the current window."),
     ("probe_failure_streak", "channel_probe_failure_streak", "Consecutive failed channel checks."),
     ("probe_samples", "channel_probe_samples", "Actual HTTPS checks in the current window."),
@@ -40,6 +41,9 @@ _CHANNEL = (
     ("rx_bps", "channel_receive_bits_per_second", "Tunnel receive rate in bits per second."),
     ("tx_bps", "channel_transmit_bits_per_second", "Tunnel transmit rate in bits per second."),
     ("rss_bytes", "channel_process_resident_memory_bytes", "Resident memory of the Xray process in bytes."),
+    ("memory_limit_bytes", "channel_memory_limit_bytes", "Verified cgroup memory limit for this Xray in bytes."),
+    ("memory_current_bytes", "channel_memory_current_bytes", "Memory charged to this Xray cgroup in bytes."),
+    ("oom_kills", "channel_oom_kills_total", "OOM kills in this Xray cgroup.", "counter"),
     ("cpu_ratio", "channel_process_cpu_ratio", "Xray CPU usage as a fraction of one logical CPU."),
 )
 _HOST = (
@@ -125,9 +129,11 @@ def _profile(enabled, state, names):
             "active": active == name,
             "up": latency is not None,
             "latency_seconds": latency,
+            "probe_duration_seconds": _number(quality.get("last_total_ms"), 1000),
             "mtu_bytes": _number(_row(state.get("mtu_actual")).get(name)),
             **{key: _number(row.get(key)) for key in ("rx_bytes", "tx_bytes", "rx_bps", "tx_bps")},
             "rss_bytes": _number(row.get("rss")),
+            **{key: _number(row.get(key)) for key in ("memory_limit_bytes", "memory_current_bytes", "oom_kills")},
             "cpu_ratio": _number(row.get("cpu"), 100),
         }
     ipv6_active = bool(enabled and active in names and _row(state.get("ipv6")).get("active") == active)

@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from . import bench, chain, config, diagnostics, monitor, pbr, profiles, wantrace
+from . import bench, chain, config, diagnostics, pbr, profiles, wantrace
 
 SITE = "translate.google.com"
 MAX_PAGE = 2 * bench.MIB
@@ -58,7 +58,7 @@ def _tcp(wan):
 
 def ping(role, profile, count=3):
     config.integer(count, 1, 10, "Число проб")
-    samples = []
+    samples, attempts = [], []
     if role == "wan":
         path, _ = diagnostics.locations(profile)
         cfg = config.read(path) if profile == "primary" else profiles.read_registry(config.BASE).get(profile, {})
@@ -79,10 +79,18 @@ def ping(role, profile, count=3):
         if role == "wan":
             samples.append(diagnostics.safe(_icmp if method == "icmp" else _tcp, name))
         else:
-            samples.append(monitor.probe(name))
+            details = diagnostics.probe_details(name)
+            attempts.append(details)
+            samples.append(details["https_ms"])
             _identity(name, before)
     good = [ms for ms in samples if ms is not None]
-    return dict(profile=profile, role=role, method=method, samples_ms=samples,
+    detail = {}
+    if attempts:
+        elapsed = [a["https_total_ms"] for a in attempts]
+        detail = dict(samples_total_ms=elapsed, failed_stages=[a["failed_stages"] for a in attempts],
+                      median_total_ms=statistics.median(elapsed),
+                      fallbacks=sum(1 for a in attempts if a["failed_stages"] and a["https_ms"] is not None))
+    return dict(profile=profile, role=role, method=method, samples_ms=samples, **detail,
                 ok=len(good) == count, received=len(good),
                 median_ms=statistics.median(good) if good else None,
                 failed_pct=round(100 * (count - len(good)) / count, 1))

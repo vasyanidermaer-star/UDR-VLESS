@@ -18,6 +18,7 @@ ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
+MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67")
 sys.path.insert(0,str(ROOT))
 from vless import config, upgrade, core, profiles, updates
 from test_config import CFG, MAIN, BACKUP
@@ -69,7 +70,7 @@ def run():
                     mtu=1400,mtu_main=1380,mtu_backup=1450,recover=123,preferred="backup",
                     dns={"router":True,"mode":"doh"},routing={"mode":"geoip","countries":"cn","native_scope":"full"},
                     extra_future_field={"preserve":True}))
-        if OLD_VERSION == "1.6.0-rc.65":
+        if MULTI_PROFILE:
             # Validate every TUN on both rails, including an extra standby that
             # never participates in the primary pair's ordinary checks.
             secondary = dict(rail="wgclt1", table=178, mark="0x21640000/0x3ffe0000", wan="eth3",
@@ -134,6 +135,10 @@ p.write_text(json.dumps(s))
         state=tmp/"systemd.json"
         state.write_text(json.dumps({"udr-vless":True,"udr-vless-web":True}))
         env=dict(os.environ,XRAY_ZIP=str(ZIP),MOCK_SYSTEMD=str(state),MOCK_BASE=str(base),MOCK_NEW_VERSION=NEW_VERSION)
+        def verify_units(source):
+            for expected in (source / "systemd").glob("*.service"):
+                assert (units / expected.name).read_bytes() == expected.read_bytes(), expected.name
+
         # Deliberately fail first, then execute a normal upgrade. Both
         # transactions must retain the exact old password and settings.
         fail=subprocess.run(["bash",str(kit/"install.sh"),"--update"],
@@ -141,10 +146,12 @@ p.write_text(json.dumps(s))
         assert fail.returncode!=0,fail.stdout
         assert "start udr-vless-web" in state.with_suffix(".log").read_text().splitlines(), fail.stderr
         assert (base/"app"/"VERSION").read_text().strip()==OLD_VERSION,fail.stderr
+        verify_units(OLD)
         assert upgrade.signature(base)==before
         password_login(base/"app",base)
         result=command(["bash",kit/"install.sh","--update"],env=env)
         assert (base/"app"/"VERSION").read_text().strip()==NEW_VERSION,result.stdout
+        verify_units(ROOT)
         assert upgrade.signature(base)==before
         assert (base/"custom.conf").read_text()=="keep"
         assert json.loads(state.read_text())=={"udr-vless":True,"udr-vless-web":True}
@@ -179,7 +186,7 @@ p.write_text(json.dumps(s))
             assert log.read_bytes()==operations
             assert upgrade.signature(base)==before
             (base/name).unlink()
-        if OLD_VERSION == "1.6.0-rc.65":
+        if MULTI_PROFILE:
             # Refuse a table collision before either service is stopped.
             path = base / profiles.REGISTRY
             original = path.read_bytes()
@@ -193,7 +200,7 @@ p.write_text(json.dumps(s))
             path.write_bytes(original)
             assert upgrade.signature(base) == before
             print("Two profiles, extra standby and refusal of a conflicting PBR table verified")
-        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39", "1.6.0-rc.55", "1.6.0-rc.65"):
+        if MULTI_PROFILE or OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39", "1.6.0-rc.55"):
             # Use only the temporary service executable, including during local
             # rollback. No host systemd or external downloads are needed.
             from unittest.mock import patch
@@ -224,6 +231,7 @@ p.write_text(json.dumps(s))
                     print("Incompatible binding stopped rollback before any service call")
                 restored=updates.run("rollback",sha256=old["sha256"],base=base,units=units)
             assert restored["version"]==OLD_VERSION
+            verify_units(OLD)
             assert upgrade.signature(base)==before
             assert json.loads(state.read_text())=={"udr-vless":False,"udr-vless-web":False}
             password_login(base/"app",base)

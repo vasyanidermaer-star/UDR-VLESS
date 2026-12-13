@@ -95,10 +95,26 @@ def scenario():
         state = root / "run/profile-1/state.json"
         names, _ = profiles.layout("1")
 
-        def wait_active(expected, reason=None):
-            deadline = time.monotonic() + 15
+        def wait_active(expected, reason=None, *, keep=None):
+            started = time.monotonic()
+            deadline = started + 15
+            status, cooldown = {}, 0
             while time.monotonic() < deadline and process.poll() is None:
                 status = config.read(state, {})
+                if keep is not None:
+                    assert status["active"] in (keep, expected) and status["kill_switch"] and status["pbr_ok"]
+                # A failed standby can be between scheduled probes. Allow at
+                # most one observed backoff before the normal recovery window.
+                # Never extend a deadline for a hard failover or manual change.
+                if (reason == "preferred" and status.get("generation") == registry.stat().st_mtime_ns
+                        and not cooldown and status.get("active") != expected):
+                    cooldown = status.get("quality", {}).get(expected, {}).get("retry_in", 0)
+                    assert 0 <= cooldown <= 60
+                    if cooldown:
+                        assert status["failure_streak"][expected] >= 12
+                        deadline += cooldown
+                        print("Recovering", expected, "after scheduled retry", cooldown, "s",
+                              "failures", status["failure_streak"][expected], flush=True)
                 if (status and status.get("generation") == registry.stat().st_mtime_ns
                         and status["active"] == expected):
                     if reason is not None:
@@ -108,9 +124,12 @@ def scenario():
                         assert selftest._lookup(ROUTE, expected)
                         snapshot = selftest._firewall_snapshot()
                         assert all(selftest._firewall_checks(ROUTE, expected, names, snapshot).values())
+                    if cooldown:
+                        print("Verified route after", round(time.monotonic() - started, 1), "s", flush=True)
                     return
                 time.sleep(0.1)
-            raise RuntimeError(f"No observable route to {expected!r}")
+            observed = {key: status.get(key) for key in ("active", "failure_streak", "quality", "pbr_ok")}
+            raise RuntimeError(f"No observable route to {expected!r} ({reason}) {observed}")
 
         try:
             wait_active(names[0])
@@ -238,10 +257,23 @@ def scenario():
             assert not (state.parent / "vlr1e2.json").exists()
             (root / "fail-backup").unlink()
             wait_active(pair[1], "preferred")
-            # Failed processes are deliberately recycled after 12 failed probes.
-            # Test hot removal independently, with both channels healthy.
+            # Wait for the real recycle/backoff, instead of assuming the ARM
+            # worker ran exactly twelve times during channel edits above.
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                check = config.read(state)
+                assert check["active"] == pair[1] and check["pbr_ok"] and check["kill_switch"]
+                if check["quality"][pair[0]]["retry_in"] > 0:
+                    assert check["failure_streak"][pair[0]] >= 12
+                    assert check["pids"].get(pair[0]) != original_pids[pair[0]]
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Standby did not enter the expected retry interval")
+            # A recovered process needs its scheduled probe and the configured
+            # recovery delay. The healthy route must stay in service meanwhile.
             (root / "fail-main").unlink()
-            wait_active(pair[0], "preferred")
+            wait_active(pair[0], "preferred", keep=pair[1])
             after_recovery = config.read(state)["pids"]
             assert after_recovery[pair[0]] != original_pids[pair[0]]
             extend("remove", role="extra1")

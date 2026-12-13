@@ -142,7 +142,7 @@ class QualityWindowTest(unittest.TestCase):
         windows = {name: monitor.ProbeWindow() for name in (MAIN, BACKUP)}
         tunnels = {name: Mock() for name in windows}
         for tunnel in tunnels.values():
-            tunnel.measure.return_value = (40, [])
+            tunnel.measure.return_value = (40, [], 40)
         for i in range(24):
             windows[BACKUP].observe(i * 5, None, ["tcp_connect"])
             if i + 1 in (12, 18, 24):
@@ -156,10 +156,10 @@ class QualityWindowTest(unittest.TestCase):
             self.assertIsNone(latencies[BACKUP])
             self.assertEqual(windows[BACKUP].failed, 24)
             tunnels[BACKUP].measure.assert_not_called()
-            tunnels[MAIN].measure.return_value = (None, ["tls_handshake"])
+            tunnels[MAIN].measure.return_value = (None, ["tls_handshake"], 2000)
             self.assertEqual(check(125)[0][BACKUP], 40)
             self.assertEqual(windows[BACKUP].failed, 0)
-            tunnels[MAIN].measure.return_value = (40, [])
+            tunnels[MAIN].measure.return_value = (40, [], 40)
             windows[BACKUP].retry_at = 200
             self.assertEqual(check(130, force=True)[2], {MAIN, BACKUP})
 
@@ -341,7 +341,7 @@ class ProbeTest(unittest.TestCase):
         tunnel = monitor.Tunnel(MAIN)
         with patch.object(tunnel, "ensure", side_effect=RuntimeError("test")), \
                 patch.object(monitor, "probe_result") as probe, patch("builtins.print"):
-            self.assertEqual(tunnel.measure({}), (None, ["tunnel_setup"]))
+            self.assertEqual(tunnel.measure({}), (None, ["tunnel_setup"], None))
         probe.assert_not_called()
 
 

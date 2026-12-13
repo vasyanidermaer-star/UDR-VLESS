@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import xray_worker, events, restart, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
@@ -34,11 +34,12 @@ class ProbeWindow:
         self.failed = 0
         self.retry_at = 0
         self.failures = []
-        self.observed_ms = self.received = None
+        self.observed_ms = self.last_total_ms = self.received = None
         self.skipped = 0
         self.errors = deque(maxlen=20)
 
-    def observe(self, now, ms, failures):
+    def observe(self, now, ms, failures, elapsed=None):
+        self.last_total_ms = elapsed
         self.failures = failures
         self.samples.append((now, ms is None))
         self.check_count += 1
@@ -73,6 +74,10 @@ class ProbeWindow:
         data["stages"] = dict(Counter(stage for t, stages, failed in self.errors
                                      if failed and now - t <= 120 for stage in stages))
         data["fallbacks"] = sum(bool(stages) and not failed for t, stages, failed in self.errors if now - t <= 120)
+        data["fallback_stages"] = dict(Counter(stage for t, stages, failed in self.errors
+                                                if not failed and now - t <= 120 for stage in stages))
+        data["last_total_ms"] = self.last_total_ms if self.samples else None
+        data["last_fallback"] = bool(self.samples and self.failures and self.observed_ms is not None)
         return data
 
     def can_defer(self, now, current, minimum, age):
@@ -90,6 +95,7 @@ class ProbeWindow:
 
 def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60):
     latency = dict.fromkeys(tunnels)
+    elapsed = {}
     failures = {name: window.failures for name, window in windows.items()}
     deferred = None
     if rx_min and active and not force:
@@ -102,16 +108,16 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, r
             if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
     for name in tunnels:
         if name in jobs:
-            latency[name], failures[name] = jobs[name].result()
+            latency[name], failures[name], elapsed[name] = jobs[name].result()
     # Do not let a backoff postpone a hard failover, even for one cycle.
     if active and latency[active] is None:
         early = {name: pool.submit(tunnels[name].measure, configs[name])
                  for name in tunnels.keys() - jobs.keys()}
         jobs.update(early)
         for name, result in early.items():
-            latency[name], failures[name] = result.result()
+            latency[name], failures[name], elapsed[name] = result.result()
     for name in jobs:
-        windows[name].observe(now, latency[name], failures[name])
+        windows[name].observe(now, latency[name], failures[name], elapsed[name])
     if rx_min and active:
         # Sample after the request so its bytes do not count as real traffic.
         value = tunnels[active].received(configs[active])
@@ -316,6 +322,14 @@ def probe_result(name):
     return None, failures
 
 
+def timed_probe(name):
+    """Time both targets together, leaving the failover latency signal unchanged."""
+    start = time.monotonic_ns()
+    ms, stages = probe_result(name)
+    elapsed = round((time.monotonic_ns() - start) / 1_000_000)
+    return ms, stages, max(1, ms or 0, elapsed)
+
+
 def probe(name):
     return probe_result(name)[0]
 
@@ -350,7 +364,7 @@ class Tunnel:
             raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
         path = self.runtime / (self.name + ".json")
         save(path, config)
-        self.child = subprocess.Popen([str(BASE / "xray"), "run", "-c", str(path)],
+        self.child = subprocess.Popen(xray_worker.command(BASE / "xray", path),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       stdin=subprocess.DEVNULL)
         try:
@@ -397,8 +411,8 @@ class Tunnel:
             self.ensure(config)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
-            return None, ["tunnel_setup"]
-        return probe_result(self.name)
+            return None, ["tunnel_setup"], None
+        return timed_probe(self.name)
 
 
 def refresh(servers, ips, followed=False):

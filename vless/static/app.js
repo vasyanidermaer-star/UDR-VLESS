@@ -481,7 +481,9 @@ function showMetrics(data) {
   for (const name of primaryRoles(data).map(key => devices[key])) {
     const row = t?.channels?.[name] || {}, points = t?.series || [];
     el(name+"-rates").textContent = "RX " + mbps(row.rx_bps) + " · TX " + mbps(row.tx_bps) +
-      "\nXray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss);
+      "\nXray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss) +
+      (row.memory_limit_bytes ? "\ncgroup · " + mibText(row.memory_current_bytes) + " / " +
+        mibText(row.memory_limit_bytes) + (row.oom_kills ? " · OOM × " + row.oom_kills : "") : "");
     const values = points.flatMap(p => ["rx_bps","tx_bps"].map(k => p.channels?.[name]?.[k])).filter(Number.isFinite);
     const maximum = Math.max(1000000, ...values);
     for (const [key,suffix] of [["rx_bps","rx"],["tx_bps","tx"]]) {
@@ -551,6 +553,17 @@ function toolButtons() {
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
     "Два DNS-запроса к 1.1.1.1 через выбранный канал. Отдельно проверяются UDP, DNS-over-HTTPS, внешний IPv4 и соответствие MTU настройке.";
 }
+const stageNames = {tls_handshake:"TLS", tls_certificate:"сертификат TLS", tcp_connect:"TCP",
+  http_exchange:"ответ HTTP", http_status:"статус HTTP", tunnel_setup:"запуск TUN",
+  tun_socket:"сокет TUN", probe_unknown:"прочее"};
+function timingDetail(probe) {
+  const stages = probe.failed_stages;
+  if (!stages?.length) return "";
+  const parts = stages.map((stage, i) => "цель " + (i + 1) + " · " + (stageNames[stage] || "прочее"));
+  if (probe.https_ms != null) parts.push("ответила вторая цель");
+  if (probe.https_total_ms != null) parts.push("всего " + probe.https_total_ms + " мс");
+  return " · сбой · " + parts.join(" · ");
+}
 function showTool(job) {
   toolRunning = Boolean(job.running);
   if (switchPreview?.confirmation !== job.confirmation) el("switch-password").value = "";
@@ -582,7 +595,7 @@ function showTool(job) {
         "PBR " + verdict(row.binding && row.route) + " · Blackhole " + verdict(row.blackhole) +
         " · Kill Switch IPv4 " + verdict(!row.emergency && row.guard_ipv4) + " · IPv6 " + verdict(row.guard_ipv6));
       for (const [role, probe] of Object.entries(row.channels)) {
-        lines.push(names[role] + " · HTTPS " + (probe.https_ms == null ? "×" : probe.https_ms + " мс") +
+        lines.push(names[role] + " · HTTPS " + (probe.https_ms == null ? "×" : probe.https_ms + " мс") + timingDetail(probe) +
           " · UDP DNS " + verdict(probe.udp_dns) + " · DoH " + verdict(probe.doh) +
           " · IPv4 " + verdict(probe.external_ip) + " · MTU " + verdict(probe.mtu_ok));
       }
@@ -597,13 +610,21 @@ function showTool(job) {
       "Восстановление · " + r.recover + " с · минимальный интервал · " + r.min_dwell + " с");
     el("switch-route").textContent = route;
   }
-  if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс"),
+  if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс") + timingDetail(r),
     "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "DoH · " + (r.doh ? "OK" : "нет подтверждения"),
     "Внешний IPv4: " + (r.external_ip || "не получен"), "MTU · " + (r.mtu ?? "—") + (r.mtu_ok ? " · OK" : " · проверьте настройку"));
   if (r && job.kind === "ping") {
     lines.push("HTTPS · " + r.received + " из " + r.samples_ms.length,
       r.samples_ms.map(ms => ms == null ? "сбой" : ms + " мс").join(" · "));
     if (r.median_ms != null) lines.push("Медиана " + r.median_ms + " мс");
+    if (r.failed_stages?.some(stages => stages.length)) {
+      r.samples_ms.forEach((value,i) => {
+        const text = timingDetail({https_ms:value, failed_stages:r.failed_stages[i],
+          https_total_ms:r.samples_total_ms?.[i]});
+        if (text) lines.push("Проба " + (i + 1) + text);
+      });
+      if (r.median_total_ms != null) lines.push("Медиана с учётом всех попыток · " + r.median_total_ms + " мс");
+    }
   }
   if (r && job.kind === "translate") {
     lines.push(r.target + " · DNS на UDR " + r.dns_ms + " мс");
@@ -1264,13 +1285,14 @@ async function changePrimaryPriority(clear, restart = false) {
 
 function probeSummary(sample) {
   if (!sample?.samples) return "";
-  const stages = {tls_handshake:"TLS", tcp_connect:"TCP", http_exchange:"ответ HTTP", http_status:"статус HTTP",
-    tunnel_setup:"запуск TUN", tun_socket:"сокет TUN", probe_unknown:"прочее"};
-  const detail = Object.entries(sample.stages || {}).map(([k,n]) => (stages[k] || k) + " × " + n);
+  const breakdown = data => Object.entries(data || {}).map(([k,n]) => (stageNames[k] || "прочее") + " × " + n);
+  const detail = breakdown(sample.stages), retries = breakdown(sample.fallback_stages);
   return "Ошибки HTTPS " + sample.failed + " из " + sample.samples + " (" + sample.loss_pct + "%)" +
     (sample.source === "rx" ? " · идёт трафик, проба " + sample.age_seconds + " с назад" : "") +
     (detail.length ? " · сбои по целям — " + detail.join(", ") : "") +
     (sample.fallbacks ? " · помогла вторая цель " + sample.fallbacks : "") +
+    (retries.length ? " (" + retries.join(", ") + ")" : "") +
+    (sample.last_fallback && sample.last_total_ms != null ? " · последняя проба целиком " + sample.last_total_ms + " мс" : "") +
     (sample.retry_in ? " · повтор через " + sample.retry_in + " с" : "");
 }
 
