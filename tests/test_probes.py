@@ -11,6 +11,16 @@ from vless import bench, chain, config, diagnostics, inspection, monitor, probes
 
 
 class ToolScope(unittest.TestCase):
+    def test_no_change_when_diagnosing_enabled_wired_segmentation(self):
+        report = {"ok": True, "profiles": {}, "system_issues": []}
+        with patch.object(inspection.selftest, "report", return_value=report), \
+                patch.object(inspection.reports, "wired_lan_check", return_value={"lan_tso": False}), \
+                patch.object(inspection.selftest, "explain", return_value="OK"):
+            result = inspection.inspect()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["first"]["command"], "ethtool -k switch0.1")
+            self.assertIn("TSO IPv4", inspection.explain(result))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

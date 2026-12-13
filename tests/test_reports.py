@@ -59,6 +59,32 @@ class ReportsTest(unittest.TestCase):
                 self.assertNotIn("10.9.0", json.dumps(view))
             host.assert_called_once()
 
+    def test_wired_lan_uses_service_eligibility_and_no_stale_success(self):
+        with patch.object(config, "BASE", self.root), patch.object(config, "RUN", self.runtime), \
+                patch.object(reports, "observe", return_value=({}, {}, None)), \
+                patch.object(reports, "checks", return_value={}), \
+                patch.object(reports.lanoffload, "eligible", return_value=True) as eligible, \
+                patch.object(reports.lanoffload, "observation", return_value={"lan_tso": True}) as read, \
+                patch.object(time, "time") as wall, patch.object(time, "monotonic") as mono:
+            wall.return_value, mono.return_value = ORIGIN, 6000
+            collector = reports.Collector(self.root, self.runtime)
+            collector.tick()
+            self.assertEqual(reports.wired_lan_check(self.runtime), {"lan_tso": True})
+            read.return_value = {"lan_tso": False}
+            self.assertEqual(reports.wired_lan_check(self.runtime, live=True), {"lan_tso": False})
+            wall.return_value, mono.return_value = ORIGIN + 60, 6060
+            collector.tick()
+            eligible.assert_called_once()
+            self.assertIn("lan_tso", reports.report(1, self.root, self.runtime)["warnings"])
+            wall.return_value, mono.return_value = ORIGIN + 960, 6960
+            self.assertEqual(reports.wired_lan_check(self.runtime), {})
+            eligible.return_value = False
+            read.reset_mock()
+            collector.tick()
+            self.assertEqual(reports.wired_lan_check(self.runtime, live=True), {})
+            read.assert_not_called()
+            self.assertNotIn("lan_tso", reports.report(1, self.root, self.runtime)["warnings"])
+
     def test_missing_worker_needs_three_consecutive_observations_of_same_slot(self):
         collector = reports.Collector(self.root, self.runtime)
         missing = dict(active="unknown", channels={})

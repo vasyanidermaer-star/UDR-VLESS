@@ -26,6 +26,31 @@ class LanOffloadTest(unittest.TestCase):
         lanoffload.apply()
         self.set_feature.assert_called_once_with(False)
 
+    def test_read_only_probe_is_bound_to_port_identity(self):
+        for on in (True, False):
+            self.enabled.return_value = on
+            self.assertEqual(lanoffload.observation(), {"lan_tso": not on})
+        self.index.side_effect = ["23", "24"]
+        self.assertEqual(lanoffload.observation(), {"lan_tso": None})
+        self.index.side_effect = None
+        self.enabled.side_effect = OSError("ethtool unavailable")
+        self.assertEqual(lanoffload.observation(), {"lan_tso": None})
+        with patch.object(lanoffload, "wired_lan", return_value=False):
+            self.assertEqual(lanoffload.observation(), {})
+        self.set_feature.assert_not_called()
+        self.assertFalse(self.marker.exists())
+
+    def test_changed_device_during_ethtool_read_is_left_untouched(self):
+        self.index.side_effect = ["23", "24"]
+        lanoffload.apply()
+        self.assertFalse(self.marker.exists())
+        self.marker.write_text("23\n")
+        self.index.side_effect = ["23", "24"]
+        self.enabled.return_value = False
+        lanoffload.restore()
+        self.assertFalse(self.marker.exists())
+        self.set_feature.assert_not_called()
+
     def test_preexisting_disabled_setting_is_not_owned(self):
         self.enabled.return_value = False
         lanoffload.apply()
@@ -49,6 +74,18 @@ class LanOffloadTest(unittest.TestCase):
 
 
 class AffectedDeviceTest(unittest.TestCase):
+    @patch.object(lanoffload, "command")
+    def test_exact_feature_required_and_unknown_is_not_success(self, command):
+        for text in ("tx-tcp-segmentation:", "tx-tcp-segmentation: unknown",
+                     "tx-tcp6-segmentation: off", "tcp-segmentation-offload: off"):
+            command.return_value = text
+            with self.assertRaises(RuntimeError):
+                lanoffload.enabled()
+        command.return_value = "tx-tcp-segmentation: off [fixed]\ntx-tcp6-segmentation: on"
+        self.assertFalse(lanoffload.enabled())
+        command.assert_called_with("ethtool", "-k", "switch0.1")
+
+
     @patch.dict(os.environ, {"UDR_VLESS_LAN_TSO_WORKAROUND": "off"})
     @patch.object(lanoffload, "command")
     def test_opt_out_does_not_detect_hardware(self, command):
