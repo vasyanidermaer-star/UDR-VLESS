@@ -34,25 +34,31 @@ assert.deepEqual(warm.errors, ["skipped","network"]);
 assert.equal(warm.load_ms, 90);
 assert.equal(warm.paint_ms, null);
 assert.deepEqual(paired([
-  {mode:"direct", run:1, cold:{load_ms:410}, warm:{load_ms:75}},
+  {mode:"direct", run:1, cold:{load_ms:410,input_ms:90}, warm:{load_ms:75}},
   {mode:"socks5", run:2, cold:{load_ms:215}, warm:{error:"status"}},
-  {mode:"socks5", run:1, cold:{load_ms:400}, warm:{load_ms:80}},
+  {mode:"socks5", run:1, cold:{load_ms:400,input_ms:130}, warm:{load_ms:80}},
   {mode:"direct", run:2, cold:{load_ms:219}, warm:{load_ms:105}},
   {mode:"direct", run:3, cold:{load_ms:999}}
 ]), [
-  {other:"socks5", phase:"cold", pairs:2, direct_minus_other_ms:7},
-  {other:"socks5", phase:"warm", pairs:1, direct_minus_other_ms:-5}
+  {other:"socks5", phase:"cold", pairs:2, direct_minus_other_ms:7, input_pairs:1, direct_minus_other_input_ms:-40},
+  {other:"socks5", phase:"warm", pairs:1, direct_minus_other_ms:-5, input_pairs:0, direct_minus_other_input_ms:null}
 ]);
 await assert.rejects(() => openingPair({}, "https://example.net/"), /target/);
 
 let visits = 0;
 const server = createServer((req, res) => {
+  if (req.url.startsWith("/resource?")) {
+    res.writeHead(200, {"Content-Type":"image/svg+xml","Cache-Control":"no-store"});
+    setTimeout(() => res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'), 900);
+    return;
+  }
   const page = req.url === "/ok";
   if (page) visits++;
   res.writeHead(req.url === "/error" ? 503 : 200,
-    {"Content-Type":"text/html; charset=utf-8", "Cache-Control":"no-store", "Content-Security-Policy":"default-src 'none'"});
+    {"Content-Type":"text/html; charset=utf-8", "Cache-Control":"no-store", "Content-Security-Policy":"default-src 'none'; img-src 'self'"});
   res.end("<!doctype html><title>demo</title><textarea" + (req.url === "/hidden" ? " hidden" : "") +
-    ">This should never appear in results</textarea>");
+    '>This should never appear in results</textarea><textarea readonly></textarea>' +
+    (page ? '<img alt="" src="/resource?test=PRIVATE-FIXTURE">' : ""));
 });
 try {
   server.listen(0, "127.0.0.1");
@@ -66,7 +72,13 @@ try {
       assert.equal(timing.tls_ms, null);
       assert.ok(timing.load_ms >= timing.first_byte_ms);
       assert.equal(timing.consent, false);
+      assert.ok(timing.input_ms > 0);
+      assert.equal(timing.slowest_resource.type, "img");
+      assert.ok(timing.last_resources.some(r => r.type === "img" && r.duration_ms >= 800));
+      assert.ok(timing.last_resources.length <= 3);
     }
+    assert.ok([pair.cold,pair.warm].some(t => t.load_ms > t.input_ms));
+    assert.ok(!JSON.stringify(pair).includes("PRIVATE-FIXTURE"));
     assert.equal(visits, 2);
     assert.ok(!JSON.stringify(pair).includes("This should never"));
     assert.deepEqual(await openingPair(session, home + "/error", 8000), {cold:{error:"http_503"}});

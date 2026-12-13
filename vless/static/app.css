@@ -35,6 +35,8 @@ p {margin:7px 0 18px; color:var(--dim)}
 .overview,.grid {display:grid; gap:18px; grid-template-columns:repeat(2,minmax(0,1fr))}
 .overview {grid-template-columns:1.15fr 1fr 1fr 1.2fr; padding-block:19px}
 .overview span,.details,.state {color:var(--dim); font-size:14px}
+.guard {display:block;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.overview .guard {margin-top:5px}
 .overview strong {display:block; margin-top:3px; font-size:17px; overflow-wrap:anywhere}
 article {position:relative}
 article.active {box-shadow:inset 0 3px var(--blue)}
@@ -201,6 +203,8 @@ details p {padding-left:16px}
 #ipv6-warning,#wan-warning {color:var(--alert)}
 #wan-warning,.notify-options label,#mqtt-panel>label:has(input[type=checkbox]) {display:flex;align-items:center;gap:8px}
 #wan-ack,.notify-options input,#mqtt-panel input[type=checkbox] {width:17px;height:17px;flex-shrink:0;accent-color:var(--blue)}
+#factor-qr {display:block;width:245px;max-width:100%;height:auto;margin:14px auto;background:#fff;image-rendering:pixelated}
+#factor-hide {margin:10px 0}
 #factor-key {display:block;letter-spacing:1px;padding:12px;overflow-wrap:anywhere;border:1px solid var(--line);border-radius:8px}
 #access-panel .row {margin:8px 0;flex-wrap:wrap}
 #access-panel h3 {margin-top:20px}

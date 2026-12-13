@@ -419,6 +419,11 @@ class TestHTTPS(unittest.TestCase):
             status, response = self.call("/api/totp/begin", password)
             self.assertEqual(status, 200)
             secret = json.loads(response)["secret"]
+            self.assertEqual(json.loads(response)["user"], self.login_data["user"])
+            self.assertEqual(json.loads(response)["expires_in"], 300)
+            self.assertIn("no-store", self.received["Cache-Control"])
+            self.assertIn(b"totpMatrix", self.call("/totp.js")[1])
+            self.assertNotIn(secret.encode(), self.call("/api/access")[1])
             def fresh():
                 return access.totp(secret, int(now.return_value) // 30)
             code = fresh()

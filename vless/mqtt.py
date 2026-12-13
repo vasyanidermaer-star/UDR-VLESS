@@ -117,6 +117,9 @@ def message(cfg, snapshot):
         scaled = round(factor * value, 2) if value is not None else None
         add(key, label, "sensor", scaled, unit_of_measurement=unit, state_class="measurement")
 
+    health = snapshot.get("health", {})
+    add("health", "Status", "sensor", health.get("status", "unknown"))
+    add("issues", "Issues", "sensor", health.get("issues"), state_class="measurement")
     host = snapshot["host"]
     for key, label, unit, scale in (("cpu_ratio", "CPU", "%", 100), ("temperature_c", "Temperature", "°C", 1),
                                     ("memory_used_bytes", "Memory used", "MiB", 1 / 2**20),
@@ -130,8 +133,12 @@ def message(cfg, snapshot):
         prefix = "p" + slot + "_"
         cmd = f"{topic}/cmd/{slot}/{rail}/"
         selected = "wan" if profile.get("emergency_wan") else profile["active"]
-        add(prefix + "active", rail + " active", "sensor", selected or "none")
-        add(prefix + "up", rail + " online", "binary_sensor", "ON" if profile["active"] else "OFF",
+        ready = profile.get("ready", True)
+        protected = profile.get("kill_switch") if ready else None
+        add(prefix + "kill_switch", rail + " Kill Switch", "binary_sensor",
+            "ON" if protected is True else "OFF" if protected is False else None)
+        add(prefix + "active", rail + " active", "sensor", (selected or "none") if ready else "unknown")
+        add(prefix + "up", rail + " online", "binary_sensor", ("ON" if profile["active"] else "OFF") if ready else None,
             device_class="connectivity")
         selectable = cfg["control"] and len(profile["channels"]) > 1
         if selectable:
@@ -148,7 +155,7 @@ def message(cfg, snapshot):
                                                                       seconds=0 if role == "auto" else 300))
         for role, row in profile["channels"].items():
             key, label = prefix + role + "_", rail + " " + role + " "
-            add(key + "up", label + "online", "binary_sensor", "ON" if row["up"] else "OFF",
+            add(key + "up", label + "online", "binary_sensor", ("ON" if row["up"] else "OFF") if ready else None,
                 device_class="connectivity")
             sensor(key + "latency", label + "HTTPS", row.get("latency_seconds"), "ms", 1000)
             sensor(key + "loss", label + "failed probes", row.get("probe_loss_ratio"), "%", 100)

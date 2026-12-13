@@ -245,6 +245,17 @@ def forecast(points):
     return round(points[-1][1] / rate, 1) if rate >= 2**20 else None
 
 
+def _disk_point(data, max_hour=23):
+    for hour in range(max_hour, -1, -1):
+        try:
+            available = _mean(data["hours"].get(str(hour), {}), "disk_free_bytes")
+        except (IndexError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+            return []
+        if _number(available):
+            return [(data["day"], available)]
+    return []
+
+
 def _combine(hours):
     output = {}
     observed = 0
@@ -284,7 +295,6 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
     last_hour = min(now // 3600, last * 24 + 23)
     for day in range(last - max(7, days) + 1, last + 1):
         data = state if day == state.get("day") else _day(base, day)
-        disk = []
         for i in range(24):
             stamp = day * 24 + i
             if stamp > last_hour:
@@ -296,10 +306,8 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
                 point = {k: _mean(bucket, k) for k in HOST_FIELDS}
                 point.update(hour=stamp * 3600, samples=bucket.get("samples", 0))
                 timeline.append(point)
-            if bucket.get("disk_free_bytes"):
-                disk.append(_mean(bucket, "disk_free_bytes"))
-        if disk and day >= last - 6:
-            points.append((day, disk[-1]))
+        if day >= last - 6:
+            points.extend(_disk_point(data, min(23, last_hour - day * 24)))
     observed, totals = _combine(hours)
     estimate = forecast(points)
     fresh = state.get("day") == today and 0 <= now - state.get("time", 0) <= 150
@@ -362,6 +370,7 @@ class Collector:
         self.last = -1e9
         self.unconfirmed = {}
         self.check_lan = False
+        self.disk_points = []
 
     def _workers(self, records, mono):
         # Wait for three consecutive missing minutes. Gaps and recovery of a
@@ -381,6 +390,8 @@ class Collector:
         if self.state.get("day") != day:
             persist(self.base, self.state)
             self.state = _day(self.base, day)
+            self.disk_points = [point for d in range(day - 6, day)
+                                for point in _disk_point(_day(self.base, d))]
         if self.state.get("time", 0) // 60 == now // 60:
             return
         if self.state.get("time", 0) // 3600 != now // 3600:
@@ -402,6 +413,12 @@ class Collector:
         self.last = mono
         self.state.update(time=now, values=values, conntrack=table, checks=current)
         config.save(self.runtime / FILE, self.state)
+        # Keep status requests independent of log reads, system commands and 31-day history.
+        estimate = forecast(self.disk_points + _disk_point(self.state, hour))
+        complete = (all(value is not None for value in current.values())
+                    and all(_number(values.get(k)) for k in HOST_FIELDS if k != "temperature_c"))
+        config.save(self.runtime / metrics.HEALTH_FILE, dict(stamp=mono, time=now, complete=complete,
+                    warnings=len(warnings(values, current, estimate))))
 
 
 def run(stop, directory, runtime):

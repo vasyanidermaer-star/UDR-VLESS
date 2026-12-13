@@ -179,8 +179,8 @@ def inbound_hook(args):
                 and rule[2:] == ["-j", "UVWF" + match[1]])
 
 
-def _sync_chain(cmd, table, chain, tag, rules):
-    """Atomically replace only our tagged rules. No UniFi chain is flushed."""
+def _chain_changes(cmd, table, chain, tag, rules):
+    """Plan a reconciliation without changing the table. An empty plan means an exact match."""
     own = tag.startswith("udr-vless.")
     label_type = FIREWALL_LABEL if own else DNS_GUARD_LABEL
     if not own and tag != "udr-vless-dns.":
@@ -224,7 +224,7 @@ def _sync_chain(cmd, table, chain, tag, rules):
             pos < limit and label.split(".")[-1] == key
             and normalize(split_comment(args)[1]) == normalize(spec.split())
             for (pos, label, args), (key, spec) in zip(old, rules)):
-        return
+        return []
     used = {label[len(tag):].split(".")[0] for _, label, _ in old}
     generation = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
     operations = []
@@ -237,7 +237,14 @@ def _sync_chain(cmd, table, chain, tag, rules):
     # Exact old rules, never positional deletes. If any disappears during a
     # UniFi rebuild, the whole transaction fails and the next pass reads anew.
     operations.extend(_operation("-D", chain, *args) for _, _, args in old)
-    netfilter.commit(cmd, table, operations)
+    return operations
+
+
+def _sync_chain(cmd, table, chain, tag, rules):
+    """Atomically replace only our tagged rules. No UniFi chain is flushed."""
+    operations = _chain_changes(cmd, table, chain, tag, rules)
+    if operations:
+        netfilter.commit(cmd, table, operations)
 
 
 def firewall_tag(cfg):
@@ -329,6 +336,29 @@ def _owned_defaults(cfg, tunnels, ignore_foreign=False):
 
 def inspect_defaults(cfg, tunnels):
     return _owned_defaults(_validate(cfg), tunnels)
+
+
+def kill_switch(cfg, active, tunnels=TUNNELS, *, active6=None):
+    """Inspect both FORWARD guards and the IPv4 defaults after reconciliation.
+
+    Reuse the monitor's per-pass snapshots. A commit invalidates its family.
+    Distinguish an observed mismatch from missing evidence or a failed read.
+    """
+    if active == WAN:
+        return False
+    if (active is not None and active not in tunnels) or active6 not in (None, active):
+        return None
+    try:
+        route = _validate(cfg)
+        blocked, current = _owned_defaults(route, tunnels)
+        if not blocked or current != ([active] if active else []):
+            return False
+        for cmd, table, chain, rules in firewall_rules(route, active, tunnels, active6=active6):
+            if table == "filter" and _chain_changes(cmd, table, chain, firewall_tag(route), rules):
+                return False
+    except (RuntimeError, ValueError, OSError, TypeError, IndexError, KeyError):
+        return None
+    return True
 
 
 def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gateway=None):

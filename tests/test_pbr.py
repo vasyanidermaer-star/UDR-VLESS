@@ -179,6 +179,31 @@ class PBRTest(unittest.TestCase):
         pbr.cleanup(CFG)
         self.assertFalse(self.r.changes)
 
+    def test_kill_switch_checks_defaults_and_both_guard_bodies_read_only(self):
+        for active in (None, "vlmain", "vlbackup"):
+            pbr.reconcile(CFG, active, active6=active)
+            self.r.changes.clear()
+            self.assertIs(pbr.kill_switch(CFG, active, active6=active), True)
+            self.assertIs(pbr.kill_switch(CFG, pbr.WAN), False)
+            if active:
+                self.assertIs(pbr.kill_switch(CFG, active), False)
+            for family in (FILTER, V6):
+                rows = self.r.chains[family]
+                rows.insert(0, ("-j", "ACCEPT"))
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+                rows.pop(0)
+                guard = next(i for i, row in enumerate(rows) if row[-1] == "DROP")
+                original = rows[guard]
+                rows[guard] = (*original[:-1], "ACCEPT")
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+                rows[guard] = original
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), True)
+            self.r.routes.remove("6 default proto 196 metric 6")
+            self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+            self.assertEqual(self.r.changes, [])
+        with patch.object(pbr, "_run", side_effect=RuntimeError):
+            self.assertIsNone(pbr.kill_switch(CFG, None))
+
     def test_repairs_changed_body_with_same_comment_and_duplicates(self):
         pbr.reconcile(CFG, "vlmain")
         chain = self.r.chains[FILTER]
