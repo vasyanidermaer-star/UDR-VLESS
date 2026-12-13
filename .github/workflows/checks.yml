@@ -19,6 +19,7 @@ jobs:
           bash -n install.sh
           python3 -m compileall -q ctl.py vless tests audit
           node --check vless/static/app.js
+          python3 -c 'from vless.localization import english; print(english("app.js").decode())' | node --check
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Validate configurations with pinned Xray release

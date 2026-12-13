@@ -1,4 +1,6 @@
 "use strict";
+const language = document.documentElement.lang === "en" ? "en" : "ru";
+const locale = language === "en" ? "en-GB" : "ru-RU";
 const el = id => document.getElementById(id);
 const extraRoles = Array.from({length:6}, (_, i) => "extra" + (i + 1));
 const names = {main:"Основной", backup:"Резервный",
@@ -59,16 +61,16 @@ const cnKeys = ["geoip_cn","geourl_cn"];
 const rtKeys = ["mode","router_pbr","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
   "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
 const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
-const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["ru"], {type:"region"}) : null;
-const englishNames = countryNames && new Intl.DisplayNames(["en"], {type:"region"});
+const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames([language], {type:"region"}) : null;
+const alternateNames = countryNames && new Intl.DisplayNames([language === "en" ? "ru" : "en"], {type:"region"});
 const countryName = code => countryNames ? countryNames.of(code.toUpperCase()) : code.toUpperCase();
 let rtSaved = null, rtDirty = false, rtBusy = false, rtTag = null;
 const countryInputs = new Map();
-for (const code of rtCodes.sort((a,b)=>countryName(a).localeCompare(countryName(b),"ru"))) {
+for (const code of rtCodes.sort((a,b)=>countryName(a).localeCompare(countryName(b),language))) {
   const label=document.createElement("label"), input=document.createElement("input"), span=document.createElement("span");
   input.type="checkbox"; input.value=code;
   span.textContent=countryName(code)+" ("+code.toUpperCase()+")";
-  label.dataset.search = [code, countryName(code), englishNames?.of(code.toUpperCase())].join(" ").toLowerCase();
+  label.dataset.search = [code, countryName(code), alternateNames?.of(code.toUpperCase())].join(" ").toLowerCase();
   label.append(input,span); el("rt-countries").append(label); countryInputs.set(code,input);
 }
 function filterCountries() {
@@ -143,7 +145,7 @@ function showRouting(data) {
   function describe(enabled,db,unit) {
     if(!enabled)return "Отключено";
     if(!db)return "Ожидает применения";
-    const count=db.updated?db.count.toLocaleString("ru-RU")+" "+unit+" · "+new Date(db.updated*1000).toLocaleString("ru-RU"):"Нет кэша";
+    const count=db.updated?db.count.toLocaleString(locale)+" "+unit+" · "+new Date(db.updated*1000).toLocaleString(locale):"Нет кэша";
     return count+(db.downloading?" · загрузка…":"")+(db.error?" · "+db.error:"");
   }
   el("cn-ip-info").dataset.saved=describe(d.geoip_cn,l,d.countries==="cn"?"сетей":"сетей всех стран");
@@ -153,7 +155,7 @@ function showRouting(data) {
   stat.textContent=!data.running||!s?"Ожидается применение…":
     "Настроено: "+d.mode+" · активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
     (s.geourl?" · доменов CN: "+s.geourl.count:"")+
-    (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"")+
+    (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString(locale):"")+
     (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
     (s.native_reason&&!s.warning?" · "+s.native_reason:"")+
     (s.router_pbr?.error?" · PBR роутера · "+s.router_pbr.error:s.router_pbr?.mode?
@@ -258,7 +260,7 @@ function showMetrics(data) {
     temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
-    new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " +
+    new Date(e.time * 1000).toLocaleString(locale) + "  " + (e.from || "нет") + " → " +
       (e.to || "блок") + " · " + (reason[e.reason] || e.preferred)
   ).join("\n") || "Нет событий.";
 }
@@ -293,7 +295,7 @@ function toolButtons() {
   el("tool-hint").textContent = kind === "mtu" ?
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
-    kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый основной и резервный канал." :
+    kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый канал." :
     kind === "translate" ? "Три загрузки HTML translate.google.com на одном IPv4 через выбранный канал. Без cookies, перенаправлений и выполнения JavaScript. До 6 МиБ." :
     kind === "ping" ? "Три независимых запроса HTTPS через VLESS. Время включает TCP, TLS и ответ сервера." :
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
@@ -399,6 +401,7 @@ async function api(path, body, etag) {
       if (!etag) throw Object.assign(new Error("Не получена версия настроек."), {status:428});
       options.headers["If-Match"] = etag;
     }
+    if (language === "en") options.headers = {...options.headers, "X-UDR-Language":"en"};
     const res = await fetch("/api/" + path, options);
     const data = await res.json();
     if (session !== token) return null;
@@ -664,7 +667,7 @@ function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
   }
   el(prefix + "-priority-clear").disabled = disabled || !temporary;
   el(prefix + "-priority-status").textContent = current?.until_failure ? names[current.role] + " до отказа или отмены" : temporary
-    ? names[current.role] + " до " + new Date(until).toLocaleTimeString("ru-RU")
+    ? names[current.role] + " до " + new Date(until).toLocaleTimeString(locale)
     : "";
 }
 
@@ -821,7 +824,7 @@ el("profile-disable").onclick = () => {
     changeProfile("disable", {}, "Профиль отключён.");
 };
 el("profile-remove").onclick = () => {
-  if (confirm("Удалить сохранённую пару VLESS для этого профиля? Убедитесь, что правило PBR снято в UniFi."))
+  if (confirm("Удалить сохранённые настройки VLESS для этого профиля? Убедитесь, что правило PBR снято в UniFi."))
     changeProfile("remove", {}, "Профиль удалён.");
 };
 
@@ -901,7 +904,7 @@ el("drift-check").onclick = async () => {
 function readHour() {
   const idx = Number(el("report-hour").value), row = hourly[idx];
   if (!row) return;
-  const stamp = new Date(row.hour * 1000).toLocaleString("ru-RU",{day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
+  const stamp = new Date(row.hour * 1000).toLocaleString(locale,{day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"});
   el("report-marker").setAttribute("d","M" + (2 + 636 * idx / 23).toFixed(1) + " 0 V118");
   el("report-reading").textContent = stamp + " · " + (row.samples ?
     ["CPU " + percent(row.cpu_pct), "RAM " + percent(row.memory_pct), "conntrack " + percent(row.conntrack_pct),
@@ -910,7 +913,7 @@ function readHour() {
 el("report-hour").oninput = readHour;
 function renderReport(data) {
   el("report-status").textContent = "Отсчётов за период · " + data.samples +
-    (data.last_sample ? " · последний " + new Date(data.last_sample * 1000).toLocaleString("ru-RU") : "");
+    (data.last_sample ? " · последний " + new Date(data.last_sample * 1000).toLocaleString(locale) : "");
   el("report-warning").textContent = data.warnings.map(key => warningText[key] || key).join("\n");
   const rows = el("report-rows");
   rows.replaceChildren();
@@ -943,7 +946,7 @@ function renderReport(data) {
   ].join(" · ");
   el("report-processes").textContent = data.processes.map(p => p.name + " × " + p.count + " · RSS " + mibText(p.rss_bytes)).join("\n") || "Нет данных.";
   el("report-speed").textContent = data.speeds.slice().reverse().map(s =>
-    [new Date(s.time*1000).toLocaleString("ru-RU"),readableProfile(s.profile),names[s.role],
+    [new Date(s.time*1000).toLocaleString(locale),readableProfile(s.profile),names[s.role],
      s.streams + " потоков",s.download_mbps + " ↓", (s.upload_mbps ?? "—") + " ↑ Мбит/с"].join(" · ")).join("\n") || "Нет замеров за период.";
 }
 async function showReport() {
@@ -967,7 +970,7 @@ async function showEvents() {
     const data = await api("events");
     if (!data) return;
     box.textContent = data.events.map(row =>
-      new Date(row.time * 1000).toLocaleString("ru-RU") + " · " + row.origin + " · " +
+      new Date(row.time * 1000).toLocaleString(locale) + " · " + row.origin + " · " +
       row.operation + (row.profile ? " · " + (row.profile === "primary" ? "основной" : row.profile) : "") +
       (row.ok ? " · выполнено" : " · ошибка")).join("\n") || "Пока нет событий.";
   } catch (error) { box.textContent = error.message; }
@@ -990,7 +993,7 @@ async function historyRequest(action) {
   const password = el("history-password").value;
   el("history-password").value = "";
   if (action && !row) return;
-  if (action === "restore" && !confirm("Восстановить пару VLESS для " + row.rail + "? Туннели могут перезапуститься.")) return;
+  if (action === "restore" && !confirm("Восстановить настройки VLESS для " + row.rail + "? Туннели могут перезапуститься.")) return;
   busy = true; buttons(); result.textContent = "Проверяем…";
   try {
     if (action === "export") {
@@ -1011,10 +1014,10 @@ async function historyRequest(action) {
     if (!data) return;
     revisions = data.versions;
     el("history-list").replaceChildren(...revisions.map(item => {
-      const stamp = item.time ? new Date(item.time * 1000).toLocaleString("ru-RU") : "текущая";
+      const stamp = item.time ? new Date(item.time * 1000).toLocaleString(locale) : "текущая";
       return new Option([item.rail, stamp, item.main.host, (item.backup?.host || "без резерва") + (item.standbys ? " +" + item.standbys : "")].join(" · "), item.version);
     }));
-    result.textContent = action ? "Пара восстановлена." : revisions.length ? "" : "Пока нет сохранённых пар.";
+    result.textContent = action ? "Настройки восстановлены." : revisions.length ? "" : "Пока нет сохранённых версий.";
   } catch (error) { result.textContent = error.message; }
   finally { busy = false; buttons(); }
 }
@@ -1178,7 +1181,7 @@ function display(data) {
     mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
     mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;
   }
-  el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString("ru-RU");
+  el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString(locale);
 }
 
 function displayJob(job) {
@@ -1490,7 +1493,7 @@ function renderChain(prefer) {
   select.replaceChildren(...(channels.length < 8 ? [new Option("Новый резерв", "new")] : []),
     ...channels.slice(channels.length === 2 ? 1 : 2).map(c => new Option(names[c.role] + " · " + c.host, c.role)));
   if ([...select.options].some(o => o.value === prefer)) select.value = prefer;
-  el("chain-note").textContent = !row ? "Сначала настройте пару VLESS." :
+  el("chain-note").textContent = !row ? "Сначала настройте VLESS." :
     (row.enabled ? "" : "Профиль отключён. ") +
     "Изменение списка сбросит разрешение аварийного WAN и временный приоритет. Если изменится активный резерв, соединения могут прерваться.";
   chainSelection();
@@ -1884,11 +1887,11 @@ function showNotifications(data) {
     const row = data.targets[kind];
     if (!row) return label + " · выключено";
     const path = row.wan ? "VLESS и резерв WAN" : "только VLESS";
-    const last = row.last ? " · " + new Date(row.last*1000).toLocaleString("ru-RU") + " · " + row.outcome : "";
+    const last = row.last ? " · " + new Date(row.last*1000).toLocaleString(locale) + " · " + row.outcome : "";
     return label + " · " + path + " · в очереди " + row.pending + last;
   });
   if (data.dropped) lines.push("Истекло или вытеснено сообщений · " + data.dropped);
-  if (data.muted_until) lines.push("Пауза до " + new Date(data.muted_until*1000).toLocaleString("ru-RU") + " кроме критических событий");
+  if (data.muted_until) lines.push("Пауза до " + new Date(data.muted_until*1000).toLocaleString(locale) + " кроме критических событий");
   el("notify-list").textContent = lines.join("\n");
   el("notify-mute").textContent = data.muted_until ? "Снять паузу" : "Пауза на час";
   notificationTarget();
@@ -2065,7 +2068,7 @@ function showAccounts(data) {
   el("account-status").textContent = data.user + " · " + roleNames[data.role] + (data.totp ? " · TOTP включён" : " · TOTP выключен");
   el("user-controls").hidden = data.role !== "admin";
   el("api-token-list").replaceChildren(...(data.tokens || []).map(row =>
-    accountLine([row.name, row.scope, "до " + new Date(row.expires*1000).toLocaleString("ru-RU")].join(" · "),
+    accountLine([row.name, row.scope, "до " + new Date(row.expires*1000).toLocaleString(locale)].join(" · "),
       "Отозвать", () => { if (confirm("Отозвать токен " + row.name + "?")) changeAccess("tokens/revoke", {name:row.name}); })));
   el("cert-mode").value = data.certificate?.mode || "local";
   el("cert-host").value = data.certificate?.hostname || "";
@@ -2086,7 +2089,7 @@ function showAccounts(data) {
   el("session-idle").value = limits.idle_minutes;
   el("session-lifetime").value = limits.lifetime_minutes;
   el("session-list").replaceChildren(...data.sessions.map(row =>
-    accountLine([row.user, row.ip, new Date(row.started*1000).toLocaleString("ru-RU"), row.current ? "этот сеанс" : ""].filter(Boolean).join(" · "),
+    accountLine([row.user, row.ip, new Date(row.started*1000).toLocaleString(locale), row.current ? "этот сеанс" : ""].filter(Boolean).join(" · "),
       "Завершить", row.current ? null : () => changeAccess("session/revoke", {id:row.id}))));
 }
 async function changeAccess(action = "", data = {}) {
@@ -2108,7 +2111,7 @@ async function changeAccess(action = "", data = {}) {
         el("api-token-name").value = "";
       }
       if (action === "certificate") {
-        signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + "/"); return;
+        signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + (language === "en" ? "/en" : "/")); return;
       }
       if (updated.reauth) {
         signedOut();

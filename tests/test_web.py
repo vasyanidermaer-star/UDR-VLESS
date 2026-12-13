@@ -97,6 +97,34 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_panel_language_does_not_change_permissions_session_or_machine_api(self):
+        en = {"X-UDR-Language": "en"}
+        for path, lang, src in (("/", "ru", "/app.js"), ("/en", "en", "/app-en.js")):
+            code, data = self.call(path)
+            self.assertEqual(code, 200)
+            self.assertIn(('<html lang="%s">' % lang).encode(), data)
+            self.assertIn(('src="%s"' % src).encode(), data)
+            self.assertEqual(self.received["Cache-Control"], "no-store")
+            self.assertIn("frame-ancestors 'none'", self.received["Content-Security-Policy"])
+            self.assertEqual(self.call(src)[0], 200)
+            self.assertIn("text/javascript", self.received["Content-Type"])
+        code, denial = self.call("/api/status", **en)
+        self.assertEqual(code, 401)
+        self.assertEqual(json.loads(denial)["error"], "Sign in to the dashboard.")
+        self.assertEqual(self.call("/api/v1/status", **en), self.call("/api/v1/status"))
+        code, failed = self.call("/api/login", dict(self.login_data, password="wrong"), **en)
+        self.assertEqual(code, 401)
+        self.assertIn("username, password and TOTP", json.loads(failed)["error"])
+        token = self.login()
+        tag = self.received["ETag"]
+        self.assertEqual(json.loads(self.call("/api/status", **en)[1])["csrf"], token)
+        self.assertEqual(self.received["ETag"], tag)
+        code, refusal = self.call("/api/tuning", {"recover": 20}, **en)
+        self.assertEqual(code, 403)
+        self.assertIn("Reload the page", json.loads(refusal)["error"])
+        self.assertIn("Обновите страницу", json.loads(self.call("/api/tuning", {"recover": 20})[1])["error"])
+        self.assertFalse(self.configure.called)
+
     def test_session_restart_settings_revocation_and_cookie_lifetime(self):
         self.headers["X-CSRF"] = self.login()
         port = self.panel.server_port

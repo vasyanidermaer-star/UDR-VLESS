@@ -12,6 +12,7 @@
 <body>
   <header><div class="wrap row">
     <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">UDR <span>VLESS</span></div>
+    <a id="language" href="/en" lang="en" hreflang="en">English</a>
     <button id="logout" class="quiet" hidden>Выйти</button>
   </div></header>
   <main class="wrap">
@@ -214,7 +215,7 @@
       </details>
       <details class="box tuning" id="wan-panel">
         <summary>Аварийный выход через WAN</summary>
-        <p>По умолчанию профиль блокирует трафик при отказе обоих каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>
+        <p>По умолчанию профиль блокирует трафик при отказе всех каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>
         <div class="tuning-grid">
           <label>Профиль<select id="wan-profile"></select></label>
           <label>Пароль администратора<input id="wan-password" type="password" maxlength="256" autocomplete="current-password"></label>
@@ -395,7 +396,7 @@
       </details>
       <details class="box tuning" id="history-panel">
         <summary>Версии настроек VLESS</summary>
-        <p>Для каждого профиля сохраняются до десяти предыдущих пар серверов и параметров туннелей. Восстановление отключит автоматическую замену узлов. Правила UniFi, DNS и маршрутизация останутся прежними.</p>
+        <p>Для каждого профиля сохраняются до десяти предыдущих версий настроек серверов и туннелей. Восстановление отключит автоматическую замену узлов. Правила UniFi, DNS и маршрутизация останутся прежними.</p>
         <label>Профиль и версия<select id="history-list"><option value="">Загрузите список версий</option></select></label>
         <div class="row actions tuning-actions">
           <button type="button" class="quiet" id="history-refresh">Обновить список</button>
@@ -479,7 +480,7 @@
       <form id="tuning" class="box tuning" method="post" hidden>
         <h2>Параметры туннелей</h2>
         <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch. Для ранее доступного изменённого канала проверим фактический MTU и HTTPS; если подтверждения нет, вернём прежние параметры.</p>
-        <p>Порог ошибок учитывает до 20 последних проб HTTPS за две минуты. Переключение возможно с шестой пробы, когда второй канал устойчиво лучше. Три отказа подряд всегда запускают аварийное переключение.</p>
+        <p>Порог ошибок учитывает до 20 последних проб HTTPS за две минуты. Переключение возможно с шестой пробы, когда другой канал устойчиво лучше. Три отказа подряд всегда запускают аварийное переключение.</p>
         <fieldset id="tuning-fields" class="tuning-grid">
           <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
           <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
@@ -615,11 +616,11 @@
           <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
           <pre id="rt-check-result" role="status"></pre>
         </details>
-        <p class="dns-note">Прямые исключения могут работать при отказе обоих туннелей. Остальной трафик остаётся заблокированным; автоматического выхода через WAN нет. DNS через VLESS при отказе обоих серверов недоступен. Отключение модуля: <code>udr-vless routing --off</code>.</p>
+        <p class="dns-note">Прямые исключения могут работать при отказе всех туннелей. Если аварийный WAN не разрешён явно, остальной трафик останется заблокированным. DNS через VLESS при отказе всех серверов недоступен. Для отключения модуля выполните <code>udr-vless routing --off</code>.</p>
       </form>
       <form id="dns-config" class="box tuning" method="post" hidden>
         <h2>DNS · маршрутизация</h2>
-        <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе обоих каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
+        <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе всех каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
         <fieldset id="dns-fields">
           <div class="tuning-grid">
             <label>Протокол<select id="dns-mode"><option value="doh">DNS-over-HTTPS (443)</option><option value="dot">DNS-over-TLS (853)</option><option value="udp">DNS UDP / TCP (53)</option></select></label>
@@ -653,7 +654,7 @@
           <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
         </div>
         <div id="dns-status" class="dns-note" role="status"></div>
-        <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа двух каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
+        <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
       </form>
       <form id="tools" class="box tuning" method="post" hidden>
         <h2>Диагностика и тестирование</h2>

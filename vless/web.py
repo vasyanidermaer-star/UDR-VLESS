@@ -1,4 +1,4 @@
-"""Небольшая локальная HTTPS-панель для двух туннелей UDR-VLESS."""
+"""Небольшая локальная HTTPS-панель для управления туннелями UDR-VLESS."""
 
 import hmac
 import ipaddress
@@ -13,6 +13,7 @@ from pathlib import Path
 from . import chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+           "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
@@ -85,6 +86,10 @@ class _Handler(BaseHTTPRequestHandler):
             events.record("panel", action, 200 <= code < 300, getattr(self, "event_profile", None), self.server.directory)
             self.event = None
         if not isinstance(data, bytes):
+            if (self.headers.get("X-UDR-Language") == "en" and self.path.startswith("/api/")
+                    and not self.path.startswith("/api/v1/")):
+                from . import localization
+                data = localization.response(data)
             data = json.dumps(data, ensure_ascii=False).encode()
         return code, data, ctype, cookie, etag
 
@@ -152,6 +157,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "Неверный источник запроса."})
         if not post and self.path in _ASSETS:
             filename, mime = _ASSETS[self.path]
+            if self.path in ("/en", "/app-en.js"):
+                from . import localization
+                return self.reply(200, localization.english(filename), mime)
             return self.reply(200, (Path(__file__).parent / "static" / filename).read_bytes(), mime)
         try:
             if machine:
