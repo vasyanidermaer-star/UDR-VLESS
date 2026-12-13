@@ -517,7 +517,7 @@ def run(profile=None):
     workers = profiles.Workers() if primary else None
     counter = mqtt_worker = report_worker = None
     if primary:
-        from . import wan_guard
+        from . import firmware, wan_guard
         from . import accounting, backup_remote, backup_schedule, backup_telegram, mqtt, reports, notify, bot, maintenance, tool_control
 
         report_worker = _background(reports.run, stop, BASE, RUN)
@@ -531,6 +531,7 @@ def run(profile=None):
         threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
         _background(tool_control.serve, stop, RUN)
         _background(wan_guard.run, stop, BASE, RUN)
+        _background(firmware.run, stop, BASE, RUN)
         _background(subscriptions.run_refreshes, stop)
         _background(backup_schedule.run_scheduled, stop, BASE, RUN)
         _background(backup_remote.run_scheduled, stop, BASE, RUN)

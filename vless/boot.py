@@ -52,7 +52,9 @@ def _link(base, link):
 
 
 def status(base=config.BASE, hook=HOOK, link=LINK):
-    return dict(hook=_hook(hook), cli=_link(base, link), handler_required=True)
+    from vless import firmware
+    return dict(hook=_hook(hook), cli=_link(base, link), handler_required=True,
+                firmware=firmware.status(base))
 
 
 def cli(base, link=LINK, remove=False):
@@ -160,7 +162,24 @@ def _required(base):
     return [n for n in upgrade.SERVICES if n == "udr-vless" or (base / "web.json").is_file()]
 
 
-def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, preflight=None):
+def _registration_target(units, name):
+    """A missing file under /etc need not mean that systemd's name is free."""
+    result = upgrade.service("show", "--property=LoadState,FragmentPath,DropInPaths", name + ".service", check=False)
+    path = units / (name + ".service")
+    fields = sorted(result.stdout.splitlines())
+    missing = [b"DropInPaths=", b"FragmentPath=", b"LoadState=not-found"]
+    own = [b"DropInPaths=", b"FragmentPath=" + os.fsencode(path), b"LoadState=loaded"]
+    if not ((result.returncode in (0, 4) and fields == missing) or (result.returncode == 0 and fields == own)):
+        raise ValueError("Проверьте источник службы и переопределения systemd.")
+    wants = units / "multi-user.target.wants"
+    enabled = wants / path.name
+    if ((wants.is_symlink() or wants.exists()) and not trusted(wants)
+            or (enabled.is_symlink() or enabled.exists())
+            and (not enabled.is_symlink() or enabled.resolve() != path)):
+        raise ValueError("Проверьте ссылку автозапуска службы.")
+
+
+def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, preflight=None, resume=()):
     if mode not in ("manual", "boot", "repair"):
         raise ValueError("Неизвестный режим восстановления.")
     validate_install(base)
@@ -175,6 +194,15 @@ def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, prefligh
         if "foreign" in files.values():
             raise ValueError("Файл службы заменён или замаскирован. Проверьте каталог systemd.")
         changed = [name for name, state in files.items() if state != "match"]
+        if mode == "boot":
+            # Never replace an edited or masked unit automatically. A crash
+            # after copying a file must still allow reload/enable/start.
+            require_units(base, units, files)
+            if _link(base, link) == "foreign" or not trusted(link.parent) or link.parent.resolve() != link.parent:
+                raise ValueError("Проверьте путь команды udr-vless.")
+            for name in upgrade.SERVICES:
+                if name in changed or name in resume:
+                    _registration_target(units, name)
         for name in changed:
             filename = name + ".service"
             upgrade._copy_unit(base / "app/systemd" / filename, units / filename)
@@ -182,17 +210,16 @@ def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, prefligh
         if changed:
             upgrade._sync_dir(units)
         cli(base, link)
-        if changed or mode != "boot":
+        if changed or resume or mode != "boot":
             upgrade.service("daemon-reload")
         started = []
         for name in desired:
-            # At boot, keep an existing administrative disable or stop.
-            if mode == "boot" and files[name] != "missing" and not _enabled(name):
-                continue
+            if mode == "boot":
+                if name not in changed and name not in resume:
+                    continue
+                _registration_target(units, name)
             if not _enabled(name):
                 upgrade.service("enable", name)
-            if mode == "boot" and name not in changed:
-                continue
             upgrade.service("restart" if mode != "boot" else "start", name)
             started.append(name)
         if started:
@@ -245,7 +272,15 @@ def main():
     else:
         if mode == "boot" and _hook(HOOK) != "enabled":
             raise ValueError("Автоматическое восстановление не подключено.")
-        result = restore(base, units, mode)
+        if mode == "boot":
+            from vless import firmware
+            # install.sh already holds install.lock. The monitor performs the
+            # delayed health check once the network has finished starting.
+            result = firmware.check(base, config.RUN, units, LINK, startup=True, defer=True)
+            if result["phase"] == "retry":
+                raise RuntimeError("Восстановление не завершено. Проверьте udr-vless boot status.")
+        else:
+            result = restore(base, units, mode)
         print(json.dumps(result))
 
 

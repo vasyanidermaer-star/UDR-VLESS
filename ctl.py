@@ -446,7 +446,7 @@ def argument_parser():
             change.add_argument("--allow-direct", required=True, action="store_true",
                                 help="Разрешить открытый выход IPv4 при недоступности VLESS")
     boot = sub.add_parser("boot", help="Восстановление после обновления прошивки")
-    boot.add_argument("action", choices=("status", "enable", "disable"), default="status", nargs="?")
+    boot.add_argument("action", choices=("status", "enable", "disable", "recover"), default="status", nargs="?")
     drift = sub.add_parser("drift", help="Сверить файлы, службы и привязки UniFi")
     drift.add_argument("action", choices=("status", "repair"), default="status", nargs="?")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
@@ -853,6 +853,13 @@ def dispatch(args):
     elif args.cmd in ("boot", "drift"):
         from vless import boot, core
         if args.cmd == "boot":
+            if args.action == "recover":
+                from vless import firmware
+                result = firmware.recover()
+                print(json.dumps(result, indent=2))
+                if result["phase"] != "ready":
+                    raise SystemExit(1)
+                return
             if args.action != "status":
                 if args.action == "enable":
                     boot.validate_install(BASE)

@@ -23,6 +23,8 @@ const assets = new Map([
   ["/app.css", ["text/css", await fs.readFile("vless/static/app.css")]],
   ["/icon.svg", ["image/svg+xml", await fs.readFile("vless/static/icon.svg")]]
 ]);
+const priorityPosts = [], primary = {};
+let rejectHold = false;
 const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:true, kill_switch:false,
                          latency_ms:{main:312, backup:351}},
                   "2": {rail:"wgclt3", enabled:false}};
@@ -56,7 +58,7 @@ function api(path) {
     main:{host:hidden ? null : "edge-1.example.net", port:443, ok:!setup, mtu:1400, ms:268},
     backup:{host:hidden ? null : "edge-2.example.net", port:443, ok:!setup, mtu:1400, ms:307},
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
-    dns:hidden ? null : {intercept:false, mode:"doh"}
+    dns:hidden ? null : {intercept:false, mode:"doh"}, ...primary
   };
   if (path === "/api/routing/vpn-subnets") return {subnets:[
     {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
@@ -84,7 +86,8 @@ function api(path) {
     hours:Array.from({length:24}, (_,i) => ({hour:1799917200+3600*i, samples:i===8 ? 0 : 10,
       cpu_pct:i, memory_pct:61, disk_free_bytes:i===8 ? null : 5e9-i, temperature_c:56+i,conntrack_pct:3})),
     checks:{clock:true},processes:[],speeds:[]};
-  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off"},
+  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off",
+    firmware:{phase:"ready",observed:{os:"6.1.7",network:"11.1.61-1"}}},
     services:{"udr-vless":{state:"active",file:"match",enabled:true},
               "udr-vless-web":{state:"active",file:"match",enabled:true}}, expected:"b".repeat(64),
     allowed:["udr-vless","udr-vless-web","repair"]};
@@ -110,6 +113,24 @@ const server = createServer((req, res) => {
       };
       if (delayPreview) pendingPreview = send;
       else send();
+    });
+    return;
+  }
+  if (path === "/api/profiles/priority" && req.method === "POST") {
+    assert.equal(req.headers["x-csrf"], "test-session");
+    assert.ok(role === "admin" || role === "operator");
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const fields = JSON.parse(body);
+      priorityPosts.push(fields);
+      if (!rejectHold) {
+        const profile = fields.id === "primary" ? primary : profiles[fields.id];
+        profile.temporary_priority = fields.role === "auto" ? null :
+          {role:fields.role, until_failure:true, remaining_seconds:null};
+      }
+      res.writeHead(rejectHold ? 400 : 200, {"Content-Type":"application/json","Cache-Control":"no-store"});
+      res.end(JSON.stringify(rejectHold ? {error:"channel offline"} : {}));
     });
     return;
   }
@@ -204,12 +225,46 @@ async function verify({call, ev, errors}) {
       await call("Input.dispatchMouseEvent", {type, x, y, button:"left", clickCount:1});
     }
   }
+  async function checkQuickSwitch(id, lang) {
+    const first = id === "primary";
+    const rail = first ? "wgclt1" : "wgclt2";
+    const root = first ? "#channels" : "#other-routes";
+    const bar = first ? "#primary-choice" : "#other-routes .channel-choice";
+    const backup = root + " [data-activate=backup]", main = root + " [data-activate=main]";
+    const field = (selector, property) => ev("document.querySelector(" + JSON.stringify(selector) + ")." + property);
+    const active = lang === "ru" ? "Активен" : "Active";
+    const pending = lang === "ru" ? "Ожидаем переключения" : "Switch pending";
+    assert.equal(await field(main,"textContent"), active);
+    assert.equal(await field(main,"disabled"), true);
+    assert.equal(await field(backup,"disabled"), false);
+    assert.ok(await field(bar + " .auto-choice","hidden"));
+    await ev("window.confirm=()=>{throw Error('Unexpected confirmation')}");
+    await click(backup);
+    await wait(async () => await field(backup,"textContent") === pending && await ev("!busy"), "pending selection");
+    assert.deepEqual(priorityPosts.splice(0), [{id,rail,role:"backup",seconds:0,until_failure:true}]);
+    assert.ok(await field(backup,"disabled"));
+    assert.equal(await field(main,"textContent"),active);
+    const profile = first ? primary : profiles[id];
+    profile.active = first ? "vlbackup" : "backup";
+    await ev("refresh()");
+    assert.equal(await field(backup,"textContent"),active);
+    assert.ok(await field(backup,"disabled"));
+    assert.equal(await field(main,"disabled"),false);
+    assert.ok(!await field(bar + " .auto-choice","hidden"));
+    await click(bar + " .auto-choice");
+    await wait(async () => await field(bar + " .auto-choice","hidden") && await ev("!busy"), "return to auto");
+    assert.deepEqual(priorityPosts.splice(0), [{id,rail,role:"auto",seconds:0}]);
+    assert.equal(await field(backup,"textContent"),active);
+    await ev("delete window.confirm");
+    profile.active = first ? "vlmain" : "main";
+    await ev("refresh()");
+  }
   await call("Runtime.enable");
   for (const [path, lang] of [["/", "ru"], ["/en","en"]]) {
     await viewport(1250);
     await visit(path, "overview");
     assert.equal(await ev("document.documentElement.lang"), lang);
-    await wait(() => ev("document.querySelectorAll('#other-routes button').length===2"), "other routes");
+    await wait(() => ev("document.querySelectorAll('#other-routes [data-role]').length===2"), "other routes");
     assert.equal(await ev("document.querySelector('#other-routes').innerText.includes('wgclt3')"),false);
     assert.deepEqual(await ev("[el('primary-guard').dataset.ok,document.querySelector('#other-routes .guard').dataset.ok]"), ["true","false"]);
     assert.equal(await ev("el('primary-guard').textContent"), lang === "ru" ? "Kill Switch · проверен" : "Kill Switch · verified");
@@ -232,6 +287,43 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("el('path-rail').textContent"),"wgclt2");
     await viewport(320);
     assert.ok(await ev("el('path-flow').scrollWidth<=el('path-flow').clientWidth && document.documentElement.scrollWidth<=320"));
+    assert.ok(await ev("document.querySelector('#other-routes [data-activate=backup]').disabled"));
+    await checkQuickSwitch("primary", lang);
+    profiles["1"].kill_switch = true;
+    await ev("refresh()");
+    await checkQuickSwitch("1", lang);
+    profiles["1"].kill_switch = false;
+    rejectHold = true;
+    await click("#channels [data-activate=backup]");
+    await wait(() => ev("el('primary-choice').innerText.includes('channel offline') && !busy"),"failed selection");
+    assert.equal(priorityPosts.splice(0).length, 1);
+    assert.ok(await ev("el('active').textContent===names.main && !latest.temporary_priority"));
+    rejectHold = false;
+    await click("#channels [data-activate=backup]");
+    await wait(() => ev("!!latest.temporary_priority && !busy"), "accepted before failure");
+    assert.equal(priorityPosts.splice(0).length, 1);
+    primary.temporary_priority = null;
+    await ev("refresh()");
+    assert.ok(await ev("el('primary-choice').querySelector('.auto-choice').hidden"));
+    assert.ok(await ev("el('primary-choice').querySelector('[role=alert]').textContent.includes(" +
+                       JSON.stringify(lang === "ru" ? "Работает автовыбор" : "Automatic selection") + ")"));
+    assert.ok(await ev(`(() => {
+      const current = latest, backup = document.querySelector('#channels [data-activate=backup]');
+      for (const change of [{running:false}, {active:null}, {kill_switch:null}, {kill_switch:false},
+                            {emergency_wan:true}, {backup:{...current.backup,ok:false}}]) {
+        display({...current,...change});
+        if (!backup.disabled) return false;
+      }
+      display({...current, single:true});
+      if (![...document.querySelectorAll('#channels .activate')].every(b=>b.hidden)) return false;
+      display({...current, extra1:{...current.backup}});
+      if (document.querySelector('#channels [data-activate=extra1]').disabled) return false;
+      display(current);
+      overviewSeen=0;
+      quickButtons();
+      return backup.disabled;
+    })()`));
+    await ev("refresh()");
     await viewport(1250);
     await click("#path-test");
     await loaded("tools");
@@ -277,6 +369,9 @@ async function verify({call, ev, errors}) {
     await loaded("router");
     await click("#drift-check");
     await wait(() => ev("el('service-list').childElementCount===2"),"service inventory");
+    assert.ok(await ev("el('drift-status').textContent.includes('UniFi OS 6.1.7 · Network 11.1.61-1')"));
+    assert.ok(await ev("firmwareSummary({phase:'retry',problem:'selftest',confirmed:{os:'6.1.7'}," +
+                       "observed:{os:'6.1.9'}}).includes('6.1.7 → 6.1.9')"));
     assert.ok(await ev("el('service-apply').disabled && el('service-password').disabled"));
     await ev("el('service-action').value='repair';el('service-action').dispatchEvent(new Event('change'))");
     await ev("el('service-password').value='synthetic';serviceButtons();window.confirm=()=>false");
@@ -380,8 +475,8 @@ async function verify({call, ev, errors}) {
         await loaded(name);
         assert.equal(await ev("document.querySelectorAll('.page:not([hidden])').length"), 1);
         if (name === "overview") {
-          await wait(() => ev("document.querySelectorAll('#other-routes button').length===2"), "profile controls");
-          assert.ok(await ev("[...document.querySelectorAll('#other-routes button')].every(b=>" +
+          await wait(() => ev("document.querySelectorAll('#other-routes [data-role]').length===2"), "profile controls");
+          assert.ok(await ev("[...document.querySelectorAll('#other-routes button:not([hidden]),#channels .activate:not([hidden])')].every(b=>" +
             "b.clientWidth>=b.scrollWidth && b.clientHeight>=b.scrollHeight && b.clientHeight>=36)"),
             [lang, width, "profile controls"].join(" "));
         }
@@ -635,10 +730,20 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("location.hash"),"#/overview");
     assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","settings"]);
     assert.equal(await ev("el('operator-controls').hidden"),role !== "operator");
-    assert.equal(await ev("el('other-profiles').hidden"),true);
+    await wait(() => ev("el('other-profiles').hidden===" + (role === "viewer")), "limited profiles");
     assert.ok(await ev("el('main-draft').click();!el('link-dialog').open"));
     await wait(() => ev("el('path-profile').options.length===2 && el('path-test').hidden"),"limited path");
     assert.equal(await ev("document.querySelector('#channels .ms').disabled"),true);
+    if (user === "operator") {
+      assert.ok(await ev("document.querySelector('#other-routes [data-role]').disabled"));
+      profiles["1"].kill_switch = true;
+      await ev("refresh()");
+      await checkQuickSwitch("primary", "ru");
+      await checkQuickSwitch("1", "ru");
+      profiles["1"].kill_switch = false;
+    } else {
+      assert.ok(await ev("el('primary-choice').hidden && [...document.querySelectorAll('.activate')].every(b=>b.hidden)"));
+    }
     await click("[data-page=settings]");
     await loaded("settings");
     assert.equal(await ev("el('update-panel').getClientRects().length"),0);
@@ -663,6 +768,7 @@ async function verify({call, ev, errors}) {
   await viewport(1280);
   assert.ok(touches.length >= 2 && touches.every(token => token === "test-session"));
   assert.deepEqual(writes, []);
+  assert.deepEqual(priorityPosts, []);
   await click("#logout");
   await wait(() => ev("!el('login').hidden"), "signed out");
   assert.deepEqual(writes, ["/api/logout"]);

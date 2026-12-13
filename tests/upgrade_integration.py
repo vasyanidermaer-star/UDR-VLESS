@@ -18,7 +18,7 @@ ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
-MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68")
+MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68", "1.6.0-rc.69")
 sys.path.insert(0,str(ROOT))
 from vless import config, upgrade, core, profiles, updates
 from test_config import CFG, MAIN, BACKUP
@@ -120,10 +120,20 @@ a=sys.argv[1:]; action,name=a[0],a[-1]
 with p.with_suffix(".log").open("a") as f:f.write(" ".join(a)+"\n")
 if action=="show":
     unit=name.removesuffix(".service")
+    if "--property=LoadState,FragmentPath,DropInPaths" in a:
+        path=p.parent/"units"/name
+        print("LoadState="+("loaded" if path.is_file() else "not-found"))
+        print("FragmentPath="+(str(path) if path.is_file() else ""))
+        print("DropInPaths=")
+        sys.exit(0)
     print("LoadState="+("loaded" if unit in s else "not-found"))
     print("ActiveState="+("active" if s.get(unit,False) else "inactive"))
     sys.exit(0)
-if action=="stop":s[name]=False
+if action=="is-enabled":
+    print("enabled" if name in s else "disabled")
+    sys.exit(0)
+if action=="enable":s.setdefault(name,False)
+elif action=="stop":s[name]=False
 elif action=="start":
     if os.environ.get("FAIL_NEW") and name=="udr-vless-web" and (Path(os.environ["MOCK_BASE"])/"app"/"VERSION").read_text().strip()==os.environ["MOCK_NEW_VERSION"]:
         sys.exit(1)
@@ -206,6 +216,46 @@ p.write_text(json.dumps(s))
             from unittest.mock import patch
             def service(*args,check=True):
                 return subprocess.run([mock,*args],env=env,capture_output=True,check=check,timeout=10)
+            if OLD_VERSION == "1.6.0-rc.69":
+                # Simulate the complete loss of /etc registrations and PATH,
+                # with the real kit, client, TLS and both PBR profiles in /data.
+                from vless import firmware, selftest
+                # The invalid-hash case above explicitly removed this file.
+                config.save(base/core.SELECTED, selection)
+                assert core.current(base) == selection
+                link = tmp / "bin/udr-vless"
+                runtime = tmp / "run"
+                runtime.mkdir()
+                old_os = dict(os="6.1.7", network="11.1.61-1")
+                new_os = dict(old_os, os="6.1.8")
+                health = {"ok": True, "panel_active": True, "profiles": {
+                    n: {"enabled": True, "active": "main", "diagnosis": {
+                        "causes": [], "channels": {"main": {"status": "up"}}}} for n in ("primary", "1")}}
+                with patch.object(upgrade, "service", side_effect=service), \
+                        patch.object(selftest, "report", return_value=health), \
+                        patch.object(firmware, "versions", return_value=new_os), \
+                        patch.object(firmware, "SETTLE", 0):
+                    link.symlink_to(base / "udr-vless")
+                    assert firmware.check(base, runtime, units, link, observed=old_os)["confirmed"] == old_os
+                    link.unlink()
+                    for name in upgrade.SERVICES:
+                        (units / (name + ".service")).unlink()
+                    state.write_text("{}")
+                    result = firmware.recover(base, runtime, units, link)
+                    assert result["phase"] == "ready" and result["confirmed"] == new_os, result
+                    assert link.resolve() == base / "udr-vless"
+                    verify_units(ROOT)
+                    assert json.loads(state.read_text()) == dict.fromkeys(upgrade.SERVICES, True)
+                    assert upgrade.signature(base) == before
+                    assert core.current(base) == selection
+                    committed = log.stat().st_size
+                    assert firmware.recover(base, runtime, units, link)["phase"] == "ready"
+                    calls = log.read_bytes()[committed:].decode().splitlines()
+                    assert not any(line.startswith(("start", "restart", "enable", "daemon-reload")) for line in calls)
+                    if session:
+                        verify_browser_session(base/"app", base, session)
+                    password_login(base/"app",base)
+                    print("UniFi OS change, lost units and CLI, both profiles, idempotent SSH recovery verified")
             state.write_text(json.dumps({"udr-vless":False,"udr-vless-web":False}))
             old=updates.status(base)["previous"]
             assert old["version"]==OLD_VERSION

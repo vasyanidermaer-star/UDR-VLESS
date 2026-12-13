@@ -73,7 +73,9 @@ class Maintenance(unittest.TestCase):
         boot.cli(self.base, self.link, remove=True)
         self.assertFalse(self.link.is_symlink())
 
-    def service(self, action, name=None, **kw):
+    def service(self, action, name=None, *args, **kw):
+        if action == "show":
+            return SimpleNamespace(returncode=4, stdout=b"DropInPaths=\nFragmentPath=\nLoadState=not-found\n")
         if action == "is-enabled":
             return SimpleNamespace(returncode=0, stdout=b"enabled\n" if name in self.enabled else b"disabled\n")
         if action == "enable":

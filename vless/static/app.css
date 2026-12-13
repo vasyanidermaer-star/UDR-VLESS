@@ -351,7 +351,22 @@ header .wrap, main.wrap {width:min(1160px,93%)}
 .route-latency {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:8px;width:100%;min-width:0}
 #other-routes .quiet {padding:8px 10px;font-size:14px;min-height:38px;white-space:normal;height:auto;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 #other-routes .quiet.selected {background:color-mix(in srgb,var(--ok) 10%,var(--panel));color:var(--ok)}
-#other-routes .quiet:hover {text-decoration:underline;text-underline-offset:3px}
+#other-routes .quiet:enabled:hover {text-decoration:underline;text-underline-offset:3px}
+#channels article,.route-latency>div {display:flex;flex-direction:column;min-width:0}
+#channels article .day-detail {align-self:flex-start;margin-bottom:8px}
+#channels article .mtu-details {margin-bottom:5px}
+#channels .activate {margin-top:auto}
+.activate {min-height:40px;padding:8px 12px;font-size:14px;white-space:normal;overflow-wrap:anywhere}
+.activate:disabled {background:var(--bg);color:var(--dim);opacity:1}
+.activate[data-active=true] {background:color-mix(in srgb,var(--ok) 10%,var(--panel));color:var(--ok)}
+.route-latency>div {gap:6px}
+.route-latency [data-role] {flex:1}
+.route-latency [data-role]:disabled {opacity:1}
+.channel-choice {display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;width:100%;font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+.channel-choice [role=alert]:empty {display:none}
+.channel-choice .auto-choice {color:var(--focus-ink);padding:8px 10px;min-height:38px;background:var(--panel);margin-left:auto}
+#primary-choice {margin:-6px 0 18px}
+@media (max-width:540px) {.channel-choice .auto-choice {width:100%}}
 
 #services-view {border-block:1px solid var(--line);margin-block:16px;padding:12px 0}
 #services-view h3 {margin:0;font-size:16px}

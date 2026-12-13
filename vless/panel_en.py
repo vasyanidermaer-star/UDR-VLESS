@@ -1,6 +1,22 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Ручной выбор снят. Работает автовыбор.": "Manual selection ended. Automatic selection is active.",
+    "Версии UniFi ещё не проверены": "UniFi versions have not been checked yet",
+    "Восстанавливаем службы": "Restoring services",
+    "Восстановление не завершено": "Recovery incomplete",
+    "Ожидаем самопроверки": "Waiting for the self-test",
+    "Ошибка файла firmware.json": "Invalid firmware.json file",
+    "Версии UniFi подтверждены": "UniFi versions verified",
+    "Ручной выбор": "Manual selection",
+    "версия недоступна": "version unavailable",
+    "проверьте службы и маршруты": "check services and routes",
+    "проверьте файлы и службы": "check files and services",
+    "Автовыбор канала": "Automatic channel selection",
+    "Активен": "Active",
+    "Активировать": "Activate",
+    "Ожидаем переключения": "Switch pending",
+    "Ручной выбор действует до отказа или отмены.": "A manual choice lasts until the channel fails or you cancel it.",
     "· последняя проба целиком": "· last check in total",
     "· сбой ·": "· failure ·",
     "Медиана с учётом всех попыток ·": "Median including all attempts ·",
@@ -994,7 +1010,7 @@ UI = {
     "неизвестный файл": "unknown file",
     "нет защищённого каталога on_boot.d": "no secure on_boot.d directory",
     "выключено": "off",
-    "Восстановление при загрузке ·": "Recovery at boot ·",
+    "Скрипт on_boot.d ·": "on_boot.d script ·",
     "неизвестно": "unknown",
     "свободно": "free",
     "нет данных": "no data",
@@ -1261,6 +1277,8 @@ UI = {
 }
 
 MESSAGES = {
+    "Дождитесь окончания проверки переключения.": "Wait for the failover test to finish.",
+    "Нет подтверждения Kill Switch. Проверьте маршрут и повторите выбор.": "Kill Switch is unverified. Check the route and try again.",
     "Проверьте профиль и канал для сравнения.": "Check the profile and channel to compare.",
     "Не удалось проверить пакеты или настройки APT на VPS.": "Cannot check packages or APT settings on the VPS.",
     "APT не подтвердил установку без удаления и обновления других пакетов. Проверьте индекс пакетов и состояние dpkg на VPS.": "APT could not plan an installation without removals or upgrades. Check the package index and dpkg state on the VPS.",

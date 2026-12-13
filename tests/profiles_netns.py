@@ -177,6 +177,12 @@ def scenario():
             action("priority", role="backup", seconds=0, until_failure=True)
             wait_active(names[1], "manual")
             assert profiles.status()["1"]["temporary_priority"]["until_failure"]
+            action("priority", role="auto", seconds=0)
+            wait_active(names[0], "preferred")
+            assert profiles.status()["1"]["temporary_priority"] is None
+            assert registry.read_bytes() == saved_registry
+            action("priority", role="backup", seconds=0, until_failure=True)
+            wait_active(names[1], "manual", keep=names[0])
             (root / "fail-backup").touch()
             wait_active(names[0], "unavailable")
             assert profiles.status()["1"]["temporary_priority"] is None

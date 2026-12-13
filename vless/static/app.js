@@ -288,7 +288,7 @@ function pageMenu(limited, setup) {
     routing:!limited && !setup, dns:!limited && !el("dns-config").hidden,
     tools:!limited && !setup, router:!limited && !setup, logs:!limited && !setup, settings:true
   };
-  if (limited) {
+  if (limited && latest?.role !== "operator") {
     el("other-profiles").hidden = true;
     el("other-routes").replaceChildren();
   }
@@ -405,16 +405,110 @@ function trafficPath() {
 }
 el("path-profile").onchange = trafficPath;
 
+// A manual hold changes the live priority, never the saved channel order.
+// Only the worker snapshot can confirm a switch. A successful POST just queues it.
+let overviewSeen = 0;
+function quickButtons() {
+  const block = occupied() || !overviewSeen || Date.now() - overviewSeen > 25000;
+  for (const button of document.querySelectorAll(".activate,.auto-choice"))
+    button.disabled = block || button.dataset.ready !== "true";
+}
+async function quickChoice(button, id, rail, role, feedback) {
+  if (occupied() || button.disabled || !token || !["admin","operator"].includes(latest?.role)) return;
+  if (!overviewSeen || Date.now() - overviewSeen > 25000) return refresh();
+  busy = true;
+  feedback.textContent = "Применяем…";
+  feedback.dataset.ok = "";
+  buttons();
+  const session = token;
+  try {
+    if (!await api("profiles/priority", {id, rail, ...priorityChoice(role, "hold")})) return;
+    feedback.textContent = "";
+    delete feedback.dataset.until;
+    if (role === "auto") delete feedback.dataset.request;
+    else feedback.dataset.request = role;
+    await refresh();
+  } catch (error) {
+    if (session === token) {
+      feedback.textContent = error.message;
+      feedback.dataset.ok = "false";
+      feedback.dataset.until = Date.now() + 20000;
+    }
+  } finally {
+    busy = false;
+    buttons();
+  }
+}
+function showChoice(slot, cards, bar, row) {
+  const allowed = ["admin","operator"].includes(latest?.role) && row.enabled && row.rail && row.roles.length > 1;
+  bar.hidden = !allowed;
+  for (const button of cards.querySelectorAll(".activate")) {
+    button.hidden = !allowed;
+    button.dataset.ready = "false";
+  }
+  if (!allowed) {
+    bar.replaceChildren();
+    return;
+  }
+  if (!bar.childElementCount || bar.dataset.rail !== row.rail) {
+    bar.dataset.rail = row.rail;
+    const hint = document.createElement("span"), result = document.createElement("span");
+    hint.setAttribute("role", "status");
+    result.setAttribute("role", "alert");
+    const auto = document.createElement("button");
+    auto.type = "button";
+    auto.className = "auto-choice quiet";
+    auto.textContent = "Автовыбор канала";
+    auto.setAttribute("aria-label", auto.textContent + " · " + row.rail);
+    bar.replaceChildren(hint, result, auto);
+  }
+  const [hint, result, auto] = bar.children;
+  const manual = row.temporary_priority;
+  const safe = row.kill_switch === true && !row.emergency_wan && row.active;
+  if (result.dataset.until && !busy && (Date.now() >= Number(result.dataset.until) ||
+      (manual && result.dataset.ok !== "false"))) {
+    result.textContent = "";
+    delete result.dataset.until;
+  }
+  if (result.dataset.request && !busy && !manual && row.kill_switch != null) {
+    result.textContent = "Ручной выбор снят. Работает автовыбор.";
+    result.dataset.ok = "";
+    result.dataset.until = Date.now() + 15000;
+    delete result.dataset.request;
+  }
+  if (manual && result.dataset.request !== manual.role) delete result.dataset.request;
+  const pending = manual?.until_failure && manual.role !== row.active;
+  auto.hidden = !manual;
+  auto.dataset.ready = Boolean(manual);
+  auto.onclick = () => quickChoice(auto, slot, row.rail, "auto", result);
+  const label = pending ? "Ожидаем переключения" + " · " + names[manual.role] :
+    manual?.until_failure ? names[manual.role] + " до отказа или отмены" :
+    manual ? names[manual.role] + " до " + new Date(Date.now() + manual.remaining_seconds * 1000).toLocaleTimeString(locale) :
+    "Ручной выбор действует до отказа или отмены.";
+  hint.hidden = Boolean(result.textContent && !manual);
+  if (hint.textContent !== label) hint.textContent = label;
+  for (const button of cards.querySelectorAll(".activate")) {
+    const role = button.dataset.activate, active = role === row.active && row.active_ok && !row.emergency_wan;
+    button.dataset.active = active;
+    button.dataset.ready = Boolean(safe && !active && !pending && Number.isFinite(row.latency_ms?.[role]));
+    button.textContent = active ? "Активен" : pending && manual.role === role ? "Ожидаем переключения" : "Активировать";
+    button.setAttribute("aria-label", button.textContent + " · " + row.rail + " · " + names[role]);
+    button.onclick = () => quickChoice(button, slot, row.rail, role, result);
+  }
+  quickButtons();
+}
+
 function showOtherProfiles(targets) {
   const panel = el("other-profiles"), content = el("other-routes");
   const rows = Object.entries(targets).filter(([, row]) => row.enabled);
-  panel.hidden = !rows.length || el("dashboard").hasAttribute("data-limited");
+  const limited = latest?.role !== "admin";
+  panel.hidden = !rows.length || (limited && latest?.role !== "operator");
   if (panel.hidden) {
     content.replaceChildren();
     return;
   }
   // Update text in place so the current keyboard focus survives a poll.
-  const key = JSON.stringify(rows.map(([id, row]) => [id, row.rail, row.roles]));
+  const key = JSON.stringify([limited, rows.map(([id, row]) => [id, row.rail, row.roles])]);
   if (content.dataset.key !== key || !content.childElementCount) {
     content.dataset.key = key;
     content.replaceChildren(...rows.map(([id, row]) => {
@@ -433,10 +527,18 @@ function showOtherProfiles(targets) {
         button.type = "button";
         button.onclick = () => openChannelTest(id, role);
         button.dataset.role = role;
-        button.title = "Открыть диагностику канала";
-        links.append(button);
+        button.title = limited ? "" : "Открыть диагностику канала";
+        const box = document.createElement("div"), activate = document.createElement("button");
+        activate.type = "button";
+        activate.className = "activate";
+        activate.disabled = activate.hidden = true;
+        activate.dataset.activate = role;
+        box.append(button, activate);
+        links.append(box);
       }
-      section.append(heading, active, guard, links);
+      const bar = document.createElement("div");
+      bar.className = "channel-choice";
+      section.append(heading, active, guard, links, bar);
       return section;
     }));
   }
@@ -447,14 +549,15 @@ function showOtherProfiles(targets) {
     state.dataset.ok = Boolean(row.active_ok && !row.emergency_wan);
     state.textContent = row.emergency_wan ? "WAN без VLESS" : !row.active ? "Нет канала" :
       (row.active_ok ? names[row.active] : "Требуется проверка");
-    for (const button of section.querySelectorAll("button")) {
+    for (const button of section.querySelectorAll("button[data-role]")) {
       const role = button.dataset.role, ms = row.latency_ms?.[role];
       const up = qualityView?.profiles?.[slot]?.channels?.[role]?.total.up_pct;
       button.textContent = names[role] + " · " + (Number.isFinite(ms) ? ms + " мс" : "—") +
         (up == null ? "" : " · " + percentDay(up) + " " + "за сутки");
       button.classList.toggle("selected", role === row.active && row.active_ok);
-      button.disabled = toolRunning || running;
+      button.disabled = limited || occupied();
     }
+    showChoice(slot, section, section.querySelector(".channel-choice"), {roles:["main","backup"], ...row});
   });
 }
 
@@ -568,7 +671,7 @@ function showTool(job) {
   toolRunning = Boolean(job.running);
   if (switchPreview?.confirmation !== job.confirmation) el("switch-password").value = "";
   switchPreview = job.ok && job.kind === "switch-check" && job.confirmation ? job : null;
-  if (job.targets) {
+  if (job.targets && latest?.role === "admin") {
     setToolTargets(job.targets);
     showOtherProfiles(job.targets);
   }
@@ -1136,6 +1239,8 @@ function signedOut() {
   resetPages();
   previousJob = null;
   clearPath();
+  overviewSeen = 0;
+  el("primary-choice").replaceChildren();
   toolTargets = {};
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   revisions = [];
@@ -1185,7 +1290,8 @@ function signedOut() {
 
 function buttons() {
   const blocked = occupied() || el("dashboard").hasAttribute("data-limited");
-  for (const button of document.querySelectorAll("#channels .ms,#other-routes button")) button.disabled = blocked;
+  quickButtons();
+  for (const button of document.querySelectorAll("#channels .ms,#other-routes [data-role]")) button.disabled = blocked;
   const single = el("single-mode").checked;
   const edits = single ? [sources.main] : Object.values(sources), servers = edits.filter(s => s.isVps());
   el("backup-editor").disabled = el("backup-editor").hidden = single;
@@ -1949,6 +2055,23 @@ function showServices(data) {
   serviceButtons();
 }
 
+function firmwareSummary(state) {
+  const phase = {
+    ready:"Версии UniFi подтверждены", registering:"Восстанавливаем службы",
+    checking:"Ожидаем самопроверки", retry:"Восстановление не завершено",
+    invalid:"Ошибка файла firmware.json"
+  };
+  const problem = {versions:"версия недоступна", registration:"проверьте файлы и службы",
+                   selftest:"проверьте службы и маршруты"};
+  const labels = [phase[state.phase] || "Версии UniFi ещё не проверены"];
+  if (state.problem) labels.push(problem[state.problem]);
+  for (const [key, title] of [["os","UniFi OS"], ["network","Network"]]) {
+    const current = state.observed?.[key], previous = state.confirmed?.[key];
+    if (previous || current) labels.push(title + " " +
+      (previous && previous !== current ? previous + " → " : "") + (current || "—"));
+  }
+  return labels.join(" · ");
+}
 async function checkDrift(retryUntil = 0) {
   resetServices();
   const button = el("drift-check"), output = el("drift-status"), session = token, epoch = serviceEpoch;
@@ -1964,7 +2087,8 @@ async function checkDrift(retryUntil = 0) {
     if (data.ok) differences.push("Службы, файлы и маршруты соответствуют настройкам.");
     const hook = {enabled:"подключено", inactive:"нет права запуска", foreign:"неизвестный файл",
       unavailable:"нет защищённого каталога on_boot.d", off:"выключено"};
-    differences.push("Восстановление при загрузке · " + (hook[data.boot.hook] || "неизвестно"));
+    differences.push("Скрипт on_boot.d · " + (hook[data.boot.hook] || "неизвестно"));
+    if (data.boot.firmware) differences.push(firmwareSummary(data.boot.firmware));
     output.textContent = differences.join(" · ");
     showServices(data);
     retry = data.job?.running;
@@ -2829,7 +2953,7 @@ function display(data) {
   el("rail").textContent = data.rail || "—";
   showProtection(el("primary-guard"), data);
   el("wan").textContent = data.wan || "—";
-  el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
+  el("recover").textContent = data.temporary_priority ? "Ручной выбор" : data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
   for (const [key, card] of Object.entries(channels)) {
     const item = data[key];
     card.hidden = Boolean(data.single && key === "backup");
@@ -2849,10 +2973,17 @@ function display(data) {
     timing.onclick = () => openChannelTest("primary", key);
     card.querySelector(".probe-details").textContent = probeSummary(item.quality);
     dayButton(card, key);
+    card.querySelector(".activate").dataset.activate = key;
     const mtu = card.querySelector(".mtu-details");
     mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
     mtu.dataset.ok = item.mtu_actual == null ? "" : item.mtu_actual === item.mtu;
   }
+  const roles = primaryRoles(data);
+  showChoice("primary", el("channels"), el("primary-choice"), {
+    enabled:!setup, roles, rail:data.rail, active:current, active_ok:current && data[current]?.ok,
+    kill_switch:data.kill_switch, emergency_wan:data.emergency_wan, temporary_priority:data.temporary_priority,
+    latency_ms:Object.fromEntries(roles.map(key => [key, data.running && data[key].ok ? data[key].ms : null]))
+  });
   el("timestamp").textContent = "Обновлено " + new Date().toLocaleTimeString(locale);
 }
 
@@ -2892,7 +3023,9 @@ async function refresh() {
     if (n !== sequence || !tool) return;
     message("");
     display(state);
-    if (state.role && state.role !== "admin") await showLimited(state);
+    if (state.role && state.role !== "admin") await showLimited(state, n);
+    if (n !== sequence) return;
+    overviewSeen = Date.now();
     displayJob(job);
     showTool(tool);
     trafficPath();
@@ -2901,6 +3034,8 @@ async function refresh() {
   } catch (_) {
     if (n !== sequence) return;
     clearPath();
+    overviewSeen = 0;
+    quickButtons();
     message("Нет связи с панелью. Данные могут быть устаревшими.");
   }
   if (n === sequence) timer = setTimeout(refresh, running || toolRunning ? 2000 : 5000);
@@ -3801,9 +3936,10 @@ function resetAccess() {
   for (const id of ["session-list", "user-list", "factor-key", "access-result", "account-status",
                      "limited-state", "operator-profile", "operator-result"]) el(id).replaceChildren();
 }
-async function showLimited(state) {
+async function showLimited(state, n) {
   const view = await api("profiles");
-  if (!view) return;
+  if (!view || n !== sequence) return;
+  showOtherProfiles(view.profiles);
   operatorEntries = {primary:{rail:state.rail, kill_switch:state.kill_switch, temporary_priority:state.temporary_priority, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);

@@ -175,8 +175,14 @@ def set_priority(profile, rail, role, seconds, *, until_failure=False, directory
             raise ValueError("Подождите свежей проверки каналов.")
         if state.get("mtu_test"):
             raise ValueError("Дождитесь окончания теста MTU.")
-        if state.get("active") not in names or state.get("latency", {}).get(name) is None:
+        ms = state.get("latency", {}).get(name)
+        if state.get("active") not in names or type(ms) not in (int, float) or not 0 <= ms < float("inf"):
             raise ValueError("Выбранный канал пока недоступен.")
+        from . import switch_trial, wan
+        if switch_trial.pending(runtime, generation, now):
+            raise ValueError("Дождитесь окончания проверки переключения.")
+        if until_failure and wan.protection(state) is not True:
+            raise ValueError("Нет подтверждения Kill Switch. Проверьте маршрут и повторите выбор.")
         if until_failure:
             _write(runtime, dict(role=role, generation=generation, until_failure=True,
                                  id=secrets.token_hex(16), binding=binding(entry)))

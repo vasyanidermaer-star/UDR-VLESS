@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.69
-MANIFEST=c4e0ba3083a36452632b0d87de373df7a08dac974658b557857c826db8664f97
+VERSION=1.6.0-rc.70
+MANIFEST=626ca8c58e1e732c0756f101f58703e4c2187da00ef50b052de8b81d0d7f3e19
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -244,7 +244,7 @@ case "${1:-}" in
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
         # Restore and Xray maintenance acquire their own installer lock.
-        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-} ${2:-}" != "drift repair" ]]; then
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-} ${2:-}" != "drift repair" && "${1:-} ${2:-}" != "boot recover" ]]; then
             exec 8>"$BASE/install.lock"
             flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
         fi

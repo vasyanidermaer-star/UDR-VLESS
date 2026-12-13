@@ -17,7 +17,7 @@ class TestPriority(unittest.TestCase):
             path = root / "config.json"
             config.save(path, cfg)
             gen = path.stat().st_mtime_ns
-            config.save(run / "state.json", dict(generation=gen, stamp=98, active="vlmain",
+            config.save(run / "state.json", dict(generation=gen, stamp=98, active="vlmain", kill_switch=True, pbr_ok=True,
                                                  latency={"vlmain": 70, "vlbackup": 100}))
             with patch.object(priority.time, "monotonic", return_value=100):
                 def request(role, active=True, seconds=0):
@@ -50,6 +50,39 @@ class TestPriority(unittest.TestCase):
                 request("auto", False)
                 self.assertIsNone(priority.current(run, gen, 101))
             self.assertEqual(config.read(path), cfg)
+
+    def test_manual_selection_rechecks_guard_and_concurrent_drill_before_write(self):
+        from vless import switch_trial
+        with tempfile.TemporaryDirectory() as tmp, patch.object(priority.time, "monotonic", return_value=100):
+            base = Path(tmp)
+            runtime = base / "run"
+            runtime.mkdir()
+            path = base / "config.json"
+            config.save(path, {"rail":"wgclt1", "main":"one", "backup":"two"})
+            generation = path.stat().st_mtime_ns
+            state = dict(generation=generation, stamp=99, active="vlmain", kill_switch=True, pbr_ok=True,
+                         latency={"vlmain": 70, "vlbackup": 100})
+
+            def activate():
+                priority.set_priority("primary", "wgclt1", "backup", 0, directory=base, runtime=runtime,
+                                      until_failure=True)
+
+            for change in (dict(kill_switch=False), dict(kill_switch=None), dict(pbr_ok=False), dict(wan_until=115),
+                           *(dict(latency={"vlbackup": ms}) for ms in (-1, float("inf"), False, "100"))):
+                config.save(runtime / "state.json", dict(state, **change))
+                with self.assertRaises(ValueError):
+                    activate()
+                self.assertIsNone(priority.current(runtime, generation, 100))
+            config.save(runtime / "state.json", state)
+            config.save(runtime / switch_trial.FILE, dict(generation=generation, started=99,
+                                                         id="a"*32, ticket="f"*24))
+            with self.assertRaises(ValueError):
+                activate()
+            (runtime / switch_trial.FILE).unlink()
+            activate()
+            config.save(runtime / "state.json", dict(state, kill_switch=False))
+            priority.set_priority("primary", "wgclt1", "auto", 0, directory=base, runtime=runtime)
+            self.assertIsNone(priority.current(runtime, generation, 100))
 
     def test_worker_restart_retains_only_manually_held_choices(self):
         with tempfile.TemporaryDirectory() as tmp:

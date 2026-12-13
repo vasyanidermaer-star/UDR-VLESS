@@ -21,7 +21,7 @@ _SSH = frozenset(("id_ed25519", "id_ed25519.pub", "known_hosts", config.BACKUP_S
                   config.BACKUP_SFTP_KEY + ".pub"))
 _FILES = _PRIVATE | frozenset("""
     app-previous.json app-release-job.json service-job.json xray-job.json xray-previous.json xray-selected.json update-channel.json
-    install.lock events.jsonl events.jsonl.1 client-traffic.json notification-queue.json speed-history.json
+    install.lock firmware.json events.jsonl events.jsonl.1 client-traffic.json notification-queue.json speed-history.json
     telegram-offset.json mqtt-components.json web-totp-steps.json .app-job.lock .backup-remote.lock .backup-schedule.lock
     .config.lock .events.lock .node-check.lock .notifications.lock .priority.lock .route-check.lock .speed.lock
     .subscriptions.lock .vps.lock .wan-security.lock .wan.lock .web-users.lock .xray-job.lock

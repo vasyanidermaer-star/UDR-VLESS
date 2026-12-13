@@ -208,6 +208,19 @@ def on_event(item, base):
                 "backup.integrity": "Не прошла проверка контрольной суммы резервной копии.",
                 "backup.sftp": "SFTP не подтвердил резервную копию. Проверьте очередь отправки."}
         enqueue("warning", operation, text[operation], base=base)
+    elif operation in ("firmware.failed", "firmware.restored") and item["origin"] == "monitor":
+        from . import firmware
+        state = firmware.status(base)
+        observed = state.get("observed", {})
+        versions = [label + " " + observed[key] for key, label in (("os", "UniFi OS"), ("network", "Network"))
+                    if observed.get(key)]
+        if item["ok"]:
+            text = "Службы и маршруты UDR-VLESS проверены"
+        else:
+            issue = {"registration": "регистрация служб", "versions": "версии UniFi",
+                     "selftest": "проверка маршрутов и служб"}.get(state.get("problem"), "проверка")
+            text = "Восстановление UDR-VLESS не завершено · " + issue + " · udr-vless boot status"
+        enqueue("info" if item["ok"] else "warning", operation, " · ".join([text, *versions]), base=base)
     elif operation == "priority.released":
         enqueue("warning", operation, label + " · ручной выбор снят, работает автовыбор", slot, base)
     elif operation == "reboot.request" and item["ok"]:

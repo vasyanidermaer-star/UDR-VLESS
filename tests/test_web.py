@@ -998,6 +998,10 @@ class TestHTTPS(unittest.TestCase):
             with patch("vless.profile_control.request") as request:
                 self.assertEqual(self.call("/api/profiles/priority", fields)[0], 200 if role == "operator" else 403)
                 self.assertEqual(request.called, role == "operator")
+                request.reset_mock()
+                manual = dict(fields, role="backup", seconds=0, until_failure=True)
+                self.assertEqual(self.call("/api/profiles/priority", manual)[0], 200 if role == "operator" else 403)
+                self.assertEqual(request.called, role == "operator")
         operator_cookie = self.cookie
         self.cookie = admin_cookie
         self.headers["X-CSRF"] = admin_csrf
@@ -1346,9 +1350,71 @@ class TestHTTPS(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_overview_manual_hold_and_auto_over_tls_and_local_control_socket(self):
+        from functools import partial
+        from socketserver import UnixStreamServer
+        import time
+        from vless import profile_control as control
+        from test_config import MAIN, BACKUP
+
+        csrf = self.login()
+        run = self.dir / "run"
+        child = run / "profile-1"
+        child.mkdir(parents=True)
+        config.save(self.dir / "config.json", dict(rail="wgclt1", main=MAIN, backup=BACKUP))
+        config.save(self.dir / profiles.REGISTRY, {"1": dict(enabled=True, rail="wgclt2", table=179,
+                                                             mark="0x21680000", main=MAIN, backup=BACKUP)})
+        files = (self.dir / "config.json", self.dir / profiles.REGISTRY)
+        original = [path.read_bytes() for path in files]
+        for folder, path, active, target in ((run, files[0], "vlmain", "vlbackup"),
+                                             (child, files[1], "vlr1m", "vlr1b")):
+            config.save(folder / "state.json", dict(generation=path.stat().st_mtime_ns, stamp=time.monotonic(),
+                                                     active=active, pbr_ok=True, kill_switch=True,
+                                                     latency={active: 32, target: 55}))
+        self.status.side_effect = lambda: config.status(self.dir, run)
+        sock = UnixStreamServer(str(run / control.SOCKET), control._Handler)
+        thread = threading.Thread(target=sock.serve_forever, args=(.05,), daemon=True)
+        thread.start()
+        self.addCleanup(sock.server_close)
+        self.addCleanup(sock.shutdown)
+        route = "/api/profiles/priority"
+
+        def summary(slot):
+            status, body = self.call("/api/status" if slot == "primary" else "/api/tools/job")
+            self.assertEqual(status, 200)
+            for hidden in (b"secret", b"vless://", b"binding", b"generation"):
+                self.assertNotIn(hidden, body)
+            view = json.loads(body)
+            return view if slot == "primary" else view["targets"][slot]
+
+        with patch.object(config, "BASE", self.dir), patch.object(config, "RUN", run), \
+                patch.object(control, "request", partial(control.request, runtime=run)):
+            for slot, rail, current, folder in (("primary", "wgclt1", "vlmain", run), ("1", "wgclt2", "main", child)):
+                hold = dict(id=slot, rail=rail, role="backup", seconds=0, until_failure=True)
+                self.assertEqual(self.call(route, hold, **{"X-CSRF": "invalid"})[0], 403)
+                self.headers["X-CSRF"] = csrf
+                self.assertEqual(self.call(route, dict(hold, rail="wgclt8"))[0], 400)
+                self.assertIsNone(summary(slot)["temporary_priority"])
+                self.assertEqual(self.call(route, hold)[0], 200)
+                row = summary(slot)
+                self.assertEqual(row["active"], current)
+                self.assertEqual(row["temporary_priority"], dict(role="backup", until_failure=True,
+                                                                 remaining_seconds=None))
+                other = "1" if slot == "primary" else "primary"
+                self.assertIsNone(summary(other)["temporary_priority"])
+                path = folder / "state.json"
+                state = config.read(path)
+                config.save(path, dict(state, kill_switch=False))
+                self.assertEqual(self.call(route, hold)[0], 400)
+                self.assertEqual(self.call(route, dict(id=slot, rail=rail, role="auto", seconds=0))[0], 200)
+                config.save(path, state)
+                self.assertIsNone(summary(slot)["temporary_priority"])
+                self.assertEqual([path.read_bytes() for path in files], original)
+
     def test_overview_exposes_only_enabled_profile_summary(self):
         self.login()
         expected = {"enabled": True, "rail": "wgclt2", "active": "main", "active_ok": True,
+                    "temporary_priority": {"role": "extra1", "until_failure": True, "remaining_seconds": None},
                     "roles": ["main", "backup", "extra1"], "latency_ms": {"main": 42, "backup": None, "extra1": 80}}
         rows = {"1": dict(expected, table=99, quality={"private": True}, main="vless://private"),
                 "2": {"enabled": False, "rail": "wgclt3"},

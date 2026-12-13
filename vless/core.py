@@ -22,13 +22,17 @@ MUTATIONS = ("update", "rollback", "pinned", "recover")
 ACTIONS = ("status", "version", "latest", "check", *MUTATIONS)
 
 
+class LockBusy(ValueError):
+    """A competing maintenance operation currently owns a local lock."""
+
+
 @contextmanager
 def _lock(path, exclusive=True):
     with path.open("a") as lock:
         try:
             fcntl.flock(lock, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ValueError("Уже выполняется другая операция UDR-VLESS.") from None
+            raise LockBusy("Уже выполняется другая операция UDR-VLESS.") from None
         yield
 
 
