@@ -275,7 +275,9 @@
           <div class="row actions">
             <label>Период отчёта<select id="report-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
             <button type="button" class="quiet" id="report-refresh">Обновить</button>
+            <button type="button" class="quiet" id="drift-check">Сверить службы и UniFi</button>
           </div>
+          <p id="drift-status" role="status"></p>
           <p id="report-status" role="status"></p>
           <div id="report-warning" role="status"></div>
           <div class="traffic-wrap">

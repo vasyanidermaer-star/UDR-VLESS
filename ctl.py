@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
-from vless import backup, backup_remote, backup_schedule, bulkcheck
+from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard
 from vless.config import BASE, read, save
 
 
@@ -187,7 +187,7 @@ def _web_fingerprint(directory):
                                     "-in", str(directory / "web.crt")], text=True)
 
 
-def _prepare_web(stage, bind, port, wan, *, fresh=False):
+def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None):
     if not web._local(bind) or not 1024 <= port <= 65535:
         raise ValueError("Нужен частный IPv4-адрес на роутере и порт от 1024 до 65535.")
     wan_ips = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "dev", wan], text=True)
@@ -200,8 +200,13 @@ def _prepare_web(stage, bind, port, wan, *, fresh=False):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((bind, port))
     if not (BASE / "web.auth").exists():
-        password(stage)
+        if admin_password is not None:
+            web.set_password(stage, admin_password)
+        else:
+            password(stage)
     else:
+        if admin_password is not None:
+            raise ValueError("Уже есть пароль панели. Замена через файл ответов запрещена.")
         web._Auth(BASE)  # Reject an unreadable password record before installation.
     if (old.get("bind") != bind or not (BASE / "web.crt").exists() or not (BASE / "web.key").exists()
             or subprocess.call(["openssl", "x509", "-noout", "-in", str(BASE / "web.crt"),
@@ -250,10 +255,10 @@ def _publish_web(stage):
 
 
 @contextmanager
-def _web_transaction(bind, port, wan, *, fresh=False):
+def _web_transaction(bind, port, wan, *, fresh=False, admin_password=None):
     with tempfile.TemporaryDirectory(prefix=".web-", dir=BASE) as tmp:
         stage = Path(tmp)
-        selected, fingerprint = _prepare_web(stage, bind, port, wan, fresh=fresh)
+        selected, fingerprint = _prepare_web(stage, bind, port, wan, fresh=fresh, admin_password=admin_password)
         yield
         _publish_web(stage)
     print("Вход admin по https://{bind}:{port}/  Сверьте отпечаток самоподписанного сертификата.".format(**selected))
@@ -281,6 +286,22 @@ def _install_route(route, old, changing):
 
 
 def setup(args):
+    if args.cmd != "setup":
+        return _setup(args)
+    wizard.apply(args)
+    if getattr(args, "dry_run", False):
+        report = wizard.inspect(args, BASE)
+        print(json.dumps(report, indent=2))
+        if not report["ok"]:
+            raise ValueError("Проверьте результаты предварительной проверки.")
+        return
+    if getattr(args, "validate_only", False):
+        return
+    with wizard.recording(args, BASE):
+        return _setup(args)
+
+
+def _setup(args):
     target = BASE / "config.json"
     try:
         old = read(target)
@@ -288,6 +309,7 @@ def setup(args):
     except FileNotFoundError:
         old, fresh = {}, True
     route = choose_rail(args.rail or old.get("rail"))
+    args.rail = route["rail"]
     profiles.require_available(route, profiles.read_registry(BASE))
     changing = bool(old and any(old.get(k) != v for k, v in route.items()))
     if changing and args.cmd != "rebind":
@@ -296,7 +318,8 @@ def setup(args):
     # config.json (the installer's reinstall guard) or provisioning a VPS.
     panel = nullcontext()
     if args.cmd == "setup" and args.web:
-        panel = _web_transaction(args.web, args.port, route["wan"], fresh=fresh)
+        panel = _web_transaction(args.web, args.port, route["wan"], fresh=fresh,
+                                 admin_password=args.supplied.get("admin_password"))
     initial = None
     try:
         with panel:
@@ -319,13 +342,23 @@ def setup(args):
 
 def _setup_channels(args, old):
     if args.vps:
+        args.method = "vps"
         setup_vps()
-    elif not old.get("main") and not args.web:
+    elif args.method == "links":
+        if args.supplied:
+            config.update(args.supplied["main"], args.supplied["backup"])
+        else:
+            change_links()
+    elif args.web:
+        args.method = "panel"
+    elif not old.get("main"):
         while True:
             try:
                 if input("1 вставить две ссылки / 2 настроить VPS по SSH [1] > ").strip() == "2":
+                    args.method = "vps"
                     setup_vps()
                 else:
+                    args.method = "links"
                     change_links()
                 break
             except ValueError as exc:
@@ -347,6 +380,10 @@ def main():
         sub.add_parser(name)
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    boot = sub.add_parser("boot", help="Восстановление после обновления прошивки")
+    boot.add_argument("action", choices=("status", "enable", "disable"), default="status", nargs="?")
+    drift = sub.add_parser("drift", help="Сверить файлы, службы и привязки UniFi")
+    drift.add_argument("action", choices=("status", "repair"), default="status", nargs="?")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     summary = sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     summary.add_argument("--days", type=int, choices=reports.PERIODS, help="Сводка работы профилей за период")
@@ -532,12 +569,17 @@ def main():
     p.add_argument("--samples", type=int, default=2)
     p.add_argument("--timeout", type=int, default=12)
     for name in ("setup", "rebind"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, allow_abbrev=False)
         p.add_argument("--rail")
         if name == "setup":
             p.add_argument("--vps", action="store_true")
             p.add_argument("--web", metavar="LAN_IP")
-            p.add_argument("--port", type=int, default=4443)
+            p.add_argument("--port", type=int)
+            p.add_argument("--record", type=Path, help="Сохранить ответы без секретов")
+            p.add_argument("--answers", type=Path, help="Повторить ответы из JSON")
+            p.add_argument("--secrets", type=Path, help="Отдельный файл секретов 0600 для panel или links")
+            p.add_argument("--dry-run", action="store_true", help="Проверить условия установки")
+            p.add_argument("--validate-only", action="store_true", help=argparse.SUPPRESS)
     p = sub.add_parser("web")
     p.add_argument("bind", metavar="LAN_IP")
     p.add_argument("--port", type=int, default=4443)
@@ -587,6 +629,24 @@ def dispatch(args):
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd in ("boot", "drift"):
+        from vless import boot, core
+        if args.cmd == "boot":
+            if args.action != "status":
+                if args.action == "enable":
+                    boot.validate_install(BASE)
+                boot.configure(args.action == "enable")
+            value = boot.status()
+        else:
+            if args.action == "repair":
+                with core._lock(BASE / "install.lock"):
+                    boot.restore(mode="repair")
+                print("Файлы и службы восстановлены. Через 15 секунд повторите udr-vless drift.")
+                return
+            value = boot.drift()
+        print(json.dumps(value, indent=2))
+        if not value.get("ok", True):
+            raise SystemExit(1)
     elif args.cmd == "xray":
         from vless import core
         core.protect()

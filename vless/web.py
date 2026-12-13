@@ -185,6 +185,14 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
+            if not post and self.path == "/api/drift":
+                try:
+                    result = profile_control.request("drift", {}, timeout=10)
+                    if not result:
+                        raise ValueError
+                    return self.reply(200, result)
+                except (ValueError, OSError):
+                    return self.reply(503, {"error": "Контроллер недоступен. Выполните udr-vless drift по SSH."})
             if not post and self.path == "/api/xray":
                 from . import core_jobs
                 try:
@@ -532,6 +540,10 @@ class _Handler(BaseHTTPRequestHandler):
             server.updating.release()
 
     def profile_action(self, action, data):
+        # The controller also has non-profile operations. Each one needs its
+        # own HTTP policy, including any required password confirmation.
+        if action not in profile_control.ACTIONS:
+            return self.reply(400, {"error": "Неизвестная операция профиля."})
         if not self.server.updating.acquire(blocking=False):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
         try:
