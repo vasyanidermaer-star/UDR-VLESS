@@ -1,6 +1,13 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Проверить основной узел": "Check primary node",
+    "Проверить резервный узел": "Check backup node",
+    "Проверяется только выбранный узел. Сначала UDR измерит время TCP-соединения по WAN, затем проверит HTTPS через временный клиент VLESS. Для узла без шифрования доступна только проверка TCP. Настройки и маршруты не меняются.": "Only the selected node is checked. The UDR measures TCP connection time over WAN, then tests HTTPS via a temporary VLESS client. Unencrypted nodes get a TCP check only. Settings and routes stay unchanged.",
+    "TCP недоступен": "TCP unreachable",
+    "HTTPS через VLESS не прошёл": "HTTPS over VLESS failed",
+    "только TCP, нет шифрования": "TCP only, no encryption",
+    "Проверяю узел…": "Checking node…",
     "Выйти": "Sign out",
     "Для управления роутером включите JavaScript.": "Enable JavaScript to manage the router.",
     "Вход в панель": "Sign in to the dashboard",
@@ -857,6 +864,11 @@ UI = {
 }
 
 MESSAGES = {
+    "Данные узла изменились. Обновите список подписки.": "Node details changed. Refresh the subscription list.",
+    "Дождитесь завершения проверки узла.": "Wait for the node check to finish.",
+    "Для проверки узла нужен публичный IPv4.": "Node checks require a public IPv4 address.",
+    "Не удалось привязать проверку к WAN профиля.": "Could not bind the check to the profile's WAN.",
+    "Профиль или подписка изменились. Повторите проверку.": "Profile or subscription changed. Repeat the check.",
     "Пароль должен содержать от 12 до 256 символов.": "Password must be 12 to 256 characters long.",
     "Имя пользователя должно начинаться с латинской буквы и содержать до 31 знака a–z, 0–9, _ и -.": "The username must start with a letter and use up to 31 characters from a–z, 0–9, _ and -.",
     "Неверный список пользователей панели.": "Invalid dashboard user list.",

@@ -472,7 +472,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.history_action(data)
             if post and self.path.startswith("/api/profiles/"):
                 return self.profile_action(self.path.removeprefix("/api/profiles/"), data)
-            if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh",
+            if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh", "/api/subscriptions/check",
                                       "/api/subscriptions/remove", "/api/subscriptions/apply", "/api/subscriptions/unfollow"):
                 return self.subscription_action(data)
             if post and self.path == "/api/channels/swap":
@@ -716,7 +716,7 @@ class _Handler(BaseHTTPRequestHandler):
         directory = server.directory
         action = self.path.rsplit("/", 1)[1]
         fields = {"set": {"name", "url", "path"}, "refresh": {"name"}, "remove": {"name"},
-                  "apply": {"main", "backup"}, "unfollow": {"profile"}}[action]
+                  "check": {"node", "profile"}, "apply": {"main", "backup"}, "unfollow": {"profile"}}[action]
         params = dict(data)
         slot = params.pop("profile", "primary") if action == "apply" else params.get("profile", "primary")
         follow = params.pop("follow", False) if action == "apply" else False
@@ -728,6 +728,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not server.updating.acquire(blocking=False):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
         try:
+            if action == "check":
+                return self.reply(200, server.network("subscription-check", data))
             if action in ("set", "refresh"):
                 server.network("subscription-" + action, data)
             elif action == "remove":

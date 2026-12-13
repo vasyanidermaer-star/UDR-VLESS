@@ -77,6 +77,17 @@ class NetworkToolsTest(unittest.TestCase):
             tools.request("subscription-refresh", {"name": "sample"}, runtime=self.root / "missing")
         download.assert_not_called()
 
+    def test_subscription_check_only_accepts_a_saved_node_and_slot(self):
+        fields = {"node": "demo/"+"a"*24, "profile": "primary"}
+        with patch.object(subscriptions, "measure", return_value={"status": "ok"}) as probe:
+            for bad in (dict(fields, wan="eth3"), dict(fields, url="https://other.invalid"),
+                        dict(fields, node=3), dict(fields, profile=["1"])):
+                with self.assertRaises(ValueError):
+                    self.request("subscription-check", bad)
+            probe.assert_not_called()
+            self.assertEqual(self.request("subscription-check", fields), {"status": "ok"})
+            probe.assert_called_once_with(fields["node"], "primary", self.root)
+
     def test_subscription_secrets_are_not_echoed(self):
         fields = dict(url="https://feed.example/?token=private", path="tunnel", name="example")
         with patch.object(subscriptions, "set_source", return_value={"secret": "private"}) as download:

@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import re
+import socket
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -81,6 +82,10 @@ def _store(directory, name, previous, record):
         config.save(directory / REGISTRY, data)
 
 
+def _node_id(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:24]
+
+
 def parse(raw):
     if len(raw) > MAX_BYTES:
         raise ValueError("Размер подписки превышает 2 МиБ.")
@@ -103,7 +108,7 @@ def parse(raw):
             continue
         remark = values.pop("remark")
         country = country_for(remark)
-        identity = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:24]
+        identity = _node_id(values)
         result.setdefault(identity, {"url": url, "host": values["host"], "port": values["port"],
                                      "type": values["type"], "security": values["security"],
                                      "name": remark, "country": country})
@@ -216,6 +221,81 @@ def pair(main, backup, directory=config.BASE, *, single=False):
 
 def _source_id(record):
     return hashlib.sha256(record["url"].encode()).hexdigest()
+
+
+def _target(selector, slot, directory):
+    """Use a stored identity, never an address, port, URL or interface from the request."""
+    from . import pbr
+    if not isinstance(selector, str) or not isinstance(slot, str) or slot not in chain.SLOTS:
+        raise ValueError("Проверьте параметры подписки.")
+    name, _, node_id = selector.partition("/")
+    if not NODE.fullmatch(node_id):
+        raise ValueError("Укажите узел в формате имя-подписки/ID.")
+    source = _lookup(_read(directory), name)
+    node = source["nodes"].get(node_id)
+    if not node:
+        raise ValueError("Узел отсутствует в текущем списке подписки.")
+    values = links.parse_vless(node["url"])
+    values.pop("remark")
+    if _node_id(values) != node_id or any(node[k] != values[k] for k in ("host", "port", "type", "security")):
+        raise ValueError("Данные узла изменились. Обновите список подписки.")
+    profile = (config.read(directory / "config.json", {}) if slot == "primary"
+               else profiles.read_registry(directory).get(slot, {}))
+    if not profile.get("enabled", True):
+        raise ValueError("Профиль выключен.")
+    try:
+        binding = pbr._validate(profile)
+    except RuntimeError:
+        raise ValueError("Сначала настройте профиль PBR.") from None
+    return node["url"], values, binding, _source_id(source)
+
+
+def _connect_ms(wan, address, port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, wan.encode("ascii") + b"\0")
+        conn.settimeout(4)
+        start = time.monotonic()
+        try:
+            conn.connect((address, port))
+        except OSError:
+            return None
+        return max(1, round(1000 * (time.monotonic() - start)))
+
+
+def measure(selector, slot="primary", directory=config.BASE):
+    """One explicit, read-only check. Never install a TUN or switch a profile."""
+    from . import vps
+    with (directory / ".node-check.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Дождитесь завершения проверки узла.") from None
+        target = _target(selector, slot, directory)
+        link, server, binding, _ = target
+        wan = binding["wan"]
+        address = routelists.resolve_public(server["host"])
+        if not address or not routeconfig.public4(address):
+            raise ValueError("Для проверки узла нужен публичный IPv4.")
+        # Pin the same IP in the TCP check and Xray, even for a rotating hostname.
+        try:
+            tcp = _connect_ms(wan, address, server["port"])
+        except OSError:
+            raise ValueError("Не удалось привязать проверку к WAN профиля.") from None
+        https = None
+        if tcp is None:
+            status = "tcp_failed"
+        elif server["security"] == "none" and server["encryption"] == "none":
+            status = "unprotected"
+        else:
+            try:
+                https = vps.verify_link(directory, link, wan, address=address)
+                status = "ok"
+            except vps.LinkUnreachable:
+                status = "https_failed"
+        if target != _target(selector, slot, directory):
+            raise ValueError("Профиль или подписка изменились. Повторите проверку.")
+        return dict(node=selector, profile=slot, status=status, tcp_ms=tcp, https_ms=https,
+                    time=int(time.time()))
 
 
 def apply(main, backup, slot="primary", follow=False, directory=config.BASE, *, single=False):
