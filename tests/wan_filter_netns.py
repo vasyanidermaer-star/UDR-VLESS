@@ -142,6 +142,10 @@ def tests(base, runtime, rate_supported):
         probe(12001)  # rate only applies to forwarded traffic
         wan_guard.unban(base, ip=EDGE)
         probe(12003)
+        # Leaving country mode retired its local file. Seed the isolated
+        # fixture again, never try to fetch a list from outside the lab.
+        assert wan_policy.load_geo(base, ["de"]) is None
+        wan_policy.store_geo(base, geo)
         wan_guard.change(base, runtime, zone)
         probe(12003, ok=False)
         wan_guard.change(base, runtime, counter)
