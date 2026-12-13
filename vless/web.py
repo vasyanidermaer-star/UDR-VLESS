@@ -234,8 +234,10 @@ class _Handler(BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     return self.reply(503, {"error": "Не удалось проверить назначения. Проверьте routing --router-preview по SSH."})
             if not post and self.path == "/api/routing/devices":
-                rows = clients.inventory(routecheck.devices(), directory=server.directory)
-                return self.reply(200, {"devices": rows})
+                return self.reply(200, clients.snapshot(routecheck.devices(), directory=server.directory))
+            if not post and self.path == "/api/routing/controller":
+                from . import controller
+                return self.reply(200, controller.control({"operation": "status"}, server.directory))
             if not post and self.path == "/api/routing/vpn-subnets":
                 return self.reply(200, {"subnets": routing.discover_vpn_subnets(server.directory)})
             if not post and self.path in ("/api/traffic/1", "/api/traffic/7", "/api/traffic/30"):
@@ -270,6 +272,24 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, result)
+            if post and self.path in ("/api/routing/label", "/api/routing/controller"):
+                from . import controller
+                fields = dict(data)
+                try:
+                    if self.path == "/api/routing/label":
+                        if set(fields) != {"mac", "name"}:
+                            raise ValueError("Укажите устройство и подпись.")
+                        clients.rename(fields["mac"], fields["name"], server.directory)
+                        return self.reply(200, {"saved": True})
+                    if fields.get("operation") in ("enable", "off"):
+                        code, _ = server.auth.login(ip, identity["user"], fields.pop("password", None), check_only=True)
+                        if code != 200:
+                            return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    return self.reply(200, controller.control(fields, server.directory))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Проверьте настройки имён по SSH."})
             if post and self.path == "/api/chain":
                 fields = dict(data)
                 password = fields.pop("password", None)

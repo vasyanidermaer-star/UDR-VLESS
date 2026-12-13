@@ -63,6 +63,11 @@ def report(days=7, base=config.BASE, runtime=config.RUN):
                  and 0 <= time.monotonic() - status.get("stamp", -1e9) <= 90)
     data = status["totals"] if fresh else config.read(base / TOTALS, {})
     rows = summarize(data, days, int(time.time()) // DAY)
+    from . import clients
+    names = clients.labels(base)
+    for row in rows:
+        if row["mac"] in names:
+            row["name"] = names[row["mac"]]
     return {"days": days, "enabled": enabled, "running": fresh and not status.get("error"),
             "clients": rows, "rx": sum(r["rx"] for r in rows), "tx": sum(r["tx"] for r in rows)}
 

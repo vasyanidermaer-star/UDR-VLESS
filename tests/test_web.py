@@ -94,6 +94,39 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_local_unifi_credentials_and_inventory(self):
+        from vless import controller
+        path = "/api/routing/controller"
+        self.assertEqual(self.call(path)[0], 401)
+        token = self.login()
+        secret = "unifi-hidden-key"
+        data = {"operation": "enable", "site": "", "key": secret, "password": self.login_data["password"]}
+        self.assertEqual(self.call(path, data)[0], 403)
+        self.headers["X-CSRF"] = token
+        self.assertEqual(self.call(path, dict(data, password="invalid"))[0], 403)
+        mac = "aa:bb:cc:dd:ee:11"
+        site = "46c42ec4-0e91-437c-ab42-306a6bbc6827"
+        with patch.object(controller, "_fetch", return_value=(site, {mac: (None, "Network-name")})):
+            status, body = self.call(path, data)
+            self.assertEqual(status, 200)
+            self.assertNotIn(secret.encode(), body)
+            self.assertNotIn(secret.encode(), self.call(path)[1])
+            with patch.object(web.routecheck, "devices", return_value=[dict(mac=mac, ip="10.0.0.5")]):
+                status, body = self.call("/api/routing/devices")
+                self.assertEqual(status, 200)
+                self.assertIn(b"Network-name", body)
+                self.assertNotIn(secret.encode(), body)
+                self.assertEqual(self.call("/api/routing/label", {"mac": mac, "name": "manual-name"})[0], 200)
+                self.assertEqual(json.loads(self.call("/api/routing/devices")[1])["devices"][0]["name"], "manual-name")
+            self.assertEqual(self.call(path, {"operation": "off"})[0], 403)
+            self.assertEqual(self.call(path, {"operation": "off", "password": data["password"]})[0], 200)
+            self.assertFalse(json.loads(self.call(path)[1])["enabled"])
+        for role in ("viewer", "operator"):
+            with patch.object(self.panel.auth, "get", return_value={"user": role, "role": role, "csrf": token}):
+                self.assertEqual(self.call("/api/routing/devices")[0], 403)
+                self.assertEqual(self.call(path, data)[0], 403)
+                self.assertEqual(self.call("/api/routing/label", {"mac": mac, "name": "no"})[0], 403)
+
     def test_notification_secrets_and_report_permissions(self):
         from vless import integrations, notify
         self.assertEqual(self.call("/api/notify")[0], 401)

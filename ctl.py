@@ -452,6 +452,16 @@ def main():
     client_actions.add_parser("list").add_argument("--search", default="")
     client_actions.add_parser("accounting").add_argument("state", choices=("on", "off"))
     client_actions.add_parser("traffic").add_argument("--days", type=int, choices=accounting.PERIODS, default=7)
+    label = client_actions.add_parser("label", help="Задать или снять локальную подпись MAC")
+    label.add_argument("mac")
+    group = label.add_mutually_exclusive_group(required=True)
+    group.add_argument("--name", help="Локальное имя устройства")
+    group.add_argument("--clear", action="store_true")
+    local = client_actions.add_parser("controller", help="Имена устройств из API UniFi на этом UDR")
+    api_actions = local.add_subparsers(dest="controller_action", required=True)
+    api_actions.add_parser("enable").add_argument("--site", default="", help="UUID площадки UniFi")
+    for action in ("status", "refresh", "off"):
+        api_actions.add_parser(action)
     device_edit = client_actions.add_parser("set")
     device_edit.add_argument("mode", choices=("vpn", "direct", "auto"))
     device_edit.add_argument("mac", nargs="+")
@@ -973,7 +983,19 @@ def dispatch(args):
         print(json.dumps(config.status(), indent=2, ensure_ascii=False))
     elif args.cmd == "clients":
         if args.action == "list":
-            print(json.dumps(clients.inventory(routecheck.devices(), args.search), indent=2, ensure_ascii=False))
+            result = clients.snapshot(routecheck.devices(), args.search)
+            if result["controller"].get("error"):
+                print(result["controller"]["error"], file=sys.stderr)
+            print(json.dumps(result["devices"], indent=2, ensure_ascii=False))
+        elif args.action == "label":
+            clients.rename(args.mac, "" if args.clear else args.name)
+            print("Локальная подпись устройства обновлена.")
+        elif args.action == "controller":
+            from vless import controller
+            fields = {"operation": args.controller_action}
+            if args.controller_action == "enable":
+                fields.update(site=args.site, key=secret("Ключ API UniFi Network: "))
+            print(json.dumps(controller.control(fields), indent=2, ensure_ascii=False))
         elif args.action == "accounting":
             accounting.configure(args.state == "on")
             print("Учёт клиентского трафика изменится в течение 30 секунд.")

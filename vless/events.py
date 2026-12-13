@@ -16,7 +16,7 @@ WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
-history/export history/restore tools/start routing/check traffic/settings
+history/export history/restore tools/start routing/check traffic/settings routing/label routing/controller
 users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 xray update wan-fallback ipv6 chain notify/set notify/off notify/test notify/mute notify/bot
 """.split())
@@ -103,7 +103,7 @@ def cli_action(args):
         return None
     if command in ("routing", "dns") and not (args.off or args.config):
         return None
-    sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "schedule_action")]
+    sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "schedule_action", "controller_action")]
     if "list" in sub or "status" in sub or "traffic" in sub:
         return None
     return ".".join([command, *(value for value in sub if isinstance(value, str))])
