@@ -12,6 +12,7 @@ from . import access, config, links, pbr, profiles, web
 
 METHODS = ("panel", "links", "vps")
 REQUIRED = ("curl", "openssl", "sha256sum", "tar", "ip", "iptables", "ip6tables",
+            "iptables-restore", "ip6tables-restore",
             "sysctl", "systemctl", "install", "flock")
 
 

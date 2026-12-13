@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, restart, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
@@ -673,51 +673,52 @@ def run(profile=None):
                               loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
                 last_repair = repair
                 target = restart.prepare(policy, restart_role, latency) if test_token is None else None
-                wan_until = wan_error = None
-                if (policy.active is None and not restart_role and
-                        wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
-                    try:
-                        wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)
-                    except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
-                        wan_error = "Не удалось подтвердить аварийный WAN. Прямой выход заблокирован."
-                if wan_until:
-                    active, pbr_ok, problem = None, True, None
-                    policy.reason = "emergency"
-                else:
-                    active, pbr_ok, problem = apply_route(cfg, policy, latency, active6=six.previous(cfg))
-                    problem = problem or wan_error
-                    cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
-                if restart_role:
-                    safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
-                    if safe:
-                        tunnels[target].close()
-                        latency[target] = None
-                        windows[target] = ProbeWindow()
-                        quality[target] = windows[target].details(now, "idle")
-                        priority_applied = False
-                    events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
-                if active != last_active:
-                    policy.chosen_at = now if active else None
-                if problem and last_error != problem:
-                    print("Ошибка PBR.", problem, flush=True)
-                last_error = problem
-                if (temporary and temporary.get("until_failure") and test_token is None
-                        and (windows[preferred_name].failed >= FAILS or (active != preferred_name and
-                             (priority_applied or policy.reason == "routing" or not pbr_ok)))):
-                    if priority.withdraw(runtime, temporary):
-                        events.record("monitor", "priority.released", True, profile or "primary", BASE)
-                    temporary = None
-                if temporary and apply_now and active == preferred_name:
-                    priority_applied = True
-                    if policy.reason in ("preferred", "available"):
-                        policy.reason = "manual" if temporary.get("until_failure") else "temporary"
-                child = tunnels[active].child if active else None
-                pid = child.pid if child and child.poll() is None else None
-                status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)
-                if primary:
-                    route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
-                                            active, ips, pbr_ok=pbr_ok)
-                    dns_manager.reconcile(cfg, active, ips)
+                with netfilter.snapshots():
+                    wan_until = wan_error = None
+                    if (policy.active is None and not restart_role and
+                            wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
+                        try:
+                            wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)
+                        except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
+                            wan_error = "Не удалось подтвердить аварийный WAN. Прямой выход заблокирован."
+                    if wan_until:
+                        active, pbr_ok, problem = None, True, None
+                        policy.reason = "emergency"
+                    else:
+                        active, pbr_ok, problem = apply_route(cfg, policy, latency, active6=six.previous(cfg))
+                        problem = problem or wan_error
+                        cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
+                    if restart_role:
+                        safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
+                        if safe:
+                            tunnels[target].close()
+                            latency[target] = None
+                            windows[target] = ProbeWindow()
+                            quality[target] = windows[target].details(now, "idle")
+                            priority_applied = False
+                        events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
+                    if active != last_active:
+                        policy.chosen_at = now if active else None
+                    if problem and last_error != problem:
+                        print("Ошибка PBR.", problem, flush=True)
+                    last_error = problem
+                    if (temporary and temporary.get("until_failure") and test_token is None
+                            and (windows[preferred_name].failed >= FAILS or (active != preferred_name and
+                                 (priority_applied or policy.reason == "routing" or not pbr_ok)))):
+                        if priority.withdraw(runtime, temporary):
+                            events.record("monitor", "priority.released", True, profile or "primary", BASE)
+                        temporary = None
+                    if temporary and apply_now and active == preferred_name:
+                        priority_applied = True
+                        if policy.reason in ("preferred", "available"):
+                            policy.reason = "manual" if temporary.get("until_failure") else "temporary"
+                    child = tunnels[active].child if active else None
+                    pid = child.pid if child and child.poll() is None else None
+                    status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)
+                    if primary:
+                        route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
+                                                active, ips, pbr_ok=pbr_ok)
+                        dns_manager.reconcile(cfg, active, ips)
                 if cleanup_wan and not wan_until:
                     try:
                         if pbr_ok:

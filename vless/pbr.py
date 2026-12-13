@@ -9,6 +9,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from . import netfilter
+
 TUNNELS = ("vlmain", "vlbackup")
 PROTO = "196"  # локальный номер для отличия своих маршрутов при удалении
 # В таблице UniFi встречается default dev wgcltN metric 37. Оба наших
@@ -137,15 +139,46 @@ def normalize_rule(args):
     return args
 
 
-def _sync_chain(cmd, table, chain, tag, rules):
-    """Держим свой блок в начале цепочки, в том числе после настройки UniFi.
+def _dns_rule(tokens):
+    """Compare the structure including negation, target and ports after xtables normalization."""
+    fields, rest = [], []
+    i = 0
+    while i < len(tokens):
+        inverted = tokens[i] == "!"
+        index = i + int(inverted)
+        if index + 1 < len(tokens) and tokens[index] in ("-i", "-o", "-d", "-s", "-p"):
+            option, value = tokens[index:index + 2]
+            if option in ("-d", "-s"):
+                value = value.removesuffix("/32")
+            fields.append((option, value, inverted))
+            i = index + 2
+        else:
+            rest.append(tokens[i])
+            i += 1
+    # Saving a rule spells out the implicit tcp or udp match module.
+    if (len(rest) >= 3 and rest[0] == "-m" and rest[1] in ("tcp", "udp")
+            and rest[2] == "--dport" and ("-p", rest[1], False) in fields):
+        rest = rest[2:]
+    return sorted(fields), normalize_rule(rest)
 
-    Новый блок вставляем перед удалением старого. Разные номера поколений
-    позволяют удалить точную старую копию через -D, не полагаясь на позиции
-    правил во время работы контроллера. Чужих цепочек не очищаем.
-    """
-    base = (cmd, "-w", "3", "-t", table)
-    lines = [line for line in _run(*base, "-S", chain).splitlines() if line.startswith("-A ")]
+
+def _operation(*tokens):
+    if any(not re.fullmatch(r"[a-zA-Z0-9_.,:/!+=-]+", token) for token in tokens):
+        raise RuntimeError("Недопустимое поле сетевого правила.")
+    return " ".join(tokens)
+
+
+def rule_snapshot(tool, table, chain=None):
+    return netfilter.read(_run, tool, table, chain)
+
+
+def _sync_chain(cmd, table, chain, tag, rules):
+    """Atomically replace only our tagged rules. No UniFi chain is flushed."""
+    own = tag.startswith("udr-vless.")
+    label_type = FIREWALL_LABEL if own else DNS_GUARD_LABEL
+    if not own and tag != "udr-vless-dns.":
+        raise RuntimeError("Неподдерживаемая группа правил.")
+    lines = [line for line in rule_snapshot(cmd, table, chain).splitlines() if line.startswith("-A ")]
     # В mangle/FORWARD и POSTROUTING делим начало цепочки с DNS. Его блок
     # DROP идёт первым, затем TCPMSS. Не пропускаем чужие правила
     # или разрывы между этими блоками после перенастройки UniFi.
@@ -157,8 +190,11 @@ def _sync_chain(cmd, table, chain, tag, rules):
     for pos, line in enumerate(lines):
         if tag not in line and not (tag.startswith("udr-vless.") and pos == head and "udr-vless" in line):
             continue
-        args = shlex.split(line)
-        if "--comment" not in args:
+        try:
+            args = shlex.split(line)
+        except ValueError:
+            raise RuntimeError("Не удалось разобрать комментарий сетевого правила.") from None
+        if "--comment" not in args or args[-1] == "--comment":
             continue
         label = args[args.index("--comment") + 1]
         if (after_dns and pos == offset and args[-2:] == ["-j", "DROP"]
@@ -167,26 +203,31 @@ def _sync_chain(cmd, table, chain, tag, rules):
             head = offset
         if pos == head and tag.startswith("udr-vless.") and FIREWALL_LABEL.fullmatch(label):
             head += 1
-        if label.startswith(tag):
+        if label.startswith(tag) and label_type.fullmatch(label):
             old.append((pos, label, args[2:]))
 
     # Also compare the rule body. A restored label on a changed target must
     # never make a missing DROP or an accidental ACCEPT look correct.
-    own = tag.startswith("udr-vless.")
+    normalize = normalize_rule if own else _dns_rule
     limit = head if own else offset + len(rules)
     if len(old) == len(rules) and all(
             pos < limit and label.split(".")[-1] == key
-            and (not own or (FIREWALL_LABEL.fullmatch(label)
-                             and normalize_rule(split_comment(args)[1]) == normalize_rule(spec.split())))
+            and normalize(split_comment(args)[1]) == normalize(spec.split())
             for (pos, label, args), (key, spec) in zip(old, rules)):
         return
     used = {label[len(tag):].split(".")[0] for _, label, _ in old}
     generation = next(str(i) for i in range(len(used) + 1) if str(i) not in used)
+    operations = []
     for key, spec in reversed(rules):
         label = tag + generation + "." + key
-        _run(*base, "-I", chain, str(offset + 1), "-m", "comment", "--comment", label, *spec.split())
-    for _, _, args in old:
-        _run(*base, "-D", chain, *args)
+        if not label_type.fullmatch(label):
+            raise RuntimeError("Недопустимый идентификатор сетевого правила.")
+        operations.append(_operation("-I", chain, str(offset + 1), "-m", "comment", "--comment", label,
+                                     *spec.split()))
+    # Exact old rules, never positional deletes. If any disappears during a
+    # UniFi rebuild, the whole transaction fails and the next pass reads anew.
+    operations.extend(_operation("-D", chain, *args) for _, _, args in old)
+    netfilter.commit(cmd, table, operations)
 
 
 def firewall_tag(cfg):
