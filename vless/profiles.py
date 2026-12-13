@@ -217,8 +217,14 @@ def status(directory=None, runtime=None):
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
         result[profile]["active"] = (chain.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
-        result[profile]["active_ok"] = bool(result[profile]["active"] and state.get("pbr_ok") is True
-                                                and state.get("latency", {}).get(active) is not None)
+        latency = state.get("latency", {}) if fresh and entry["enabled"] else {}
+        timings = {}
+        for role, name in zip(chain.ROLES, names):
+            ms = latency.get(name)
+            timings[role] = ms if type(ms) in (int, float) and 0 <= ms < float("inf") else None
+        result[profile]["latency_ms"] = timings
+        result[profile]["active_ok"] = bool(state.get("pbr_ok") is True
+                                            and timings.get(result[profile]["active"]) is not None)
         if fresh and entry["enabled"] and wan.leased(state):
             result[profile]["emergency_wan"] = True
         result[profile].update(config.checks(entry))

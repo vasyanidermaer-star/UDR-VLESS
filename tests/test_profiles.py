@@ -40,10 +40,31 @@ class ProfileTest(unittest.TestCase):
                     patch.object(profiles.time, "monotonic", return_value=25):
                 result = profiles.status()["1"]
         self.assertEqual(set(result), {"enabled", "rail", "table", "mark", "active", "latency_limit_ms", "loss_limit_pct", "quality", "following",
-                                      "temporary_priority", "active_ok", *config.CHECK_BOUNDS})
+                                      "temporary_priority", "active_ok", "latency_ms", *config.CHECK_BOUNDS})
         self.assertEqual(result["active"], "backup")
         self.assertFalse(result["active_ok"])
         self.assertEqual(result["latency_limit_ms"], 0)
+
+    def test_summary_never_pairs_timings_with_a_new_or_expired_profile(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config.save(root / profiles.REGISTRY, {"1": {"enabled": True, "rail": "wgclt2", "table": 179,
+                                                        "mark": "0x21680000/0x3ffe0000"}})
+            generation = (root / profiles.REGISTRY).stat().st_mtime_ns
+            state = root / "profile-1"
+            state.mkdir()
+            values = dict(active="vlr1b", pbr_ok=True, stamp=20, generation=generation,
+                          latency={"vlr1m": 122, "vlr1b": 0, "other": 69})
+            with patch.object(profiles.time, "monotonic", return_value=25):
+                config.save(state / "state.json", values)
+                row = profiles.status(root, root)["1"]
+                self.assertEqual(row["latency_ms"], {"main": 122, "backup": 0})
+                self.assertTrue(row["active_ok"])
+                for changed in (dict(stamp=-100), dict(generation=generation-1)):
+                    config.save(state / "state.json", dict(values, **changed))
+                    row = profiles.status(root, root)["1"]
+                    self.assertEqual(row["latency_ms"], {"main": None, "backup": None})
+                    self.assertFalse(row["active_ok"])
 
     def test_quality_setting_is_scoped_to_one_profile(self):
         with tempfile.TemporaryDirectory() as work:

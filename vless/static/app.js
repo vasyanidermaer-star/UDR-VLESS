@@ -218,11 +218,172 @@ function tuningButtons() {
   el("tuning-swap").disabled = disabled || edited || !latest?.main?.host || !latest?.backup?.host;
   priorityButtons("primary", disabled || !latest?.running || edited, latest?.temporary_priority);
 }
-function showTuning(data) {
-  el("tuning").hidden = !data.rail;
-  tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover,
+// Hashes identify pages only. Keep drafts in their original forms, never
+// in the URL or in browser storage. The server independently checks roles.
+const pageLinks = [...el("page-links").querySelectorAll("[data-page]")];
+const languagePath = el("language").getAttribute("href");
+let currentPage = "", firstPage = "", pageSignature = "";
+
+function resetPages() {
+  currentPage = firstPage = pageSignature = "";
+  el("page-select").replaceChildren();
+  el("other-routes").replaceChildren();
+  el("other-profiles").hidden = true;
+  el("switch-panel").open = el("domain-policy").open = el("client-policy").open = false;
+  delete el("other-routes").dataset.key;
+  el("language").setAttribute("href", languagePath);
+  for (const link of pageLinks) {
+    link.removeAttribute("aria-current");
+    el("page-" + link.dataset.page).hidden = true;
+  }
+}
+function selectPage(requested, {push=false, focus=false} = {}) {
+  if (!token || !firstPage || el("dashboard").hidden) return;
+  const link = pageLinks.find(a => a.dataset.page === requested && !a.hidden) ||
+    pageLinks.find(a => a.dataset.page === firstPage);
+  const page = link.dataset.page;
+  const hash = "#/" + page;
+  if (push && location.hash !== hash) {
+    history.pushState(null, "", hash);
+  } else if (location.hash && location.hash !== hash) {
+    history.replaceState(null, "", hash);
+  }
+  el("language").setAttribute("href", languagePath + (page === firstPage ? "" : hash));
+  el("page-select").value = page;
+  el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
+  if (page === currentPage && !focus) return;
+  if (currentPage === "settings" && page !== "settings") el("access-panel").open = false;
+  for (const item of pageLinks) {
+    const active = item === link;
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+    el("page-" + item.dataset.page).hidden = !active;
+  }
+  currentPage = page;
+  const title = el("page-heading");
+  title.textContent = link.textContent.trim();
+  if (page === "settings" && el("dashboard").hasAttribute("data-limited")) el("access-panel").open = true;
+  if (page === "logs") el("events-panel").open = true;
+  if (page === "router") el("report-panel").open = true;
+  if (page === "clients") el("traffic-panel").open = true;
+  if (focus) {
+    title.focus({preventScroll:true});
+    window.scrollTo(0, 0);
+  }
+}
+function pageMenu(limited, setup) {
+  const available = {
+    overview:limited || !setup, tunnels:!limited, clients:!limited && !setup,
+    routing:!limited && !setup, dns:!limited && !el("dns-config").hidden,
+    tools:!limited && !setup, router:!limited && !setup, logs:!limited && !setup, settings:true
+  };
+  if (limited) {
+    el("other-profiles").hidden = true;
+    el("other-routes").replaceChildren();
+  }
+  firstPage = available.overview ? "overview" : "tunnels";
+  el("domain-jump").hidden = el("client-routes").parentElement.hidden = el("routing-config").hidden;
+  const signature = JSON.stringify(available);
+  if (pageSignature !== signature) {
+    pageSignature = signature;
+    const options = [];
+    for (const link of pageLinks) {
+      const key = link.dataset.page;
+      link.hidden = !available[key];
+      if (!link.hidden) options.push(new Option(link.textContent.trim(), key));
+    }
+    el("page-select").replaceChildren(...options);
+  }
+  selectPage(location.hash.startsWith("#/") ? location.hash.slice(2) : "");
+}
+function navigate(page) {
+  selectPage(page, {push:true, focus:true});
+}
+for (const link of pageLinks) link.addEventListener("click", event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  event.preventDefault();
+  navigate(link.dataset.page);
+});
+el("page-select").onchange = event => navigate(event.target.value);
+window.addEventListener("hashchange", () => selectPage(location.hash.slice(2), {focus:true}));
+function openPolicy(id) {
+  if (el("routing-config").hidden) return;
+  navigate("routing");
+  if (currentPage !== "routing") return;
+  const section = el(id);
+  section.open = true;
+  section.querySelector("summary").focus({preventScroll:true});
+  section.scrollIntoView({block:"start"});
+}
+el("client-routes").onclick = () => openPolicy("client-policy");
+el("domain-routes").onclick = () => openPolicy("domain-policy");
+
+function openChannelTest(id, role) {
+  if (occupied() || el("dashboard").hasAttribute("data-limited") ||
+      (id !== "primary" && !toolTargets[id]?.enabled)) return;
+  navigate("tools");
+  if (currentPage !== "tools") return;
+  el("tool-profile").value = id;
+  el("tool-kind").value = "diagnose";
+  toolButtons();
+  el("tool-role").value = role;
+  toolButtons();
+  el("tool-kind").focus();
+}
+
+function showOtherProfiles(targets) {
+  const panel = el("other-profiles"), content = el("other-routes");
+  const rows = Object.entries(targets).filter(([, row]) => row.enabled);
+  panel.hidden = !rows.length || el("dashboard").hasAttribute("data-limited");
+  if (panel.hidden) {
+    content.replaceChildren();
+    return;
+  }
+  // Update text in place so the current keyboard focus survives a poll.
+  const key = JSON.stringify(rows.map(([id, row]) => [id, row.rail, row.roles]));
+  if (content.dataset.key !== key || !content.childElementCount) {
+    content.dataset.key = key;
+    content.replaceChildren(...rows.map(([id, row]) => {
+      const section = document.createElement("section");
+      const heading = document.createElement("h3");
+      heading.textContent = "Профиль " + id + " · " + row.rail;
+      const active = document.createElement("span");
+      active.className = "state";
+      const links = document.createElement("div");
+      links.className = "route-latency";
+      for (const role of row.roles || ["main", "backup"]) {
+        const button = document.createElement("button");
+        button.className = "quiet";
+        button.type = "button";
+        button.onclick = () => openChannelTest(id, role);
+        button.dataset.role = role;
+        button.title = "Открыть диагностику канала";
+        links.append(button);
+      }
+      section.append(heading, active, links);
+      return section;
+    }));
+  }
+  rows.forEach(([, row], i) => {
+    const section = content.children[i];
+    const state = section.querySelector(".state");
+    state.dataset.ok = Boolean(row.active_ok && !row.emergency_wan);
+    state.textContent = row.emergency_wan ? "WAN без VLESS" : !row.active ? "Нет канала" :
+      (row.active_ok ? names[row.active] : "Требуется проверка");
+    for (const button of section.querySelectorAll("button")) {
+      const role = button.dataset.role, ms = row.latency_ms?.[role];
+      button.textContent = names[role] + " · " + (Number.isFinite(ms) ? ms + " мс" : "—");
+      button.classList.toggle("selected", role === row.active && row.active_ok);
+      button.disabled = toolRunning || running;
+    }
+  });
+}
+
+function showTuning(data, setup) {
+  el("tuning").hidden = !data.rail || setup;
+  tuningSaved = el("tuning").hidden ? null : {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover,
     min_dwell:data.min_dwell ?? 0, check_rx_min:data.check_rx_min ?? 0, check_max_age:data.check_max_age ?? 60,
-    preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0, loss_limit_pct:data.loss_limit_pct ?? 0} : null;
+    preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0, loss_limit_pct:data.loss_limit_pct ?? 0};
   if (tuningSaved) for (const [k,id] of Object.entries(tuningIds)) if (!tuningDirty.has(k)) el(id).value = tuningSaved[k];
 }
 const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : "—";
@@ -241,7 +402,7 @@ function showMetrics(data) {
   for (const name of primaryRoles(data).map(key => devices[key])) {
     const row = t?.channels?.[name] || {}, points = t?.series || [];
     el(name+"-rates").textContent = "RX " + mbps(row.rx_bps) + " · TX " + mbps(row.tx_bps) +
-      " · Xray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss);
+      "\nXray CPU " + (row.cpu ?? "—") + "% · RAM " + mibText(row.rss);
     const values = points.flatMap(p => ["rx_bps","tx_bps"].map(k => p.channels?.[name]?.[k])).filter(Number.isFinite);
     const maximum = Math.max(1000000, ...values);
     for (const [key,suffix] of [["rx_bps","rx"],["tx_bps","tx"]]) {
@@ -303,7 +464,10 @@ function toolButtons() {
 }
 function showTool(job) {
   toolRunning = Boolean(job.running);
-  if (job.targets) setToolTargets(job.targets);
+  if (job.targets) {
+    setToolTargets(job.targets);
+    showOtherProfiles(job.targets);
+  }
   const marker = JSON.stringify(job);
   if (marker === previousTool) return;
   previousTool = marker;
@@ -559,6 +723,7 @@ function signedOut() {
   sequence++;
   clearTimeout(timer);
   running = false;
+  resetPages();
   previousJob = null;
   toolRunning = false; previousTool = ""; latest = tuningSaved = null; tuningDirty.clear();
   revisions = [];
@@ -605,6 +770,8 @@ function signedOut() {
 }
 
 function buttons() {
+  const blocked = occupied() || el("dashboard").hasAttribute("data-limited");
+  for (const button of document.querySelectorAll("#channels .ms,#other-routes button")) button.disabled = blocked;
   const single = el("single-mode").checked;
   const edits = single ? [sources.main] : Object.values(sources), servers = edits.filter(s => s.isVps());
   el("backup-editor").disabled = el("backup-editor").hidden = single;
@@ -1073,6 +1240,8 @@ el("reconnect-panel").ontoggle = () => {
 el("reconnect-check").onclick = () => reconnectView();
 el("reconnect-form").onsubmit = event => { event.preventDefault(); reconnectView(true); };
 el("rt-router-connections").onclick = () => {
+  navigate("router");
+  if (currentPage !== "router") return;
   el("report-panel").open = true;
   if (el("reconnect-panel").open) reconnectView();
   else el("reconnect-panel").open = true;
@@ -1658,6 +1827,16 @@ el("sub-apply").onclick=()=>{
   }
 };
 
+function connectionHint() {
+  const single = el("single-mode").checked;
+  el("hint").textContent = latest?.single && single
+    ? "Настроен один сервер. Для добавления резерва снимите флажок и заполните второе поле."
+    : single ? "Вставьте одну ссылку VLESS или настройте свой VPS по SSH."
+    : !latest?.backup?.host
+    ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
+    : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
+}
+
 function display(data) {
   token = data.csrf;
   el("dashboard").hidden = el("logout").hidden = false;
@@ -1678,15 +1857,15 @@ function display(data) {
   el("single-mode-label").hidden = limited || Boolean(data.backup.host);
   el("channels").hidden = setup;
   el("profiles-panel").hidden = setup;
-  latest = data; showTuning(data); showMetrics(data); el("tools").hidden = setup;
+  el("chain-panel").hidden = el("history-panel").hidden = setup;
+  latest = data; showTuning(data, setup); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
   showRouting(data);
+  pageMenu(limited, setup);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
-  el("hint").textContent = data.single ? "Настроен один сервер. Для добавления резерва снимите флажок и заполните второе поле." : setup
-    ? "Вставьте ссылки или настройте VPS по SSH. Для основного и резервного каналов нужны разные IPv4."
-    : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
+  connectionHint();
   el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без VLESS" : current ? names[current] : (data.running ? "Нет канала" : "Служба остановлена");
-  el("active").dataset.ok = setup ? "" : Boolean(current);
+  el("active").dataset.ok = setup ? "" : Boolean(current && data[current]?.ok && !data.emergency_wan);
   el("rail").textContent = data.rail || "—";
   el("wan").textContent = data.wan || "—";
   el("recover").textContent = data.recover == null ? "—" : data.recover === 0 ? "Сразу" : "Через " + data.recover + " с";
@@ -1701,7 +1880,12 @@ function display(data) {
     state.textContent = ok == null ? "Нет данных" : ok ? "Доступен" : "Недоступен";
     card.querySelector(".address").textContent = limited ? "Адрес скрыт" : item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
-    card.querySelector(".ms").textContent = ok && item.ms != null ? item.ms + " мс" : "—";
+    const timing = card.querySelector(".ms");
+    timing.textContent = ok && item.ms != null ? item.ms + " мс" : "—";
+    timing.title = limited ? "" : "Открыть диагностику канала";
+    timing.setAttribute("aria-label", names[key] + " · " + timing.textContent +
+      (limited ? "" : " · " + timing.title));
+    timing.onclick = () => openChannelTest("primary", key);
     card.querySelector(".probe-details").textContent = probeSummary(item.quality);
     const mtu = card.querySelector(".mtu-details");
     mtu.textContent = "MTU: " + (item.mtu ?? "—") + " · интерфейс: " + (item.mtu_actual ?? "—");
@@ -2735,6 +2919,7 @@ el("profile-single").onchange = () => {
   profileButtons();
 };
 el("config").oninput = event => {
+  if (event.target === el("single-mode")) connectionHint();
   if (event.target === el("single-mode") && event.target.checked) {
     sources.backup.link.value = sources.backup.fields.password.value = "";
     sources.backup.reset();

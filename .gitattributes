@@ -8,4 +8,5 @@ VERSION text eol=lf
 SHA256SUMS text eol=lf
 install.sh.sha256 text eol=lf
 *.md text eol=lf
+*.mjs text eol=lf
 *.yml text eol=lf

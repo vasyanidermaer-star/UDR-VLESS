@@ -27,6 +27,7 @@ jobs:
           node --check vless/static/app.js
           node --check vless/static/portable.js
           node tests/portable.mjs
+          node --experimental-websocket tests/panel_smoke.mjs
           python3 -c 'from vless.localization import english; print(english("app.js").decode())' | node --check
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v

@@ -721,6 +721,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertIsNone(status["main"]["host"])
             self.assertNotIn("routing", status)
             self.assertEqual(status["role"], role)
+            self.assertEqual(json.loads(self.call("/api/tools/job")[1]), {"running": False})
             self.headers["X-CSRF"] = status["csrf"]
             self.assertEqual(self.call("/api/history")[0], 403)
             self.assertEqual(self.call("/api/xray")[0], 403)
@@ -1064,6 +1065,19 @@ class TestHTTPS(unittest.TestCase):
                     self.assertIn("error", json.loads(response.read()))
                 finally:
                     conn.close()
+
+    def test_overview_exposes_only_enabled_profile_summary(self):
+        self.login()
+        expected = {"enabled": True, "rail": "wgclt2", "active": "main", "active_ok": True,
+                    "roles": ["main", "backup", "extra1"], "latency_ms": {"main": 42, "backup": None, "extra1": 80}}
+        rows = {"1": dict(expected, table=99, quality={"private": True}, main="vless://private"),
+                "2": {"enabled": False, "rail": "wgclt3"},
+                "3": {"enabled": True, "active_ok": False, "emergency_wan": True}}
+        with patch("vless.web.profiles.status", return_value=rows):
+            code, body = self.call("/api/tools/job")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["targets"], {"1": expected, "3": rows["3"]})
+        self.assertNotIn(b"private", body)
 
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
