@@ -276,7 +276,7 @@ def main():
             from vless import firmware
             # install.sh already holds install.lock. The monitor performs the
             # delayed health check once the network has finished starting.
-            result = firmware.check(base, config.RUN, units, LINK, startup=True, defer=True)
+            result = firmware.check(base, config.RUN, units, LINK, defer=True)
             if result["phase"] == "retry":
                 raise RuntimeError("Восстановление не завершено. Проверьте udr-vless boot status.")
         else:

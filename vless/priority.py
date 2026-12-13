@@ -179,7 +179,8 @@ def set_priority(profile, rail, role, seconds, *, until_failure=False, directory
         if state.get("active") not in names or type(ms) not in (int, float) or not 0 <= ms < float("inf"):
             raise ValueError("Выбранный канал пока недоступен.")
         from . import switch_trial, wan
-        if switch_trial.pending(runtime, generation, now):
+        from . import roles
+        if switch_trial.pending(runtime, generation, now) or roles.pending(runtime, generation, now):
             raise ValueError("Дождитесь окончания проверки переключения.")
         if until_failure and wan.protection(state) is not True:
             raise ValueError("Нет подтверждения Kill Switch. Проверьте маршрут и повторите выбор.")

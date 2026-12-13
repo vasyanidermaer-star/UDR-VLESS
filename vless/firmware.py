@@ -104,7 +104,7 @@ def _healthy(base, runtime, units, link):
     return True
 
 
-def check(base, runtime, units, link, *, startup=False, defer=False, explicit=False, observed=None):
+def check(base, runtime, units, link, *, defer=False, explicit=False, observed=None):
     """One bounded pass under install.lock. No waits for network convergence here."""
     before = _read(base)
     confirmed = before and before["confirmed"]
@@ -112,10 +112,8 @@ def check(base, runtime, units, link, *, startup=False, defer=False, explicit=Fa
     pending = before and before["phase"] != "ready"
     complete = bool(any(now.values()) and all(now[k] or not v for k, v in (confirmed or {}).items()))
     changed = confirmed and any(v and confirmed[k] and v != confirmed[k] for k, v in now.items())
-    # A startup or an operator check also detects missing files on identical
-    # firmware. Ordinary polls only read version information.
-    if not (startup or explicit or pending) and confirmed == now:
-        return before
+    # Files can disappear after a successful version check. An idle pass
+    # only checks their presence, without systemd or persistent writes.
     missing = []
     for name in upgrade.SERVICES:
         target = units / (name + ".service")
@@ -209,15 +207,15 @@ def run(stop, base, runtime):
 
 
 def _watch(stop, base, runtime, units, link):
-    delay, startup = STARTUP, True
+    delay = STARTUP
     while not stop.wait(delay):
         try:
             observed = versions()
             if stop.is_set():
                 return
             with core._lock(base / "install.lock"):
-                state = check(base, runtime, units, link, startup=startup, observed=observed)
-            delay, startup = _delay(state), False
+                state = check(base, runtime, units, link, observed=observed)
+            delay = _delay(state)
         except ERRORS:
             # Busy installer or unreadable local state. Do not disturb routing,
             # overwrite invalid data or consume a version on this path.

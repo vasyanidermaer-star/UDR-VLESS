@@ -15,7 +15,7 @@ OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
 WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup vps/manage
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
-subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
+subscriptions/apply subscriptions/assign subscriptions/pair subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 transfer/export transfer/preview transfer/apply
 history/export history/restore router/reboot services/apply routing/router-reconnect tools/start routing/check traffic/settings routing/label routing/controller
 users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate port/check port/confirm port/cancel tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
@@ -107,7 +107,7 @@ def cli_action(args):
         return None
     if command == "mtu" and not args.test:
         return None
-    if command == "subscriptions" and args.action == "check":
+    if command == "subscriptions" and args.action in ("check", "compare"):
         return None
     if command == "update" and args.action in ("check", "verify"):
         return None

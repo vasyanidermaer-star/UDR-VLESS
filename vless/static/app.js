@@ -254,7 +254,12 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   if (page === currentPage && !focus) return;
   if (page !== currentPage && el("link-dialog").open) linkEditor.close();
   if (currentPage === "router" && page !== "router") resetServices();
-  if (currentPage === "tunnels" && page !== "tunnels" && el("fleet-panel").open) resetFleet();
+  if (currentPage === "tunnels" && page !== "tunnels") {
+    if (el("fleet-panel").open) resetFleet();
+    el("subscriptions-panel").open = false;
+    el("sub-password").value = el("sub-url").value = "";
+    clearComparison();
+  }
   if (currentPage === "tools" && page !== "tools") {
     el("switch-password").value = "";
     el("switch-apply").disabled = true;
@@ -803,7 +808,8 @@ function result(text, ok = null, waiting = false) {
 async function api(path, body, etag) {
   const session = token;
   const signal = new AbortController();
-  const timeout = setTimeout(() => signal.abort(), body ? 90000 : path === "support" ? 35000 : 12000);
+  const timeout = setTimeout(() => signal.abort(), path === "subscriptions/pair" ? 180000 :
+    body ? 90000 : path === "support" ? 35000 : 12000);
   try {
     const options = {cache:"no-store", mode:"same-origin", signal:signal.signal};
     if (body) Object.assign(options, {method:"POST", body:JSON.stringify(body),
@@ -1263,7 +1269,8 @@ function signedOut() {
   el("controller-refresh").disabled=el("controller-off").disabled=true;
   el("rt-router-report").textContent="";
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
-  el("sub-create").reset(); el("sub-follow").checked = false;
+  el("sub-create").reset(); el("sub-add").open = false; el("sub-follow").checked = false;
+  clearComparison(); subTargets = {}; subOptions();
   el("sub-profile").replaceChildren(new Option("Основной профиль","primary"));
   el("subscriptions-panel").open = false;
   nodeChecks.clear();
@@ -1342,7 +1349,7 @@ function profileButtons() {
     (el("profile-latency").valueAsNumber === (row.latency_limit_ms ?? 0) &&
       el("profile-loss").valueAsNumber === (row.loss_limit_pct ?? 0) &&
       checks.every(([k,id]) => el("profile-" + id).valueAsNumber === (row[k] ?? checkDefaults[k])));
-  el("profile-swap").disabled = disabled || !row || row.roles?.length === 1;
+  el("profile-swap").disabled = disabled || hasLinks || !row || row.roles?.length === 1;
   el("profile-disable").disabled = disabled || !row?.enabled;
   el("profile-remove").disabled = disabled || !row || row.enabled;
   priorityButtons("profile", disabled || !row?.enabled || hasLinks, row?.temporary_priority, profileView?.observedAt);
@@ -1515,10 +1522,41 @@ for (const prefix of ["primary", "profile"]) el(prefix + "-priority-restart").on
 };
 el("primary-priority-set").onclick = () => changePrimaryPriority(false);
 el("primary-priority-clear").onclick = () => changePrimaryPriority(true);
-el("profile-swap").onclick = () => {
-  if (confirm("Поменять основной и резервный серверы? Соединения могут прерваться."))
-    changeProfile("swap", {}, "Роли каналов поменялись.");
-};
+async function swapChannels(slot) {
+  const primary = slot === "primary", control = el(primary ? "tuning-swap" : "profile-swap");
+  if (occupied() || control.disabled || !primary && profileLoading) return;
+  const rail = primary ? latest.rail : selectedProfile()?.rail;
+  const report = primary ? tuningResult : profileResult;
+  sequence++; clearTimeout(timer);
+  busy = el("logout").disabled = true;
+  buttons();
+  report("");
+  try {
+    const view = await api("chain");
+    if (!view) return;
+    const entry = view.profiles[slot];
+    if (!entry || entry.rail !== rail || entry.channels.length < 2) throw new Error("Обновите список каналов.");
+    const [main, backup] = entry.channels;
+    const describe = row => row.host + ":" + row.port;
+    const notice = entry.enabled ?
+      "Оба туннеля могут ненадолго прерваться. UDR сохранит роли после проверки HTTPS, маршрута и Kill Switch." :
+      "Профиль выключен. Проверка ограничится конфигурацией Xray. Профиль останется выключенным.";
+    if (!confirm(readableProfile(slot) + " · " + rail + "\n" +
+        "Поменять основной и резервный серверы?" + "\n" +
+        describe(main) + " ↔ " + describe(backup) + "\n" + notice)) return;
+    report(entry.enabled ? "Проверяю новый порядок каналов…" : "Проверяю конфигурацию Xray…");
+    const fields = {rail, current:entry.current};
+    const saved = primary ? await api("channels/swap", fields) : await api("profiles/swap", {id:slot, ...fields});
+    if (saved) {
+      if (primary) tuningDirty.clear();
+      else await loadProfiles();
+      report(entry.enabled ? "Роли поменялись. Маршрут и Kill Switch проверены." :
+        "Роли поменялись. Профиль остался выключенным.", true);
+    }
+  } catch (error) { report(error.message, false); }
+  finally { busy = el("logout").disabled = false; buttons(); if (token) refresh(); }
+}
+el("profile-swap").onclick = () => swapChannels(el("profile-id").value);
 el("profile-disable").onclick = () => {
   if (confirm("Отключить профиль? Его трафик будет заблокирован, пока правило PBR действует."))
     changeProfile("disable", {}, "Профиль отключён.");
@@ -2756,14 +2794,159 @@ el("history-list").onchange = historyButtons;
 el("history-restore").onclick = () => historyRequest("restore");
 el("history-form").onsubmit = event => { event.preventDefault(); historyRequest("export"); };
 
-let latestSources = {};
+let latestSources = {}, subTargets = {}, subRun = null, subRound = null;
 const nodeChecks = new Map();
+const subProfile = () => el("sub-profile").value;
+const subOne = () => el("sub-target").value !== "pair";
+const subRows = () => subTargets[subProfile()]?.channels || [];
+function subOptions(preferred = "pair") {
+  const selector = el("sub-target"), channels = subRows();
+  selector.replaceChildren(new Option("Основная пара", "pair"));
+  for (const row of channels) {
+    selector.add(new Option(names[row.role] + " · " + row.host + ":" + row.port, row.role));
+  }
+  if (channels.length && channels.length < 8) selector.add(new Option("Новый резерв", "append"));
+  if ([...selector.options].some(o => o.value === preferred)) selector.value = preferred;
+  el("sub-target-label").hidden = !channels.length;
+  el("sub-verify").checked = true;
+  el("sub-password").value = "";
+  el("sub-follow").checked = false;
+}
+
+function subOrder(a, b) {
+  return ((a?.https_ms ?? Infinity) - (b?.https_ms ?? Infinity)) ||
+         ((a?.tcp_ms ?? Infinity) - (b?.tcp_ms ?? Infinity)) ||
+         ((a?.node || "") < (b?.node || "") ? -1 : (a?.node || "") > (b?.node || "") ? 1 : 0);
+}
+
+function clearComparison() {
+  subRun = subRound = null;
+  el("sub-more").hidden = true;
+  el("sub-ranking").replaceChildren();
+  el("sub-ranking").hidden = true;
+  el("sub-cancel").hidden = true;
+  el("sub-progress").textContent = "";
+}
+
+function chooseCompared(selector, role) {
+  const select = el("sub-" + role);
+  if (select.disabled || ![...select.options].some(o => o.value === selector)) return;
+  select.value = selector;
+  el("sub-password").value = "";
+  el("sub-result").textContent = "Узел выбран в форме. Настройки пока не изменены.";
+  el("sub-result").dataset.ok = "";
+  subscriptionButtons();
+  select.focus();
+}
+
+function rankCompared(rows) {
+  const list = el("sub-ranking");
+  list.replaceChildren(...rows.map((entry, index) => {
+    const [feed, id] = entry.node.split("/");
+    const node = latestSources[feed].nodes.find(n => n.id === id);
+    const line = document.createElement("li"), group = document.createElement("div");
+    const title = document.createElement("strong"), detail = document.createElement("span");
+    title.textContent = node.name || node.host;
+    detail.textContent = [node.name ? node.host : "", node.security + "/" + node.type, nodeReading(entry)].filter(Boolean).join(" · ");
+    group.append(title, detail);
+    line.append(group);
+    if (!index && entry.status === "ok") {
+      const best = document.createElement("b");
+      best.textContent = "Лучший по HTTPS";
+      line.className = "verified";
+      group.prepend(best);
+    }
+    if (entry.status === "ok") {
+      const actions = document.createElement("div");
+      actions.className = "row";
+      for (const role of ["main", "backup"]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.pick = role;
+        button.className = index || role === "backup" ? "quiet" : "";
+        button.onclick = () => chooseCompared(entry.node, role);
+        actions.append(button);
+      }
+      line.append(actions);
+    }
+    return line;
+  }));
+  list.hidden = !rows.length;
+}
+
+async function compareNodes(more = false) {
+  if (subRun || occupied() || el("sub-compare").disabled || more && !subRound) return;
+  if (!more) clearComparison();
+  const profile = subProfile(), name = el("sub-source").value, country = el("sub-country").value;
+  const source = latestSources[name], rows = more ? subRound.map(row => ({...row})) : [], state = {session:token};
+  const target = el("sub-target").value;
+  const usable = row => !row.assigned || row.assigned === target ||
+    target === "pair" && ["main","backup"].includes(row.assigned);
+  const snapshot = {profile, current:subTargets[profile].current, revision:source.revision};
+  const active = () => subRun === state && token === state.session && profile === subProfile() &&
+    el("subscriptions-panel").open && currentPage === "tunnels";
+  const progress = el("sub-progress");
+  el("sub-result").textContent = el("sub-password").value = "";
+  progress.dataset.ok = "";
+  if (!more) for (const node of source.nodes) {
+    if (!country || node.country === country) nodeChecks.delete(profile + "/" + name + "/" + node.id);
+  }
+  subRun = state;
+  subscriptionButtons();
+  try {
+    const count = source.nodes.filter(n => !country || country === n.country).length;
+    while (rows.length < count) {
+      progress.textContent = "Сравниваю TCP по WAN · " + rows.length + " / " + count;
+      const batch = await api("subscriptions/compare", {...snapshot, name, country, offset:rows.length});
+      if (!active() || !batch) return;
+      if (batch.total !== count || batch.offset !== rows.length || !batch.rows?.length) throw new Error("Обновите список подписки.");
+      rows.push(...batch.rows);
+    }
+    const candidates = rows.filter(r => r.status === "tcp_ok" && usable(r)).sort(subOrder);
+    const shortlist = candidates.slice(0, 3);
+    for (const [i, row] of shortlist.entries()) {
+      progress.textContent = "Проверяю HTTPS через VLESS · " + (i + 1) + " / " + shortlist.length;
+      const detail = await api("subscriptions/confirm", {...snapshot, node:row.node});
+      if (!active() || !detail) return;
+      if (detail.node !== row.node || detail.profile !== profile) throw new Error("Обновите список подписки.");
+      Object.assign(row, detail, {checked:true});
+    }
+    for (const row of rows) nodeChecks.set(profile + "/" + row.node, row);
+    showSubscriptions(latestSources);
+    const verified = rows.filter(row => row.checked && usable(row)).sort(subOrder);
+    rankCompared(verified.slice(0, 3));
+    const passed = verified.filter(r => r.status === "ok").length;
+    const reserved = rows.filter(row => !usable(row)).length;
+    const remaining = candidates.length - shortlist.length;
+    subRound = remaining > 0 ? rows : null;
+    el("sub-more").textContent = "Проверить ещё · " + Math.min(3, remaining);
+    progress.textContent = "TCP ответили · " + rows.filter(row => row.tcp_ms != null).length + " / " + count +
+      " · HTTPS " + passed + " / " + verified.length + (reserved ? " · Занято в профиле · " + reserved : "") +
+      (passed ? "" : " · Нет проверенного узла.");
+    progress.dataset.ok = String(passed > 0);
+  } catch (error) {
+    if (active()) { progress.dataset.ok = "false"; progress.textContent = error.message; }
+  } finally {
+    if (subRun === state) { subRun = null; subscriptionButtons(); }
+  }
+}
+
+el("sub-compare").onclick = () => compareNodes();
+el("sub-more").onclick = () => compareNodes(true);
+el("sub-cancel").onclick = () => {
+  clearComparison();
+  el("sub-progress").textContent = "Сравнение остановлено. Текущий запрос завершится на UDR.";
+  subscriptionButtons();
+};
+
 function nodeReading(item) {
   if (!item) return "";
   const stamp = new Date(item.time * 1000).toLocaleTimeString(locale);
-  const tcp = item.tcp_ms == null ? "TCP недоступен" : "TCP " + item.tcp_ms + " мс";
+  const tcp = item.status === "dns_failed" ? "Нет публичного IPv4" :
+    item.tcp_ms == null ? "TCP недоступен" : "TCP " + item.tcp_ms + " мс";
   const tunnel = item.status === "ok" ? "HTTPS " + item.https_ms + " мс" :
     item.status === "https_failed" ? "HTTPS через VLESS не прошёл" :
+    item.status === "xray_failed" ? "Не удалось запустить Xray" :
     item.status === "unprotected" ? "только TCP, нет шифрования" : "";
   return [tcp, tunnel, stamp].filter(Boolean).join(" · ");
 }
@@ -2771,7 +2954,7 @@ function showNodeCheck(role, selector, slot, disabled) {
   el("sub-check-"+role).disabled = disabled || !selector;
   const output = el("sub-read-"+role);
   const item = selector && nodeChecks.get(slot+"/"+selector);
-  output.dataset.ok = !item || item.status === "unprotected" ? "" : String(item.status === "ok");
+  output.dataset.ok = !item || ["unprotected","tcp_ok"].includes(item.status) ? "" : String(item.status === "ok");
   output.textContent = nodeReading(item);
 }
 async function checkNode(role) {
@@ -2779,6 +2962,7 @@ async function checkNode(role) {
   const profile = el("sub-profile").value, node = el("sub-"+role).value, session = token;
   const key = profile+"/"+node;
   nodeChecks.delete(key);
+  clearComparison();
   sequence++; clearTimeout(timer);
   busy = el("logout").disabled = true;
   buttons();
@@ -2801,25 +2985,60 @@ async function checkNode(role) {
 }
 for (const role of ["main","backup"]) el("sub-check-"+role).onclick = () => checkNode(role);
 function subscriptionButtons() {
-  const disabled=occupied();
-  const source=el("sub-source").value;
-  const main=el("sub-main").value, backup=el("sub-backup").value;
-  const slot = el("sub-profile").value;
+  const disabled = occupied() || !!subRun, source = el("sub-source").value;
+  const main = el("sub-main").value, backup = el("sub-backup").value, slot = subProfile();
   const following = slot === "primary" ? latest?.following : profileView?.profiles?.[slot]?.following;
-  el("sub-mode").textContent = following ? "Автозамена включена." : "Автозамена выключена.";
-  el("sub-unfollow").disabled = disabled || !following;
-  el("sub-profile").disabled = disabled;
-  el("sub-save").disabled=el("sub-list").disabled=disabled;
-  el("sub-refresh").disabled=el("sub-remove").disabled=disabled||!source;
-  const allowSingle = slot === "primary" ? !latest?.backup?.host : profileView?.profiles?.[slot]?.roles?.length === 1;
+  const channels = subRows(), one = subOne(), target = el("sub-target").value;
+  const tracked = channels.filter(row => row.source);
+  const allowSingle = !one && (slot === "primary" ? !latest?.backup?.host : profileView?.profiles?.[slot]?.roles?.length === 1);
+  const feed = latestSources[source], country = el("sub-country").value;
+  const count = feed?.nodes.filter(n => !country || n.country === country).length || 0;
+  el("sub-mode").textContent = tracked.length ? "Автозамена включена. " + tracked.map(row =>
+    names[row.role] + " · " + row.source + (latestSources[row.source]?.nodes.some(n => n.id === row.id) ? "" :
+    " · узел отсутствует в списке")).join(" / ") : following ? "Автозамена включена." : "Сейчас в профиле автозамена выключена.";
+  el("sub-unfollow").disabled = disabled || !(following || tracked.length);
+  for (const id of ["profile","save","list","main","country","source","single","follow","target"]) el("sub-"+id).disabled = disabled;
+  el("sub-compare").disabled = disabled || !count || !feed?.revision || !subTargets[slot]?.current;
+  el("sub-compare").textContent = count ? "Сравнить узлы · " + count : "Сравнить узлы";
+  el("sub-cancel").hidden = !subRun;
+  el("sub-more").hidden = !subRound || !!subRun;
+  el("sub-more").disabled = disabled;
+  el("sub-refresh").disabled = el("sub-remove").disabled = disabled || !source;
   el("sub-single-label").hidden = !allowSingle;
-  if (!allowSingle) el("sub-single").checked = false;
-  const single = el("sub-single").checked;
-  for (const id of ["main","country","source","single","follow"]) el("sub-"+id).disabled = disabled;
+  if (!one && !allowSingle) el("sub-single").checked = false;
+  const single = one || el("sub-single").checked;
+  el("sub-main-label").textContent = one ? "Узел VLESS" : "Основной сервер";
+  el("sub-check-main").textContent = one ? "Проверить узел" : "Проверить основной узел";
+  el("sub-backup-label").hidden = el("sub-check-backup").parentElement.hidden = single;
   el("sub-backup").disabled = disabled || single;
+  const verify = one || el("sub-verify").checked;
+  el("sub-verify-label").hidden = one || !Object.keys(latestSources).length;
+  el("sub-verify").disabled = disabled;
+  el("sub-assign").hidden = !verify || !Object.keys(latestSources).length;
+  const change = el("sub-change");
+  change.hidden = !main;
+  const preview = (value, role) => {
+    const [feedName, id] = value.split("/");
+    const next = latestSources[feedName]?.nodes.find(row => row.id === id);
+    const before = channels.find(row => row.role === role);
+    const current = one ? el("sub-target").selectedOptions[0].text :
+      names[role] + (before ? " · " + before.host + ":" + before.port : "");
+    return next ? current + " → " + next.host + ":" + next.port : "";
+  };
+  change.textContent = change.hidden ? "" : [preview(main, one ? target : "main"), single ? "" : preview(backup, "backup")]
+    .filter(Boolean).join("\n");
+  el("sub-password").disabled = disabled || !verify;
+  for (const button of el("sub-ranking").querySelectorAll("[data-pick]")) {
+    const second = button.dataset.pick === "backup";
+    button.disabled = disabled;
+    button.hidden = second && single;
+    button.textContent = second ? "В резерв" : one || single ? "Выбрать" : "В основной";
+  }
   showNodeCheck("main", main, slot, disabled);
   showNodeCheck("backup", single ? "" : backup, slot, disabled);
-  el("sub-apply").disabled=disabled||!main||(!single && (!backup||main===backup));
+  el("sub-apply").textContent = !one ? "Применить к профилю" : target === "append" ? "Добавить резерв" : "Заменить узел";
+  el("sub-apply").disabled = disabled || !main || (!single && (!backup || main === backup)) ||
+    (verify && (!el("sub-password").value || !subTargets[slot]?.current));
 }
 
 function showSubscriptions(sources) {
@@ -2836,42 +3055,64 @@ function showSubscriptions(sources) {
   for(const [name, feed] of Object.entries(sources)){
     source.add(new Option(name+" · "+feed.nodes.length+" узлов",name));
   }
-  if(sources[previous])source.value=previous;
+  if (Object.hasOwn(sources, previous)) source.value = previous;
+  else if (Object.keys(sources).length === 1) source.selectedIndex = 1;
+  const measurements = (name, row) => nodeChecks.get(subProfile() + "/" + name + "/" + row.id);
   for(const role of ["main","backup"]){
     const select=el("sub-"+role), selected=select.value;
     select.replaceChildren(new Option("Выберите узел",""));
     for(const [name, feed] of Object.entries(sources)){
       const group=document.createElement("optgroup");
       group.label=name;
-      for(const row of feed.nodes){
-        if (country.value && row.country !== country.value) continue;
-        const address=row.host+":"+row.port;
-        group.append(new Option(row.name?row.name+" · "+address:address,name+"/"+row.id));
+      const ordered = [...feed.nodes].sort((a,b) => subOrder(measurements(name,a), measurements(name,b)));
+      for (const row of ordered) {
+        const value = name + "/" + row.id;
+        const filtered = country.value && row.country !== country.value;
+        if (filtered && selected !== value) continue;
+        const status = measurements(name, row);
+        const timing = status?.https_ms ? "HTTPS " + status.https_ms + " мс" : status?.status === "https_failed" ?
+          "Ошибка HTTPS" : status?.status === "xray_failed" ? "Ошибка Xray" : status?.tcp_ms ? "TCP " + status.tcp_ms + " мс" : status ? "нет ответа" : "";
+        group.append(new Option([filtered ? "Выбран ранее" : "", timing, row.name, row.host + ":" + row.port,
+          row.security + "/" + row.type].filter(Boolean).join(" · "), value));
       }
-      select.append(group);
+      if (group.children.length) select.append(group);
     }
     if([...select.options].some(option=>option.value===selected))select.value=selected;
   }
 }
 
 async function subscriptionRequest(action, data, message) {
-  if(occupied())return;
+  if (occupied() || subRun) return;
+  const preferred = el("sub-target").value, session = token;
+  el("sub-password").value = "";
+  clearComparison();
   sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();
   const result=el("sub-result");
   result.dataset.ok="";result.textContent="Загрузка…";
   try{
-    if(action&&!(await api("subscriptions/"+action,data)))return;
+    const saved = action ? await api("subscriptions/"+action,data) : {};
+    if (!saved) return;
     const current=await api("subscriptions");
     if(!current)return;
     nodeChecks.clear();
+    subTargets = current.targets || {};
+    el("sub-add").open = Object.keys(current.sources).length === 0;
     showSubscriptions(current.sources);
-    if (action === "apply" || action === "unfollow") await loadProfiles();
+    if (action === "set" && Object.hasOwn(current.sources,data.name)) el("sub-source").value = data.name;
+    if (["apply","pair","assign","unfollow"].includes(action) || !profileView) await loadProfiles();
+    if (!session || token !== session) return;
+    subOptions(saved.role || preferred);
+    if (action === "pair") message = (saved.updated ? "Выбранные узлы сохранены." : "Профиль уже настроен.") + " " +
+      Object.entries(saved.https_ms).map(([role, ms]) => names[role] + " · HTTPS " + ms + " мс").join(" / ");
+    if (action === "assign") message = names[saved.role] + " · HTTPS " + saved.https_ms + " мс · " +
+      (saved.updated ? "Узел сохранён." : "Узел уже выбран.");
     result.dataset.ok="true";
     result.textContent=Object.keys(current.sources).length?message:"Подписок пока нет.";
   }catch(e){result.dataset.ok="false";result.textContent=e.message;}
   finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
 }
 
+el("sub-add").ontoggle = () => { if (!el("sub-add").open) el("sub-url").value = ""; };
 el("sub-create").onsubmit=event=>{
   event.preventDefault();
   if(el("sub-save").disabled)return;
@@ -2880,17 +3121,42 @@ el("sub-create").onsubmit=event=>{
   subscriptionRequest("set",{name:el("sub-name").value,url,path:el("sub-path").value},"Подписка сохранена.");
 };
 el("subscriptions-panel").ontoggle = () => {
-  if (el("subscriptions-panel").open && !profileView) refreshProfiles();
+  if (el("subscriptions-panel").open) subscriptionRequest("", null, "");
+  else {
+    clearComparison();
+    el("sub-password").value = "";
+    el("sub-url").value = "";
+    subscriptionButtons();
+  }
 };
 el("sub-profile").onchange = () => {
-  const slot = el("sub-profile").value;
-  el("sub-follow").checked = false;
+  clearComparison();
+  const slot = subProfile();
+  subOptions();
   el("sub-single").checked = slot === "primary" ? Boolean(latest?.single) : profileView?.profiles?.[slot]?.roles?.length === 1;
+  showSubscriptions(latestSources);
+  el("sub-result").textContent = "";
   subscriptionButtons();
 };
-el("sub-country").onchange = () => { showSubscriptions(latestSources); subscriptionButtons(); };
-el("sub-unfollow").onclick = () => subscriptionRequest("unfollow", {profile:el("sub-profile").value}, "Автозамена отключена.");
-el("sub-single").onchange=el("sub-source").onchange=el("sub-main").onchange=el("sub-backup").onchange=subscriptionButtons;
+el("sub-country").onchange = el("sub-source").onchange = () => {
+  clearComparison();
+  el("sub-password").value = "";
+  showSubscriptions(latestSources);
+  subscriptionButtons();
+};
+el("sub-unfollow").onclick = () => subscriptionRequest("unfollow", {profile:subProfile()}, "Автозамена отключена.");
+el("sub-target").onchange = () => {
+  clearComparison();
+  el("sub-follow").checked = false;
+  el("sub-password").value = "";
+  el("sub-result").textContent = "";
+  subscriptionButtons();
+};
+el("sub-password").oninput = subscriptionButtons;
+el("sub-verify").onchange = el("sub-single").onchange = el("sub-main").onchange = el("sub-backup").onchange = () => {
+  el("sub-password").value = "";
+  subscriptionButtons();
+};
 el("sub-list").onclick=()=>subscriptionRequest("",null,"Списки загружены.");
 el("sub-refresh").onclick=()=>subscriptionRequest("refresh",{name:el("sub-source").value},"Подписка обновлена.");
 el("sub-remove").onclick=()=>{
@@ -2900,11 +3166,27 @@ el("sub-remove").onclick=()=>{
 };
 el("sub-apply").onclick=()=>{
   const slot = el("sub-profile");
-  if(!el("sub-apply").disabled&&confirm("Применить выбранные серверы к профилю «" + slot.selectedOptions[0].text + "»? Соединения могут прерваться.")){
-    const single = el("sub-single").checked;
-    subscriptionRequest("apply",{main:el("sub-main").value,backup:single ? "" : el("sub-backup").value,
-      ...(single ? {single:true} : {}),
-      profile:slot.value,follow:el("sub-follow").checked},"Выбранные узлы сохранены.");
+  if (el("sub-apply").disabled) return;
+  const main = el("sub-main").value, single = el("sub-single").checked;
+  const backup = single ? "" : el("sub-backup").value, follow = el("sub-follow").checked;
+  if (subOne() || el("sub-verify").checked) {
+    if (!confirm(slot.selectedOptions[0].text + "\n" + el("sub-change").textContent + "\n" +
+        "Проверить и применить? Соединения могут прерваться.")) {
+      el("sub-password").value = "";
+      subscriptionButtons();
+      return;
+    }
+    const fields = {profile:slot.value, current:subTargets[slot.value].current, follow, password:el("sub-password").value};
+    const revision = node => latestSources[node.split("/")[0]].revision;
+    if (subOne()) return subscriptionRequest("assign", {...fields, node:main, role:el("sub-target").value,
+      revision:revision(main)}, "");
+    return subscriptionRequest("pair", {...fields, main, backup, single,
+      revisions:[main,backup].filter(Boolean).map(revision)}, "");
+  }
+  if(confirm("Применить выбранные серверы к профилю «" + slot.selectedOptions[0].text +
+      "» без проверки HTTPS? Соединения могут прерваться.")){
+    subscriptionRequest("apply",{main, backup, ...(single ? {single:true} : {}),
+      profile:slot.value, follow},"Выбранные узлы сохранены.");
   }
 };
 
@@ -4228,18 +4510,7 @@ el("tuning").oninput = event => {
   if (tuningValue(key) === tuningSaved[key]) tuningDirty.delete(key); else tuningDirty.add(key);
   tuningResult(""); tuningButtons();
 };
-el("tuning-swap").onclick=async()=>{
-  if(el("tuning-swap").disabled||!confirm("Поменять основной и резервный серверы? Оба туннеля могут ненадолго прерваться."))return;
-  sequence++;clearTimeout(timer);busy=el("logout").disabled=true;buttons();
-  tuningResult("Меняю роли…");
-  try{
-    if(await api("channels/swap",{})){
-      tuningDirty.clear();
-      tuningResult("Роли поменялись.",true);
-    }
-  }catch(e){tuningResult(e.message,false);}
-  finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
-};
+el("tuning-swap").onclick = () => swapChannels("primary");
 el("tuning").onsubmit = async event => {
   event.preventDefault(); tuningButtons(); if (el("tuning-apply").disabled) return;
   const request = Object.fromEntries([...tuningDirty].filter(k => tuningValue(k) !== tuningSaved[k]).map(k => [k,tuningValue(k)]));

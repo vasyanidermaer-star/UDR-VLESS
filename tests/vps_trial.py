@@ -160,6 +160,72 @@ def protect_trial(root, router, server, server_id, original, service):
         print("Isolated VPS protection trial with unchanged Xray credentials, PID and live HTTPS verified.", flush=True)
 
 
+def subscription_trial(root, router, original):
+    from socketserver import BaseRequestHandler, TCPServer
+    from vless import subscription_tools as tools, subscriptions
+
+    # These are addresses on a private dummy WAN in the empty network namespace.
+    # Exercise public-only subscription checks without relaxing the WAN or IP rules.
+    base = root / "subscription-trial"
+    base.mkdir(mode=0o700)
+    (base / "xray").symlink_to(router / "xray")
+    wan = "subwan0"
+    ips = ("9.9.9.9", "9.9.9.10", "9.9.9.11")
+    run("ip", "link", "add", wan, "type", "dummy")
+    run("ip", "link", "set", wan, "up")
+    for address in ips:
+        run("ip", "addr", "add", address + "/32", "dev", wan)
+    assert not subprocess.check_output(["ip", "route", "show", "default"]).strip()
+    links = [original.replace("@" + IP + ":", "@" + ip + ":") + "#NL" for ip in ips]
+    cfg = dict(rail="wgclt1", wan=wan, mark="0x1/0xff", table=178, mtu=1400,
+               main=links[0], single=True, ips=[ips[0]], backup="")
+    config.save(base / "config.json", cfg)
+
+    def store(rows):
+        nodes, skipped = subscriptions.parse("\n".join(rows).encode())
+        config.save(base / subscriptions.REGISTRY, {"demo": dict(nodes=nodes, skipped=skipped, updated=100,
+                                                                 url="https://feed.example/sub", path="tunnel")})
+        return ["demo/" + key for key in nodes]
+
+    before = Endpoint.completed
+    original_files = (base / "config.json").read_bytes()
+    with TCPServer((ips[2], 0), BaseRequestHandler) as closed:
+        # This port accepts TCP but never speaks VLESS.
+        thread = threading.Thread(target=closed.serve_forever, args=(.05,), daemon=True)
+        thread.start()
+        try:
+            wrong = links[2].replace(":" + str(PORT) + "?", ":" + str(closed.server_address[1]) + "?")
+            good, bad = store([links[1], wrong])
+            checked = tools.compare("demo", country="NL", directory=base)
+            assert checked["recommended"] == good and len(checked["rows"]) == 2, checked
+            assert all(row["tcp_ms"] for row in checked["rows"])
+            assert checked["rows"][1]["status"] == "https_failed" and checked["rows"][1]["node"] == bad
+            try:
+                tools.assign_pair(good, bad, directory=base)
+            except ValueError as exc:
+                assert "Резервный узел" in str(exc)
+            else:
+                raise AssertionError("A TCP-only backup must never replace a running VLESS profile")
+            assert not (base / "channel-history.json").exists()
+        finally:
+            closed.shutdown()
+            thread.join(2)
+    assert (base / "config.json").read_bytes() == original_files
+    result = tools.assign(good, "append", follow=True, directory=base)
+    assert result["role"] == "backup" and result["https_ms"] > 0
+    assert config.read(base / "config.json")["ips"] == list(ips[:2])
+    store([links[2]])
+    subscriptions.reconcile_followed(base, threading.Event(), {})
+    updated = config.read(base / "config.json")
+    assert updated["ips"] == [ips[0], ips[2]] and updated["main"] == links[0] and updated["backup"] == links[2]
+    result = tools.assign_pair(*store([links[1], links[0]]), directory=base)
+    assert result["updated"] and all(result["https_ms"][key] > 0 for key in ("main", "backup"))
+    assert config.read(base / "config.json")["ips"] == [ips[1], ips[0]]
+    assert Endpoint.completed >= before + 6
+    assert not subprocess.check_output(["ip", "route", "show", "default"]).strip()
+    print("VLESS subscription compared over private WAN, rejected TCP-only endpoint, verified add, replacement and atomic pair import.", flush=True)
+
+
 def scenario(root, net, mnt):
     assert os.stat("/proc/self/ns/net").st_ino != net and os.stat("/proc/self/ns/mnt").st_ino != mnt
     # Some kernels create inactive IP tunnel templates even in a new namespace.
@@ -235,6 +301,7 @@ def scenario(root, net, mnt):
         service.start()
         remote.ready(PORT)
         vps.verify_link(router, original, "lo")
+        subscription_trial(root, router, original)
         protect_trial(root, router, server, server_id, original, service)
         if os.getenv("XRAY_PREVIOUS"):
             assert fleet.run(dict(call, operation="update"), router)["applied"]

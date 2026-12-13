@@ -231,6 +231,30 @@ details p {padding-left:16px}
 #fleet-id,#fleet-channel {min-width:0;max-width:100%}
 #dashboard[data-limited] :is(#fleet-panel,#chain-panel,#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#security-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#transfer-panel,#copies-panel,#subscriptions-panel,#traffic-panel,#active-clients-panel,#quality-panel,#support-panel,#events-panel,#tuning,#tools,#switch-preview,#routing-config,#dns-config) {display:none!important}
 #notify-panel .row,#mqtt-panel .row,#subscriptions-panel .row {flex-wrap:wrap}
+#subscriptions-panel>label:not(:has(>input[type=checkbox])),#sub-assign {display:block;margin-block:14px}
+#subscriptions-panel>.tuning-grid {margin-block:14px}
+#subscriptions-panel :is(label,select,.tuning-grid>div) {min-width:0;max-width:100%}
+#sub-add summary {font-weight:500;font-size:14px}
+#sub-create>.row {margin-top:12px}
+#subscriptions-panel p {padding-left:0}
+#sub-selection:has(#sub-backup-label[hidden]) {grid-template-columns:minmax(0,1fr)}
+#sub-change {white-space:pre-line;border-left:3px solid var(--focus-ink);padding:10px 12px;background:var(--bg);color:var(--text);border-radius:4px;overflow-wrap:anywhere}
+#sub-comparison {margin:18px 0;padding:16px;border:1px solid var(--line);border-radius:12px}
+#sub-comparison h3 {margin:0;font-size:16px}
+#sub-comparison p,#sub-progress,#sub-ranking span {font-size:14px;color:var(--dim)}
+#sub-comparison p {margin-block:6px 12px}
+#sub-compare {border:1px solid var(--line);color:var(--focus-ink)}
+#sub-progress,#sub-ranking {font-variant-numeric:tabular-nums}
+#sub-progress[data-ok=true] {color:var(--ok)}
+#sub-progress[data-ok=false] {color:var(--alert)}
+#sub-ranking {list-style:none;padding:0;margin:14px 0 0}
+#sub-ranking li {display:flex;align-items:center;justify-content:space-between;gap:8px 18px;flex-wrap:wrap;padding:12px 0;border-top:1px solid var(--line)}
+#sub-ranking li:last-child {padding-bottom:0}
+#sub-ranking :is(strong,b,span) {display:block;overflow-wrap:anywhere;line-height:1.55}
+#sub-ranking b {font-size:13px;color:var(--ok)}
+#sub-ranking button {font-size:14px;padding:10px 12px}
+#sub-ranking .row {gap:4px}
+#sub-assign input {max-width:420px}
 .node-checks {margin-top:12px}
 #transfer-result,#copies-info,#copies-result {white-space:pre-wrap;overflow-wrap:anywhere}
 #copies-form,#copies-setup {margin-top:16px}

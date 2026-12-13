@@ -318,7 +318,12 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/history":
                 return self.reply(200, {"versions": versions.listing(server.directory)})
             if not post and self.path == "/api/subscriptions":
-                return self.reply(200, {"sources": subscriptions.list_nodes(directory=server.directory)})
+                from . import subscription_tools
+                targets = subscription_tools.targets(server.directory)
+                view = {"sources": subscriptions.list_nodes(directory=server.directory)}
+                if targets:
+                    view["targets"] = targets
+                return self.reply(200, view)
             if not post and self.path == "/api/profiles":
                 current = profiles.status(server.directory)
                 if role != "admin":
@@ -607,21 +612,17 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.history_action(data)
             if post and self.path.startswith("/api/profiles/"):
                 return self.profile_action(self.path.removeprefix("/api/profiles/"), data)
+            if post and self.path in ("/api/subscriptions/compare", "/api/subscriptions/confirm",
+                                      "/api/subscriptions/assign", "/api/subscriptions/pair"):
+                return self.subscription_tools(data, ip, identity["user"])
             if post and self.path in ("/api/subscriptions/set", "/api/subscriptions/refresh", "/api/subscriptions/check",
                                       "/api/subscriptions/remove", "/api/subscriptions/apply", "/api/subscriptions/unfollow"):
                 return self.subscription_action(data)
             if post and self.path == "/api/channels/swap":
-                if data:
-                    return self.reply(400, {"error": "Для смены ролей параметры не нужны."})
-                if not server.updating.acquire(blocking=False):
-                    return self.reply(409, {"error": "Дождитесь завершения операции."})
-                try:
-                    config.swap_roles(server.directory)
-                except ValueError as exc:
-                    return self.reply(400, {"error": str(exc)})
-                finally:
-                    server.updating.release()
-                return self.reply(200, {})
+                if set(data) != {"rail", "current"}:
+                    return self.reply(400, {"error": "Обновите список каналов."})
+                self.event_profile = "primary"
+                return self.profile_action("swap", dict(data, id="primary"))
             if post and self.path == "/api/vps/scan":
                 if not server.scanning.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
@@ -942,6 +943,51 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self.server.updating.release()
         return self.reply(200, {})
+
+    def subscription_tools(self, data, ip, user):
+        from . import subscription_tools as nodes
+        server = self.server
+        action = self.path.rsplit("/", 1)[1]
+        fields = dict(data)
+        try:
+            if action in ("assign", "pair"):
+                password = fields.pop("password", None)
+                if action == "pair":
+                    if set(fields) != {"main", "backup", "profile", "single", "follow", "current", "revisions"}:
+                        raise ValueError(nodes.INVALID)
+                    nodes.pair_fields(**fields)
+                else:
+                    role = fields.pop("role", None)
+                    follow = fields.pop("follow", None)
+                    if role not in nodes.ASSIGN or type(follow) is not bool:
+                        raise ValueError(nodes.INVALID)
+                    tool_control.validate("subscription-confirm", fields)
+                code, _ = server.auth.login(ip, user, password, check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+            else:
+                tool_control.validate("subscription-" + action, fields)
+            if not server.updating.acquire(blocking=False):
+                return self.reply(409, {"error": "Дождитесь завершения операции."})
+            try:
+                if action in ("assign", "pair"):
+                    def verify(args):
+                        return server.network("subscription-confirm", args)
+
+                    if action == "pair":
+                        result = nodes.assign_pair(**fields, directory=server.directory, verify=verify)
+                    else:
+                        result = nodes.assign(**fields, role=role, follow=follow, directory=server.directory, verify=verify)
+                else:
+                    result = server.network("subscription-" + action, fields)
+                    result.pop("address", None)
+                return self.reply(200, result)
+            finally:
+                server.updating.release()
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
+        except OSError:
+            return self.reply(503, {"error": "Проверьте конфигурацию по SSH."})
 
     def subscription_action(self, data):
         server = self.server

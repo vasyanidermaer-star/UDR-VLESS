@@ -75,6 +75,41 @@ def primary(name):
     return name in config.NAMES or (isinstance(name, str) and bool(re.fullmatch(r"vlex[1-6]", name)))
 
 
+def link_at(cfg, role):
+    if role in config.base_roles(cfg):
+        return cfg[role]
+    if role not in EXTRAS or EXTRAS.index(role) >= len(items(cfg)):
+        raise ValueError("В профиле нет такого канала.")
+    return items(cfg)[EXTRAS.index(role)]["link"]
+
+
+def keep_following(previous, updated):
+    """Match unchanged links, including standbys that moved to another position."""
+    follow = previous.get("follow", {})
+    if not follow:
+        return {}
+    result = {key: follow[key] for key in config.base_roles(updated)
+              if key in follow and previous.get(key) == updated.get(key)}
+    prior = {row["link"]: follow[key] for key, row in zip(EXTRAS, items(previous)) if key in follow}
+    for key, row in zip(EXTRAS, items(updated)):
+        if row["link"] in prior:
+            result[key] = prior[row["link"]]
+    return result
+
+
+def with_node(entry, role, link, address):
+    """Replace one link and its tested IP together without mutating the old snapshot."""
+    link_at(entry, role)
+    if role in config.ROLES:
+        ips = list(entry["ips"])
+        ips[config.ROLES.index(role)] = address
+        return dict(entry, ips=ips, **{role: link})
+    rows = items(entry).copy()
+    i = EXTRAS.index(role)
+    rows[i] = dict(rows[i], link=link, ip=address)
+    return dict(entry, standbys=rows)
+
+
 def addresses(cfg):
     return [*cfg.get("ips", []), *(row["ip"] for row in items(cfg))]
 
@@ -212,7 +247,7 @@ def edit(fields, base=config.BASE):
     updated = dict(old, standbys=rows)
     if not rows:
         del updated["standbys"]
-    versions.replace(base, slot, old, updated, old.get("follow"), ips=old["ips"])
+    versions.replace(base, slot, old, updated, keep_following(old, updated), ips=old["ips"])
 
 
 def listing(base=config.BASE, runtime=config.RUN):

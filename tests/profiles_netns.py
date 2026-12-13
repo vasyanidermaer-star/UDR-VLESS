@@ -78,7 +78,7 @@ def scenario():
         fields = {"id": "1", "rail": ROUTE["rail"]}
 
         def action(name, **changes):
-            profile_control.request(name, dict(fields, **changes), runtime=run, timeout=10)
+            profile_control.request(name, dict(fields, **changes), runtime=run, timeout=30 if name == "swap" else 10)
 
         def link(address):
             return ("vless://12345678-1234-1234-1234-123456789abc@" + address
@@ -141,7 +141,32 @@ def scenario():
             after = config.read(state)["pids"]
             assert previous[names[0]] != after[names[0]] and previous[names[1]] == after[names[1]]
             original = profiles.read_registry(root)["1"]
-            roles.swap("1", roles.revision(original), root, run, timeout=15)
+            saved = registry.read_bytes()
+            commit = roles.versions.commit
+
+            def lose_route(*args, **kwargs):
+                assert registry.read_bytes() == saved
+                assert isinstance(config.read(state)["generation"], str)
+                # Change the real path between the worker verdict and the final locked check.
+                rule = ("priority", "997", "fwmark", ROUTE["mark"], "lookup", "main")
+                cmd("ip", "-4", "rule", "add", *rule)
+                try:
+                    return commit(*args, **kwargs)
+                finally:
+                    cmd("ip", "-4", "rule", "del", "priority", "997")
+
+            with patch.object(roles.versions, "commit", side_effect=lose_route) as stage:
+                try:
+                    action("swap", current=roles.revision(original))
+                except ValueError as exc:
+                    assert str(exc) == roles.REFUSED
+                else:
+                    raise AssertionError("an unverified pair was committed")
+                assert stage.call_count == 1
+            assert registry.read_bytes() == saved and not (state.parent / roles.FILE).exists()
+            wait_active(names[0])
+            print("Late kernel route change rejected before saving the role swap. Original order restored.", flush=True)
+            action("swap", current=roles.revision(original))
             changed = profiles.read_registry(root)["1"]
             assert changed["main"] == original["backup"]
             wait_active(names[0])
@@ -241,6 +266,13 @@ def scenario():
             (root / "fail-backup").touch()
             wait_active(names[2], "unavailable")
             assert profiles.status()["1"]["active"] == "extra1"
+            # Replacing one spare must keep the active extra TUN and its protection.
+            before = config.read(state)["pids"]
+            extend("replace", role="extra2", link=link("10.7.0.45"), mtu=1350)
+            wait_active(names[2], keep=names[2])
+            current = config.read(state)
+            assert current["pids"][names[2]] == before[names[2]]
+            assert current["pids"][names[3]] != before[names[3]]
             action("priority", role="extra2", seconds=60)
             wait_active(names[3], "temporary")
             (root / "fail-vlr1e2").touch()
@@ -369,4 +401,4 @@ if __name__ == "__main__":
     else:
         subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
                         sys.executable, "-B", __file__, "scenario"],
-                       check=True, timeout=150)
+                       check=True, timeout=185)

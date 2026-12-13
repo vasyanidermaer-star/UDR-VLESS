@@ -202,3 +202,19 @@ class Deployment(unittest.TestCase):
             result = vps.scan(SPEC["host"], "22", self.path)
             scan.assert_called_once_with(SPEC["ip"], 22, self.path)
             self.assertEqual(set(result), {"fingerprint", "ip", "known"})
+
+
+class Verification(unittest.TestCase):
+    def test_https_elapsed_includes_the_failed_first_target(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work, \
+                patch("vless.vps.subprocess.Popen") as popen, \
+                patch("vless.vps.socket.create_connection"), \
+                patch("vless.vps.time") as timer, \
+                patch("vless.vps.subprocess.run", side_effect=[
+                    SimpleNamespace(returncode=28, stdout=b"000"),
+                    SimpleNamespace(returncode=0, stdout=b"204")]):
+            timer.monotonic.side_effect = [100, 108.5]
+            popen.return_value.__enter__.return_value.poll.return_value = None
+            link = "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=tls"
+            self.assertEqual(vps.verify_link(Path(work), link, "eth3"), 8500)

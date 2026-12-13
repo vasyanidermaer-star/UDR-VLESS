@@ -289,21 +289,37 @@
           </details>
           <details class="box tuning" id="subscriptions-panel">
             <summary>Подписки VLESS</summary>
-            <form id="sub-create" method="post">
+            <details id="sub-add">
+              <summary>Добавить или заменить подписку</summary>
+              <form id="sub-create" method="post">
               <div class="tuning-grid">
                 <label>Имя подписки<input id="sub-name" required pattern="[a-z0-9][a-z0-9_\-]{0,23}" maxlength="24"></label>
                 <label>HTTPS URL<input id="sub-url" type="password" autocomplete="off" required maxlength="1024"></label>
                 <label>Загрузка<select id="sub-path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
               </div>
               <div class="row"><button id="sub-save" type="submit">Загрузить и сохранить</button></div>
-            </form>
+              </form>
+            </details>
             <label>Сохранённая подписка<select id="sub-source"><option value="">Выберите подписку</option></select></label>
             <div class="row"><button id="sub-list" type="button" class="quiet">Показать списки</button><button id="sub-refresh" type="button" class="quiet" disabled>Обновить подписку</button><button id="sub-remove" type="button" class="quiet" disabled>Удалить подписку</button></div>
             <div class="tuning-grid">
               <label>Профиль для применения<select id="sub-profile"><option value="primary">Основной профиль</option></select></label>
               <label>Страна<select id="sub-country"><option value="">Все страны</option></select></label>
-              <label>Основной сервер<select id="sub-main"><option value="">Выберите узел</option></select></label>
-              <label>Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
+            </div>
+            <label id="sub-target-label" hidden>Что изменить<select id="sub-target"><option value="pair">Основная пара</option></select></label>
+            <section id="sub-comparison" aria-labelledby="sub-compare-title">
+              <h3 id="sub-compare-title">Сравнение узлов</h3>
+              <p>UDR измерит TCP по WAN выбранного профиля для узлов выбранной подписки и страны. У трёх самых быстрых узлов с шифрованием проверит HTTPS через VLESS. Маршруты не изменятся.</p>
+              <div class="row"><button id="sub-compare" type="button" class="quiet" disabled>Сравнить узлы</button>
+                <button id="sub-more" type="button" class="quiet" hidden>Проверить ещё</button>
+                <button id="sub-cancel" type="button" class="quiet" hidden>Остановить</button>
+                <span id="sub-progress" role="status"></span>
+              </div>
+              <ol id="sub-ranking" hidden></ol>
+            </section>
+            <div class="tuning-grid" id="sub-selection">
+              <label><span id="sub-main-label">Основной сервер</span><select id="sub-main"><option value="">Выберите узел</option></select></label>
+              <label id="sub-backup-label">Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
             </div>
             <div class="tuning-grid node-checks">
               <div><button id="sub-check-main" type="button" class="quiet" disabled>Проверить основной узел</button>
@@ -311,12 +327,18 @@
               <div><button id="sub-check-backup" type="button" class="quiet" disabled>Проверить резервный узел</button>
                 <p id="sub-read-backup" role="status"></p></div>
             </div>
-            <p>Проверяется только выбранный узел. Сначала UDR измерит время TCP-соединения по WAN, затем проверит HTTPS через временный клиент VLESS. Для узла без шифрования доступна только проверка TCP. Настройки и маршруты не меняются.</p>
+            <p>Отдельная проверка измеряет TCP по WAN и HTTPS через временный клиент VLESS. Для узла без шифрования доступна только проверка TCP.</p>
             <label id="sub-single-label"><input type="checkbox" id="sub-single"> Выбрать один сервер без резерва</label>
             <label><input type="checkbox" id="sub-follow"> Заменять исчезнувшие узлы после проверки HTTPS через VLESS</label>
             <p>Автозамена действует только для TLS и REALITY. Страна, подписка и тип подключения должны совпадать.</p>
             <p id="sub-mode"></p>
-            <div class="row"><button id="sub-apply" type="button" disabled>Применить к профилю</button><button type="button" class="quiet" id="sub-unfollow" disabled>Отключить автозамену</button><span id="sub-result" role="status"></span></div>
+            <label id="sub-verify-label"><input type="checkbox" id="sub-verify" checked> Проверить HTTPS через VLESS перед сохранением</label>
+            <div id="sub-assign" hidden>
+              <div id="sub-change" hidden></div>
+              <p id="sub-verify-note">UDR проверит HTTPS через каждый выбранный узел с шифрованием. Если любой из них не пройдёт проверку, профиль останется прежним. При замене активного канала соединения могут прерваться. Изменение серверов отменит ручной выбор и разрешение аварийного WAN.</p>
+              <label>Пароль администратора<input id="sub-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <div class="row"><button id="sub-apply" type="button" disabled>Применить к профилю</button><button type="button" class="quiet" id="sub-unfollow" disabled>Отключить автозамену профиля</button><span id="sub-result" role="status"></span></div>
           </details>
           <details class="box tuning" id="fleet-panel">
             <summary>Управляемые VPS</summary>

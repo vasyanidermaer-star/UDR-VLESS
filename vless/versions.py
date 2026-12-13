@@ -120,6 +120,11 @@ def export(slot, version, path, directory=config.BASE):
 
 def replace(directory, slot, old, pair, follow=None, *, ips=None, initial=False):
     """Validate first, then commit only if the profile is still the expected revision."""
+    updated = prepare(directory, slot, old, pair, follow, ips=ips)
+    return commit(directory, slot, old, updated, initial=initial)
+
+
+def prepare(directory, slot, old, pair, follow=None, *, ips=None):
     primary = slot == "primary"
     names = config.NAMES if primary else profiles.layout(slot)[0]
     updated = {key: value for key, value in old.items() if key not in (*FIELDS, "follow")}
@@ -140,6 +145,12 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None, initial=False)
         chain.check(directory, slot, updated)
     else:
         config.check(directory, config.render(updated, updated["ips"], names), names)
+    return updated
+
+
+def commit(directory, slot, old, updated, *, initial=False, guard=None):
+    """Persist a prepared snapshot. Recheck any live proof under the write lock."""
+    primary = slot == "primary"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if initial and primary:
@@ -153,6 +164,8 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None, initial=False)
         registry = profiles.read_registry(directory)
         if primary and registry:
             profiles.check_primary_endpoints(updated["ips"])
+        if guard:
+            guard()
         remember(directory, slot, old, updated)
         if primary:
             if config.configured(old) and _payload(old) != _payload(updated):

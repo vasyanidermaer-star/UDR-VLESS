@@ -19,6 +19,8 @@ FIELDS = {
     "speed": {"profile", "role", "streams", "mib"}, "mtu": {"profile", "role", "confirm"},
     "subscription-set": {"name", "url", "path"}, "subscription-refresh": {"name"},
     "subscription-check": {"node", "profile"},
+    "subscription-compare": {"profile", "name", "country", "offset", "current", "revision"},
+    "subscription-confirm": {"profile", "node", "current", "revision"},
     "verify-vps": {"link", "wan"}, "support": set(),
 }
 TIMEOUT = {"selftest": 720, "support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
@@ -42,6 +44,17 @@ def validate(action, fields):
         raise ValueError("Проверьте объём теста и число соединений.")
     if action == "mtu" and fields["confirm"] is not True:
         raise ValueError("Подтвердите временный подбор MTU.")
+    if action in ("subscription-compare", "subscription-confirm"):
+        if (fields["profile"] not in chain.SLOTS or any(not isinstance(fields[k], str)
+                or not chain.HASH.fullmatch(fields[k]) for k in ("current", "revision"))):
+            raise ValueError("Проверьте параметры подписки.")
+        if action == "subscription-compare":
+            if (not isinstance(fields["name"], str) or not subscriptions.NAME.fullmatch(fields["name"])
+                    or not isinstance(fields["country"], str) or len(fields["country"]) > 2
+                    or type(fields["offset"]) is not int):
+                raise ValueError("Проверьте параметры подписки.")
+        elif not isinstance(fields["node"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}/[0-9a-f]{24}", fields["node"]):
+            raise ValueError("Проверьте параметры подписки.")
     if action in ("subscription-set", "subscription-refresh", "subscription-check", "verify-vps") and not all(
             isinstance(value, str) and 0 < len(value) <= 8192 for value in fields.values()):
         raise ValueError("Неверные параметры сетевой операции.")
@@ -68,6 +81,11 @@ def execute(action, fields, progress, base):
         return {}
     if action == "subscription-check":
         return subscriptions.measure(fields["node"], fields["profile"], base)
+    if action in ("subscription-compare", "subscription-confirm"):
+        from . import subscription_tools
+        if action == "subscription-compare":
+            return subscription_tools.page(base, **fields)
+        return subscription_tools.confirm(base, **fields)
     if action == "verify-vps":
         # No shell, SSH password, arbitrary Xray configuration or test URL.
         from . import fleet, links, pbr, vps

@@ -25,8 +25,9 @@ def request(slot, rail, role, directory=config.BASE, runtime=config.RUN):
         state = config.read(worker / "state.json", {})
         now = time.monotonic()
         generation = path.stat().st_mtime_ns
+        from . import roles
         if (state.get("generation") != generation or not 0 <= now - state.get("stamp", -1e9) <= 25
-                or state.get("mtu_test")):
+                or state.get("mtu_test") or roles.pending(worker, generation, now)):
             raise ValueError("Дождитесь следующей проверки каналов.")
         if now < config.read(worker / FILE, {}).get("time", -1e9) + COOLDOWN:
             raise ValueError("Разрешён один перезапуск профиля в минуту.")

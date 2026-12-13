@@ -213,8 +213,9 @@ def reversed_roles(cfg):
         raise ValueError("Сначала настройте оба канала VLESS.")
     swapped = dict(cfg, main=cfg["backup"], backup=cfg["main"], ips=ips[::-1], preferred="auto")
     if cfg.get("follow"):
-        swapped["follow"] = {role: cfg["follow"][other] for role, other in zip(ROLES, reversed(ROLES))
-                             if other in cfg["follow"]}
+        swapped["follow"] = {role: rule for role, rule in cfg["follow"].items() if role not in ROLES}
+        swapped["follow"].update({role: cfg["follow"][other] for role, other in zip(ROLES, reversed(ROLES))
+                                  if other in cfg["follow"]})
     for role, other in (("mtu_main", "mtu_backup"), ("mtu_backup", "mtu_main")):
         if other in cfg:
             swapped[role] = cfg[other]
@@ -223,18 +224,15 @@ def reversed_roles(cfg):
     return swapped
 
 
-def swap_roles(directory=BASE):
-    from . import versions
+def swap_roles(directory=None, *, runtime=None, expected=None, rail=None):
+    from . import roles, versions
 
-    target = directory / "config.json"
-    with (directory / ".config.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        old = read(target)
-        swapped = reversed_roles(old)
-        check(directory, render(swapped, swapped["ips"]))
-        versions.remember(directory, "primary", old, swapped)
-        save(directory / "previous.json", dict(old, restore_roles=True))
-        save(target, swapped)
+    directory = BASE if directory is None else directory
+    runtime = RUN if runtime is None else runtime
+    entry = versions.current(directory, "primary")
+    if rail is not None and entry.get("rail") != rail:
+        raise ValueError(roles.CHANGED)
+    roles.swap("primary", roles.revision(entry) if expected is None else expected, directory, runtime)
 
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
@@ -332,8 +330,15 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
                 check(directory, render(cfg, ips))
         if rollback or main or backup:
             cfg.pop("follow", None)
+            if not rollback and old.get("follow"):
+                from . import chain
+                kept = chain.keep_following(old, cfg)
+                if follow is not None:
+                    kept = {key: rule for key, rule in kept.items() if key not in ROLES}
+                if kept:
+                    cfg["follow"] = kept
         if follow:
-            cfg["follow"] = follow
+            cfg["follow"] = {**cfg.get("follow", {}), **follow}
         if cfg != old:
             versions.remember(directory, "primary", old, cfg)
             if old.get("main") and (restore_roles or any(cfg[k] != old.get(k) for k in ROLES)):

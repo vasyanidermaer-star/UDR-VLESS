@@ -95,6 +95,9 @@ def set_profile(profile, route, main, backup, *, existing=None, single=False):
         pbr.check_routes(route, names)
         if main.strip() or backup.strip():
             current.pop("follow", None)
+            kept = chain.keep_following(previous or {}, current)
+            if kept:
+                current["follow"] = kept
         versions.remember(base, profile, previous, current)
         if not previous or not previous.get("enabled"):
             registry[profile] = dict(current, enabled=False)
@@ -129,20 +132,13 @@ def disable(profile, *, rail=None):
             config.save(base / REGISTRY, registry)
 
 
-def swap_roles(profile, *, rail=None):
-    from . import versions
+def swap_roles(profile, *, rail=None, expected=None):
+    from . import roles
 
-    names, _ = layout(profile)
-    base = config.BASE
-    with (base / ".config.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        registry = read_registry(base)
-        swapped = config.reversed_roles(_entry(registry, profile, rail))
-        from . import chain
-        chain.check(base, profile, swapped)
-        versions.remember(base, profile, registry[profile], swapped)
-        registry[profile] = swapped
-        config.save(base / REGISTRY, registry)
+    layout(profile)
+    entry = _entry(read_registry(config.BASE), profile, rail)
+    roles.swap(profile, roles.revision(entry) if expected is None else expected,
+               config.BASE, config.RUN, offline=True)
 
 
 def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=None, **options):

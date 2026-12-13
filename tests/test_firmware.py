@@ -108,12 +108,11 @@ class FirmwareTest(unittest.TestCase):
 
     def test_baseline_idle_and_network_only_change(self):
         self.assertEqual(firmware.status(self.base)["phase"], "unknown")
-        state = self.check(startup=True)
+        state = self.check()
         self.assertEqual((state["phase"], state["confirmed"]), ("ready", OS))
         self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
         stamp = self.file.stat().st_mtime_ns
         self.assertEqual(self.check(), state)
-        self.assertEqual(self.check(startup=True), state)
         self.assertEqual(self.health.call_count, 1)
         self.assertFalse(self.journal())
         self.assertEqual(self.file.stat().st_mtime_ns, stamp)
@@ -152,7 +151,7 @@ class FirmwareTest(unittest.TestCase):
         self.check()
         self.lose(WEB)
         self.link.unlink()
-        state = self.check(startup=True)
+        state = self.check()
         self.assertEqual(state["phase"], "checking")
         self.assertEqual(self.calls, [("daemon-reload", None), ("enable", WEB), ("start", WEB)])
         self.assertEqual(boot.status(self.base, link=self.link)["cli"], "installed")
@@ -173,7 +172,7 @@ class FirmwareTest(unittest.TestCase):
         self.assertFalse(self.calls)
         (self.base / "web.json").unlink()
         self.lose(WEB)
-        self.check(startup=True)
+        self.check()
         self.assertNotIn(WEB, self.running)
         self.assertNotIn(WEB, self.enabled)
 
@@ -296,7 +295,7 @@ class FirmwareTest(unittest.TestCase):
         def peer(seconds):
             if seconds == firmware.SETTLE:
                 with core._lock(self.base / "install.lock"):
-                    self.check(NEW, startup=True)
+                    self.check(NEW)
         self.sleep.side_effect = peer
         with patch.object(firmware, "versions", return_value=NEW):
             self.assertEqual(firmware.recover(*self.args)["confirmed"], NEW)
@@ -309,6 +308,27 @@ class FirmwareTest(unittest.TestCase):
             firmware.check(*self.args, observed=NEW)
         self.assertFalse(self.journal())
         self.assertEqual(self.check(NEW)["confirmed"], NEW)
+
+    def test_late_loss_at_same_version_after_healthy_poll(self):
+        self.check()
+        stamp = self.file.stat().st_mtime_ns
+        delays = []
+        def wait(seconds):
+            delays.append(seconds)
+            if len(delays) == 2:
+                self.assertEqual(self.file.stat().st_mtime_ns, stamp)
+                self.assertFalse(self.calls)
+                self.lose(WEB)
+                self.link.unlink()
+            return len(delays) == 5
+        stop = SimpleNamespace(wait=wait, is_set=lambda: False)
+        with patch.object(firmware, "versions", return_value=OS):
+            firmware._watch(stop, *self.args)
+        self.assertEqual(delays, [20, 900, 20, 900, 900])
+        self.assertEqual(self.calls, [("daemon-reload", None), ("enable", WEB), ("start", WEB)])
+        self.assertEqual(boot.status(self.base, link=self.link)["cli"], "installed")
+        self.assertEqual(self.journal(), [("firmware.restored", True)])
+        self.assertEqual(firmware.status(self.base)["phase"], "ready")
 
     def test_watch_interval_lock_contention_and_grace_period(self):
         self.check()

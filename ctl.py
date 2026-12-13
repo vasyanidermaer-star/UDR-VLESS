@@ -652,7 +652,19 @@ def argument_parser():
     node_check = feed_actions.add_parser("check", help="Проверить TCP до выбранного узла и HTTPS через VLESS")
     node_check.add_argument("node", metavar="NAME/ID")
     node_check.add_argument("--profile", choices=profiles.IDS)
+    compare = feed_actions.add_parser("compare", help="Сравнить узлы подписки без изменения маршрутов")
+    compare.add_argument("name")
+    compare.add_argument("--country", metavar="CC", type=str.upper, default="")
+    compare.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+    compare.add_argument("--channel", choices=(*chain.ROLES, "append"), help="Исключить IPv4 остальных каналов")
+    compare.add_argument("--tcp-only", action="store_true", help="Не проверять HTTPS через три лучших узла")
+    assign = feed_actions.add_parser("assign", help="Проверить и назначить узел одному каналу VLESS")
+    assign.add_argument("node", metavar="NAME/ID")
+    assign.add_argument("--channel", choices=(*chain.ROLES, "append"), required=True)
+    assign.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+    assign.add_argument("--follow", action="store_true", help="Заменять исчезнувший узел после проверки")
     feed_apply = feed_actions.add_parser("apply")
+    feed_apply.add_argument("--verify", action="store_true", help="Проверить HTTPS через каждый выбранный узел до записи")
     feed_apply.add_argument("--main", required=True, metavar="NAME/ID")
     source_mode = feed_apply.add_mutually_exclusive_group(required=True)
     source_mode.add_argument("--backup", metavar="NAME/ID", default="")
@@ -1062,17 +1074,31 @@ def dispatch(args):
             result = subscriptions.list_nodes(args.name, args.country)
         elif args.action == "check":
             result = subscriptions.measure(args.node, args.profile or "primary")
+        elif args.action == "compare":
+            from vless import subscription_tools
+            result = subscription_tools.compare(args.name, args.profile, args.country,
+                                                tcp_only=args.tcp_only, channel=args.channel)
+        elif args.action == "assign":
+            from vless import subscription_tools
+            result = subscription_tools.assign(args.node, args.channel, args.profile, follow=args.follow)
         elif args.action == "remove":
             subscriptions.remove(args.name)
             result = {"removed": args.name}
         elif args.action == "unfollow":
             subscriptions.stop_following(args.profile or "primary")
             result = {"profile": args.profile or "primary", "following": False}
+        elif args.verify:
+            from vless import subscription_tools
+            result = subscription_tools.assign_pair(args.main, args.backup, args.profile or "primary",
+                                                    follow=args.follow, single=args.single)
         else:
             subscriptions.apply(args.main, args.backup, args.profile or "primary", args.follow, single=args.single)
             result = {"profile": args.profile or "primary", "updated": True, "following": args.follow}
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if args.action == "check" and result["status"] != "ok":
+            raise SystemExit(1)
+        if args.action == "compare" and not (result["recommended"] or
+                args.tcp_only and any(row["tcp_ms"] is not None for row in result["rows"])):
             raise SystemExit(1)
     elif args.cmd == "configure":
         change_links(args.single)

@@ -18,7 +18,7 @@ ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
-MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68", "1.6.0-rc.69")
+MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68", "1.6.0-rc.69", "1.6.0-rc.70")
 sys.path.insert(0,str(ROOT))
 from vless import config, upgrade, core, profiles, updates
 from test_config import CFG, MAIN, BACKUP
@@ -216,7 +216,7 @@ p.write_text(json.dumps(s))
             from unittest.mock import patch
             def service(*args,check=True):
                 return subprocess.run([mock,*args],env=env,capture_output=True,check=check,timeout=10)
-            if OLD_VERSION == "1.6.0-rc.69":
+            if OLD_VERSION in ("1.6.0-rc.69", "1.6.0-rc.70"):
                 # Simulate the complete loss of /etc registrations and PATH,
                 # with the real kit, client, TLS and both PBR profiles in /data.
                 from vless import firmware, selftest

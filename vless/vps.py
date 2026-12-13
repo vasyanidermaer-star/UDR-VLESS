@@ -150,8 +150,9 @@ def verify_link(directory, link, wan, *, address=None):
                         time.sleep(.1)
                 else:
                     raise ValueError("Проверка Xray на UDR не запустилась вовремя.")
+                # Include the time lost on an unreachable first HTTPS destination.
+                start = time.monotonic()
                 for url in monitor.TARGETS:
-                    start = time.monotonic()
                     try:
                         result = subprocess.run(
                             ["curl", "-q", "--noproxy", "", "--proxy", "socks5h://127.0.0.1:%d" % port,

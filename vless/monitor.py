@@ -16,8 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import xray_worker, events, restart, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
+from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from .config import BASE, RUN, NAMES, TUN_IP, base_roles, reversed_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -574,7 +574,11 @@ def run(profile=None):
                             worker_error = str(exc)
                             print("PBR profiles:", worker_error, flush=True)
                 version = path.stat().st_mtime_ns
-                if version != generation:
+                proposal = roles.pending(runtime, version, start)
+                # A trial has a distinct generation. Readers must not attribute a
+                # provisional TUN, health sample or role to the persistent order.
+                next_generation = proposal["ticket"] if proposal else version
+                if next_generation != generation:
                     # A replacement is a complete snapshot. Never load URLs from
                     # two different generations in the same pair.
                     candidate = read(path) if primary else profiles.read_registry(BASE).get(profile)
@@ -582,6 +586,11 @@ def run(profile=None):
                         break
                     if path.stat().st_mtime_ns != version:
                         continue
+                    if proposal:
+                        if roles.revision(candidate) == proposal["expected"] and candidate.get("backup"):
+                            candidate = reversed_roles(candidate)
+                        else:
+                            proposal, next_generation = None, version
                     next_names, next_addresses = chain.layout(profile or "primary", candidate)
                     if next_names != names or chain.items(cfg or {}) != chain.items(candidate):
                         # Withdraw the IPv6 route before retiring its device. Do
@@ -594,11 +603,15 @@ def run(profile=None):
                             tunnels[stale].close()
                         tunnels = {n: tunnels.get(n) or Tunnel(n, runtime, next_addresses[n]) for n in next_names}
                         current = policy.active
+                        # Editing a different standby must not withdraw a healthy extra TUN.
+                        keep_extra = (current in names[2:] and current in next_names[2:]
+                                      and chain.items(cfg)[names.index(current) - 2] ==
+                                      chain.items(candidate)[next_names.index(current) - 2])
                         names = six.names = next_names
                         addresses = {**addresses, **next_addresses}
                         sampler = telemetry.Sampler(names)
                         policy = Failover(names)
-                        if current in names[:2]:
+                        if current in names[:2] or keep_extra:
                             policy.active = current
                         elif current:
                             try:
@@ -619,8 +632,9 @@ def run(profile=None):
                         ips = updated_ips(cfg, candidate, ips)
                     else:
                         ips = chain.addresses(candidate)
-                    cfg, generation = candidate, version
-                    priority.reconcile(runtime, cfg)
+                    cfg, generation = candidate, next_generation
+                    if not proposal:
+                        priority.reconcile(runtime, cfg)
                     if not primary and not cfg.get("enabled"):
                         policy = Failover(names)
                         for tunnel in tunnels.values():
@@ -641,7 +655,7 @@ def run(profile=None):
                 probe_failures = {}
                 test_token = None
                 measured = set()
-                requested = priority.current(runtime, generation, start, cfg)
+                requested = None if proposal else priority.current(runtime, generation, start, cfg)
                 repair = repair_token(runtime)
                 trial_job = switch_trial.pending(runtime, generation, start)
                 restart_role, last_restart = restart.take(runtime, generation, last_restart, start)
@@ -682,10 +696,14 @@ def run(profile=None):
                 if stop.is_set():
                     break
                 now = time.monotonic()
+                if proposal and (path.stat().st_mtime_ns != version or
+                                 roles.pending(runtime, version, now) != proposal):
+                    # An interrupted or expired trial cannot publish a late probe.
+                    continue
                 quality = {name: window.details(now, "https" if name in measured else
                                                 "rx" if latency[name] is not None else "backoff" if window.failed else "idle")
                            for name, window in windows.items()}
-                temporary = priority.current(runtime, generation, now, cfg)
+                temporary = None if proposal else priority.current(runtime, generation, now, cfg)
                 if test_token is not None and temporary != previous_priority:
                     temporary = None
                 if temporary != previous_priority:
@@ -716,7 +734,7 @@ def run(profile=None):
                                              or temporary or requested or restart_role or repairing or last_error
                                              or set(names) != measured))
                     wan_until = wan_error = None
-                    if (policy.active is None and not restart_role and
+                    if (policy.active is None and not restart_role and not proposal and
                             wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
                         try:
                             wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)

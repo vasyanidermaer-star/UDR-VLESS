@@ -17,7 +17,7 @@ ACTIONS = {
     "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct", *config.CHECK_BOUNDS},
     "priority": {"id", "rail", "role", "seconds"},
     "restart": {"id", "rail", "role"},
-    "swap": {"id", "rail"},
+    "swap": {"id", "rail", "current"},
     "disable": {"id", "rail"},
     "remove": {"id", "rail"},
 }
@@ -65,7 +65,7 @@ def validate(action, fields):
             raise ValueError("Проверьте режим профиля.")
     elif set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
-    allowed = (*profiles.IDS, "primary") if action in ("priority", "restart") else profiles.IDS
+    allowed = (*profiles.IDS, "primary") if action in ("priority", "restart", "swap") else profiles.IDS
     if fields["id"] not in allowed:
         raise ValueError("Выберите ID профиля от 1 до 8.")
     if not isinstance(fields["rail"], str) or not pbr.RAIL.fullmatch(fields["rail"]):
@@ -85,6 +85,9 @@ def validate(action, fields):
         config.checks(fields)
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"], fields.get("until_failure", False))
+    elif action == "swap":
+        if not isinstance(fields["current"], str) or not chain.HASH.fullmatch(fields["current"]):
+            raise ValueError("Обновите список каналов.")
     elif action == "restart" and fields["role"] not in chain.ROLES:
         raise ValueError("Выберите канал.")
 
@@ -150,8 +153,13 @@ def _apply(action, fields):
                               **({"until_failure": True} if fields.get("until_failure") else {}))
     elif action == "restart":
         restart.request(slot, rail, fields["role"], config.BASE, config.RUN)
+    elif action == "swap":
+        if slot == "primary":
+            config.swap_roles(rail=rail, expected=fields["current"])
+        else:
+            profiles.swap_roles(slot, rail=rail, expected=fields["current"])
     else:
-        methods = {"swap": profiles.swap_roles, "disable": profiles.disable, "remove": profiles.remove}
+        methods = {"disable": profiles.disable, "remove": profiles.remove}
         methods[action](slot, rail=rail)
 
 

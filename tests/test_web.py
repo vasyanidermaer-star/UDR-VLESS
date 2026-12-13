@@ -1137,6 +1137,80 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(base+"apply", data)[0], 409)
             self.assertEqual(config.read(self.dir / "config.json")["mtu_backup"], 1312)
 
+    def test_compare_and_assign_saved_node_through_https_and_local_socket(self):
+        from functools import partial
+        from socketserver import UnixStreamServer
+        from test_subscriptions import FEED, RAW, MAIN
+        from vless import subscriptions, tool_control as control, vps
+        nodes, _ = subscriptions.parse(RAW)
+        cfg = dict(rail="wgclt1", mark="0x21640000/0x3ffe0000", table=178, wan="eth3", mtu=1400,
+                   main=MAIN, backup="", single=True, ips=["1.1.1.1"])
+        config.save(self.dir / "config.json", cfg)
+        config.save(self.dir / subscriptions.REGISTRY,
+                    {"demo": dict(nodes=nodes, updated=123, url=FEED, path="auto", skipped=0)})
+        sock = UnixStreamServer(str(self.dir / control.SOCKET), control._Handler)
+        thread = threading.Thread(target=sock.serve_forever, args=(.05,), daemon=True)
+        thread.start()
+        self.addCleanup(sock.server_close)
+        self.addCleanup(sock.shutdown)
+        self.panel.network = partial(control.request, runtime=self.dir)
+        path = "/api/subscriptions/"
+        for route in ("compare", "confirm", "assign", "pair"):
+            for role in ("viewer", "operator"):
+                self.assertFalse(web.access.permitted(role, True, path + route))
+            self.assertEqual(self.call(path + route, {})[0], 401)
+        csrf = self.login()
+        view = json.loads(self.call(path[:-1])[1])
+        self.assertNotIn("test-token", str(view))
+        self.assertNotIn("vless://", str(view))
+        source = view["sources"]["demo"]
+        args = dict(profile="primary", current=view["targets"]["primary"]["current"], revision=source["revision"])
+        page = dict(args, country="DE", name="demo", offset=0)
+        check = dict(args, node="demo/" + source["nodes"][1]["id"])
+        assign = dict(check, role="append", follow=True, password="some-test-pass")
+        pair = dict(main="demo/" + source["nodes"][0]["id"], backup=check["node"], profile="primary",
+                    current=args["current"], revisions=[source["revision"]] * 2, single=False,
+                    follow=True, password="some-test-pass")
+        with patch.object(config, "BASE", self.dir), patch.object(config, "check"), \
+                patch.object(subscriptions.routelists, "resolve_public", return_value="9.9.9.9"), \
+                patch.object(subscriptions, "_connect_ms", return_value=45) as tcp, \
+                patch.object(vps, "verify_link", return_value=160) as verify:
+            for route, fields in (("compare", page), ("confirm", check), ("assign", assign), ("pair", pair)):
+                self.assertEqual(self.call(path + route, fields)[0], 403)
+                self.headers["X-CSRF"] = csrf
+                for extra in (dict(address="1.1.1.1"), dict(profile="9"), dict(current=None), dict(url=FEED)):
+                    self.assertEqual(self.call(path + route, dict(fields, **extra))[0], 400)
+                self.headers.pop("X-CSRF")
+            self.headers["X-CSRF"] = csrf
+            self.assertEqual(self.call(path + "assign", dict(assign, password="bad-pass"))[0], 403)
+            tcp.assert_not_called()
+            code, body = self.call(path + "compare", page)
+            self.assertEqual((code, json.loads(body)["total"]), (200, 1))
+            self.assertEqual(json.loads(body)["rows"][0]["node"], check["node"])
+            verify.assert_not_called()
+            code, body = self.call(path + "confirm", check)
+            self.assertEqual((code, json.loads(body)["https_ms"]), (200, 160))
+            self.assertNotIn(b"9.9.9.9", body)
+            self.assertEqual(config.read(self.dir / "config.json"), cfg)
+            code, body = self.call(path + "assign", assign)
+            self.assertEqual((code, json.loads(body)["role"]), (200, "backup"))
+            for private in (b"vless://", b"12345678-", b"test-token", b"9.9.9.9"):
+                self.assertNotIn(private, body)
+            self.assertEqual(self.call(path + "assign", assign)[0], 400)
+            self.assertEqual(config.read(self.dir / "config.json")["ips"], ["1.1.1.1", "9.9.9.9"])
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(tcp.call_count, 3)
+            self.assertEqual(self.call(path + "pair", pair)[0], 400)  # previous profile
+            pair["current"] = json.loads(self.call(path[:-1])[1])["targets"]["primary"]["current"]
+            self.assertEqual(self.call(path + "pair", dict(pair, password=""))[0], 403)
+            with patch.object(subscriptions.routelists, "resolve_public", side_effect=["8.8.8.8", "9.9.9.9"]):
+                code, body = self.call(path + "pair", pair)
+            self.assertEqual((code, json.loads(body)["https_ms"]), (200, {"main": 160, "backup": 160}))
+            self.assertNotIn(b"8.8.8.8", body)
+            self.assertEqual(config.read(self.dir / "config.json")["ips"], ["8.8.8.8", "9.9.9.9"])
+            self.assertEqual(verify.call_count, 4)
+            self.assertFalse(self.panel.updating.locked())
+
     def test_subscription_check_is_admin_only_with_csrf_and_no_new_server_fields(self):
         path = "/api/subscriptions/check"
         data = {"node": "demo/" + "a" * 24, "profile": "1"}
@@ -1186,17 +1260,22 @@ class TestHTTPS(unittest.TestCase):
 
     def test_role_swap_requires_csrf_and_serializes_settings_changes(self):
         path = "/api/channels/swap"
-        with patch.object(web.config, "swap_roles") as swap:
-            self.assertEqual(self.call(path, {})[0], 401)
+        fields = {"rail": "wgclt1", "current": "f" * 64}
+        with patch.object(web.profile_control, "request") as swap:
+            self.assertEqual(self.call(path, fields)[0], 401)
             csrf = self.login()
-            self.assertEqual(self.call(path, {})[0], 403)
+            self.assertEqual(self.call(path, fields)[0], 403)
             self.headers["X-CSRF"] = csrf
-            self.assertEqual(self.call(path, {"unexpected": True})[0], 400)
+            for bad in ({}, dict(fields, id="1"), {"unexpected": True}):
+                self.assertEqual(self.call(path, bad)[0], 400)
             with self.panel.updating:
-                self.assertEqual(self.call(path, {})[0], 409)
+                self.assertEqual(self.call(path, fields)[0], 409)
             swap.assert_not_called()
-            self.assertEqual(self.call(path, {})[0], 200)
-            swap.assert_called_once_with(self.dir)
+            self.assertEqual(self.call(path, fields)[0], 200)
+            swap.assert_called_once_with("swap", dict(fields, id="primary"))
+            swap.side_effect = ConnectionError("Контроллер недоступен.")
+            self.assertEqual(self.call(path, fields)[0], 503)
+            self.assertFalse(self.panel.updating.locked())
 
     def test_tuning_api_validation_and_lock(self):
         data = {"mtu_main": 1380, "mtu_backup": 1460, "recover": 90, "preferred": "backup",

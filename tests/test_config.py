@@ -65,7 +65,8 @@ class Configuration(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.update(latency_limit_ms=-1)
         self.assertEqual(before, self.path.read_bytes())
-        config.swap_roles(self.base)
+        with patch("vless.roles._healthy", return_value=True):
+            config.swap_roles(self.base, runtime=self.base)
         self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 1000)
         self.assertEqual(config.status(self.base, self.base)["loss_limit_pct"], 30)
         self.update(latency_limit_ms=0, loss_limit_pct=0)
@@ -74,7 +75,8 @@ class Configuration(unittest.TestCase):
     def test_role_swap_follows_server_mtu_and_rollback_restores_role_settings(self):
         self.update(MAIN, BACKUP, mtu_main=1330, preferred="backup")
         before = config.read(self.path)
-        config.swap_roles(self.base)
+        with patch("vless.roles._healthy", return_value=True):
+            config.swap_roles(self.base, runtime=self.base)
         after = config.read(self.path)
         self.assertEqual((after["main"], after["backup"]), (BACKUP, MAIN))
         self.assertEqual(after["ips"], before["ips"][::-1])
@@ -91,7 +93,7 @@ class Configuration(unittest.TestCase):
         before = self.path.read_bytes()
         with patch("vless.config.check", side_effect=ValueError("Xray")):
             with self.assertRaises(ValueError):
-                config.swap_roles(self.base)
+                config.swap_roles(self.base, runtime=self.base)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse((self.base / "previous.json").exists())
 

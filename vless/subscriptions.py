@@ -197,6 +197,7 @@ def list_nodes(name=None, country=None, directory=config.BASE):
         data = {name: _lookup(data, name)}
     return {
         key: {"path": record["path"], "updated": record["updated"], "skipped": record["skipped"],
+              "revision": chain.revision(record),
               "nodes": [{"id": node, **{k: row[k] for k in ("name", "host", "port", "type", "security", "country")}}
                         for node, row in record["nodes"].items() if not country or row["country"] == country]}
         for key, record in sorted(data.items())
@@ -223,15 +224,9 @@ def _source_id(record):
     return hashlib.sha256(record["url"].encode()).hexdigest()
 
 
-def _target(selector, slot, directory):
-    """Use a stored identity, never an address, port, URL or interface from the request."""
-    from . import pbr
-    if not isinstance(selector, str) or not isinstance(slot, str) or slot not in chain.SLOTS:
-        raise ValueError("Проверьте параметры подписки.")
-    name, _, node_id = selector.partition("/")
-    if not NODE.fullmatch(node_id):
+def _node(source, node_id):
+    if not isinstance(node_id, str) or not NODE.fullmatch(node_id):
         raise ValueError("Укажите узел в формате имя-подписки/ID.")
-    source = _lookup(_read(directory), name)
     node = source["nodes"].get(node_id)
     if not node:
         raise ValueError("Узел отсутствует в текущем списке подписки.")
@@ -239,6 +234,13 @@ def _target(selector, slot, directory):
     values.pop("remark")
     if _node_id(values) != node_id or any(node[k] != values[k] for k in ("host", "port", "type", "security")):
         raise ValueError("Данные узла изменились. Обновите список подписки.")
+    return node["url"], values
+
+
+def _profile(slot, directory):
+    from . import pbr
+    if slot not in chain.SLOTS:
+        raise ValueError("Проверьте параметры подписки.")
     profile = (config.read(directory / "config.json", {}) if slot == "primary"
                else profiles.read_registry(directory).get(slot, {}))
     if not profile.get("enabled", True):
@@ -247,7 +249,17 @@ def _target(selector, slot, directory):
         binding = pbr._validate(profile)
     except RuntimeError:
         raise ValueError("Сначала настройте профиль PBR.") from None
-    return node["url"], values, binding, _source_id(source)
+    return profile, binding
+
+
+def _target(selector, slot, directory):
+    """Use a stored identity, never an address, port, URL or interface from the request."""
+    if not isinstance(selector, str):
+        raise ValueError("Проверьте параметры подписки.")
+    name, _, node_id = selector.partition("/")
+    source = _lookup(_read(directory), name)
+    link, values = _node(source, node_id)
+    return link, values, _profile(slot, directory)[1], _source_id(source)
 
 
 def _connect_ms(wan, address, port):
@@ -262,27 +274,42 @@ def _connect_ms(wan, address, port):
         return max(1, round(1000 * (time.monotonic() - start)))
 
 
-def measure(selector, slot="primary", directory=config.BASE):
-    """One explicit, read-only check. Never install a TUN or switch a profile."""
-    from . import vps
+@contextmanager
+def _checking(directory):
     with (directory / ".node-check.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Дождитесь завершения проверки узла.") from None
+        yield
+
+
+def measure(selector, slot="primary", directory=config.BASE, *, pinned=False, expected=None):
+    """One explicit, read-only check. Never install a TUN or switch a profile."""
+    from . import vps
+    with _checking(directory):
         target = _target(selector, slot, directory)
         link, server, binding, _ = target
         wan = binding["wan"]
-        address = routelists.resolve_public(server["host"])
-        if not address or not routeconfig.public4(address):
-            raise ValueError("Для проверки узла нужен публичный IPv4.")
+        if expected is not None and (link, wan, target[3]) != expected:
+            raise ValueError("Профиль или подписка изменились. Повторите проверку.")
+        try:
+            address = routelists.resolve_public(server["host"])
+            if not address or not routeconfig.public4(address):
+                raise ValueError("Для проверки узла нужен публичный IPv4.")
+        except (ValueError, OSError):
+            if expected is None:
+                raise
+            address = None
         # Pin the same IP in the TCP check and Xray, even for a rotating hostname.
         try:
-            tcp = _connect_ms(wan, address, server["port"])
+            tcp = _connect_ms(wan, address, server["port"]) if address else None
         except OSError:
             raise ValueError("Не удалось привязать проверку к WAN профиля.") from None
         https = None
-        if tcp is None:
+        if not address:
+            status = "dns_failed"
+        elif tcp is None:
             status = "tcp_failed"
         elif server["security"] == "none" and server["encryption"] == "none":
             status = "unprotected"
@@ -292,10 +319,26 @@ def measure(selector, slot="primary", directory=config.BASE):
                 status = "ok"
             except vps.LinkUnreachable:
                 status = "https_failed"
+            except ValueError:
+                # A rejected Xray configuration should not hide working alternatives.
+                if expected is None:
+                    raise
+                status = "xray_failed"
         if target != _target(selector, slot, directory):
             raise ValueError("Профиль или подписка изменились. Повторите проверку.")
-        return dict(node=selector, profile=slot, status=status, tcp_ms=tcp, https_ms=https,
-                    time=int(time.time()))
+        result = dict(node=selector, profile=slot, status=status, tcp_ms=tcp, https_ms=https,
+                      time=int(time.time()))
+        if pinned and status == "ok":
+            result["address"] = address
+        return result
+
+
+def _tracking(source, identity, record):
+    row = record["nodes"][identity]
+    country = row["country"] or country_for(row["name"])
+    if not country or row["security"] not in ("tls", "reality"):
+        raise ValueError("Для автозамены у каждого узла нужны страна и TLS или REALITY.")
+    return {"source": source, "feed": _source_id(record), "id": identity, "country": country}
 
 
 def apply(main, backup, slot="primary", follow=False, directory=config.BASE, *, single=False):
@@ -306,19 +349,14 @@ def apply(main, backup, slot="primary", follow=False, directory=config.BASE, *, 
         if follow:
             for role, selector in zip(config.ROLES, (main, backup)[:len(links_pair)]):
                 source, identity = selector.split("/")
-                record = data[source]
-                row = record["nodes"][identity]
-                country = row["country"] or country_for(row["name"])
-                if not country or row["security"] not in ("tls", "reality"):
-                    raise ValueError("Для автозамены у каждого узла нужны страна и TLS или REALITY.")
-                tracking[role] = {"source": source, "feed": _source_id(record), "id": identity,
-                                  "country": country}
+                tracking[role] = _tracking(source, identity, data[source])
         if slot == "primary":
             config.update(*links_pair, directory=directory, follow=tracking, single=single)
         else:
             old = versions.current(directory, slot)
             updated = dict(old, **dict(zip(config.ROLES, links_pair)))
             config.select_mode(updated, single)
+            tracking.update({key: rule for key, rule in old.get("follow", {}).items() if key in chain.EXTRAS})
             versions.replace(directory, slot, old, updated, tracking)
 
 
@@ -331,7 +369,7 @@ def stop_following(slot, directory=config.BASE):
 def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
     from . import vps
 
-    before = links.parse_vless(entry[role])
+    before = links.parse_vless(chain.link_at(entry, role))
     if before["security"] not in ("tls", "reality") or not rule.get("country"):
         return None
     candidates = [(key, row) for key, row in source["nodes"].items()
@@ -347,7 +385,7 @@ def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
         if stop.is_set():
             return None
         try:
-            server = links.parse_vless(node["url"])
+            _, server = _node(source, key)
             if (server["security"] != before["security"] or server["type"] != before["type"]
                     or server["flow"] != before["flow"] or bool(before["pcs"]) and not server["pcs"]
                     or before["encryption"] != "none" and server["encryption"] == "none"):
@@ -371,14 +409,14 @@ def reconcile_followed(directory, stop, attempts):
         tracking = old.get("follow")
         if not tracking or not old.get("enabled", True):
             continue
-        next_pair, next_tracking, ips = old.copy(), tracking.copy(), list(old["ips"])
-        for index, role in enumerate(config.base_roles(old)):
+        updated, next_tracking = old, tracking.copy()
+        for index, role in enumerate(chain.roles(chain.names(slot, old))):
             rule = tracking.get(role)
             source = data.get(rule["source"]) if rule else None
             if (not source or _source_id(source) != rule["feed"] or rule["id"] in source["nodes"]
                     or stop.is_set()):
                 continue
-            previous_nodes, _ = parse(old[role].encode("utf-8"))
+            previous_nodes, _ = parse(chain.link_at(old, role).encode("utf-8"))
             if rule["id"] not in previous_nodes:
                 continue
             last, stamp, offset = attempts.get((slot, role), (-RETRY, None, 0))
@@ -386,17 +424,19 @@ def reconcile_followed(directory, stop, attempts):
             if now - last < RETRY and source["updated"] == stamp:
                 continue
             attempts[slot, role] = (now, source["updated"], offset + 4)
-            avoid = set(ips[:index] + ips[index + 1:]) | {r["ip"] for r in chain.items(old)}
+            ips = chain.addresses(updated)
+            avoid = set(ips[:index] + ips[index + 1:])
             best = _replacement(directory, old, role, rule, source, avoid, offset, stop)
             if best:
-                _, node, next_pair[role], ips[index] = best
+                _, node, link, address = best
+                updated = chain.with_node(updated, role, link, address)
                 next_tracking[role] = dict(rule, id=node)
-        if next_pair == old or stop.is_set():
+        if updated == old or stop.is_set():
             continue
         with _locked(directory) as latest:
             if latest != data:
                 continue
-            if versions.replace(directory, slot, old, next_pair, next_tracking, ips=ips):
+            if versions.replace(directory, slot, old, updated, next_tracking, ips=updated["ips"]):
                 events.record("monitor", "subscriptions.replaced", True, slot, directory)
                 print("Узел подписки заменён после проверки VLESS. Профиль", slot, flush=True)
 
