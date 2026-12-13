@@ -94,7 +94,7 @@ def web_action(path):
 def cli_action(args):
     command = args.cmd
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
-                   "domain", "trace", "bench", "bulk-check", "dashboard", "events", "router",
+                   "domain", "trace", "bench", "bulk-check", "dashboard", "audit", "events", "router",
                    "ping", "probe", "ip", "stats", "diagnose", "translate"):
         return None
     if command == "mtu" and not args.test:

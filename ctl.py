@@ -475,7 +475,11 @@ def main():
         if action in ("check", "update"):
             task.add_argument("--version")
     sub.add_parser("router", help="Ресурсы, службы и диагностика UDR")
+    audit = sub.add_parser("audit", help="Проверить программу, процессы, TUN, защиту и права файлов")
+    audit.add_argument("--json", action="store_true", help="Вывести результат в JSON")
+    audit.add_argument("--history-stdin", action="store_true", help="Проверить переданную историю на ссылки VLESS")
     watch = sub.add_parser("dashboard", help="Интерактивная SSH-панель состояния")
+    watch.add_argument("--page", choices=(*dashboard.PAGES, "all"), help="Открыть выбранный экран")
     watch.add_argument("--once", action="store_true", help="Показать один снимок и завершить")
     log = sub.add_parser("events", help="События панели, CLI и переключений")
     log.add_argument("--limit", type=int, default=50)
@@ -763,7 +767,15 @@ def main():
 
 def dispatch(args):
     if args.cmd == "dashboard":
-        dashboard.run(args.once)
+        dashboard.run(args.once, args.page)
+    elif args.cmd == "audit":
+        from vless import host_audit
+        if args.history_stdin and sys.stdin.isatty():
+            raise ValueError("Передайте данные через стандартный ввод, например history | udr-vless audit --history-stdin.")
+        result = host_audit.inspect(history_input=sys.stdin.buffer if args.history_stdin else None)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(host_audit.lines(result)))
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.cmd == "events":
         print(json.dumps(events.recent(args.limit), indent=2, ensure_ascii=False))
     elif args.cmd in ("setup", "rebind"):
