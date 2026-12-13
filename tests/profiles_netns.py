@@ -158,11 +158,6 @@ def scenario():
             wait_active(names[1], "quality")
             (root / "slow-main").unlink()
             wait_active(names[0], "preferred")
-            (root / "fail-main").touch()
-            wait_active(names[1], "unavailable")
-            status = config.read(state)
-            assert status["probe_failures"][names[0]] == ["tcp_connect"]
-            assert status["probe_failures"][names[1]] == [] and status["pbr_ok"] is True
             pair = names
             original_pids = config.read(state)["pids"]
 
@@ -173,12 +168,17 @@ def scenario():
                 names = chain.names("1", profiles.read_registry(root)["1"])
 
             extend("append", link=link("10.7.0.43"), mtu=1390)
-            wait_active(pair[1])
+            wait_active(pair[0])
             extend("append", link=link("10.7.0.44"), mtu=1350)
-            wait_active(pair[1])
+            wait_active(pair[0])
             assert len(config.read(state)["pids"]) == 4
             assert all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
             assert config.read(state)["mtu_actual"][names[3]] == 1350
+            (root / "fail-main").touch()
+            wait_active(names[1], "unavailable")
+            status = config.read(state)
+            assert status["probe_failures"][names[0]] == ["tcp_connect"]
+            assert status["probe_failures"][names[1]] == [] and status["pbr_ok"] is True
             (root / "fail-backup").touch()
             wait_active(names[2], "unavailable")
             assert profiles.status()["1"]["active"] == "extra1"
@@ -204,9 +204,18 @@ def scenario():
             assert not (state.parent / "vlr1e2.json").exists()
             (root / "fail-backup").unlink()
             wait_active(pair[1], "preferred")
+            # Failed processes are deliberately recycled after 12 failed probes.
+            # Test hot removal independently, with both channels healthy.
+            (root / "fail-main").unlink()
+            wait_active(pair[0], "preferred")
+            after_recovery = config.read(state)["pids"]
+            assert after_recovery[pair[0]] != original_pids[pair[0]]
             extend("remove", role="extra1")
-            wait_active(pair[1])
-            assert names == pair and all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
+            wait_active(pair[0])
+            assert names == pair
+            assert config.read(state)["pids"] == {n: after_recovery[n] for n in pair}
+            (root / "fail-main").touch()
+            wait_active(pair[1], "unavailable")
             assert not (Path("/sys/class/net") / "vlr1e1").exists()
             assert not any("vlr1e" in line for line in cmd("iptables-save").splitlines())
             print("Two extra Xray processes, ordered recovery, hot reload, temporary priority and fail-closed: OK")
