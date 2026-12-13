@@ -99,6 +99,8 @@ def cli_action(args):
         return None
     if command == "security" and args.action in (None, "status", "preview", "bans"):
         return None
+    if command == "clients" and args.action == "active":
+        return None
     if command == "mtu" and not args.test:
         return None
     if command == "subscriptions" and args.action == "check":

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import accounting, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
+from vless import accounting, active_clients, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
 from test_routing import query, answer
 
 PY=sys.executable
@@ -182,6 +182,12 @@ def router(lan,extra,wireguard,base):
         mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
         ask("1.1.1.1","MAIN")
+        # A replied UDP session identifies the tunnel via its NAT reply tuple.
+        # This read is independent of the opt-in byte counters below.
+        groups, limited = active_clients._counts(active_clients.router_reconnect.table_snapshot(),
+                {"10.77.0.10":"02:00:00:00:00:10"}, {config.TUN_IP["vlmain"]:("primary","main",1)})
+        assert not limited and any(group[2:4] == ["primary","main"] and group[-1] > 0 for group in groups)
+        assert not (p / accounting.SETTINGS).exists()
         accounting.configure(True, p)
         meter = accounting.Collector(p, p)
         try:

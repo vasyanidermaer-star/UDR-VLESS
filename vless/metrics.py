@@ -181,8 +181,11 @@ def _health(runtime, rows):
             "issues": issues if issues or complete else None}
 
 
-def snapshot(directory=config.BASE, runtime=config.RUN):
+def snapshot(directory=config.BASE, runtime=config.RUN, *, sources=None):
+    """Keep the internal collector on the same validated revisions as the public snapshot."""
     entry, state = primary_state(directory, runtime)
+    if sources is not None:
+        sources["primary"] = (entry, state)
     enabled = bool(entry.get("main"))
     result = {"primary": _profile(enabled, state, chain.names("primary", entry))}
     host = _row(state.get("telemetry"))
@@ -191,6 +194,8 @@ def snapshot(directory=config.BASE, runtime=config.RUN):
     for profile, entry in sorted(profiles.read_registry(directory).items()):
         enabled = entry.get("enabled") is True
         state = _state(path, generation, runtime / ("profile-" + profile)) if enabled else {}
+        if sources is not None:
+            sources[profile] = (entry, state)
         result[profile] = _profile(enabled, state, chain.names(profile, entry))
         if not host:
             host = _row(state.get("telemetry"))

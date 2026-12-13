@@ -399,7 +399,9 @@ def argument_parser():
     diagnosis.add_argument("--full", action="store_true", help="Добавить сетевые и системные проверки")
     diagnosis.add_argument("--json", action="store_true", help="Вернуть обезличенный JSON")
     stats = sub.add_parser("stats", help="Сводка работы каналов за период")
-    stats.add_argument("--days", type=int, choices=reports.PERIODS, default=1)
+    scope = stats.add_mutually_exclusive_group()
+    scope.add_argument("--days", type=int, choices=reports.PERIODS, default=1)
+    scope.add_argument("--channels", action="store_true", help="За последние 24 часовых интервала по каждому каналу")
     for name, help_text in (("ip", "Внешний IPv4 через VLESS, по умолчанию скрыта вторая половина"),
                             ("probe", "Проверить HTTPS, UDP DNS и наличие внешнего IPv4"),
                             ("ping", "HTTPS через VLESS или ICMP с резервом TCP через WAN"),
@@ -490,6 +492,7 @@ def argument_parser():
     lan = sub.add_parser("clients", help="Устройства LAN и исключения по MAC")
     client_actions = lan.add_subparsers(dest="action", required=True)
     client_actions.add_parser("list").add_argument("--search", default="")
+    client_actions.add_parser("active", help="Устройства LAN с текущими соединениями IPv4 через VLESS")
     client_actions.add_parser("accounting").add_argument("state", choices=("on", "off"))
     client_actions.add_parser("traffic").add_argument("--days", type=int, choices=accounting.PERIODS, default=7)
     label = client_actions.add_parser("label", help="Задать или снять локальную подпись MAC")
@@ -1159,6 +1162,10 @@ def dispatch(args):
             if result["controller"].get("error"):
                 print(result["controller"]["error"], file=sys.stderr)
             print(json.dumps(result["devices"], indent=2, ensure_ascii=False))
+        elif args.action == "active":
+            from vless import active_clients
+            result = active_clients.report(active_clients.snapshot(BASE, config.RUN), BASE)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         elif args.action == "label":
             clients.rename(args.mac, "" if args.clear else args.name)
             print("Локальная подпись устройства обновлена.")
@@ -1223,6 +1230,8 @@ def dispatch(args):
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if result.get("ok") is False:
             raise SystemExit(1)
+    elif args.cmd == "stats" and args.channels:
+        print(json.dumps(reports.channels(BASE, config.RUN), indent=2, allow_nan=False))
     elif args.cmd in ("stats", "report") and args.days:
         print(json.dumps(reports.report(args.days), indent=2))
     elif args.cmd == "router":

@@ -71,6 +71,13 @@ class Sampler:
         self.host = {}
         self.sampled = None
 
+    def counter_ids(self):
+        """For the private collector only. An interface name and PID may both be reused."""
+        if not self.last:
+            return {}
+        _, _, nets, procs = self.last
+        return {name: [nets[name][0], *procs[name][0]] for name in self.names if nets[name] and procs[name]}
+
     def sample(self, pids):
         now = time.monotonic()
         host = safe(cpu_total)
