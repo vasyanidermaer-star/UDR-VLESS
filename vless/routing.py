@@ -126,7 +126,7 @@ def _native_local_dns_companions(chain, rules):
             for _, index in group}
 
 
-def native_keep_detail(mark, lines, sets):
+def native_keep_detail(mark, lines, sets, *, exact=False):
     """Recognize native PBR marks, also in reachable nested chains.
 
     None means it is not safe to narrow PBR by countries/lists automatically.
@@ -201,8 +201,14 @@ def native_keep_detail(mark, lines, sets):
                 terms, error = _dest_terms(args, sets)
                 if inherited_error or error:
                     raise ValueError(inherited_error or error)
-                keep.extend(inherited)
-                keep.extend(terms)
+                if exact:
+                    from . import router_policy
+                    match = router_policy.conjunction((*inherited, *terms))
+                    if match:
+                        keep.append(match)
+                else:
+                    keep.extend(inherited)
+                    keep.extend(terms)
             elif jump in chains and native(jump):
                 terms, error = _dest_terms(args, sets)
                 walk(jump, (*inherited, *terms), inherited_error or error, (*trail, chain))
@@ -471,11 +477,14 @@ class Chains:
         tag = TAG + "." + signature
         # Mangle must come AFTER UniFi's marking. Guard must precede all
         # ordinary FORWARD decisions, but can follow our existing PBR block.
+        def earlier(line):
+            return "udr-vless." in line or (parent == "OUTPUT" and "udr-vless-dns." in line)
+
         if table == "mangle":
             pos = len(parent_rows)-1
         else:
             pos = next((i for i,l in enumerate(parent_rows)
-                        if "udr-vless." not in l), len(parent_rows))
+                        if not earlier(l)), len(parent_rows))
         same_place = len(hooks) == 1 and hooks[0][0] == pos and tag in hooks[0][1]
         if same_place and self.applied.get(tabledef) == (signature, own):
             return
@@ -489,7 +498,7 @@ class Chains:
             ops.append("-A " + parent + " " + comment)
         else:
             remaining = [l for i,l in enumerate(parent_rows) if i not in {j for j,_ in hooks}]
-            pos = next((i for i,l in enumerate(remaining) if "udr-vless." not in l), len(remaining))
+            pos = next((i for i,l in enumerate(remaining) if not earlier(l)), len(remaining))
             ops.append("-I %s %d %s" % (parent, pos+1, comment))
         _restore(tool, table, ops)
         own_after, _, _ = _owned(pbr._run(tool, "-w", "3", "-t", table, "-S"), parent, names, hook)
@@ -545,7 +554,9 @@ def answer_records(answer):
 class Manager:
     def __init__(self, base=config.BASE, runtime=config.RUN):
         self.lock = threading.RLock()
+        from . import router_policy
         self.chains = Chains()
+        self.origin = router_policy.Manager(base, runtime, self.chains)
         self.lists = routelists.Lists(base, runtime)
         self.domains = geourl.Domains(self.lists.base)
         self.cn_ready = False
@@ -566,8 +577,9 @@ class Manager:
         d = policy.normalize(cfg.get("routing"))
         with self.lock:
             try:
-                if not policy.enabled(d):
-                    if self.initialized and not policy.enabled(self.d) and not self.error:
+                self.origin.reconcile(cfg, active if pbr_ok else None, ips, d["router_pbr"])
+                if not policy.lan_enabled(d):
+                    if self.initialized and not policy.lan_enabled(self.d) and not self.error:
                         # A worker may have been inside ipset swap during
                         # cleanup. Wait for a later tick, never block failover.
                         if self.prune_pending and not self.lists.busy():
@@ -575,7 +587,7 @@ class Manager:
                             self.prune_pending = False
                         self.d = d
                         return
-                    self.cleanup()
+                    self._cleanup_lan()
                     self.d, self.error, self.warning = d, None, None
                     self.listset, self.keep, self.last_active = None, None, active
                     self.keep_reason = None
@@ -708,6 +720,10 @@ class Manager:
                 routelists.restore("\n".join(lines) + "\n", timeout=3)
 
     def cleanup(self):
+        self.origin.cleanup()
+        self._cleanup_lan()
+
+    def _cleanup_lan(self):
         self.cn_ready = False
         self.lists.reset()
         for definition in reversed(TABLES):
@@ -728,7 +744,7 @@ class Manager:
                         cn_ready=self.cn_ready, geourl=self.domains.status() if policy.use_domains(self.d) else None,
                         lists=self.lists.status(), missing=self.missing,
                         native_keep=self.keep is not None, native_reason=self.keep_reason,
-                        listset=self.listset, active=self.last_active)
+                        listset=self.listset, active=self.last_active, router_pbr=self.origin.view)
 
 
 def cleanup():

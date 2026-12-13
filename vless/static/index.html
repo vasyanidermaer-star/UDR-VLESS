@@ -387,6 +387,12 @@
             <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
             <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
           </div>
+          <label>Исходящие соединения самого роутера<select id="rt-router_pbr"><option value="off">Только действующие правила DNS и облака</option><option value="primary">Явные назначения основного профиля</option><option value="all">Явные назначения всех активных профилей</option></select></label>
+          <p>Правило UniFi «Весь интернет» не применяется к самому роутеру. Если назначения пересекаются, первым выбирается основной профиль, затем дополнительные по номеру. Аварийный WAN не используется.</p>
+          <div class="row actions">
+            <button type="button" class="quiet" id="rt-router-preview">Проверить назначения UniFi</button>
+            <span id="rt-router-report" role="status"></span>
+          </div>
           <label>Как учитывать назначения PBR UniFi<select id="rt-native_scope"><option value="auto">Автоматически — сохранять явные назначения UniFi</option><option value="full">Подтверждаю: выделенный PBR на весь интернет</option></select></label>
           <p class="dns-note">Ручное подтверждение используйте только если назначение выделенного маршрута в UniFi — Internet / All Traffic, а не отдельные сайты или IP. Тогда GeoIP и списки определяют назначения самостоятельно, даже при неизвестном формате цепочек UniFi. Другие профили, failover и защита VPN-трафика сохраняются.</p>
           <div id="rt-countries-wrap" hidden>

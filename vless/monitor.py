@@ -426,6 +426,7 @@ def run(profile=None):
     last_trial = None
     last_restart = time.monotonic()
     worker_error = None
+    published_ips = None
     was_wan = False
     cleanup_wan = (BASE / wan.FILE).exists()
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -496,6 +497,9 @@ def run(profile=None):
                     if start >= dns and pending is None:
                         pending = pool.submit(refresh, servers, ips, bool(cfg.get("follow")))
                         dns = start + 300
+                    if not primary and ips != published_ips:
+                        save(runtime / "endpoints.json", list(ips))
+                        published_ips = list(ips)
                     if dns_manager:
                         dns_manager.protect_endpoints(ips)
                     effective, test_token = transient_config(cfg, generation, last_active) if primary else (cfg, None)

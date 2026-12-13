@@ -118,6 +118,10 @@ def router(lan,extra,wireguard,base):
             assert state["effective_mode"]==cfg["routing"]["mode"],state
         return state
 
+    def local_packet(ip, expected):
+        got = cmd(PY, SCRIPT, "client", ip, "0.0.0.0", capture=True, timeout=5).strip()
+        assert got == expected, (ip, got, expected, mgr.status())
+
     def ask(ip,expected,src="10.77.0.10",ns=lan):
         got=cmd("ip","netns","exec",ns,PY,SCRIPT,"client",ip,src,capture=True,timeout=5).strip()
         if got!=expected:
@@ -130,6 +134,24 @@ def router(lan,extra,wireguard,base):
         cache(["1.1.1.1/32","1.0.0.1/32"])
         state=apply("vlmain")
         assert "DNS-правил: 2" in state["native_reason"], state
+        local_packet("1.0.0.1", "WAN")
+        cfg["routing"]["router_pbr"] = "primary"
+        preview = apply("vlmain")["router_pbr"]
+        assert preview.get("destinations") == 1, preview
+        local_packet("1.0.0.1", "MAIN")
+        local_packet("8.8.8.8", "WAN")
+        cfg["ips"] = ["1.0.0.1", "192.0.2.3"]
+        apply("vlmain")
+        local_packet("1.0.0.1", "WAN")
+        cfg.pop("ips")
+        apply("vlbackup")
+        local_packet("1.0.0.1", "BACKUP")
+        apply(None)
+        local_packet("1.0.0.1", "BLOCK")
+        local_packet("8.8.8.8", "WAN")
+        apply("vlmain")
+        local_packet("1.0.0.1", "MAIN")
+        print("Router OUTPUT matches only explicit UniFi destinations and protects endpoints: OK",flush=True)
         mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
         mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
         ask("1.1.1.1","MAIN")
@@ -207,11 +229,12 @@ def router(lan,extra,wireguard,base):
         args = (pair, "primary", config.NAMES, p, generation)
         assert wan.activate(*args) is None
         consent = dict(profile="primary", current=wan.signature(pair), allowed=True, confirm_direct=True)
-        with patch("vless.pbr.detect", return_value=pbr._validate(cfg)), patch("vless.wan.LEASE", 6):
+        with patch("vless.pbr.detect", return_value=pbr._validate(cfg)), patch("vless.wan.LEASE", 9):
             wan.configure(consent, p)
             assert wan.activate(*args)
             mgr.reconcile(dict(cfg, _wan_lease=True), None, [])
             assert wan.verify(cfg), mgr.status()
+            local_packet("1.0.0.1", "BLOCK")
             ask("9.9.9.9","WAN")
             ask("1.0.0.1","WAN")
             ask("9.9.9.9","WAN","10.88.0.2",extra)
@@ -266,6 +289,9 @@ def router(lan,extra,wireguard,base):
         mgr.reconcile(cfg,"vlbackup",[])
         ask("8.8.8.8","BACKUP")
         ask("9.9.9.9","WAN","10.77.0.11")
+        local_packet("1.0.0.1", "WAN")
+        assert "UVS4M" not in cmd("iptables","-t","mangle","-S",capture=True)
+        assert "UVS4G" not in cmd("iptables","-t","filter","-S",capture=True)
         assert "UVR4P" not in cmd("iptables","-t","mangle","-S",capture=True)
         assert "UBIOS_PREROUTING_PBR" in cmd("iptables","-t","mangle","-S",capture=True)
         print("Module disable restores native PBR and preserves unrelated chains: OK",flush=True)

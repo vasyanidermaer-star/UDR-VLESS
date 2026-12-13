@@ -15,7 +15,7 @@ const dnsStrings = ["mode","intercept_target","primary","primary_host","secondar
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false, dnsTag = null;
 const cnKeys = ["geoip_cn","geourl_cn"];
-const rtKeys = ["mode","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
+const rtKeys = ["mode","router_pbr","native_scope","list_path","list_urls","direct_domains","tunnel_domains",
   "direct_subnets","tunnel_subnets","tunnel_clients","devices","extra_subnets","extra_mode"];
 const rtCodes = "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw".split(" ");
 const countryNames = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["ru"], {type:"region"}) : null;
@@ -94,7 +94,7 @@ function showRouting(data) {
   if (!rtDirty || sameSection(rtSaved, d)) rtTag=data.etag;
   if (!rtDirty) {
     rtSaved=d;
-    for(const k of rtKeys) el("rt-"+k).value=d[k]??"";
+    for(const k of rtKeys) el("rt-"+k).value=d[k]??(k==="router_pbr"?"off":"");
     for(const k of cnKeys) el("rt-"+k).checked=Boolean(d[k]);
     const selected=new Set((d.countries||"").split(" "));
     for(const [code,input] of countryInputs) input.checked=selected.has(code);
@@ -114,7 +114,9 @@ function showRouting(data) {
     (s.geourl?" · доменов CN: "+s.geourl.count:"")+
     (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString("ru-RU"):"")+
     (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
-    (s.native_reason&&!s.warning?" · "+s.native_reason:"");
+    (s.native_reason&&!s.warning?" · "+s.native_reason:"")+
+    (s.router_pbr?.error?" · PBR роутера · "+s.router_pbr.error:s.router_pbr?.mode?
+      " · Назначений самого роутера "+s.router_pbr.destinations:"");
 }
 function editRouting() {
   if(!rtSaved)return;
@@ -474,6 +476,7 @@ function signedOut() {
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
+  el("rt-router-report").textContent="";
   el("rt-vpn-subnet").replaceChildren(new Option("Выберите подсеть",""));
   el("sub-create").reset(); el("sub-follow").checked = false;
   el("sub-profile").replaceChildren(new Option("Основной профиль","primary"));
@@ -1756,6 +1759,19 @@ el("rt-discover").onclick=async()=>{
   try{const d=await api("routing/devices");if(d)showDevices(d.devices);}
   catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();}
+};
+el("rt-router-preview").onclick=async()=>{
+  const output=el("rt-router-report"), button=el("rt-router-preview"), session=token;
+  button.disabled=true;
+  output.textContent="Проверяем назначения…";
+  try{
+    const view=await api("routing/router-preview");
+    if(!view||session!==token)return;
+    const items=Object.values(view.profiles).map(p=>p.rail+" · "+p.destinations);
+    output.textContent="Явные назначения по профилям · "+items.join(" / ")+
+      (Object.values(view.profiles).some(p=>p.destinations)?"":" · Трафик роутера не изменится.");
+  }catch(error){if(session===token)output.textContent=error.message;}
+  finally{button.disabled=false;}
 };
 el("rt-vpn-subnet").onchange=rtButtons;
 el("rt-find-vpn").onclick=async()=>{

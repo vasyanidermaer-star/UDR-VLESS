@@ -400,6 +400,15 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
             self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
 
+    def test_router_preview_uses_admin_mailbox(self):
+        path = "/api/routing/router-preview"
+        self.assertEqual(self.call(path)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        with patch("vless.profile_control.request", return_value={"profiles": {}}) as check:
+            self.assertEqual(json.loads(self.call(path)[1]), {"profiles": {}})
+            check.assert_called_once_with("router-preview", {}, timeout=15)
+            self.assertEqual(self.call(path, {})[0], 404)
+
     def test_wan_requires_password_ack_and_csrf(self):
         path = "/api/wan-fallback"
         data = dict(profile="primary", current="b" * 64, allowed=True, confirm_direct=True)
@@ -447,6 +456,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/update")[0], 403)
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
+            self.assertEqual(self.call("/api/routing/router-preview")[0], 403)
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
