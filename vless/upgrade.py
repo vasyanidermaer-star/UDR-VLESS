@@ -269,6 +269,13 @@ def install_update(base, stage, units, *, health=False):
         # application kit are copied. Recheck under the lock after staging.
         names = STATE + (("app",) if (base / "app/install.sh").is_file() else ())
         storage.backup(base, _entries(base, names))
+        # Validate all PBR bindings, credentials, TLS and every staged Xray
+        # configuration while traffic still flows. No need to stop the router
+        # services for invalid input or run every Xray test during downtime.
+        critical = signature(base, CRITICAL)
+        validate(base, stage)
+        if signature(base, CRITICAL) != critical:
+            raise RuntimeError("Настройки изменились во время обновления.")
         backup = backup_dir(base)
         print("Резервная копия перед обновлением: " + str(backup), flush=True)
         release = backup / "release"
@@ -283,8 +290,10 @@ def install_update(base, stage, units, *, health=False):
                     stopped.append(name)
                     service("stop", name)
             expected = snapshot(base, backup)
-            critical = signature(base, CRITICAL)
-            validate(base, stage)
+            # Closing the services can flush the list cache. Never trust a
+            # different set of critical files than the one validated above.
+            if signature(base, CRITICAL) != critical:
+                raise RuntimeError("Настройки изменились во время обновления.")
             boot.require_units(base, units, states)
             for name in SERVICES:
                 target = units / (name + ".service")

@@ -161,7 +161,7 @@ details p {padding-left:16px}
 #quality-panel {font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #quality-panel .actions {margin:12px 0}
 #quality-panel #quality-usage,#quality-panel #quality-reading {padding-left:0;font-size:14px;white-space:pre-line}
-#quality-reading {min-height:44px}
+#quality-reading {min-height:44px;text-wrap:balance}
 #quality-chart {display:block;width:100%;margin-top:8px;cursor:crosshair;background:repeating-linear-gradient(to top,var(--line) 0 1px,transparent 1px 25%),var(--bg);border-radius:6px}
 #quality-bars rect {fill:#2084ee}
 #quality-bars .outbound {fill:#d69b24}
@@ -328,8 +328,8 @@ header .wrap, main.wrap {width:min(1160px,93%)}
 #other-routes section {display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;margin-top:12px}
 #other-routes section + section {border-top:1px solid var(--line);padding-top:12px}
 #other-routes h3 {margin:0;font:inherit;font-weight:600}
-.route-latency {display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
-#other-routes .quiet {padding:8px 10px;font-size:14px;min-height:36px;font-variant-numeric:tabular-nums}
+.route-latency {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:8px;width:100%;min-width:0}
+#other-routes .quiet {padding:8px 10px;font-size:14px;min-height:38px;white-space:normal;height:auto;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 #other-routes .quiet.selected {background:color-mix(in srgb,var(--ok) 10%,var(--panel));color:var(--ok)}
 #other-routes .quiet:hover {text-decoration:underline;text-underline-offset:3px}
 
@@ -382,14 +382,13 @@ header .wrap, main.wrap {width:min(1160px,93%)}
   #page-picker {display:flex;align-items:center;gap:12px;color:var(--dim);font-size:14px}
   #page-select {margin:0;min-width:0;flex:1;background:var(--panel);font-weight:600;font-size:16px}
   .page :is(input,summary,button,select,textarea,details) {scroll-margin-top:82px}
-  .route-latency {margin-left:0}
 }
 @media (max-width:720px) {
   .page>.box>summary {font-size:15px}
   #other-routes section {align-items:baseline;gap:6px 12px}
   #other-routes h3 {font-size:14px}
-  .route-latency {width:100%;margin-top:5px}
-  #other-routes .quiet {flex:1 1 124px;padding:8px 5px;line-height:1.35;font-size:13px;white-space:normal;height:auto}
+  .route-latency {margin-top:5px}
+  #other-routes .quiet {padding:8px 5px;line-height:1.35;font-size:13px;min-height:42px}
   #config {margin-bottom:12px}
 }
 @media (forced-colors:active) {#page-links a[aria-current] {outline:2px solid LinkText}}

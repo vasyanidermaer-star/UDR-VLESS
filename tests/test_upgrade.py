@@ -136,9 +136,60 @@ class Upgrade(unittest.TestCase):
         (self.base/"web.auth").unlink()
         with self.assertRaisesRegex(ValueError,"web.auth"):
             self.perform()
+        self.assertFalse(any(call[0] == "stop" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
         self.assertFalse((self.base/"web.auth").exists())
         self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
         self.assertEqual(self.services.active,{"udr-vless":True,"udr-vless-web":True})
+
+    def test_bad_staged_xray_cannot_interrupt_live_profiles(self):
+        with patch.object(upgrade, "service", self.services), \
+                patch.object(config, "check", side_effect=ValueError("Xray invalid")), \
+                self.assertRaisesRegex(ValueError, "Xray invalid"):
+            upgrade.install_update(self.base, self.stage, self.units)
+        self.assertTrue(all(call[0] == "show" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
+        self.assert_state()
+
+    def test_change_during_preflight_cannot_reach_stop(self):
+        original = upgrade.validate
+        def change(base, stage):
+            original(base, stage)
+            config.save(base / "config.json", dict(config.read(base / "config.json"), recover=555))
+        with patch.object(upgrade, "validate", side_effect=change), self.assertRaisesRegex(RuntimeError, "изменились"):
+            self.perform()
+        self.assertTrue(all(call[0] == "show" for call in self.services.calls))
+        self.assertEqual(config.read(self.base / "config.json")["recover"], 555)
+        self.assertFalse((self.base / "backups").exists())
+
+    def test_change_while_stopping_restarts_old_services_without_overwriting_edit(self):
+        original = self.services
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", "udr-vless"):
+                path = self.base / "config.json"
+                config.save(path, dict(config.read(path), recover=777))
+            return result
+        self.services = change
+        with self.assertRaisesRegex(RuntimeError, "изменились"):
+            self.perform()
+        self.assertEqual((self.base / "app" / "VERSION").read_text(), "1.5.1\n")
+        self.assertEqual(config.read(self.base / "config.json")["recover"], 777)
+        self.assertTrue(all(original.active.values()))
+        self.assertNotIn(("daemon-reload",), original.calls)
+
+    def test_cache_refresh_while_stopping_is_included_in_snapshot(self):
+        original = self.services
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", "udr-vless"):
+                config.save(self.base / "route-lists.json", {"key":"refresh", "nets":[]})
+            return result
+        self.services = change
+        backup = self.perform()
+        self.assertEqual(upgrade.signature(backup / "state"), upgrade.signature(self.base))
+        self.assertEqual(config.read(self.base / "route-lists.json")["key"], "refresh")
+        self.assertTrue(all(original.active.values()))
 
     def test_inactive_panel_stays_inactive_and_credentials_survive(self):
         self.services.active["udr-vless-web"]=False

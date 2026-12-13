@@ -10,7 +10,7 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, dns, dnswire, netfilter, notify, pbr, reports, routing, selftest
+from vless import config, dns, dnswire, ipv6, netfilter, notify, pbr, reports, routing, selftest
 
 
 def vpn_routes(cfg, base):
@@ -103,6 +103,57 @@ def vision(cfg, names):
     print("Vision UDP/443 rejection, flow switches and both firewall families verified.")
 
 
+def handover(cfg, names):
+    """Real FIB rejection, interruption after append and idempotent recovery."""
+    original = pbr._run
+    for name in names[:2]:
+        original("ip", "link", "add", name, "type", "dummy")
+        original("ip", "link", "set", name, "up")
+
+    def change4(active, remove=False):
+        pbr._routes(cfg, active, tunnels=names, remove=remove)
+
+    def change6(active, remove=False):
+        ipv6.routes(cfg, names, active, remove=remove)
+
+    for family, change, read in (("-4", change4, pbr.inspect_defaults), ("-6", change6, ipv6.defaults)):
+        first, next_dev, missing = names
+        change(first)
+        assert read(cfg, names) == (True, [first])
+        try:
+            change(missing)
+        except RuntimeError as err:
+            assert "append" in str(err), err
+        else:
+            raise AssertionError("A nonexistent interface was accepted")
+        assert read(cfg, names) == (True, [first])
+
+        def interrupted(*args):
+            if args[:4] == ("ip", family, "route", "del"):
+                raise InterruptedError()
+            return original(*args)
+
+        with patch.object(pbr, "_run", side_effect=interrupted):
+            try:
+                change(next_dev)
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError("Missing handover")
+        block, devices = read(cfg, names)
+        assert block and sorted(devices) == sorted(names[:2]), devices
+        for target in (next_dev, first, next_dev, first):
+            change(target)
+            assert read(cfg, names) == (True, [target])
+        change(None)
+        assert read(cfg, names) == (True, [])
+        change(None, remove=True)
+        assert read(cfg, names) == (False, [])
+    for name in names[:2]:
+        original("ip", "link", "del", name)
+    print("IPv4/IPv6 kept old TUN and blocking route on kernel rejection, recovered interrupted handover.")
+
+
 def scenario(parent):
     assert parent != os.readlink("/proc/self/ns/net")
     assert not pbr._run("ip", "-o", "link", "show", "up")
@@ -115,6 +166,7 @@ def scenario(parent):
     pbr._run(*prefix, "-A", "FORWARD", "-m", "comment", "--comment", "other", "-j", "TEST_UNIFI")
     pbr._run(*prefix, "-A", "TEST_UNIFI", "-j", "RETURN")
     untouched = pbr.rule_snapshot(*key)
+    handover(cfg, names)
     vision(cfg, names)
     pbr._firewall(cfg, names[0], tunnels=names)
     original = pbr.rule_snapshot(*key)

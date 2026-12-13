@@ -101,7 +101,9 @@ function declineOptional() {
 class VisitError extends Error {}
 
 async function visit({call, ev}, url, deadlineMs) {
-  const previous = await ev("performance.timeOrigin");
+  // timeOrigin + now gives a shared browser clock across documents. Keep the
+  // final navigation timing separate from any intermediate consent page.
+  const [previous, entered] = await ev("[performance.timeOrigin, performance.timeOrigin + performance.now()]");
   const deadline = performance.now() + deadlineMs;
   const response = await call("Page.navigate", {url});
   if (response.errorText) throw new VisitError("network");
@@ -138,7 +140,9 @@ async function visit({call, ev}, url, deadlineMs) {
       missing = true;
       continue;
     }
-    return {...sample.timing, input_ms:input, consent};
+    const before = Math.max(0, Math.round(sample.start - entered));
+    return {...sample.timing, input_ms:input, consent, before_document_ms:before,
+      total_input_ms:before + input, total_load_ms:before + sample.timing.load_ms};
   }
   throw new VisitError(missing ? "no_input" : "timeout");
 }
@@ -172,7 +176,8 @@ export function summarize(rows) {
       const group = rows.filter(r => r.mode === mode).map(r => r[phase]);
       const successes = group.filter(r => r && !r.error);
       const metrics = {};
-      for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms"]) {
+      for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms",
+                         "before_document_ms","total_input_ms","total_load_ms"]) {
         metrics[key] = median(successes.map(r => r[key]));
       }
       const errors = group.filter(r => !r || r.error).map(r => r?.error || "skipped");
@@ -189,15 +194,21 @@ export function paired(rows) {
     if (!rows.some(row => row.mode === other)) continue;
     const peers = new Map(rows.filter(r => r.mode === other).map(r => [r.run,r]));
     for (const phase of ["cold","warm"]) {
-      const differences = [], inputs = [];
+      const differences = [], inputs = [], totals = [], totalInputs = [];
       for (const row of rows.filter(r => r.mode === "direct")) {
         const a = row[phase], b = peers.get(row.run)?.[phase];
         if (a?.error || b?.error || !Number.isFinite(a?.load_ms) || !Number.isFinite(b?.load_ms)) continue;
         differences.push(a.load_ms - b.load_ms);
         if (Number.isFinite(a.input_ms) && Number.isFinite(b.input_ms)) inputs.push(a.input_ms - b.input_ms);
+        if ([a.total_input_ms, b.total_input_ms, a.total_load_ms, b.total_load_ms].every(Number.isFinite)) {
+          totals.push(a.total_load_ms - b.total_load_ms);
+          totalInputs.push(a.total_input_ms - b.total_input_ms);
+        }
       }
       output.push({other, phase, pairs:differences.length, direct_minus_other_ms:median(differences),
-        input_pairs:inputs.length, direct_minus_other_input_ms:median(inputs)});
+        input_pairs:inputs.length, direct_minus_other_input_ms:median(inputs),
+        total_pairs:totals.length, direct_minus_other_total_input_ms:median(totalInputs),
+        direct_minus_other_total_ms:median(totals)});
     }
   }
   return output;
@@ -232,7 +243,7 @@ async function main(argv) {
   if (options.json) {
     console.log(JSON.stringify({site, runs:options.runs, summary, comparisons, declined, rows}));
   } else {
-    console.log("Медианы в миллисекундах для успешных открытий");
+    console.log("Страница переводчика · медианы успешных открытий, мс");
     console.table(summary.map(s => ({
       "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
       "Успех":s.passed + "/" + s.total, "Протокол":s.protocols.join(", ") || "—",
@@ -240,12 +251,20 @@ async function main(argv) {
       "Отрисовка":s.paint_ms ?? "—", "Поле ввода":s.input_ms ?? "—", "Загрузка":s.load_ms ?? "—",
       "Ошибки":s.errors.join(", ") || "—"
     })));
-    if (declined) console.log("Профилей с отказом от необязательных cookie — " + declined + ". Время выбора исключено.");
+    if (declined) console.log("Профилей с отказом от необязательных cookie — " + declined + ".");
+    console.log("От начала перехода с учётом промежуточных страниц · медианы, мс");
+    console.table(summary.map(s => ({
+      "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
+      "До страницы":s.before_document_ms ?? "—", "До поля ввода":s.total_input_ms ?? "—",
+      "До полной загрузки":s.total_load_ms ?? "—"
+    })));
     for (const pair of comparisons) {
       const phase = pair.phase === "cold" ? "первое" : "повторное";
       console.log("Медиана разницы за " + pair.pairs + " пар · " + phase + " · direct − " + pair.other +
         " · поле ввода " + (pair.direct_minus_other_input_ms ?? "—") +
         " мс · полная загрузка " + (pair.direct_minus_other_ms ?? "—") + " мс");
+      if (pair.total_pairs) console.log("  От начала перехода · поле ввода " +
+        pair.direct_minus_other_total_input_ms + " мс · полная загрузка " + pair.direct_minus_other_total_ms + " мс");
     }
   }
   if (summary.some(s => s.passed !== s.total)) process.exitCode = 1;

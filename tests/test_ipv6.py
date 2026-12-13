@@ -46,10 +46,18 @@ class TestIPv6(unittest.TestCase):
             ipv6.policy(CFG, "primary", remove=True)
             run.assert_not_called()
             for row in (dict(NATIVE, iif="br0"), dict(NATIVE, fwmask="0xff000000"), dict(NATIVE, src="fd00::/8"),
-                        dict(NATIVE, table="179"), dict(NATIVE, table="179", priority=30780)):
+                        dict(NATIVE, table="179"), dict(NATIVE, table="179", priority=30780),
+                        dict(NATIVE, suppress_prefixlen=0), dict(NATIVE, suppress_ifgroup=7)):
                 rules.return_value = [row]
                 with self.assertRaises(RuntimeError):
                     ipv6.policy(CFG, "primary")
+            run.assert_not_called()
+
+    def test_even_an_exact_rule_must_not_share_a_mark_with_another_table(self):
+        other = dict(NATIVE, table="179", priority=100)
+        with patch.object(ipv6, "_rules", return_value=[NATIVE, other]), patch.object(pbr, "_run") as run:
+            with self.assertRaises(RuntimeError):
+                ipv6.policy(CFG, "primary")
             run.assert_not_called()
 
     def test_private_rule_and_removal_are_exact(self):
@@ -76,11 +84,18 @@ class TestIPv6(unittest.TestCase):
     def test_route_switch_preserves_unreachable(self):
         raw = [dict(dst="default", metric=6, protocol="198", type=7),
                dict(dst="default", metric=5, protocol="198", dev="vlbackup")]
-        with patch.object(pbr, "_run", return_value=json.dumps(raw)) as run:
+        both = [*raw, dict(raw[1], dev="vlmain")]
+        with patch.object(pbr, "_run", side_effect=[json.dumps(raw), "", json.dumps(both), ""]) as run:
             ipv6.routes(CFG, config.NAMES, "vlmain")
-            delete, add = [item.args for item in run.call_args_list[1:]]
+            add, check, delete = [item.args for item in run.call_args_list[1:]]
+            self.assertEqual(add[3:7], ("append", "default", "dev", "vlmain"))
+            self.assertIn("show", check)
             self.assertEqual(delete[3:7], ("del", "default", "dev", "vlbackup"))
-            self.assertEqual(add[3:7], ("add", "default", "dev", "vlmain"))
+        for observed in (raw, both[1:], [*both, dict(both[-1], protocol="4", dev="wan")]):
+            with patch.object(pbr, "_run", side_effect=[json.dumps(raw), "", json.dumps(observed)]) as run:
+                with self.assertRaises(RuntimeError):
+                    ipv6.routes(CFG, config.NAMES, "vlmain")
+                self.assertFalse(any("del" in call.args for call in run.call_args_list))
 
     def test_effective_uses_actual_table_protocol_and_device(self):
         good = dict(dst="default", table=178, metric=5, dev="vlmain", protocol="198")

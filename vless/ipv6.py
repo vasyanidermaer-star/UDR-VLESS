@@ -97,7 +97,9 @@ def _number(value):
 def binding(row, cfg):
     number, _, mask = cfg["mark"].partition("/")
     return (row.get("src", "all") == "all" and row.get("dst", "all") == "all"
-            and not any(k in row for k in ("iif", "oif", "not", "ipproto", "uidrange", "sport", "dport", "goto"))
+            and not any(k in row for k in ("iif", "oif", "not", "ipproto", "uidrange", "sport", "dport", "goto",
+                                           "suppress_prefixlen", "suppress_prefixlength", "suppress_ifgroup",
+                                           "l3mdev", "tun_id", "tos", "dsfield", "flowlabel", "dscp"))
             and str(row.get("table")) == str(cfg["table"])
             and _number(row.get("fwmark", 0)) == int(number, 16)
             and _number(row.get("fwmask", 0xffffffff)) == int(mask or "ffffffff", 16))
@@ -118,17 +120,17 @@ def policy(cfg, slot, *, remove=False, check_only=False):
         return
     if len(exact) != len(here) or len(exact) > 1:
         raise RuntimeError("У таблицы IPv6 нет однозначной привязки к метке.")
-    if exact:
-        return "managed" if owned else "unifi"
-    if any(row.get("priority") == pref for row in rows):
-        raise RuntimeError("Приоритет правила IPv6 уже занят.")
     for row in rows:
-        if not row.get("fwmark") or not row.get("table"):
+        if row in exact or not row.get("fwmark") or not row.get("table"):
             continue
         num = _number(row["fwmark"])
         mask = _number(row.get("fwmask", 0xffffffff))
         if num and pbr.marks_overlap("%s/%s" % (hex(num), hex(mask)), route["mark"]):
             raise RuntimeError("С этой меткой IPv6 уже связано другое правило.")
+    if exact:
+        return "managed" if owned else "unifi"
+    if any(row.get("priority") == pref for row in rows):
+        raise RuntimeError("Приоритет правила IPv6 уже занят.")
     if check_only:
         return "absent"
     pbr._run("ip", "-6", "rule", "add", *spec)
@@ -146,10 +148,11 @@ def defaults(cfg, names, *, remove=False):
         if row.get("dst") not in ("default", "::/0"):
             continue
         metric = int(row.get("metric", 0))
-        own = str(row.get("protocol")) == PROTO and not row.get("gateway") and not row.get("nexthops")
+        own = (str(row.get("protocol")) == PROTO and not row.get("gateway") and not row.get("nexthops")
+               and not any(k in row for k in ("from", "src", "nhid", "encap", "via")))
         if own and metric == STOP and str(row.get("type")) in ("unreachable", "7"):
             block = True
-        elif own and metric == METRIC and row.get("dev") in names:
+        elif own and metric == METRIC and row.get("dev") in names and str(row.get("type", "1")) in ("1", "unicast"):
             current.append(row["dev"])
         elif metric <= STOP and not remove:
             raise RuntimeError("Уже есть приоритетный маршрут в таблице IPv6.")
@@ -169,11 +172,7 @@ def routes(cfg, names, active, *, remove=False):
 
     if not block and not remove:
         change("add")
-    for dev in current:
-        if dev != active:
-            change("del", dev)
-    if active and active not in current:
-        change("add", active)
+    pbr.handover(change, current, active, lambda: defaults(cfg, names))
     if block and remove:
         change("del")
 
