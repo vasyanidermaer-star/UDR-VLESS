@@ -29,6 +29,21 @@ class Wizard(unittest.TestCase):
         return Namespace(**dict(dict(cmd="setup", answers=self.answers, secrets=self.secrets, port=None,
                                      web=None, rail=None, vps=False, record=None), **changes))
 
+    def test_single_replay_separates_only_one_link(self):
+        plan = dict(self.plan, single=True)
+        config.save(self.answers, plan)
+        config.save(self.secrets, dict(main=MAIN, admin_password=self.values["admin_password"]))
+        args = self.args(record=self.root / "saved.json")
+        wizard.apply(args)
+        with wizard.recording(args, self.base), patch.object(config, "update") as change:
+            ctl._setup_channels(args, {})
+        change.assert_called_once_with(MAIN, "", single=True)
+        self.assertEqual(config.read(args.record), plan)
+        self.assertNotIn(MAIN, args.record.read_text())
+        config.save(self.secrets, self.values)
+        with self.assertRaises(ValueError):
+            wizard.apply(self.args())
+
     def test_public_answers_not_secret_values(self):
         args = self.args(record=self.root / "new.json")
         wizard.apply(args)

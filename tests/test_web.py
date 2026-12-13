@@ -400,6 +400,15 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
             self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
 
+    def test_single_configure_is_explicit(self):
+        self.headers["X-CSRF"] = self.login()
+        fields = dict(main="vless://fixture", backup="", single=True)
+        for bad in (dict(fields, single=1), dict(fields, backup="not-empty"), dict(fields, extra=1)):
+            self.assertEqual(self.call("/api/configure", bad)[0], 400)
+        self.configure.assert_not_called()
+        self.assertEqual(self.call("/api/configure", fields)[0], 200)
+        self.configure.assert_called_once_with(fields["main"], "", single=True)
+
     def test_chain_admin_only_and_password_confirmed(self):
         path = "/api/chain"
         fields = dict(profile="1", current="b" * 64, action="append", mtu=1350, link="vless://fixture")

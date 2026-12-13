@@ -47,11 +47,12 @@ def overview(snapshot, selected="primary"):
         if profile.get("emergency_wan"):
             lines.append(head + "Аварийный WAN · IPv4 без VLESS")
             continue
-        main, backup = (profile["channels"][role] for role in config.ROLES)
+        main, backup = (profile["channels"].get(role) for role in config.ROLES)
         active = profile["channels"].get(profile.get("active"), {})
         rates = " / ".join(str(active.get(key) if active.get(key) is not None else "—")
                            for key in ("rx_bps", "tx_bps"))
-        lines.append(head + f"{_channel(main):<21}{_channel(backup):<21}{rates}")
+        spare = _channel(backup) if backup else "без резерва"
+        lines.append(head + f"{_channel(main):<21}{spare:<21}{rates}")
         for role, channel in list(profile["channels"].items())[2:]:
             lines.append(f"              {role} · {_channel(channel)}")
     return [" · ".join(resources), "", *lines, "", "* активный канал, рядом задержка и доля ошибок HTTPS"]

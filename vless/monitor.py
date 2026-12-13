@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import events, restart, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, resolve, mtu_for, preference, latency_limit, loss_limit
+from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -354,13 +354,17 @@ def refresh(servers, ips, followed=False):
 
 def updated_ips(cfg, candidate, ips):
     """Adopt changed URLs and preflight IPs, keeping other live DNS results."""
+    if bool(cfg.get("single")) != bool(candidate.get("single")):
+        return chain.addresses(candidate)
     kept = [candidate["ips"][i] if cfg[role] != candidate[role] or
             cfg["ips"][i] != candidate["ips"][i] else ips[i]
-            for i, role in enumerate(("main", "backup"))]
+            for i, role in enumerate(base_roles(candidate))]
     prior = {row["link"]: (row["ip"], live) for row, live in zip(chain.items(cfg), ips[2:])}
     for row in chain.items(candidate):
         cached, live = prior.get(row["link"], (None, None))
         kept.append(live if cached == row["ip"] else row["ip"])
+    if len(kept) == 1:
+        return kept
     if len(kept) == 2:
         return kept if kept[0] != kept[1] else candidate["ips"]
     return kept if chain.safe(kept) else chain.addresses(candidate)
@@ -495,7 +499,7 @@ def run(profile=None):
                             except RuntimeError as exc:
                                 print("PBR ещё не готов.", exc, flush=True)
                     if cfg and cfg.get("main") and candidate.get("main"):
-                        edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
+                        edits = [k for k in ("main", "backup") if cfg.get(k) != candidate.get(k)]
                         changed = [k for k in ("main", "backup")
                                    if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
                         if preference(cfg) != preference(candidate):

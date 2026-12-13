@@ -45,6 +45,21 @@ class Deployment(unittest.TestCase):
     def apply(self, **data):
         vps.provision(data, self.path, self.messages.append)
 
+    def test_single_vps_then_add_second(self):
+        with self.assertRaises(ValueError):
+            self.apply(single=True, main=SPEC, backup=BACKUP)
+        self.ssh.assert_not_called()
+        self.apply(single=True, main=SPEC)
+        self.ssh.assert_called_once()
+        self.check.assert_called_once()
+        entry = config.read(self.target)
+        self.assertTrue(entry["single"])
+        self.assertEqual(entry["ips"], [SPEC["ip"]])
+        self.assertFalse(entry["backup"])
+        self.apply(backup=dict(SPEC, host="192.0.2.22", ip="192.0.2.22"))
+        self.assertEqual(config.read(self.target)["ips"], [SPEC["ip"], "192.0.2.22"])
+        self.assertNotIn("single", config.read(self.target))
+
     def test_new_pair_both_remote(self):
         second = dict(SPEC, host="192.0.2.22", ip="192.0.2.22", user="operator", port=8443, password="")
         self.ssh.side_effect = [REPLY, dict(REPLY, uuid="22222222-2222-4333-8444-555555555555")]

@@ -11,7 +11,7 @@ from . import config, profiles, routeconfig, chain
 FILE = "channel-history.json"
 LIMIT = 10
 FIELDS = ("main", "backup", "recover", "mtu", "mtu_main", "mtu_backup", "preferred",
-          "latency_limit_ms", "loss_limit_pct", "standbys")
+          "latency_limit_ms", "loss_limit_pct", "standbys", "single")
 
 
 def current(directory, slot):
@@ -20,8 +20,8 @@ def current(directory, slot):
     else:
         profiles.layout(slot)
         entry = profiles.read_registry(directory).get(slot, {})
-    if not entry.get("main") or not entry.get("backup"):
-        raise ValueError("Сначала настройте пару VLESS в выбранном профиле.")
+    if not config.configured(entry):
+        raise ValueError("Сначала настройте VLESS в выбранном профиле.")
     return entry
 
 
@@ -39,7 +39,7 @@ def _bound(cfg):
 
 def remember(directory, slot, before, after):
     """Call only under .config.lock immediately before committing a tested change."""
-    if not before.get("main") or not before.get("backup"):
+    if not config.configured(before):
         return
     from . import wan
     # Invalidate consent even if the previous pair is restored later. The
@@ -81,6 +81,8 @@ def listing(directory=config.BASE):
             public = {"profile": slot, "rail": entry["rail"], "version": _id(pair), "time": row["time"]}
             for role, server in zip(config.ROLES, config.settings(pair)):
                 public[role] = {k: server[k] for k in ("host", "port", "type", "security")}
+            if pair.get("single"):
+                public["single"] = True
             if pair.get("standbys"):
                 public["standbys"] = len(chain.items(pair))
             result.append(public)
@@ -126,7 +128,7 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None):
     if follow and not all(routeconfig.public4(ip) for ip in ips):
         raise ValueError("Для автозамены нужны серверы с публичными адресами IPv4.")
     updated["ips"] = list(ips)
-    if updated.get("standbys"):
+    if updated.get("standbys") or updated.get("single"):
         chain.check(directory, slot, updated)
     else:
         config.check(directory, config.render(updated, updated["ips"], names), names)

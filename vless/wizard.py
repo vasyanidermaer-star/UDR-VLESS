@@ -43,7 +43,8 @@ def _read(path, private=False):
 
 
 def normalize(data):
-    if (not isinstance(data, dict) or set(data) != {"format", "rail", "web", "port", "method"}
+    if (not isinstance(data, dict) or set(data) - {"single"} != {"format", "rail", "web", "port", "method"}
+            or type(data.get("single", False)) is not bool or (data.get("single") and data["method"] == "panel")
             or data["format"] != "udr-vless-1" or not isinstance(data["rail"], str)
             or not pbr.RAIL.fullmatch(data["rail"]) or data["method"] not in METHODS):
         raise ValueError("Проверьте формат ответов, выбранный профиль и режим мастера.")
@@ -61,21 +62,23 @@ def normalize(data):
 
 def apply(args):
     args.supplied, args.method = {}, None
+    args.single = getattr(args, "single", False)
     path = getattr(args, "answers", None)
     private = getattr(args, "secrets", None)
     if path:
-        if args.web is not None or args.rail is not None or args.vps or args.port is not None:
+        if args.web is not None or args.rail is not None or args.vps or args.single or args.port is not None:
             raise ValueError("Передайте настройки мастера в одном файле --answers.")
         plan = normalize(_read(path))
         args.rail, args.web, args.port, args.method = (plan[k] for k in ("rail", "web", "port", "method"))
         args.vps = args.method == "vps"
+        args.single = plan.get("single", False)
     elif args.port is None:
         args.port = 4443
     if private:
         if not path or args.vps:
             raise ValueError("--secrets поддерживается с --answers для links или panel.")
         data = _read(private, private=True)
-        allowed = set(config.ROLES) if args.method == "links" else set()
+        allowed = set(config.ROLES[:1] if args.single else config.ROLES) if args.method == "links" else set()
         if args.web:
             allowed.add("admin_password")
         if set(data) != allowed or not all(isinstance(s, str) and s.strip() for s in data.values()):
@@ -84,9 +87,12 @@ def apply(args):
             access.valid_password(data["admin_password"])
         if args.method == "links":
             try:
-                links.parse_pair(data["main"], data["backup"])
+                if args.single:
+                    links.parse_vless(data["main"])
+                else:
+                    links.parse_pair(data["main"], data["backup"])
             except (TypeError, ValueError):
-                raise ValueError("Проверьте обе ссылки в файле секретов.") from None
+                raise ValueError("Проверьте ссылки в файле секретов.") from None
         args.supplied = data
     if args.rail is not None and not pbr.RAIL.fullmatch(args.rail):
         raise ValueError("Выберите профиль UniFi вида wgcltN.")
@@ -109,7 +115,7 @@ def recording(args, base):
         try:
             yield
             plan = normalize(dict(format="udr-vless-1", rail=args.rail, method=args.method,
-                                  web=args.web, port=args.port))
+                                  web=args.web, port=args.port, **({"single": True} if getattr(args, "single", False) else {})))
             out.write(json.dumps(plan, indent=2).encode("utf-8") + b"\n")
             out.flush()
             os.fsync(out.fileno())

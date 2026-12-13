@@ -120,7 +120,8 @@ def message(cfg, snapshot):
         add(prefix + "active", rail + " active", "sensor", selected or "none")
         add(prefix + "up", rail + " online", "binary_sensor", "ON" if profile["active"] else "OFF",
             device_class="connectivity")
-        if cfg["control"]:
+        selectable = cfg["control"] and len(profile["channels"]) > 1
+        if selectable:
             choice = (profile["temporary_priority"] or {}).get("role", "auto")
             add(prefix + "priority", rail + " priority 5 min", "select", choice,
                 options=["auto", *profile["channels"]], command_topic=cmd + "priority", retain=False)
@@ -135,7 +136,7 @@ def message(cfg, snapshot):
             sensor(key + "loss", label + "failed probes", row.get("probe_loss_ratio"), "%", 100)
             for direction in ("rx", "tx"):
                 sensor(key + direction, label + direction.upper(), row.get(direction + "_bps"), "bit/s")
-            if cfg["control"]:
+            if selectable:
                 command = cmd + "restart/" + role
                 add(key + "restart", label + "restart", "button", command_topic=command,
                     device_class="restart", payload_press="RESTART", retain=False)
