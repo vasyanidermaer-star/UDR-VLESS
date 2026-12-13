@@ -510,6 +510,17 @@
           <div id="security-results" hidden>
             <p id="security-index"></p>
             <ul id="security-findings"></ul>
+            <h3>Дополнительная защита WAN</h3>
+            <p id="protection-state"></p>
+            <form id="protection-form" method="post" autocomplete="off" hidden>
+              <p class="small">Сверьте код записи с выводом udr-vless security bans по SSH. Показаны до 16 блокировок. Снятие действует только на выбранную запись UDR-VLESS.</p>
+              <label>Временная блокировка<select id="protection-id" required></select></label>
+              <label>Пароль администратора<input id="protection-password" type="password" autocomplete="current-password" maxlength="256" required></label>
+              <div class="row actions">
+                <button type="submit" class="quiet" id="protection-submit">Снять блокировку</button>
+              </div>
+            </form>
+            <p id="protection-result" role="status"></p>
             <h3>Правила WAN</h3>
             <div id="security-totals"></div>
             <div class="traffic-wrap" id="security-table" tabindex="0">

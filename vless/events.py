@@ -19,7 +19,7 @@ subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/s
 transfer/export transfer/preview transfer/apply
 history/export history/restore router/reboot tools/start routing/check traffic/settings routing/label routing/controller
 users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
-xray update wan-fallback ipv6 chain notify/set notify/off notify/test notify/mute notify/bot
+xray update wan-fallback ipv6 chain security/unban notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 
 
@@ -96,6 +96,8 @@ def cli_action(args):
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
                    "domain", "trace", "bench", "bulk-check", "dashboard", "audit", "events", "router",
                    "ping", "probe", "ip", "stats", "diagnose", "translate"):
+        return None
+    if command == "security" and args.action in (None, "status", "preview", "bans"):
         return None
     if command == "mtu" and not args.test:
         return None

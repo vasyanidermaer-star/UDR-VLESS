@@ -85,7 +85,9 @@ def _firewall_checks(cfg, active, names, snapshot, *, active6=None):
         expected = [(label, pbr.normalize_rule(spec.split())) for label, spec in specs]
         found, head = [], True
         at_dns = table == "mangle"
-        for args in snapshot[key]:
+        for index, args in enumerate(snapshot[key]):
+            if index == 0 and key == ("iptables", "filter", "FORWARD") and pbr.inbound_hook(args):
+                continue
             label, rule = pbr.split_comment(args)
             if at_dns and pbr.DNS_GUARD_LABEL.fullmatch(label) and rule[-2:] == ["-j", "DROP"]:
                 continue

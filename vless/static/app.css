@@ -215,7 +215,9 @@ details p {padding-left:16px}
 #security-findings li[data-level=ok] {border-left-color:var(--ok)}
 #security-table table {border-collapse:collapse;font-size:14px;width:100%}
 #security-table :is(td,th) {padding:8px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
-#security-totals,#security-events {white-space:pre-line;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#protection-form {max-width:470px}
+#protection-id {max-width:100%}
+#security-totals,#security-events,#protection-state {white-space:pre-line;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 #security-panel h3,#report-panel h3 {font-size:15px;margin-top:18px}
 #report-marker {stroke:var(--dim);stroke-dasharray:3 3}
 #report-hour {width:100%;margin-inline:0;accent-color:var(--blue)}

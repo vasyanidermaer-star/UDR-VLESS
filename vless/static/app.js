@@ -887,13 +887,70 @@ const warningText = {
 const readableProfile = slot => slot === "primary" ? "Основной" : "Профиль " + slot;
 const percent = value => value == null ? "—" : value.toFixed(1) + "%";
 const duration = minutes => minutes >= 60 ? Math.floor(minutes / 60) + " ч " + minutes % 60 + " мин" : minutes + " мин";
+function resetProtection() {
+  el("protection-form").hidden = true;
+  el("protection-password").value = "";
+  el("protection-id").replaceChildren();
+  el("protection-result").textContent = "";
+  el("protection-state").textContent = "";
+  el("protection-submit").disabled = false;
+}
+function renderProtection(view) {
+  resetProtection();
+  const status = el("protection-state");
+  if (view?.enabled === false) {
+    status.textContent = "Выключена. Предварительный просмотр и включение доступны по SSH через udr-vless security.";
+    return;
+  }
+  if (!view?.enabled) {
+    status.textContent = "Нет подтверждения. Проверьте защиту WAN по SSH.";
+    return;
+  }
+  const lines = [view.current ? "Правила проверены" : "Нет подтверждения. Проверьте защиту WAN по SSH."];
+  if (view.closed.length) lines.push("Закрытые порты TCP" + " · " + view.closed.join(", "));
+  if (view.skipped.length) lines.push("Исключены из проверки закрытых портов" + " · " + view.skipped.join(", "));
+  if (view.countries.length) lines.push("GeoIP " + view.countries.join(", ").toUpperCase() + " · " +
+    view.ports.join(", ") + " · " + "сетей" + " " + view.geo_count);
+  if (view.rate) lines.push("TCP SYN / 60 s · " + view.rate + " · " + "исключения" + " " + (view.skip.join(", ") || "—"));
+  lines.push("Временных блокировок" + " · " + view.total + " · " + "доверенных клиентов VPN" + " " + view.peers);
+  status.textContent = lines.join("\n");
+  if (!view.bans.length) return;
+  const select = el("protection-id");
+  select.add(new Option("Выберите запись", ""));
+  for (const row of view.bans) {
+    const cause = row.kind === "closed" ? "закрытый порт" : "частота подключений";
+    select.add(new Option([row.label,cause,row.seconds + " s",row.packets + " pkt"].join(" · "),row.id));
+  }
+  el("protection-form").hidden = false;
+}
+el("protection-id").onchange = () => { el("protection-password").value = ""; };
+el("protection-form").onsubmit = async event => {
+  event.preventDefault();
+  const id = el("protection-id").value, input = el("protection-password"), session = token;
+  const password = input.value, submit = el("protection-submit"), status = el("protection-result");
+  input.value = "";
+  if (!id || !password || !session || submit.disabled) return;
+  if (!confirm("Снять выбранную временную блокировку UDR-VLESS?")) return;
+  submit.disabled = true;
+  try {
+    const result = await api("security/unban", {id,password,confirm:true});
+    if (result?.released && session === token && el("security-panel").open) {
+      await showSecurity();
+      if (session === token && el("security-panel").open) status.textContent = "Блокировка снята.";
+    }
+  } catch (error) {
+    if (session === token && el("security-panel").open) status.textContent = error.message;
+  } finally { if (session === token) submit.disabled = false; }
+};
 function resetSecurity() {
+  resetProtection();
   el("security-panel").open = false;
   el("security-results").hidden = true;
   el("security-refresh").disabled = false;
   for (const id of ["status","index","findings","totals","rows","events"]) el("security-" + id).replaceChildren();
 }
 function renderSecurity(data) {
+  renderProtection(data.protection);
   const unknown = "нет данных", show = x => x == null ? unknown : x ? "да" : "нет";
   const levels = {crit:"Важно",warn:"Внимание",ok:"Проверено",unknown:"Нет данных",info:"Справка"};
   const source = {any:"без фильтра IP",address:"адрес",range:"диапазон",set:"набор"};
@@ -953,6 +1010,7 @@ async function showSecurity() {
   if (!session || button.disabled || el("dashboard").hasAttribute("data-limited")) return;
   button.disabled = true;
   el("security-results").hidden = true;
+  resetProtection();
   status.textContent = "Проверяю правила WAN и журналы…";
   try {
     const data = await api("security");
@@ -961,7 +1019,10 @@ async function showSecurity() {
     if (session === token) status.textContent = error.message;
   } finally { if (session === token) button.disabled = false; }
 }
-el("security-panel").ontoggle = () => { if (el("security-panel").open) showSecurity(); };
+el("security-panel").ontoggle = () => {
+  if (el("security-panel").open) showSecurity();
+  else resetProtection();
+};
 el("security-refresh").onclick = showSecurity;
 function resetReport() {
   hourly = [];

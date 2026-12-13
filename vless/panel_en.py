@@ -1,6 +1,23 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Дополнительная защита WAN": "Additional WAN protection",
+    "Сверьте код записи с выводом udr-vless security bans по SSH. Показаны до 16 блокировок. Снятие действует только на выбранную запись UDR-VLESS.": "Match the entry code with the output of udr-vless security bans over SSH. Up to 16 blocks are shown. Only the selected UDR-VLESS entry will be removed.",
+    "Временная блокировка": "Temporary block",
+    "Снять блокировку": "Remove block",
+    "Выключена. Предварительный просмотр и включение доступны по SSH через udr-vless security.": "Off. Preview and enable protection over SSH with udr-vless security.",
+    "Нет подтверждения. Проверьте защиту WAN по SSH.": "Status unconfirmed. Check WAN protection over SSH.",
+    "Правила проверены": "Rules verified",
+    "Закрытые порты TCP": "Closed TCP ports",
+    "Исключены из проверки закрытых портов": "Excluded from the closed port check",
+    "исключения": "exclusions",
+    "Временных блокировок": "Temporary blocks",
+    "доверенных клиентов VPN": "trusted VPN clients",
+    "Выберите запись": "Select an entry",
+    "закрытый порт": "closed port",
+    "частота подключений": "connection rate",
+    "Снять выбранную временную блокировку UDR-VLESS?": "Remove the selected temporary UDR-VLESS block?",
+    "Блокировка снята.": "Block removed.",
     "Безопасность входящих соединений": "Inbound connection security",
     "Проверка локальных правил UniFi и журналов без изменения настроек. Она не определяет доступность портов из интернета.": "Inspect local UniFi rules and logs without changing settings. This does not test whether ports can be reached from the internet.",
     "Правила WAN": "WAN rules",
@@ -981,6 +998,12 @@ UI = {
 }
 
 MESSAGES = {
+    "Не удалось снять блокировку WAN. Проверьте её по SSH.": "Could not remove the WAN block. Check it over SSH.",
+    "Выберите временную блокировку и подтвердите снятие.": "Select a temporary block and confirm removal.",
+    "Блокировка отсутствует или устарела. Обновите список.": "This block is absent or outdated. Refresh the list.",
+    "Защита WAN не включена.": "WAN protection is off.",
+    "Проверьте файл настроек защиты WAN.": "Check the WAN protection file.",
+    "Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.": "This version does not support WAN protection. Turn it off over SSH before rolling back.",
     "Нет снимка части правил WAN.": "Some WAN rules are unavailable.",
     "Проверьте зоны Internet и Gateway в UniFi Network.": "Review the Internet and Gateway zones in UniFi Network.",
     "Для части правил WAN Local не найден фильтр адреса отправителя.": "Some WAN Local rules have no visible source address filter.",

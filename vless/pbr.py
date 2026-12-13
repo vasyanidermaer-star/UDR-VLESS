@@ -172,6 +172,13 @@ def rule_snapshot(tool, table, chain=None):
     return netfilter.read(_run, tool, table, chain)
 
 
+def inbound_hook(args):
+    label, rule = split_comment(args)
+    match = re.fullmatch(r"udr-vless\.wan\.([a-f0-9]{12})", label)
+    return bool(match and len(rule) == 4 and rule[0] == "-i" and IFNAME.fullmatch(rule[1])
+                and rule[2:] == ["-j", "UVWF" + match[1]])
+
+
 def _sync_chain(cmd, table, chain, tag, rules):
     """Atomically replace only our tagged rules. No UniFi chain is flushed."""
     own = tag.startswith("udr-vless.")
@@ -197,6 +204,9 @@ def _sync_chain(cmd, table, chain, tag, rules):
         if "--comment" not in args or args[-1] == "--comment":
             continue
         label = args[args.index("--comment") + 1]
+        if (pos == 0 and own and (cmd, table, chain) == ("iptables", "filter", "FORWARD")
+                and inbound_hook(args[2:])):
+            head = offset = 1
         if (after_dns and pos == offset and args[-2:] == ["-j", "DROP"]
                 and DNS_GUARD_LABEL.fullmatch(label)):
             offset += 1

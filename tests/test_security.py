@@ -165,10 +165,11 @@ class Security(unittest.TestCase):
                 profile_control._apply("security", args)
 
     def test_monotonic_cache_expiry(self):
-        with patch.object(security, "_cache", None), patch.object(security, "inspect", side_effect=[
+        with patch.object(config, "BASE", self.root), patch.object(security, "_cache", None), \
+                patch.object(security, "inspect", side_effect=[
                 {"time": 12, "age": 0}, {"time": 9, "age": 0}]) as inspect, \
                 patch.object(security.time, "monotonic", side_effect=[100.0, 159.999, 160.0, 160.001]):
             self.assertEqual(profile_control._apply("security", {})["time"], 12)
-            self.assertEqual(profile_control._apply("security", {}), {"time": 12, "age": 59})
+            self.assertEqual(profile_control._apply("security", {})["age"], 59)
             self.assertEqual(profile_control._apply("security", {})["time"], 9)
             self.assertEqual(inspect.call_count, 2)

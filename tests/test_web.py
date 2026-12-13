@@ -651,6 +651,22 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
             request.assert_called_once_with("wan-fallback", data, timeout=20)
 
+    def test_security_unban_requires_admin_password_confirmation_and_one_private_token(self):
+        path = "/api/security/unban"
+        args = {"id": "a" * 32, "confirm": True}
+        password = self.login_data["password"]
+        self.assertEqual(self.call(path, args)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call(path, args)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        with patch("vless.profile_control.request", return_value={"released": 1}) as request:
+            self.assertEqual(self.call(path, dict(args, password="wrong"))[0], 403)
+            for bad in (dict(args, id="192.0.2.1"), dict(args, ip="192.0.2.1"), dict(args, confirm=False)):
+                self.assertEqual(self.call(path, dict(bad, password=password))[0], 400)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, dict(args, password=password))[0], 200)
+            request.assert_called_once_with("security-unban", args, timeout=12)
+
     def test_security_is_a_read_only_admin_view(self):
         path = "/api/security"
         self.assertEqual(self.call(path)[0], 401)
@@ -695,6 +711,7 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/backup", {"action": "check"})[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
             self.assertEqual(self.call("/api/security")[0], 403)
+            self.assertEqual(self.call("/api/security/unban", {})[0], 403)
             self.assertEqual(self.call("/api/update")[0], 403)
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
