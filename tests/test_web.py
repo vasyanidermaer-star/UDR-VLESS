@@ -679,6 +679,25 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call(path + "/restore", dict(data, current="stale"))[0], 400)
         self.assertEqual(self.call(path + "/restore", dict(data, current=version))[0], 400)
 
+    def test_subscription_check_is_admin_only_with_csrf_and_no_new_server_fields(self):
+        path = "/api/subscriptions/check"
+        data = {"node": "demo/" + "a" * 24, "profile": "1"}
+        with patch.object(web.subscriptions, "measure", return_value={"tcp_ms": 70, "https_ms": 400}) as probe:
+            self.assertEqual(self.call(path, data)[0], 401)
+            csrf = self.login()
+            self.assertEqual(self.call(path, data)[0], 403)
+            self.headers["X-CSRF"] = csrf
+            for role in ("viewer", "operator"):
+                self.assertFalse(web.access.permitted(role, True, path))
+            for bad in (dict(data, host="127.0.0.1"), dict(data, profile="9"), dict(data, node=[]),
+                        dict(data, url="https://example.com"), {"node": data["node"]}):
+                self.assertEqual(self.call(path, bad)[0], 400)
+            probe.assert_not_called()
+            code, body = self.call(path, data)
+            self.assertEqual((code, json.loads(body)), (200, {"tcp_ms": 70, "https_ms": 400}))
+            probe.assert_called_once_with(data["node"], "1", self.dir)
+            self.configure.assert_not_called()
+
     def test_subscriptions_require_csrf_and_explicit_apply(self):
         source = {"name": "example", "path": "tunnel", "url": "https://feed.example/?token=private"}
         path = "/api/subscriptions/set"

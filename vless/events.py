@@ -98,6 +98,8 @@ def cli_action(args):
         return None
     if command == "mtu" and not args.test:
         return None
+    if command == "subscriptions" and args.action == "check":
+        return None
     if command == "update" and args.action in ("check", "verify"):
         return None
     if command == "xray" and args.action in ("version", "latest", "check"):

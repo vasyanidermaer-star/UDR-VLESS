@@ -388,6 +388,13 @@
           <label>Основной сервер<select id="sub-main"><option value="">Выберите узел</option></select></label>
           <label>Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
         </div>
+        <div class="tuning-grid node-checks">
+          <div><button id="sub-check-main" type="button" class="quiet" disabled>Проверить основной узел</button>
+            <p id="sub-read-main" role="status"></p></div>
+          <div><button id="sub-check-backup" type="button" class="quiet" disabled>Проверить резервный узел</button>
+            <p id="sub-read-backup" role="status"></p></div>
+        </div>
+        <p>Проверяется только выбранный узел. Сначала UDR измерит время TCP-соединения по WAN, затем проверит HTTPS через временный клиент VLESS. Для узла без шифрования доступна только проверка TCP. Настройки и маршруты не меняются.</p>
         <label id="sub-single-label"><input type="checkbox" id="sub-single"> Выбрать один сервер без резерва</label>
         <label><input type="checkbox" id="sub-follow"> Заменять исчезнувшие узлы после проверки HTTPS через VLESS</label>
         <p>Автозамена действует только для TLS и REALITY. Страна, подписка и тип подключения должны совпадать.</p>

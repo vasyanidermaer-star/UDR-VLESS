@@ -14,6 +14,141 @@ FEED = "https://feed.example/sub?token=test-token"
 RAW = (MAIN + "🇳🇱 Amsterdam\n" + BACKUP + "🇩🇪 Berlin\n").encode()
 
 
+class CheckNodeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = dict(rail="wgclt1", mark="0x21640000/0x3ffe0000", table=178, wan="eth3")
+        config.save(self.root / "config.json", self.cfg)
+        config.save(self.root / profiles.REGISTRY, {"2": dict(self.cfg, wan="eth4", enabled=True)})
+        self.feed()
+        self.resolve = self.mock(subscriptions.routelists, "resolve_public", "1.1.1.1")
+        self.actual_connect = subscriptions._connect_ms
+        self.connect = self.mock(subscriptions, "_connect_ms", 40)
+        self.verify = self.mock(vps, "verify_link", 720)
+
+    def mock(self, module, name, value):
+        replacement = patch.object(module, name, return_value=value)
+        self.addCleanup(replacement.stop)
+        return replacement.start()
+
+    def feed(self, link=MAIN):
+        nodes, _ = subscriptions.parse(link.encode())
+        self.entry = dict(nodes=nodes, updated=100, url=FEED, path="tunnel", skipped=0)
+        config.save(self.root / subscriptions.REGISTRY, {"demo": self.entry})
+        self.key = next(iter(nodes))
+        self.selector = "demo/" + self.key
+
+    def check(self, slot="primary"):
+        return subscriptions.measure(self.selector, slot, self.root)
+
+    def test_cli_prints_result_and_only_succeeds_after_https(self):
+        import argparse
+        import ctl
+        from io import StringIO
+        from contextlib import redirect_stdout
+        import json
+        args = argparse.Namespace(cmd="subscriptions", action="check", node=self.selector, profile=None)
+        self.assertIsNone(ctl.events.cli_action(args))
+        for status in ("ok", "tcp_failed", "https_failed", "unprotected"):
+            out = StringIO()
+            with patch.object(subscriptions, "measure", return_value={"status": status}) as measure, redirect_stdout(out):
+                if status == "ok":
+                    ctl.dispatch(args)
+                else:
+                    with self.assertRaises(SystemExit) as exc:
+                        ctl.dispatch(args)
+                    self.assertEqual(exc.exception.code, 1)
+                measure.assert_called_once_with(self.selector, "primary")
+                self.assertEqual(json.loads(out.getvalue()), {"status": status})
+
+    def test_pinned_public_ip_wan_and_no_settings_writes(self):
+        before = {f.name: f.read_bytes() for f in self.root.glob("*.json")}
+        for profile, wan in (("primary", "eth3"), ("2", "eth4")):
+            with self.subTest(profile=profile):
+                result = self.check(profile)
+                self.assertEqual(result.pop("status"), "ok")
+                self.assertEqual(result.pop("https_ms"), 720)
+                self.assertEqual(result.pop("tcp_ms"), 40)
+                self.assertGreater(result.pop("time"), 0)
+                self.assertEqual(result, {"profile": profile, "node": self.selector})
+                self.connect.assert_called_with(wan, "1.1.1.1", 443)
+                self.verify.assert_called_with(self.root, MAIN, wan, address="1.1.1.1")
+        self.assertEqual(self.resolve.call_count, 2)
+        self.assertEqual({f.name: f.read_bytes() for f in self.root.glob("*.json")}, before)
+
+    def test_failed_or_unprotected_nodes_never_send_plain_credentials(self):
+        self.connect.return_value = None
+        self.assertEqual(self.check()["status"], "tcp_failed")
+        self.connect.return_value = 52
+        self.feed(MAIN.replace("security=tls", "security=none"))
+        self.assertEqual(self.check()["status"], "unprotected")
+        self.verify.assert_not_called()
+        self.feed()
+        self.verify.side_effect = vps.LinkUnreachable("private")
+        result = self.check()
+        self.assertEqual((result["status"], result["tcp_ms"], result["https_ms"]), ("https_failed", 52, None))
+        self.assertNotIn("private", str(result))
+        self.verify.side_effect = ValueError("configuration")
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            self.check()
+
+    def test_rejects_bad_selector_private_address_disabled_wan_and_tampered_node(self):
+        for slot in (None, {}, "0", "7", "9", "wan"):
+            with self.assertRaises(ValueError):
+                self.check(slot)
+        for node in ("", "demo", "demo/" + "f"*24, "demo/../", MAIN, None, {}):
+            with self.assertRaises(ValueError):
+                subscriptions.measure(node, "primary", self.root)
+        for entry in (dict(self.cfg, enabled=False), dict(self.cfg, wan="vlmain")):
+            config.save(self.root / profiles.REGISTRY, {"2": entry})
+            with self.assertRaises(ValueError):
+                self.check("2")
+        self.resolve.assert_not_called()
+        for address in ("127.0.0.1", "192.168.84.1", "169.254.1.1", "100.64.0.1", "224.1.1.1", "198.18.253.1", None):
+            self.resolve.return_value = address
+            with self.assertRaises(ValueError):
+                self.check()
+        self.resolve.return_value = "1.1.1.1"
+        self.entry["nodes"][self.key]["url"] = BACKUP
+        config.save(self.root / subscriptions.REGISTRY, {"demo": self.entry})
+        with self.assertRaises(ValueError):
+            self.check()
+        self.connect.assert_not_called()
+        self.verify.assert_not_called()
+
+    def test_changes_during_check_and_concurrent_checks(self):
+        def replace_feed(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, "Дождитесь"):
+                self.check()
+            self.entry["url"] = FEED + "2"
+            config.save(self.root / subscriptions.REGISTRY, {"demo": self.entry})
+            return 500
+        self.verify.side_effect = replace_feed
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            self.check()
+        self.verify.side_effect = lambda *a, **k: config.save(self.root / "config.json", dict(self.cfg, wan="eth7"))
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            self.check()
+
+    @patch("vless.subscriptions.socket.socket")
+    def test_tcp_socket_is_bound_before_connection_and_has_a_timeout(self, sock):
+        conn = sock.return_value.__enter__.return_value
+        conn.connect.side_effect = TimeoutError
+        # Exercise the helper directly despite the per-test network stub.
+        with patch.object(subscriptions, "_connect_ms", self.actual_connect):
+            self.assertIsNone(subscriptions._connect_ms("eth3", "1.1.1.1", 443))
+            conn.setsockopt.assert_called_once_with(subscriptions.socket.SOL_SOCKET,
+                                                   subscriptions.socket.SO_BINDTODEVICE, b"eth3\0")
+            conn.settimeout.assert_called_once_with(4)
+            conn.connect.assert_called_once_with(("1.1.1.1", 443))
+            conn.setsockopt.side_effect = PermissionError
+            with self.assertRaisesRegex(ValueError, "WAN"):
+                self.check()
+            self.assertEqual(conn.connect.call_count, 1)
+
+
 class ReplacementTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

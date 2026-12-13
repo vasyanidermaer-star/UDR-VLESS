@@ -105,6 +105,10 @@ def make_link(spec, reply):
     return "vless://%s@%s:%d?%s" % (uid, spec["ip"], spec["port"], urlencode(params))
 
 
+class LinkUnreachable(ValueError):
+    """Xray started, but neither fixed HTTPS target could be reached."""
+
+
 def verify_link(directory, link, wan, *, address=None):
     """Test VLESS from the router with a short-lived private SOCKS listener.
 
@@ -155,7 +159,7 @@ def verify_link(directory, link, wan, *, address=None):
                     child.wait(3)
                 except subprocess.TimeoutExpired:
                     child.kill()
-    raise ValueError("VPS настроен, но HTTPS через VLESS не прошёл. Проверьте внешний TCP-порт, "
+    raise LinkUnreachable("VPS настроен, но HTTPS через VLESS не прошёл. Проверьте внешний TCP-порт, "
                      "файрвол хостинга, доступность SNI и выход в интернет с VPS.")
 
 

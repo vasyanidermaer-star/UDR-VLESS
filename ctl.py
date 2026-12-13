@@ -626,6 +626,9 @@ def main():
     feed_list.add_argument("--country", metavar="CC", type=str.upper)
     for action in ("refresh", "remove"):
         feed_actions.add_parser(action).add_argument("name")
+    node_check = feed_actions.add_parser("check", help="Проверить TCP до выбранного узла и HTTPS через VLESS")
+    node_check.add_argument("node", metavar="NAME/ID")
+    node_check.add_argument("--profile", choices=profiles.IDS)
     feed_apply = feed_actions.add_parser("apply")
     feed_apply.add_argument("--main", required=True, metavar="NAME/ID")
     source_mode = feed_apply.add_mutually_exclusive_group(required=True)
@@ -971,6 +974,8 @@ def dispatch(args):
             result = subscriptions.refresh(args.name)
         elif args.action == "list":
             result = subscriptions.list_nodes(args.name, args.country)
+        elif args.action == "check":
+            result = subscriptions.measure(args.node, args.profile or "primary")
         elif args.action == "remove":
             subscriptions.remove(args.name)
             result = {"removed": args.name}
@@ -981,6 +986,8 @@ def dispatch(args):
             subscriptions.apply(args.main, args.backup, args.profile or "primary", args.follow, single=args.single)
             result = {"profile": args.profile or "primary", "updated": True, "following": args.follow}
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        if args.action == "check" and result["status"] != "ok":
+            raise SystemExit(1)
     elif args.cmd == "configure":
         change_links(args.single)
     elif args.cmd == "vps":

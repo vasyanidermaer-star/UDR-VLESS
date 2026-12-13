@@ -578,6 +578,7 @@ function signedOut() {
   el("sub-create").reset(); el("sub-follow").checked = false;
   el("sub-profile").replaceChildren(new Option("Основной профиль","primary"));
   el("subscriptions-panel").open = false;
+  nodeChecks.clear();
   showSubscriptions({});
   el("sub-result").textContent="";
   profileView = null;
@@ -1028,6 +1029,49 @@ el("history-restore").onclick = () => historyRequest("restore");
 el("history-form").onsubmit = event => { event.preventDefault(); historyRequest("export"); };
 
 let latestSources = {};
+const nodeChecks = new Map();
+function nodeReading(item) {
+  if (!item) return "";
+  const stamp = new Date(item.time * 1000).toLocaleTimeString(locale);
+  const tcp = item.tcp_ms == null ? "TCP недоступен" : "TCP " + item.tcp_ms + " мс";
+  const tunnel = item.status === "ok" ? "HTTPS " + item.https_ms + " мс" :
+    item.status === "https_failed" ? "HTTPS через VLESS не прошёл" :
+    item.status === "unprotected" ? "только TCP, нет шифрования" : "";
+  return [tcp, tunnel, stamp].filter(Boolean).join(" · ");
+}
+function showNodeCheck(role, selector, slot, disabled) {
+  el("sub-check-"+role).disabled = disabled || !selector;
+  const output = el("sub-read-"+role);
+  const item = selector && nodeChecks.get(slot+"/"+selector);
+  output.dataset.ok = !item || item.status === "unprotected" ? "" : String(item.status === "ok");
+  output.textContent = nodeReading(item);
+}
+async function checkNode(role) {
+  if (occupied() || el("sub-check-"+role).disabled) return;
+  const profile = el("sub-profile").value, node = el("sub-"+role).value, session = token;
+  const key = profile+"/"+node;
+  nodeChecks.delete(key);
+  sequence++; clearTimeout(timer);
+  busy = el("logout").disabled = true;
+  buttons();
+  const result = el("sub-result");
+  result.dataset.ok = "";
+  result.textContent = "Проверяю узел…";
+  try {
+    const item = await api("subscriptions/check", {profile, node});
+    if (item && token === session && item.profile === profile && item.node === node) {
+      nodeChecks.set(key, item);
+      result.textContent = "";
+    }
+  } catch (error) {
+    if (token === session) {result.dataset.ok = "false"; result.textContent = error.message;}
+  } finally {
+    busy = el("logout").disabled = false;
+    buttons();
+    if (token) refresh();
+  }
+}
+for (const role of ["main","backup"]) el("sub-check-"+role).onclick = () => checkNode(role);
 function subscriptionButtons() {
   const disabled=occupied();
   const source=el("sub-source").value;
@@ -1043,7 +1087,10 @@ function subscriptionButtons() {
   el("sub-single-label").hidden = !allowSingle;
   if (!allowSingle) el("sub-single").checked = false;
   const single = el("sub-single").checked;
-  el("sub-backup").disabled = single;
+  for (const id of ["main","country","source","single","follow"]) el("sub-"+id).disabled = disabled;
+  el("sub-backup").disabled = disabled || single;
+  showNodeCheck("main", main, slot, disabled);
+  showNodeCheck("backup", single ? "" : backup, slot, disabled);
   el("sub-apply").disabled=disabled||!main||(!single && (!backup||main===backup));
 }
 
@@ -1088,6 +1135,7 @@ async function subscriptionRequest(action, data, message) {
     if(action&&!(await api("subscriptions/"+action,data)))return;
     const current=await api("subscriptions");
     if(!current)return;
+    nodeChecks.clear();
     showSubscriptions(current.sources);
     if (action === "apply" || action === "unfollow") await loadProfiles();
     result.dataset.ok="true";

@@ -15,10 +15,11 @@ FIELDS = {
     "ping": {"profile", "role"}, "bulk": set(),
     "speed": {"profile", "role", "streams", "mib"}, "mtu": {"profile", "role", "confirm"},
     "subscription-set": {"name", "url", "path"}, "subscription-refresh": {"name"},
+    "subscription-check": {"node", "profile"},
     "verify-vps": {"link", "wan"},
 }
 TIMEOUT = {"mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
-           "subscription-set": 75, "subscription-refresh": 75}
+           "subscription-set": 75, "subscription-refresh": 75, "subscription-check": 55}
 UNAVAILABLE = "Контроллер не подтвердил сетевую проверку. Проверьте службу udr-vless."
 
 
@@ -33,7 +34,7 @@ def validate(action, fields):
         raise ValueError("Проверьте объём теста и число соединений.")
     if action == "mtu" and fields["confirm"] is not True:
         raise ValueError("Подтвердите временный подбор MTU.")
-    if action in ("subscription-set", "subscription-refresh", "verify-vps") and not all(
+    if action in ("subscription-set", "subscription-refresh", "subscription-check", "verify-vps") and not all(
             isinstance(value, str) and 0 < len(value) <= 8192 for value in fields.values()):
         raise ValueError("Неверные параметры сетевой операции.")
 
@@ -46,6 +47,8 @@ def execute(action, fields, progress, base):
     if action == "subscription-refresh":
         subscriptions.refresh(fields["name"], base)
         return {}
+    if action == "subscription-check":
+        return subscriptions.measure(fields["node"], fields["profile"], base)
     if action == "verify-vps":
         # No shell, SSH password, arbitrary Xray configuration or test URL.
         from . import fleet, links, pbr, vps
