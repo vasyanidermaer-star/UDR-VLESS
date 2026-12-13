@@ -1316,6 +1316,29 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn("восстановлена", json.loads(body)["error"])
         self.assertFalse(self.panel.updating.locked())
 
+    def test_doh_measurement_is_admin_only_and_never_accepts_custom_targets(self):
+        path = "/api/dns/test"
+        self.assertEqual(self.call(path, {})[0], 401)
+        for role in ("viewer", "operator"):
+            self.assertFalse(web.access.permitted(role, True, path))
+        self.assertTrue(web.access.permitted("admin", True, path))
+        csrf = self.login()
+        self.assertEqual(self.call(path, {})[0], 403)
+        self.headers["X-CSRF"] = csrf
+        response = dict(ok=True, active="vlmain", rounds=[])
+        with patch.object(self.panel, "network", return_value=response) as request:
+            with self.panel.updating:
+                self.assertEqual(self.call(path, {})[0], 409)
+            for extra in (dict(domain="custom.com"), dict(interface="eth3"), dict(url="bad"), dict(count=2)):
+                self.assertEqual(self.call(path, extra)[0], 400)
+            request.assert_not_called()
+            code, body = self.call(path, {})
+            self.assertEqual((code, json.loads(body)), (200, response))
+            request.assert_called_once_with("dns-test", {})
+            request.side_effect = ValueError("unavailable")
+            self.assertEqual(self.call(path, {})[0], 400)
+            self.assertFalse(self.panel.updating.locked())
+
     def test_dns_api_authentication_validation_and_lock(self):
         data = {"router": True, "primary": "1.1.1.1"}
         self.assertEqual(self.call("/api/dns", data)[0], 401)

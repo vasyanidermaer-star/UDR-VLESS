@@ -15,6 +15,8 @@ import time
 MAX_DNS = 65535
 PORT = 1053
 DOH_IDLE = 60
+DOH_PER_ROUTE = 3
+DOH_CAP = 8
 DOH_WARM_INTERVAL = 5
 DOH_REFRESH = 7
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2",
@@ -359,7 +361,7 @@ def _idle_open(conn):
 
 
 class DoHPool:
-    """One idle TLS connection per bound route and resolver, up to eight total."""
+    """Exclusive HTTP/1.1 connections per route and resolver, newest first on checkout."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -367,33 +369,63 @@ class DoHPool:
         self.in_flight = Counter()
         self.closed = False
         self.reused = 0
+        self.parallel_reused = 0
         self.preconnected = 0
         self.next_warm = 0
 
     def close(self):
         with self.lock:
             self.closed = True
-            for _, conn in self.idle.values():
-                conn.close()
+            for entries in self.idle.values():
+                for _, conn in entries:
+                    conn.close()
             self.idle.clear()
 
+    def status(self):
+        with self.lock:
+            return {"doh_reused": self.reused, "doh_preconnected": self.preconnected,
+                    "doh_parallel_reused": self.parallel_reused,
+                    "doh_idle": sum(map(len, self.idle.values()))}
+
     def _prune(self, key, now):
-        for old, (until, conn) in list(self.idle.items()):
-            if until <= now or (old == key and not _idle_open(conn)):
-                conn.close()
-                del self.idle[old]
+        for route, entries in list(self.idle.items()):
+            keep = []
+            for item in entries:
+                until, conn = item
+                if until <= now or (route == key and not _idle_open(conn)):
+                    conn.close()
+                else:
+                    keep.append(item)
+            if keep:
+                self.idle[route] = keep
+            else:
+                del self.idle[route]
+
+    def _newest(self, key):
+        entries = self.idle.get(key)
+        return entries[-1] if entries else None
+
+    def _take(self, key, index=-1):
+        entries = self.idle.get(key)
+        if not entries:
+            return None
+        _, conn = entries.pop(index)
+        if not entries:
+            del self.idle[key]
+        return conn
 
     def _keep(self, key, conn, *, warmed=False, expected=None):
         with self.lock:
-            if self.closed or (warmed and (self.idle.get(key) != expected or self.in_flight[key])):
+            if self.closed or (warmed and (self._newest(key) is not expected or self.in_flight[key])):
                 return False
-            previous = self.idle.pop(key, None)
-            if previous:
-                previous[1].close()
-            elif len(self.idle) >= 8:
-                _, oldest = self.idle.pop(next(iter(self.idle)))
-                oldest.close()
-            self.idle[key] = (time.monotonic() + DOH_IDLE, conn)
+            # A, AAAA and HTTPS frequently arrive together. Keep the connections
+            # already opened for them without issuing extra background queries.
+            if len(self.idle.get(key, ())) >= DOH_PER_ROUTE:
+                self._take(key, 0).close()
+            elif sum(map(len, self.idle.values())) >= DOH_CAP:
+                oldest = min(self.idle, key=lambda route: self.idle[route][0][0])
+                self._take(oldest, 0).close()
+            self.idle.setdefault(key, []).append((time.monotonic() + DOH_IDLE, conn))
             if warmed:
                 self.preconnected += 1
             return True
@@ -406,7 +438,7 @@ class DoHPool:
                 return
             now = time.monotonic()
             self._prune(key, now)
-            previous = self.idle.get(key)
+            previous = self._newest(key)
             if self.in_flight[key] or now < self.next_warm:
                 return
             if previous and now < previous[0] - DOH_IDLE + DOH_REFRESH:
@@ -435,12 +467,13 @@ class DoHPool:
             if self.closed:
                 raise OSError("DNS route changed")
             self._prune(key, time.monotonic())
-            cached = self.idle.pop(key, None)
+            cached = self._take(key)
+            parallel = bool(self.in_flight[key])
             self.in_flight[key] += 1
         try:
-            if cached:
+            if cached is not None:
                 try:
-                    answer = self._exchange(key, cached[1], msg, min(deadline, time.monotonic() + 1))
+                    answer = self._exchange(key, cached, msg, min(deadline, time.monotonic() + 1))
                 except (OSError, http.client.HTTPException):
                     # The resolver or network can silently retire an idle connection.
                     with self.lock:
@@ -449,6 +482,8 @@ class DoHPool:
                 else:
                     with self.lock:
                         self.reused += 1
+                        if parallel:
+                            self.parallel_reused += 1
                     return answer
             return self._exchange(key, _doh_connect(key, deadline), msg, deadline)
         finally:

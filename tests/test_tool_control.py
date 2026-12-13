@@ -59,6 +59,15 @@ class NetworkToolsTest(unittest.TestCase):
             self.assertEqual(switch.call_count, 1)
             self.assertEqual(switch.call_args.args[:2], ("1", ticket))
 
+    def test_doh_uses_only_configured_target(self):
+        with patch.object(diagnostics, "doh_test", return_value={"ok": True}) as diag:
+            for field in ("host", "name", "target", "ip", "type", "profile"):
+                with self.assertRaises(ValueError):
+                    self.request("dns-test", {field: "override"})
+            diag.assert_not_called()
+            self.assertEqual(self.request("dns-test", {}), {"ok": True})
+            diag.assert_called_once_with()
+
     def test_full_system_check_accepts_no_targets_or_paths(self):
         with patch("vless.inspection.panel_report", return_value={"ok":True}) as check:
             with self.assertRaises(ValueError):

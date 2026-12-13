@@ -680,6 +680,17 @@ class _Handler(BaseHTTPRequestHandler):
                     server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
                     return self.reply(503, {"error": server.job["message"]})
                 return self.reply(202, {"running": True})
+            if post and self.path == "/api/dns/test":
+                if data:
+                    return self.reply(400, {"error": "Неверная сетевая операция."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    return self.reply(200, server.network("dns-test", {}))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
             if post and self.path in ("/api/routing", "/api/dns", "/api/routing/refresh"):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})

@@ -1,11 +1,13 @@
 """Opt-in tools on a named TUN; never allow a WAN fallback or arbitrary URL."""
 import fcntl
+import http.client
 import ipaddress
 import secrets
 import socket
 import statistics
 import struct
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -85,6 +87,74 @@ def _answer(query, answer):
         return found
     except (ValueError, struct.error):
         return False
+
+
+DOH_TEST_TYPES = (("A", 1), ("AAAA", 28), ("HTTPS", 65))
+DOH_NOT_READY = "Дождитесь включения DoH, активного канала и подтверждения Kill Switch."
+DOH_CHANGED = "Во время проверки DoH канал или настройки изменились. Повторите замер."
+
+
+def _doh_target():
+    from . import wan
+    cfg, state, generation, _ = channel("main")
+    active = state.get("active")
+    d = dnswire.normalize(cfg.get("dns"))
+    resolver = state.get("dns") or {}
+    enabled = d["router"] or (d["intercept"] and d["intercept_target"] == "proxy")
+    pid = state.get("pids", {}).get(active)
+    if (not enabled or d["mode"] != "doh" or not active or active not in chain.names("primary", cfg)
+            or active not in dnswire.TUN_IP or not pid or resolver.get("active") != active
+            or resolver.get("error") or state.get("mtu_test") or wan.protection(state) is not True):
+        raise ValueError(DOH_NOT_READY)
+    return (active, d["primary"], d["primary_host"]), generation, pid
+
+
+def _doh_sample(key, kind, pool, start):
+    # A fixed name, type and destination. The caller cannot supply a URL or endpoint.
+    msg = (secrets.token_bytes(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+           + b"\x09translate\x06google\x03com\x00" + struct.pack("!HH", kind, 1))
+    start.wait(3)
+    begin = time.monotonic()
+    try:
+        answer = dnswire.query_upstream(*key, msg, "doh", doh_pool=pool)
+        # A domain may legitimately have no AAAA or HTTPS record. For A require
+        # an actual public result for the question or its CNAME target.
+        if dnswire.validate_answer(msg, answer) & 0x020f or kind == 1 and not dnswire.cloud_answers(answer):
+            return None
+        return max(1, round(1000 * (time.monotonic() - begin)))
+    except (OSError, ValueError, struct.error, http.client.HTTPException):
+        return None
+
+
+def doh_test():
+    """Three parallel DNS bursts using a private pool on the current VLESS TUN."""
+    target = _doh_target()
+    key = target[0]
+    pool = dnswire.DoHPool()
+    rounds = []
+    try:
+        # Match the controller's single initial TLS warm-up. Never consume a
+        # socket belonging to an actual LAN client, even during a route change.
+        pool.warm(*key)
+        with ThreadPoolExecutor(3) as executor:
+            for _ in range(3):
+                if _doh_target() != target:
+                    raise ValueError(DOH_CHANGED)
+                before = pool.reused
+                gate = threading.Barrier(3)
+                jobs = {label: executor.submit(_doh_sample, key, kind, pool, gate)
+                        for label, kind in DOH_TEST_TYPES}
+                samples = {label: job.result() for label, job in jobs.items()}
+                if _doh_target() != target:
+                    raise ValueError(DOH_CHANGED)
+                elapsed = max(samples.values()) if None not in samples.values() else None
+                rounds.append(dict(samples=samples, max_ms=elapsed, reused=pool.reused - before))
+    except threading.BrokenBarrierError:
+        raise ValueError("Не удалось запустить параллельную проверку DoH.") from None
+    finally:
+        pool.close()
+    return dict(ok=all(r["max_ms"] is not None for r in rounds), active=key[0],
+                domain="translate.google.com", rounds=rounds, time=int(time.time()))
 
 
 def dns_probe(name):

@@ -47,6 +47,24 @@ assert.deepEqual(paired([
 ]);
 await assert.rejects(() => openingPair({}, "https://example.net/"), /target/);
 
+// Separate observation of the consent page from a successful translator load.
+const navigation = [
+  [10,100],
+  {origin:"https://consent.google.com", start:110, observed:490, ready:false, timing:{load_ms:475}},
+  true,
+  {origin:"https://translate.google.com", start:1000, observed:710, ready:true, timing:{load_ms:705,http:200}},
+  [1000,2150],
+  {origin:"https://translate.google.com", start:2160, observed:390, ready:true, timing:{load_ms:380,http:200}}
+];
+const measured = await openingPair({call:async () => ({}), ev:async () => navigation.shift()});
+assert.equal(navigation.length, 0);
+assert.deepEqual([measured.cold.consent_seen_ms,measured.cold.consent_load_ms,measured.cold.before_document_ms,
+                  measured.cold.total_input_ms,measured.warm.consent_seen_ms], [500,475,900,1610,null]);
+const stages = summarize([{mode:"direct", ...measured}]);
+assert.equal(stages[0].consent_seen_ms,500);
+assert.equal(stages[0].consent_load_ms,475);
+assert.equal(stages[1].consent_load_ms,null);
+
 let visits = 0;
 const server = createServer((req, res) => {
   if (req.url.startsWith("/resource?")) {
@@ -79,6 +97,8 @@ try {
       assert.equal(timing.tls_ms, null);
       assert.ok(timing.load_ms >= timing.first_byte_ms);
       assert.equal(timing.consent, false);
+      assert.equal(timing.consent_seen_ms, null);
+      assert.equal(timing.consent_load_ms, null);
       assert.ok(timing.input_ms > 0);
       assert.ok(timing.before_document_ms >= 0);
       assert.equal(timing.total_input_ms, timing.before_document_ms + timing.input_ms);

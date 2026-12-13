@@ -240,6 +240,7 @@ class Manager:
         self.slots = threading.BoundedSemaphore(32)
         self.settings = wire.normalize()
         self.active = None
+        self.tun_index = None
         self.protected = set()
         self.bridges = []
         self.servers = {}
@@ -360,9 +361,16 @@ class Manager:
         needs_lan = d["intercept"] or d["block_dot"]
         bridges = bridge_names(cfg["wan"]) if needs_lan else []
         protected = set(ips) | set(chain.addresses(cfg))
+        # A TUN can be recreated under its old name during a restart or role trial.
+        # TLS sessions on the retired device do not belong to its replacement.
+        try:
+            tun_index = socket.if_nametoindex(active) if active else None
+        except OSError:
+            tun_index = None
         with self.lock:
             wan = cfg.get("wan")
-            changed = (self.settings != d or self.active != active or self.wan != wan or self.bridges != bridges
+            changed = (self.settings != d or self.active != active or self.tun_index != tun_index
+                       or self.wan != wan or self.bridges != bridges
                        or self.protected != protected or self.error not in (None, NO_BRIDGE))
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
@@ -370,6 +378,7 @@ class Manager:
                 self.doh.close()
                 self.doh = wire.DoHPool()
             self.wan = wan
+            self.tun_index = tun_index
             self.settings = d
             self.bridges = bridges
             self.protected = protected
@@ -447,5 +456,4 @@ class Manager:
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
                     "requests": self.requests, "failed": self.failed,
-                    "doh_reused": self.doh.reused, "doh_preconnected": self.doh.preconnected,
-                    "error": self.error}
+                    "error": self.error, **self.doh.status()}

@@ -686,6 +686,14 @@
               <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
             </div>
             <div id="dns-status" class="dns-note" role="status"></div>
+            <div id="doh-test" hidden>
+              <div class="row">
+                <button id="doh-run" class="quiet" type="button" disabled>Проверить DoH</button>
+                <span id="doh-message" role="status"></span>
+              </div>
+              <p class="dns-note">UDR отправит три серии параллельных DNS-запросов к translate.google.com через активный VLESS и основной DoH-сервер. A, AAAA и HTTPS — типы DNS-записей. Время серии равно самому долгому запросу. Замер использует отдельные соединения.</p>
+              <div id="doh-rounds"></div>
+            </div>
             <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
           </form>
         </section>

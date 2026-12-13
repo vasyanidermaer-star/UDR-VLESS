@@ -107,7 +107,8 @@ async function visit({call, ev}, url, deadlineMs) {
   const deadline = performance.now() + deadlineMs;
   const response = await call("Page.navigate", {url});
   if (response.errorText) throw new VisitError("network");
-  let consent = false, missing = false, observedPage = null, input = null;
+  let consent = false, consentSeen = null, consentLoad = null;
+  let missing = false, observedPage = null, input = null;
   while (performance.now() < deadline) {
     await delay(80);
     let sample;
@@ -127,8 +128,12 @@ async function visit({call, ev}, url, deadlineMs) {
     if (!sample.timing) continue;
     if (sample.origin === "https://consent.google.com" && url === site) {
       // Only decline optional cookies. A consent screen is never a successful visit.
-      if (!consent && !await ev("(" + declineOptional.toString() + ")()")) throw new VisitError("consent");
-      consent = true;
+      if (!consent) {
+        consentSeen = Math.max(0, Math.round(sample.start - entered + sample.observed));
+        consentLoad = sample.timing.load_ms;
+        if (!await ev("(" + declineOptional.toString() + ")()")) throw new VisitError("consent");
+        consent = true;
+      }
       continue;
     }
     if (sample.origin !== new URL(url).origin) throw new VisitError("redirect");
@@ -141,7 +146,8 @@ async function visit({call, ev}, url, deadlineMs) {
       continue;
     }
     const before = Math.max(0, Math.round(sample.start - entered));
-    return {...sample.timing, input_ms:input, consent, before_document_ms:before,
+    return {...sample.timing, input_ms:input, consent, consent_seen_ms:consentSeen, consent_load_ms:consentLoad,
+      before_document_ms:before,
       total_input_ms:before + input, total_load_ms:before + sample.timing.load_ms};
   }
   throw new VisitError(missing ? "no_input" : "timeout");
@@ -177,7 +183,7 @@ export function summarize(rows) {
       const successes = group.filter(r => r && !r.error);
       const metrics = {};
       for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms",
-                         "before_document_ms","total_input_ms","total_load_ms"]) {
+                         "consent_seen_ms","consent_load_ms","before_document_ms","total_input_ms","total_load_ms"]) {
         metrics[key] = median(successes.map(r => r[key]));
       }
       const errors = group.filter(r => !r || r.error).map(r => r?.error || "skipped");
@@ -255,7 +261,8 @@ async function main(argv) {
     console.log("От начала перехода с учётом промежуточных страниц · медианы, мс");
     console.table(summary.map(s => ({
       "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
-      "До страницы":s.before_document_ms ?? "—", "До поля ввода":s.total_input_ms ?? "—",
+      "До экрана согласия":s.consent_seen_ms ?? "—", "До страницы":s.before_document_ms ?? "—",
+      "До поля ввода":s.total_input_ms ?? "—",
       "До полной загрузки":s.total_load_ms ?? "—"
     })));
     for (const pair of comparisons) {

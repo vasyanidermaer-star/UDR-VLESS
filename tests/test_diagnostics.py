@@ -6,6 +6,70 @@ from unittest.mock import patch
 from vless import diagnostics, telemetry
 
 
+class DoHTiming(unittest.TestCase):
+    def setUp(self):
+        self.cfg = dict(dns={"router": True, "mode": "doh"}, main="a", backup="b")
+        self.state = dict(pbr_ok=True, kill_switch=True, active="vlmain", pids={"vlmain": 42},
+                          dns={"active": "vlmain", "error": None})
+
+    def test_requires_fresh_protected_active_doh(self):
+        with patch.object(diagnostics, "channel") as channel, \
+                patch.object(diagnostics.dnswire, "DoHPool") as pool:
+            channel.return_value = (self.cfg, self.state, 1, "vlmain")
+            self.assertEqual(diagnostics._doh_target(), (("vlmain", "1.1.1.1", "cloudflare-dns.com"), 1, 42))
+            for invalid in (dict(kill_switch=False), dict(pbr_ok=False), dict(active="eth3"), dict(active=None),
+                            dict(dns={"error": "failed"}), dict(dns={"active": "vlbackup"}),
+                            dict(mtu_test=True), dict(wan_until=99999), dict(pids={})):
+                channel.return_value = (self.cfg, dict(self.state, **invalid), 1, "vlmain")
+                with self.assertRaises(ValueError):
+                    diagnostics.doh_test()
+            for wrong in (dict(router=True, mode="dot"), dict(router=False), dict(intercept=True, intercept_target="router")):
+                channel.return_value = (dict(self.cfg, dns=wrong), self.state, 1, "vlmain")
+                with self.assertRaises(ValueError):
+                    diagnostics.doh_test()
+            pool.assert_not_called()
+
+    def test_discards_samples_on_switch_or_restart(self):
+        old = (self.cfg, self.state, 1, "vlmain")
+        for changed in ((self.cfg, self.state, 2, "vlmain"),
+                        (self.cfg, dict(self.state, pids={"vlmain": 99}), 1, "vlmain")):
+            with patch.object(diagnostics, "channel", side_effect=[old, old, changed]), \
+                    patch.object(diagnostics.dnswire, "DoHPool") as pool, \
+                    patch.object(diagnostics, "_doh_sample", return_value=33) as measure:
+                with self.assertRaisesRegex(ValueError, "изменились"):
+                    diagnostics.doh_test()
+                self.assertEqual(measure.call_count, 3)
+                pool.return_value.close.assert_called_once_with()
+
+    def test_failure_is_reported_without_diverting_queries_or_disclosing_endpoints(self):
+        with patch.object(diagnostics, "channel", return_value=(self.cfg, self.state, 1, "vlmain")), \
+                patch.object(diagnostics.dnswire.DoHPool, "warm"), \
+                patch.object(diagnostics.dnswire, "query_upstream", side_effect=OSError("private")) as network:
+            result = diagnostics.doh_test()
+        self.assertFalse(result["ok"])
+        self.assertTrue(all(row["max_ms"] is None for row in result["rounds"]))
+        self.assertEqual(network.call_count, 9)
+        for call in network.call_args_list:
+            self.assertEqual(call.args[:3], ("vlmain", "1.1.1.1", "cloudflare-dns.com"))
+            self.assertEqual(call.args[4], "doh")
+            self.assertEqual(diagnostics.dnswire.question(call.args[3])[0][0], (b"translate", b"google", b"com"))
+        for value in ("private", "1.1.1.1", "cloudflare-dns.com"):
+            self.assertNotIn(value, str(result))
+
+    def test_cli_reports_incomplete_measurement(self):
+        import argparse
+        import ctl
+        from io import StringIO
+        from contextlib import redirect_stdout
+        args = argparse.Namespace(cmd="dns", off=False, config=None, test_doh=True)
+        with patch("vless.tool_control.request", return_value=dict(ok=False)) as request, \
+                redirect_stdout(StringIO()):
+            with self.assertRaises(SystemExit) as exc:
+                ctl.dispatch(args)
+            self.assertEqual(exc.exception.code, 1)
+            request.assert_called_once_with("dns-test", {})
+
+
 class DiagnosticsTest(unittest.TestCase):
     def test_recommendation_requires_baseline_and_margin(self):
         rows = [{"mtu": 1400, "mbps": 100}, {"mtu": 1380, "mbps": 108}, {"mtu": 1500, "mbps": None}]

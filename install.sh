@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.71
-MANIFEST=3e04f26325e7cd14b61a195dca82f0d4162f1f42fddae45ab2ec2b7caa4fd216
+VERSION=1.6.0-rc.72
+MANIFEST=8f9f861625899334243abf82aa3e526ccc932e6ea5dc2016b5b970ea954b1907
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT

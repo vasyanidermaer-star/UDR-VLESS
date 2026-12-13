@@ -768,10 +768,11 @@ def argument_parser():
     modes.add_argument("--router-pbr", choices=("off", "primary", "all"))
     modes.add_argument("--router-reconnect", action="store_true", help="Проверить старые исходящие соединения UDR без изменений")
     modes.add_argument("--router-confirm", metavar="CODE", help="Освободить только соединения из предварительной проверки")
-    p = sub.add_parser("dns", help="DNS settings and emergency disable")
+    p = sub.add_parser("dns", help="Настройки DNS, проверка DoH и аварийное отключение")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
     modes.add_argument("--config", type=Path, metavar="JSON_FILE")
+    modes.add_argument("--test-doh", action="store_true", help="Измерить три серии DNS-запросов к translate.google.com")
     p = sub.add_parser("set")
     check_options(p)
     p.add_argument("--mtu", type=int)
@@ -1187,7 +1188,13 @@ def dispatch(args):
             print(json.dumps({"routing": view["routing"], "routing_status": view["routing_status"]},
                              indent=2, ensure_ascii=False))
     elif args.cmd == "dns":
-        if args.off:
+        if args.test_doh:
+            from vless import tool_control
+            result = tool_control.request("dns-test", {})
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            if not result["ok"]:
+                raise SystemExit(1)
+        elif args.off:
             d = config.status()["dns"]
             d.update(intercept=False, router=False, block_dot=False, cloud=False, encrypted_ips="")
             config.update_dns(d)

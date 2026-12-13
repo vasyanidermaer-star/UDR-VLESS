@@ -72,7 +72,9 @@ function api(path) {
     main:{host:hidden ? null : "edge-1.example.net", port:443, ok:!setup, mtu:1400, ms:268},
     backup:{host:hidden ? null : "edge-2.example.net", port:443, ok:!setup, mtu:1400, ms:307},
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
-    dns:hidden ? null : {intercept:false, mode:"doh"}, ...primary
+    dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
+    dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:0,
+      doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary
   };
   if (path === "/api/routing/vpn-subnets") return {subnets:[
     {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
@@ -126,6 +128,21 @@ const server = createServer((req, res) => {
   if (path === "/api/subscriptions") {
     res.writeHead(200, {"Content-Type":"application/json"});
     res.end(JSON.stringify(fixtureFeeds)); return;
+  }
+  if (path === "/api/dns/test" && req.method === "POST") {
+    assert.equal(role, "admin");
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let payload = "";
+    req.on("data", chunk => { payload += chunk; });
+    req.on("end", () => {
+      assert.deepEqual(JSON.parse(payload), {});
+      const rounds = [728,182,179].map((ms,i) => ({
+        samples:{A:ms-12,AAAA:ms,HTTPS:ms-3}, max_ms:ms, reused:i ? 3 : 1
+      }));
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({ok:true,active:"vlmain",domain:"translate.google.com",rounds,time:1799917200}));
+    });
+    return;
   }
   if (path.startsWith("/api/subscriptions/") && req.method === "POST") {
     assert.equal(role, "admin");
@@ -692,6 +709,27 @@ async function verify({call, ev, errors}) {
     await ev("navigate('routing')");
     await loaded("routing");
     assert.ok(await erasedDraft());
+    await click("[data-page=dns]");
+    await loaded("dns");
+    const dnsReuse = await ev("el('dns-status').textContent");
+    assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "из них параллельно 37" : "including concurrent requests 37"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "свободных соединений 3" : "idle connections 3"));
+    await click("#doh-run");
+    await wait(() => ev("!busy && el('doh-rounds').childElementCount===3"), "three DoH rounds");
+    assert.ok(await ev("el('doh-rounds').lastElementChild.textContent.includes('179') && el('doh-message').dataset.ok==='true'"));
+    assert.ok(await ev("el('doh-rounds').lastElementChild.textContent.includes('3 / 3')"));
+    assert.ok(await ev("el('doh-rounds').firstElementChild.textContent.includes('1 / 3')"));
+    for (const width of [320,375,721,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/doh/" + width);
+    }
+    await ev("showDNS({...latest,kill_switch:false});dnsButtons()");
+    assert.ok(await ev("el('doh-run').disabled && !el('doh-rounds').childElementCount"));
+    await ev("showDNS({...latest,dns:{...latest.dns,mode:'dot'}})");
+    assert.ok(await ev("el('doh-test').hidden"));
+    assert.ok(!await ev("el('dns-status').textContent.includes('DoH')"));
+    await ev("showDNS(latest)");
     await click("[data-page=tunnels]");
     await loaded("tunnels");
     await ev("window.confirm=msg=>{window.roleQuestion=msg;return false}");

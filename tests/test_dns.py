@@ -1,4 +1,5 @@
 """DNS parser, transport, selection, scoped firewall and lifecycle tests."""
+from concurrent.futures import ThreadPoolExecutor
 import http.server
 import ipaddress
 import shutil
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from vless import dns, dnswire as wire
+from vless import diagnostics, dns, dnswire as wire
 
 
 def query(domain="www.ui.com", ident=b"\x12\x34", qtype=1):
@@ -166,6 +167,28 @@ class Policy(unittest.TestCase):
         self.assertIsNone(mgr.active)
         self.assertIn("firewall", mgr.status()["error"])
 
+    def test_recreated_tun_with_same_name_discards_idle_tls(self):
+        mgr = dns.Manager()
+        cfg = dict(wan="eth3", mark="0x1", dns={"router": True})
+        with patch.object(socket, "if_nametoindex", side_effect=[12, 12, 27, OSError("down")]), \
+                patch.object(dns, "_sync"), patch.object(dns, "_destroy_set"), \
+                patch.object(mgr, "listeners"):
+            mgr.reconcile(cfg, "vlmain", [])
+            original = mgr.doh
+            conn = Mock()
+            self.assertTrue(original._keep(("vlmain", "1.1.1.1", "dns.example"), conn))
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIs(mgr.doh, original)
+            self.assertEqual(mgr.status()["doh_idle"], 1)
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIsNot(mgr.doh, original)
+            self.assertTrue(original.closed)
+            conn.close.assert_called_once_with()
+            current = mgr.doh
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertTrue(current.closed)
+            self.assertEqual(mgr.status()["doh_idle"], 0)
+
     def test_dot_only_warns_until_bridge_is_available(self):
         mgr = dns.Manager()
         cfg = dict(wan="eth3", mark="0x1", dns={"block_dot": True})
@@ -269,6 +292,126 @@ class CloudRouting(unittest.TestCase):
         self.assertEqual(self.sets[target], set())
 
 
+class DoHConnections(unittest.TestCase):
+    def setUp(self):
+        self.pool = wire.DoHPool()
+        self.addCleanup(self.pool.close)
+        self.key = ("vlmain", "9.9.9.9", "dns.example")
+
+    def test_idle_limit_three_per_route_and_eight_overall(self):
+        # Exercise eviction order with three resolvers and two routes.
+        groups = [self.key, ("vlbackup", *self.key[1:]), ("vlmain", "1.1.1.1", "dns.example")]
+        links = [Mock() for i in range(10)]
+        for conn in links[:4]:
+            self.assertTrue(self.pool._keep(groups[0], conn))
+        links[0].close.assert_called_once_with()
+        self.assertEqual(self.pool.status()["doh_idle"], 3)
+        for group, conn in zip([groups[1]] * 3 + [groups[2]] * 3, links[4:]):
+            self.assertTrue(self.pool._keep(group, conn))
+        self.assertEqual(self.pool.status()["doh_idle"], 8)
+        links[1].close.assert_called_once_with()
+        for conn in links[2:]:
+            conn.close.assert_not_called()
+        self.pool.close()
+        self.assertEqual(self.pool.status()["doh_idle"], 0)
+        for conn in links:
+            conn.close.assert_called_once_with()
+
+    @patch.object(wire, "_idle_open", return_value=True)
+    def test_separate_by_tun_address_and_name_including_wan(self, ready):
+        keys = [self.key, ("vlbackup", *self.key[1:]), ("vlmain", "1.1.1.1", "dns.example"),
+                ("vlmain", "9.9.9.9", "other.example"), (("wan", "eth3"), *self.key[1:])]
+        connections = [Mock() for _ in keys]
+        for k, conn in zip(keys, connections):
+            self.assertTrue(self.pool._keep(k, conn))
+        with patch.object(wire, "_doh_connect", side_effect=AssertionError), \
+                patch.object(wire, "_doh_exchange", return_value=(b"answer", True)) as exchange:
+            for k, conn in zip(keys, connections):
+                self.assertEqual(self.pool.query(*k, b"query", time.monotonic() + 2), b"answer")
+                self.assertIs(exchange.call_args.args[0], conn)
+        self.assertEqual(self.pool.reused, 5)
+        self.assertEqual(self.pool.parallel_reused, 0)
+        self.assertFalse(self.pool.in_flight)
+
+    def test_warming_keeps_live_spares_without_extra_handshakes_or_dns_queries(self):
+        conns = [Mock() for _ in range(4)]
+        with patch.object(wire, "_idle_open", return_value=True), \
+                patch.object(wire, "_doh_exchange", side_effect=AssertionError), \
+                patch.object(wire, "_doh_connect", side_effect=conns) as dial:
+            for i, t in enumerate((1, 9, 17, 25)):
+                with patch.object(wire, "time") as clock:
+                    clock.monotonic.return_value = t
+                    self.pool.warm(*self.key)
+                    self.pool.warm(*self.key)
+                    clock.monotonic.return_value = t + 6
+                    self.pool.warm(*self.key)
+                    self.assertEqual(dial.call_count, i + 1)
+                    self.assertEqual(self.pool.status()["doh_idle"], min(3, i + 1))
+        conns[0].close.assert_called_once_with()
+        for conn in conns[1:]:
+            conn.close.assert_not_called()
+
+    def test_slow_warm_never_displaces_foreground_or_crosses_route_change(self):
+        for close in (False, True):
+            with self.subTest(close=close):
+                pool = wire.DoHPool()
+                self.addCleanup(pool.close)
+                warm, latest = Mock(), Mock()
+                def dial(*_):
+                    if close:
+                        pool.close()
+                    else:
+                        self.assertTrue(pool._keep(self.key, latest))
+                    return warm
+                with patch.object(wire, "_doh_connect", side_effect=dial):
+                    pool.warm(*self.key)
+                warm.close.assert_called_once_with()
+                latest.close.assert_not_called()
+                self.assertEqual(pool.status()["doh_idle"], 0 if close else 1)
+                self.assertEqual(pool.preconnected, 0)
+
+    def test_expired_closed_and_in_use_connections_are_never_shared(self):
+        expired, eof, ready = Mock(), Mock(), Mock()
+        with patch.object(wire, "time") as clock:
+            clock.monotonic.return_value = 10
+            self.pool._keep(self.key, expired)
+            clock.monotonic.return_value = 30
+            self.pool._keep(self.key, ready)
+            self.pool._keep(self.key, eof)
+            clock.monotonic.return_value = 10 + wire.DOH_IDLE
+            def during_request(conn, *_args, **kwargs):
+                self.assertIs(conn, ready)
+                self.assertEqual(self.pool.status()["doh_idle"], 0)
+                self.assertEqual(self.pool.in_flight[self.key], 1)
+                self.pool.close()  # A route change must discard the returned socket.
+                return b"answer", True
+            with patch.object(wire, "_idle_open", side_effect=lambda c: c is ready), \
+                    patch.object(wire, "_doh_exchange", side_effect=during_request), \
+                    patch.object(wire, "_doh_connect", side_effect=AssertionError):
+                self.pool.query(*self.key, b"query", clock.monotonic() + 2)
+                with self.assertRaises(OSError):
+                    self.pool.query(*self.key, b"query", clock.monotonic() + 2)
+        for conn in (expired, eof, ready):
+            conn.close.assert_called_once_with()
+        self.assertFalse(self.pool.in_flight)
+        self.assertFalse(self.pool.idle)
+
+    def test_lost_route_discards_in_flight_answer_without_learning(self):
+        learner = Mock()
+        manager = dns.Manager(learn=learner)
+        manager.settings = wire.normalize({"router": True})
+        manager.active = "vlmain"
+        def exchange(*args, **kwargs):
+            manager.doh.close()
+            manager.doh = wire.DoHPool()
+            return response(query())
+        with patch.object(wire, "query_upstream", side_effect=exchange) as network:
+            reply = manager.answer(query(), "lo", "127.0.0.1")
+        self.assertEqual(reply[3] & 15, 2)
+        network.assert_called_once()
+        learner.assert_not_called()
+
+
 class Transport(unittest.TestCase):
     def test_udp_truncation_uses_tcp_same_tun(self):
         msg = query()
@@ -302,6 +445,7 @@ class Transport(unittest.TestCase):
             ctx.load_cert_chain(cert, key)
             client = ssl.create_default_context(cafile=str(cert))
             peer_ports = []
+            parallel = threading.Barrier(3, timeout=5)
 
             class HTTPS(http.server.BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
@@ -326,7 +470,12 @@ class Transport(unittest.TestCase):
                         return
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
                     peer_ports.append(self.client_address[1])
-                    out = response(raw)
+                    if wire.question(raw)[0][0][0] in (b"burst", b"translate"):
+                        parallel.wait()  # All three requests must own distinct live TLS sockets.
+                    if wire.question(raw)[0][0][0] == b"translate" and wire.question(raw)[0][1] != 1:
+                        out = raw[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 0) + raw[12:]
+                    else:
+                        out = response(raw)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/dns-message")
                     self.send_header("Content-Length", str(len(out)))
@@ -370,13 +519,15 @@ class Transport(unittest.TestCase):
                                     self.assertEqual(sockets.call_count, calls + 1)
                                     self.assertEqual(pool.preconnected, 1)
                                     pool_key = ("vlbackup", "9.9.9.9", "dns.example")
-                                    _, older = pool.idle[pool_key]
-                                    pool.idle[pool_key] = (time.monotonic() + wire.DOH_IDLE - wire.DOH_REFRESH - 1, older)
+                                    _, older = pool.idle[pool_key][-1]
+                                    pool.idle[pool_key][-1] = (time.monotonic() + wire.DOH_IDLE - wire.DOH_REFRESH - 1, older)
                                     pool.next_warm = 0
                                     pool.warm(*pool_key)
                                     self.assertEqual(peer_ports, before)
-                                    self.assertIsNot(older, pool.idle[pool_key][1])
-                                    self.assertEqual(older.fileno(), -1)
+                                    self.assertIsNot(older, pool.idle[pool_key][-1][1])
+                                    self.assertEqual(len(pool.idle[pool_key]), 2)
+                                    self.assertGreaterEqual(older.fileno(), 0)
+                                    pool.idle[pool_key][0] = (time.monotonic() - 1, older)
                                     self.assertEqual(pool.preconnected, 2)
                                     for name in ("first.example", "retire.example", "retry.example", "after.example"):
                                         q = query(name)
@@ -387,6 +538,34 @@ class Transport(unittest.TestCase):
                                     self.assertNotEqual(retired, retry)
                                     self.assertEqual(retry, after)
                                     self.assertEqual(pool.reused, 3)
+                                    self.assertEqual(older.fileno(), -1)
+                                    with ThreadPoolExecutor(3) as executor:
+                                        for wave in range(2):
+                                            queries = [query("burst.example", ident=struct.pack("!H", typ), qtype=typ)
+                                                       for typ in (1, 28, 65)]
+                                            results = [executor.submit(wire.query_upstream, *pool_key, q,
+                                                                       "doh", 7, doh_pool=pool) for q in queries]
+                                            self.assertEqual([r.result() for r in results], [response(q) for q in queries])
+                                            if not wave:
+                                                opened = sockets.call_count
+                                                ports = set(peer_ports[-3:])
+                                                self.assertEqual(len(ports), 3)
+                                            else:
+                                                self.assertEqual(set(peer_ports[-3:]), ports)
+                                                self.assertEqual(sockets.call_count, opened)
+                                    self.assertEqual(pool.status(), {"doh_idle": 3, "doh_reused": 7,
+                                                                     "doh_parallel_reused": 2, "doh_preconnected": 2})
+                                    opened = sockets.call_count
+                                    with patch.object(diagnostics, "_doh_target", return_value=(pool_key, 4, 17)):
+                                        report = diagnostics.doh_test()
+                                    self.assertTrue(report["ok"], report)
+                                    self.assertEqual(report["active"], "vlbackup")
+                                    self.assertEqual([x["reused"] for x in report["rounds"]], [1, 3, 3])
+                                    self.assertEqual(sockets.call_count, opened + 3)
+                                    self.assertEqual(len(set(peer_ports[-9:])), 3)
+                                    for row in report["rounds"]:
+                                        self.assertEqual(row["max_ms"], max(row["samples"].values()))
+                                        self.assertEqual(set(row["samples"]), {"A", "AAAA", "HTTPS"})
                                 finally:
                                     pool.close()
                                 with self.assertRaises(OSError):

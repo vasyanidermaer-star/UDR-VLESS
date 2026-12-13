@@ -12,7 +12,7 @@ from . import bench, bulkcheck, chain, config, diagnostics, probes, profile_cont
 
 SOCKET = "network-tools.sock"
 FIELDS = {
-    "selftest": set(),
+    "selftest": set(), "dns-test": set(),
     "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
     "ping": {"profile", "role"}, "bulk": set(),
@@ -67,6 +67,8 @@ def execute(action, fields, progress, base):
         if action == "switch-check":
             return switch_trial.preview(fields["profile"])
         return switch_trial.run(fields["profile"], fields["ticket"], progress)
+    if action == "dns-test":
+        return diagnostics.doh_test()
     if action == "selftest":
         from . import inspection
         return inspection.panel_report()

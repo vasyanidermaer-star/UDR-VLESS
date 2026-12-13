@@ -1,6 +1,16 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "UDR отправит три серии параллельных DNS-запросов к translate.google.com через активный VLESS и основной DoH-сервер. A, AAAA и HTTPS — типы DNS-записей. Время серии равно самому долгому запросу. Замер использует отдельные соединения.": "The UDR sends three sets of parallel DNS queries for translate.google.com through the active VLESS tunnel to the primary DoH resolver. A, AAAA and HTTPS are DNS record types. Each round shows the longest query time. This test uses its own connections.",
+    "Готовые соединения ·": "Reused connections ·",
+    "Получены все ответы.": "All queries succeeded.",
+    "Проверить DoH": "Test DoH",
+    "Проверяю DoH…": "Testing DoH…",
+    "Серия": "Round",
+    "Часть запросов завершилась ошибкой.": "Some queries failed.",
+    "· DoH · запросов по готовому TLS": "· DoH · requests over reused TLS",
+    "· из них параллельно": "· including concurrent requests",
+    "· свободных соединений": "· idle connections",
     "UDR проверит HTTPS через каждый выбранный узел с шифрованием. Если любой из них не пройдёт проверку, профиль останется прежним. При замене активного канала соединения могут прерваться. Изменение серверов отменит ручной выбор и разрешение аварийного WAN.": "The UDR checks HTTPS through each selected encrypted node. If any check fails, the profile stays unchanged. Replacing an active node may interrupt connections. Changing servers clears the manual selection and emergency WAN permission.",
     "» без проверки HTTPS? Соединения могут прерваться.": "” without checking HTTPS? Connections may be interrupted.",
     "Проверить HTTPS через VLESS перед сохранением": "Verify HTTPS through VLESS before saving",
@@ -1318,6 +1328,9 @@ UI = {
 }
 
 MESSAGES = {
+    "Дождитесь включения DoH, активного канала и подтверждения Kill Switch.": "Wait for DoH, an active channel, and verified Kill Switch protection.",
+    "Во время проверки DoH канал или настройки изменились. Повторите замер.": "The channel or settings changed during the DoH test. Run the test again.",
+    "Не удалось запустить параллельную проверку DoH.": "Could not start the parallel DoH test.",
     "Основной узел не прошёл проверку HTTPS. Профиль не изменён.": "The main node failed the HTTPS check. The profile was left unchanged.",
     "Резервный узел не прошёл проверку HTTPS. Профиль не изменён.": "The backup node failed the HTTPS check. The profile was left unchanged.",
     "Этот IPv4 уже занят другим каналом профиля. Выберите другой узел.": "This IPv4 address is already in use by another channel in the profile. Select a different node.",

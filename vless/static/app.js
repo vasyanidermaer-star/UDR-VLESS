@@ -175,6 +175,8 @@ function dnsValue() {
   return values;
 }
 function dnsButtons() {
+  const box = el("doh-test");
+  el("doh-run").disabled = occupied() || dnsDirty || box.hidden || !box.dataset.binding;
   el("dns-fields").disabled = occupied() || !dnsSaved;
   el("dns-reload").disabled = el("dns-fields").disabled;
   if (!dnsDirty) el("dns-reload").hidden = true;
@@ -187,6 +189,7 @@ function showDNS(data) {
   const d = data.dns, state = data.dns_status;
   const configured = Boolean(data.rail && data.main?.host && (data.single || data.backup?.host) && d);
   el("dns-config").hidden = !configured;
+  showDoHTest(data);
   if (!configured) return;
   if (!dnsDirty || sameSection(dnsSaved, d)) dnsTag = data.etag;
   if (!dnsDirty) {
@@ -203,6 +206,11 @@ function showDNS(data) {
     "DNS: " + (state.active || "нет активного канала") +
     " · интерфейсы: " + (state.listeners?.join(", ") || "—") +
     " · запросов: " + (state.requests ?? 0) + " · ошибок: " + (state.failed ?? 0);
+  if (!state?.error && data.running && d.mode === "doh" && (d.router || d.intercept && d.intercept_target === "proxy") &&
+      Number.isInteger(state?.doh_parallel_reused)) {
+    status.textContent += " · DoH · запросов по готовому TLS " + state.doh_reused +
+      " · из них параллельно " + state.doh_parallel_reused + " · свободных соединений " + state.doh_idle;
+  }
 }
 function tuningValue(key) { const field = el(tuningIds[key]); return key === "preferred" ? field.value : field.valueAsNumber; }
 function tuningResult(text, ok = null) { el("tuning-result").textContent = text; el("tuning-result").dataset.ok = ok; }
@@ -1263,6 +1271,7 @@ function signedOut() {
   el("transfer-target").options.length = 2; resetTransfer();
   switchPreview = null; el("switch-password").value = ""; el("switch-preview").hidden = true; el("switch-route").textContent = "";
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
+  clearDoHTest(); el("doh-test").dataset.binding = ""; el("doh-test").hidden = true;
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
   el("controller-panel").open=false; el("controller-status").textContent=el("label-result").textContent="";
@@ -4760,7 +4769,56 @@ el("rt-check").onclick=async()=>{
     out.textContent=d.domain+" · "+(d.active||"нет активного канала")+"\n"+(rows.join("\n")||"DNS не вернул IPv4")+"\n"+d.note;
   }catch(e){out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };
+function clearDoHTest() {
+  el("doh-rounds").replaceChildren();
+  el("doh-message").textContent = "";
+  el("doh-message").dataset.ok = "";
+}
+
+function showDoHTest(data) {
+  const box = el("doh-test");
+  const ready = data?.running && data.kill_switch === true && !data.dns_status?.error &&
+    data?.dns_status?.active && data.dns_status.active === data.active;
+  const d = data.dns;
+  box.hidden = !d || d.mode !== "doh" || !(d.router || d.intercept && d.intercept_target === "proxy");
+  const binding = ready && !box.hidden ? [data.active, data.etag].join("/") : "";
+  if (binding !== box.dataset.binding) clearDoHTest();
+  box.dataset.binding = binding;
+}
+
+el("doh-run").onclick = async () => {
+  dnsButtons();
+  if (el("doh-run").disabled) return;
+  const session = token, binding = el("doh-test").dataset.binding;
+  const output = el("doh-message");
+  sequence++; clearTimeout(timer); busy = el("logout").disabled = true; buttons();
+  clearDoHTest();
+  output.textContent = "Проверяю DoH…";
+  try {
+    const data = await api("dns/test", {});
+    if (!data || !session || session !== token || binding !== el("doh-test").dataset.binding) return;
+    const ms = value => Number.isFinite(value) ? value + " мс" : "—";
+    const cards = data.rounds.map((row, i) => {
+      const card = document.createElement("div");
+      const title = document.createElement("b"), detail = document.createElement("span");
+      const used = document.createElement("span");
+      title.textContent = "Серия " + (i + 1) + " · " + ms(row.max_ms);
+      detail.textContent = ["A","AAAA","HTTPS"].map(k => k + " " + ms(row.samples[k])).join(" · ");
+      used.textContent = "Готовые соединения · " + row.reused + " / 3";
+      card.append(title, detail, used);
+      return card;
+    });
+    el("doh-rounds").replaceChildren(...cards);
+    output.dataset.ok = String(data.ok);
+    output.textContent = data.active + " · " + new Date(data.time*1000).toLocaleTimeString(locale) + " · " +
+      (data.ok ? "Получены все ответы." : "Часть запросов завершилась ошибкой.");
+  } catch (e) {
+    if (session === token) {output.dataset.ok = "false"; output.textContent = e.message;}
+  } finally {busy = el("logout").disabled = false; buttons(); if (token) refresh();}
+};
+
 el("dns-config").oninput = () => {
+  clearDoHTest();
   if (!dnsSaved) return;
   const value = dnsValue();
   dnsDirty = [...dnsBools,...dnsStrings].some(k => value[k] !== dnsSaved[k]);
