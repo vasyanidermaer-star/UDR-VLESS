@@ -27,9 +27,18 @@ class NetworkToolsTest(unittest.TestCase):
         self.addCleanup(stop.set)
         self.path = self.root / tools.SOCKET
         until = time.monotonic() + 2
-        while not self.path.exists() and time.monotonic() < until:
-            time.sleep(.01)
-        self.assertTrue(self.path.is_socket())
+        # bind() publishes the path before listen() accepts connections.
+        while time.monotonic() < until:
+            with socket.socket(socket.AF_UNIX) as ready:
+                ready.settimeout(1)
+                try:
+                    ready.connect(str(self.path))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    time.sleep(.01)
+                    continue
+                break
+        else:
+            self.fail("The network tools controller did not begin accepting connections.")
 
     def request(self, action, fields, progress=lambda m: None):
         return tools.request(action, fields, progress, runtime=self.root)
