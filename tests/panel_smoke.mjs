@@ -139,7 +139,8 @@ const server = createServer((req, res) => {
         readiness = {ok:false, kind:"selftest", result:{passed:10, unknown:1, count:1,
           findings:[{profile:"1",role:"backup",reason:"<img>",command:"udr-vless probe backup --profile 1"}],
           profiles:{"1":{binding:true, route:true, blackhole:true, guard_ipv4:true, guard_ipv6:true,
-            channels:{backup:{https_ms:123, udp_dns:true, doh:false, external_ip:true, mtu_ok:true}}}}}};
+            channels:{backup:{https_ms:123, https_total_ms:2123, failed_stages:["tls_certificate"],
+                              udp_dns:true, doh:false, external_ip:true, mtu_ok:true}}}}}};
       } else {
         assert.deepEqual(JSON.parse(body), {kind:"switch-check", profile:"primary"});
         readiness = {ok:true, kind:"switch-check", profile:"primary", confirmation:"a".repeat(32),
@@ -328,6 +329,12 @@ async function verify({call, ev, errors}) {
     await click("#tool-start");
     await wait(() => ev("el('tool-result').textContent.includes('udr-vless probe backup --profile 1')"), "first issue");
     assert.ok(await ev("el('tool-result').textContent.includes('DoH ×') && !el('tool-result').querySelector('img')"));
+    assert.ok(await ev("el('tool-result').textContent.includes('2123') && el('tool-result').textContent.includes('TLS')"));
+    assert.ok(await ev("probeSummary({samples:20,failed:0,loss_pct:0,fallback_stages:{tls_handshake:2}," +
+      "fallbacks:2,last_fallback:true,last_total_ms:2312}).includes('TLS × 2')"));
+    assert.ok(await ev("timingDetail({https_ms:null,failed_stages:['tcp_connect','http_status']," +
+      "https_total_ms:2500}).includes('2500')"));
+    assert.equal(await ev("timingDetail({https_ms:123})"),"");
     readiness = null;
     assert.deepEqual(writes.splice(0), ["/api/tools/start","/api/tools/start"]);
     await click("#domain-routes");

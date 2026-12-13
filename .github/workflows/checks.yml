@@ -73,6 +73,12 @@ jobs:
           )
           /usr/bin/python3 -B tests/fail2ban_integration.py "$fixture/package"
 
+      - name: Separate delegated memory limits for two Xray TUN clients
+        run: |
+          sudo -n systemd-run --quiet --pipe --collect --wait --unit=udr-vless-cgroup-test-$$.service \
+            -p Delegate=memory -p DelegateSubgroup=supervisor -p OOMPolicy=continue -p NoNewPrivileges=yes \
+            -p PrivateTmp=yes -p PrivateNetwork=yes -p RuntimeMaxSec=55 -p Environment=UDR_XRAY_MEMORY_MIB=192 \
+            -p Environment=GOMEMLIMIT=128MiB /usr/bin/python3 -IB "$PWD/tests/xray_cgroup.py" "$RUNNER_TEMP/xray"
       - name: Managed Xray REALITY trial, key rotation and rollback
         run: sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/vps_trial.py
 
@@ -87,7 +93,7 @@ jobs:
 
       - name: Upgrade and rollback with preserved credentials and browser sessions
         run: |
-          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d 3b2b265ec9d8923c7426f84edd64a0b0d216b09f 051299907875a199798e5239f92285745e193b5a a57375c4071bfa6861592843eed1b53976253cb0; do
+          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d 3b2b265ec9d8923c7426f84edd64a0b0d216b09f 051299907875a199798e5239f92285745e193b5a a57375c4071bfa6861592843eed1b53976253cb0 0a6e7a3e2f1757c7296ddc03a19af044c50e9aea; do
             git fetch --depth=1 origin "$old"
             export OLD_KIT="$RUNNER_TEMP/old-$old"
             mkdir "$OLD_KIT"

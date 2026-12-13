@@ -29,11 +29,12 @@ class TestMetrics(unittest.TestCase):
             state = {
                 "generation": registry.stat().st_mtime_ns, "stamp": now,
                 "active": "vlr1b", "latency": {"vlr1m": float("inf"), "vlr1b": 125},
-                "quality": {"vlr1b": {"samples": 20, "failed": 3, "loss_pct": 15}},
+                "quality": {"vlr1b": {"samples": 20, "failed": 3, "loss_pct": 15, "last_total_ms": 2125}},
                 "failure_streak": {"vlr1m": 3, "vlr1b": 0},
                 "mtu_actual": {"vlr1b": 1300}, "url": "private-link",
                 "telemetry": {"cpu": 22.5, "memory": {"total": 1024, "used": 512},
-                              "channels": {"vlr1b": {"rx_bytes": 1000, "cpu": 150, "rss": 1024},
+                              "channels": {"vlr1b": {"rx_bytes": 1000, "cpu": 150, "rss": 1024,
+                                            "memory_limit_bytes": 201326592, "memory_current_bytes": 2000, "oom_kills": 2},
                                            "vlmain": {"rx_bytes": 999999}}},
             }
             config.save(run / "profile-1" / "state.json", state)
@@ -53,7 +54,15 @@ class TestMetrics(unittest.TestCase):
             self.assertEqual(rows["1"]["channels"]["backup"]["probe_loss_ratio"], 0.15)
             self.assertEqual(rows["1"]["channels"]["backup"]["probe_samples"], 20)
             self.assertEqual(rows["1"]["channels"]["backup"]["latency_seconds"], 0.125)
+            self.assertEqual(rows["1"]["channels"]["backup"]["probe_duration_seconds"], 2.125)
+            self.assertIsNone(rows["2"]["channels"]["main"]["probe_duration_seconds"])
+            self.assertIn('udr_vless_channel_probe_duration_seconds{profile="1",role="backup"} 2.125',
+                          metrics.prometheus(result))
             self.assertEqual(rows["1"]["channels"]["backup"]["cpu_ratio"], 1.5)
+            self.assertEqual(rows["1"]["channels"]["backup"]["memory_current_bytes"], 2000)
+            self.assertEqual(rows["1"]["channels"]["backup"]["memory_limit_bytes"], 201326592)
+            self.assertIn('udr_vless_channel_oom_kills_total{profile="1",role="backup"} 2', metrics.prometheus(result))
+            self.assertIsNone(rows["2"]["channels"]["main"]["memory_limit_bytes"])
             self.assertIsNone(rows["1"]["channels"]["main"]["latency_seconds"])
             self.assertEqual(result["host"]["cpu_ratio"], 0.225)
             self.assertNotIn("private-link", json.dumps(result, allow_nan=False))

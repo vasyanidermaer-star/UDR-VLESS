@@ -3,6 +3,7 @@ import os
 import shutil
 import time
 from pathlib import Path
+from . import xray_worker
 from .config import NAMES
 
 
@@ -104,6 +105,7 @@ class Sampler:
                                tx_bps=round(8 * (net[2] - before[2]) / elapsed))
             if proc:
                 row["rss"] = proc[2]
+                row.update(safe(xray_worker.usage, n, pids[n]) or {})
                 before = old[3].get(n) if old else None
                 if before and elapsed > 0 and proc[0] == before[0] and proc[1] >= before[1]:
                     row["cpu"] = round(100 * (proc[1] - before[1]) / elapsed, 1)

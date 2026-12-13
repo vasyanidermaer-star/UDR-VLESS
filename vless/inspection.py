@@ -3,7 +3,7 @@ import shutil
 import stat
 from concurrent.futures import ThreadPoolExecutor
 
-from . import bench, chain, config, diagnostics, monitor, reports, selftest
+from . import bench, chain, config, diagnostics, reports, selftest
 
 
 def private_state(base):
@@ -49,7 +49,7 @@ def _live(pair):
     try:
         name = chain.device(slot, role)
         before, _ = bench.snapshot(name)
-        ms, stages = monitor.probe_result(name)
+        probe = diagnostics.probe_details(name)
         dns = diagnostics.safe(diagnostics.dns_probe, name) is True
         doh = diagnostics.safe(diagnostics.doh_probe, name) is True
         address = diagnostics.safe(diagnostics.external_ip, name)
@@ -58,8 +58,7 @@ def _live(pair):
             raise ValueError
         saved = chain.mtu_for(cfg, role)
         actual = state.get("mtu_actual", {}).get(name)
-        return dict(https_ms=ms, udp_dns=dns, doh=doh, external_ip=bool(address), mtu_ok=saved == actual,
-                    failed_stages=[stage for stage in stages if stage in selftest.STAGES][:2])
+        return dict(**probe, udp_dns=dns, doh=doh, external_ip=bool(address), mtu_ok=saved == actual)
     except (OSError, ValueError, RuntimeError):
         return {"error": "channel_state"}
 
@@ -216,9 +215,8 @@ def panel_report():
             if role not in chain.ROLES:
                 continue
             live = channel.get("live") or {}
-            ms = live.get("https_ms")
             tests["channels"][role] = dict(
-                https_ms=ms if type(ms) is int and 0 <= ms < 2**64 else None,
+                **diagnostics.probe_fields(live),
                 **{key: live.get(key) is True for key in ("udp_dns", "doh", "external_ip", "mtu_ok")})
         result[slot] = tests
     findings = report["findings"]
@@ -241,6 +239,14 @@ def explain(report):
                 continue
             ms = live.get("https_ms")
             parts = [slot + "/" + role, "HTTPS " + (str(ms) + " мс" if ms is not None else "—")]
+            timing = diagnostics.probe_fields(live)
+            if timing["failed_stages"]:
+                if timing["https_total_ms"] is not None:
+                    parts.append(f'всего {timing["https_total_ms"]} мс')
+                for i, stage in enumerate(timing["failed_stages"], 1):
+                    parts.append(f"цель {i} · сбой · {selftest.STAGES[stage]}")
+                if ms is not None:
+                    parts.append("ответила вторая цель")
             for key, label in (("udp_dns", "UDP DNS"), ("doh", "DoH"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
                 parts.append(label + (" OK" if live.get(key) else " —"))
             lines.append(" · ".join(parts))

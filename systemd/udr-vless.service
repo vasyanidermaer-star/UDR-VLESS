@@ -21,6 +21,11 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 LimitCORE=0
 Environment=GOMEMLIMIT=128MiB
+# When the unified memory controller is available, isolate each client Xray.
+Delegate=memory
+DelegateSubgroup=supervisor
+OOMPolicy=continue
+Environment=UDR_XRAY_MEMORY_MIB=192
 
 [Install]
 WantedBy=multi-user.target

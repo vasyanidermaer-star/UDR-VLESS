@@ -14,7 +14,7 @@ class Checks(unittest.TestCase):
         self.windows = {key: monitor.ProbeWindow() for key in (MAIN, BACKUP)}
         self.tunnels = {key: Mock() for key in self.windows}
         for tunnel in self.tunnels.values():
-            tunnel.measure.return_value = (124, [])
+            tunnel.measure.return_value = (124, [], 124)
         self.pool = monitor.ThreadPoolExecutor(max_workers=2)
         self.addCleanup(self.pool.shutdown)
 
@@ -31,6 +31,7 @@ class Checks(unittest.TestCase):
             self.assertEqual((values[MAIN], failures[MAIN]), (124, []))
         data = self.windows[MAIN].details(55, "rx")
         self.assertEqual((data["samples"], data["skipped"], data["age_seconds"]), (1, 11, 55))
+        self.assertEqual(data["last_total_ms"], 124)
         self.assertEqual(self.tunnels[MAIN].measure.call_count, 1)
         self.assertEqual(self.tunnels[BACKUP].measure.call_count, 12)
         self.assertIn(MAIN, self.cycle(60, 1000000, 650)[2])
@@ -50,15 +51,23 @@ class Checks(unittest.TestCase):
         self.assertIn(MAIN, self.cycle(70, 260000, 201, max_age=10)[2])
 
     def test_failed_checks_are_not_cached_and_fallback_is_distinct(self):
-        self.tunnels[MAIN].measure.return_value = None, ["tls_handshake", "tcp_connect"]
+        self.tunnels[MAIN].measure.return_value = None, ["tls_handshake", "tcp_connect"], 4000
         for i in range(3):
             values, _, jobs = self.cycle(i*5, 64000 * (i+1), 50 * (i+1))
             self.assertIsNone(values[MAIN])
             self.assertIn(MAIN, jobs)
-        self.tunnels[MAIN].measure.return_value = 240, ["tcp_connect"]
+        self.tunnels[MAIN].measure.return_value = 240, ["tcp_connect"], 2240
         self.assertIn(MAIN, self.cycle(15, 256000, 200)[2])
         details = self.windows[MAIN].details(15, "https")
         self.assertEqual((details["failed"], details["fallbacks"]), (3, 1))
+        self.assertEqual(details["fallback_stages"], {"tcp_connect": 1})
+        self.assertEqual(details["last_total_ms"], 2240)
+        self.assertTrue(details["last_fallback"])
+        self.assertEqual(self.windows[MAIN].observed_ms, 240)
+        expired = self.windows[MAIN].details(136, "backoff")
+        self.assertIsNone(expired["last_total_ms"])
+        self.assertFalse(expired["last_fallback"])
+        self.assertEqual(expired["fallback_stages"], {})
         self.assertEqual(details["stages"], {"tls_handshake": 3, "tcp_connect": 3})
         self.assertEqual(self.windows[MAIN].details(136, "backoff")["stages"], {})
 

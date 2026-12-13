@@ -257,7 +257,7 @@ class ChainRouting(unittest.TestCase):
         tunnels = {name: Mock() for name in names}
         windows = {name: monitor.ProbeWindow() for name in names}
         for name in names:
-            tunnels[name].measure.return_value = (410 if name == names[-1] else None, [])
+            tunnels[name].measure.return_value = (410 if name == names[-1] else None, [], 410)
             windows[name].retry_at = 100
         with ThreadPoolExecutor(max_workers=4) as pool:
             latency, _, measured = monitor.measure_pair(pool, tunnels, dict.fromkeys(names), windows, names[0], 5)

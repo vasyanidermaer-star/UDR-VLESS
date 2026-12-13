@@ -43,7 +43,8 @@ class ToolScope(unittest.TestCase):
 
     def test_dashboard_report_projects_only_known_fields_and_limits_response(self):
         from vless import localization, profile_control
-        checks = dict(https_ms=333, udp_dns=True, doh=False, mtu_ok=True, external_ip=True, address="private")
+        checks = dict(https_ms=333, https_total_ms=2333, failed_stages=["tls_certificate", "private", "private"],
+                      udp_dns=True, doh=False, mtu_ok=True, external_ip=True, address="private")
         row = dict(enabled=True, active="main", selected_route=True, effective_route=True, binding=True,
                    blackhole=True, guard_ipv4=True, guard_ipv6=True, host="private",
                    diagnosis=dict(channels={role: dict(live=checks) for role in (*chain.ROLES, "private")}))
@@ -56,6 +57,9 @@ class ToolScope(unittest.TestCase):
         self.assertNotIn("private", json.dumps(result))
         self.assertEqual(len(result["profiles"]), len(chain.SLOTS))
         self.assertEqual(len(result["profiles"]["primary"]["channels"]), len(chain.ROLES))
+        sample = result["profiles"]["primary"]["channels"]["main"]
+        self.assertEqual((sample["https_ms"], sample["https_total_ms"], sample["failed_stages"]),
+                         (333, 2333, ["tls_certificate"]))
         self.assertLess(len(profile_control._line({"result":result})), profile_control.LIMIT)
         self.assertEqual([result["count"], len(result["findings"]), result["passed"], result["unknown"]],
                          [300, 12, 1, 1])
@@ -148,8 +152,14 @@ class ToolScope(unittest.TestCase):
 
     def test_ping_reports_https_failures_and_never_switches(self):
         with patch.object(bench, "snapshot", return_value=((1, 2, 3), 0)), \
-                patch.object(monitor, "probe", side_effect=[120, None, 100]) as probe:
+                patch.object(monitor, "timed_probe", side_effect=[
+                    (120, [], 120), (None, ["tls_handshake", "tcp_connect"], 4000),
+                    (100, ["http_status"], 110)]) as probe:
             value = probes.ping("extra1", "1")
+            self.assertEqual(value["samples_total_ms"], [120, 4000, 110])
+            self.assertEqual(value["median_total_ms"], 120)
+            self.assertEqual(value["failed_stages"], [[], ["tls_handshake", "tcp_connect"], ["http_status"]])
+            self.assertEqual(value["fallbacks"], 1)
             self.assertTrue(all(call.args == ("vlr1e1",) for call in probe.call_args_list))
         self.assertEqual((value["ok"], value["received"], value["median_ms"], value["failed_pct"]),
                          (False, 2, 110, 33.3))
@@ -181,6 +191,7 @@ class ToolScope(unittest.TestCase):
             result = probes.ping("wan", "1", 3)
             self.assertEqual(result["method"], "icmp")
             self.assertEqual(result["samples_ms"], [13.7, None, 13.7])
+            self.assertNotIn("samples_total_ms", result)
             self.assertFalse(result["ok"])
             self.assertEqual(run.call_args.args[0][-1], "1.1.1.1")
             tcp.assert_not_called()
@@ -221,14 +232,26 @@ class ToolScope(unittest.TestCase):
                     probes.translate("main", "1", 1)
             page.assert_called_once_with("vlr1m", "1.1.1.1")
 
+    def test_single_live_diagnosis_shows_failed_targets_without_extra_connections(self):
+        with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)), \
+                patch.object(monitor, "timed_probe", return_value=(None, ["tcp_connect", "http_status"], 2431)) as timed, \
+                patch.object(diagnostics, "external_ip", return_value="192.0.2.5"), \
+                patch.object(diagnostics, "doh_probe", return_value=True), \
+                patch.object(diagnostics, "dns_probe", return_value=True):
+            result = diagnostics.diagnose("extra1", "1")
+        timed.assert_called_once_with("vlr1e1")
+        self.assertIsNone(result["https_ms"])
+        self.assertEqual(result["https_total_ms"], 2431)
+        self.assertEqual(result["failed_stages"], ["tcp_connect", "http_status"])
+
     def test_full_report_hides_external_address_and_checks_process(self):
         with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)) as snap, \
-                patch.object(monitor, "probe_result", return_value=(321, ["tls_handshake", "secret"])), \
+                patch.object(monitor, "timed_probe", return_value=(321, ["tls_handshake", "secret"], 2321)), \
                 patch.object(diagnostics, "external_ip", return_value="192.0.2.5"), \
                 patch.object(diagnostics, "doh_probe", return_value=True), \
                 patch.object(diagnostics, "dns_probe", return_value=True):
             result = inspection._live(("1", "extra1"))
-            self.assertEqual(result, dict(https_ms=321, mtu_ok=True, udp_dns=True, doh=True,
+            self.assertEqual(result, dict(https_ms=321, https_total_ms=2321, mtu_ok=True, udp_dns=True, doh=True,
                                           failed_stages=["tls_handshake"], external_ip=True))
             self.assertNotIn("192.0.", json.dumps(result))
             snap.side_effect = [((1, 2, self.generation), 0), ((1, 3, self.generation), 0)]

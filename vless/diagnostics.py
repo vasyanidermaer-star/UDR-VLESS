@@ -9,7 +9,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import chain, bench, config, dnswire, monitor, profiles
+from . import chain, bench, config, dnswire, monitor, profiles, selftest
 
 CANDIDATES = (1280, 1380, 1400, 1420, 1500)
 
@@ -119,19 +119,37 @@ def safe(fn, *args):
         return None
 
 
+def probe_fields(sample):
+    """Allow only timings and known failure stages, in attempt order."""
+    def duration(key):
+        value = sample.get(key)
+        return value if type(value) is int and 0 <= value < 2**64 else None
+
+    stages = sample.get("failed_stages")
+    return dict(https_ms=duration("https_ms"), https_total_ms=duration("https_total_ms"),
+                failed_stages=[s for s in stages[:2] if isinstance(s, str) and s in selftest.STAGES]
+                if isinstance(stages, list) else [])
+
+
+def probe_details(name):
+    """Time the original probe including its optional second target. No extra traffic."""
+    ms, stages, elapsed = monitor.timed_probe(name)
+    return probe_fields(dict(https_ms=ms, https_total_ms=elapsed, failed_stages=stages))
+
+
 def diagnose(role, profile="primary"):
     name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        jobs = [pool.submit(safe, f, name) for f in (monitor.probe, dns_probe, doh_probe, external_ip)]
-        ms, dns, doh, ip = [job.result() for job in jobs]
+        jobs = [pool.submit(safe, f, name) for f in (probe_details, dns_probe, doh_probe, external_ip)]
+        probe, dns, doh, ip = [job.result() for job in jobs]
     if bench.snapshot(name)[0] != identity:
         raise ValueError("Туннель изменился во время диагностики.")
     cfg, state, generation, _ = channel(role, profile)
     if identity[2] != generation:
         raise ValueError("Туннель изменился во время диагностики.")
     mtu = state.get("mtu_actual", {}).get(name)
-    return dict(https_ms=ms, udp_dns=dns is True, doh=doh is True, external_ip=ip,
+    return dict(**(probe or probe_fields({})), udp_dns=dns is True, doh=doh is True, external_ip=ip,
                 mtu=mtu, mtu_ok=mtu == chain.mtu_for(cfg, role))
 
 

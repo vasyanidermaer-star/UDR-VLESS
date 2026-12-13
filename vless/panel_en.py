@@ -1,6 +1,14 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "· последняя проба целиком": "· last check in total",
+    "· сбой ·": "· failure ·",
+    "Медиана с учётом всех попыток ·": "Median including all attempts ·",
+    "Проба": "Check",
+    "всего": "total",
+    "ответила вторая цель": "second target responded",
+    "сертификат TLS": "TLS certificate",
+    "цель": "target",
     "Основной канал": "Main channel",
     "Показать ссылку черновика": "Show draft link",
     "Резервный канал": "Backup channel",

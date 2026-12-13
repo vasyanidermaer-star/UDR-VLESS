@@ -14,6 +14,18 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(diagnostics.recommend(rows, 1400), 1380)
         self.assertEqual(diagnostics.recommend(rows, 1460), 1460)
 
+    def test_timing_includes_first_failure_but_keeps_retry_latency(self):
+        with patch("vless.monitor.time.monotonic_ns", side_effect=[1000000000, 3224000000]), \
+                patch("vless.monitor.probe_result", return_value=(224, ["tls_handshake"])) as probe:
+            value = diagnostics.probe_details("vlmain")
+        probe.assert_called_once_with("vlmain")
+        self.assertEqual(value, dict(https_ms=224, https_total_ms=2224, failed_stages=["tls_handshake"]))
+
+    def test_timing_projection_only_accepts_bounded_fields(self):
+        for stages in ("private", [None, "private"], [{}, ["tls_handshake"]], None, ["private"] * 1000):
+            value = diagnostics.probe_fields(dict(https_ms=True, https_total_ms=-2, failed_stages=stages))
+            self.assertEqual(value, dict(https_ms=None, https_total_ms=None, failed_stages=[]))
+
     def test_diagnostics_detects_restart(self):
         with patch("vless.diagnostics.bench.snapshot", side_effect=[((1,), 0), ((2,), 0)]), \
              patch("vless.diagnostics.safe", return_value=None):
