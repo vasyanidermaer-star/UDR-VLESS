@@ -1,6 +1,7 @@
 """Disposable IPv6 LAN, real client/server VLESS, HTTPS and native WAN fallback trap."""
 from concurrent.futures import ThreadPoolExecutor
 import http.server
+import json
 import os
 from pathlib import Path
 import secrets
@@ -103,6 +104,9 @@ def scenario(root, lan):
 
     def test(expected, source="fd02:7::10"):
         observed = run("ip", "netns", "exec", lan, PY, SCRIPT, "client", source)
+        if observed != expected:
+            print("Router IPv6 routes", run("ip", "-6", "route", "show", "table", "all"), flush=True)
+            print("Router IPv6 filter", run("ip6tables", "-nvL", "FORWARD"), flush=True)
         assert observed == expected, (observed, expected, source)
 
     def change(mode):
@@ -193,6 +197,16 @@ def main():
             ip(space, "link", "set", name, "name", new)
             ip(space, "link", "set", new, "up")
             ip(space, "-6", "addr", "add", addr, "dev", new, "nodad")
+        # Deterministic two-host L2 fixture. IPv6 neighbour discovery on
+        # freshly created veth peers can outlast the closed-path deadline.
+        def neighbour(space, interface, other, remote, address):
+            info, = json.loads(ip(other, "-j", "link", "show", "dev", remote))
+            ip(space, "-6", "neigh", "replace", address.partition("/")[0], "dev", interface,
+               "lladdr", info["address"], "nud", "permanent")
+        neighbour(peer, "eth0", r, dev, router_ip)
+        neighbour(r, dev, peer, "eth0", host_ip)
+        if peer == lan:
+            neighbour(r, dev, peer, "eth0", "fd02:7::11")
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -202,7 +216,7 @@ def main():
                 spaces.append(space)
                 ip(space, "link", "set", "lo", "up")
                 run(*ns(space, "sysctl", "-qw", "net.ipv6.conf.all.disable_ipv6=0",
-                        "net.ipv6.conf.default.disable_ipv6=0"))
+                        "net.ipv6.conf.default.disable_ipv6=0", "net.ipv6.conf.default.accept_dad=0"))
             link("l", lan, "br7", "fd02:7::1/64", "fd02:7::10/64")
             link("w", srv, "wan6", "2001:db8:7::1/64", "2001:db8:7::2/64")
             ip(lan, "-6", "addr", "add", "fd02:7::11/64", "dev", "eth0", "nodad")
@@ -229,6 +243,10 @@ def main():
             echo = subprocess.Popen(ns(srv, PY, SCRIPT, "site", tmp), stdout=subprocess.PIPE, text=True)
             jobs.append(echo)
             assert select.select([echo.stdout], [], [], 5)[0] and echo.stdout.readline().strip() == "ready"
+            for source in ("fd02:7::11", "fd02:7::10"):
+                baseline = run(*ns(lan, PY, SCRIPT, "client", source))
+                assert baseline == "WAN", ("unfiltered baseline", baseline, source)
+            print("Initial IPv6 forwarding verified before starting the controller", flush=True)
             subprocess.run(ns(r, PY, SCRIPT, "scenario", tmp, lan), check=True, timeout=90)
         finally:
             for job in jobs:
