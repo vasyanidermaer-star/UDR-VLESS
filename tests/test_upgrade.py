@@ -26,8 +26,12 @@ class FakeServices:
     def __call__(self, *args, check=True):
         self.calls.append(args)
         action, name = args[0], args[-1]
-        if action == "is-active":
-            return self.active[name]
+        if action == "show":
+            unit = name.removesuffix(".service")
+            loaded = "loaded" if unit in self.active else "not-found"
+            active = "active" if self.active.get(unit) else "inactive"
+            return subprocess.CompletedProcess(args, 0,
+                stdout=f"LoadState={loaded}\nActiveState={active}\n".encode())
         if action == "stop":
             self.active[name] = False
         if action == "start":
@@ -98,7 +102,14 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.base/"operator-notes.txt").read_text(),"never delete unknown files")
 
     def test_successful_update_keeps_every_state_file_and_password(self):
+        from vless import web_sessions
+        auth = web._Auth(self.base)
+        _, cookie = auth.login("10.0.0.1", "admin", PASSWORD)
+        csrf = auth.session("10.0.0.1", cookie)
         backup=self.perform()
+        self.assertTrue(csrf)
+        self.assertEqual(web._Auth(self.base).session("10.0.0.1", cookie), csrf)
+        self.assertFalse(web_sessions.path(backup / "state").exists())
         self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.2\n")
         self.assert_state()
         self.assertEqual(upgrade.signature(backup/"state"),self.before)
@@ -125,15 +136,98 @@ class Upgrade(unittest.TestCase):
         (self.base/"web.auth").unlink()
         with self.assertRaisesRegex(ValueError,"web.auth"):
             self.perform()
+        self.assertFalse(any(call[0] == "stop" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
         self.assertFalse((self.base/"web.auth").exists())
         self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.1\n")
         self.assertEqual(self.services.active,{"udr-vless":True,"udr-vless-web":True})
+
+    def test_bad_staged_xray_cannot_interrupt_live_profiles(self):
+        with patch.object(upgrade, "service", self.services), \
+                patch.object(config, "check", side_effect=ValueError("Xray invalid")), \
+                self.assertRaisesRegex(ValueError, "Xray invalid"):
+            upgrade.install_update(self.base, self.stage, self.units)
+        self.assertTrue(all(call[0] == "show" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
+        self.assert_state()
+
+    def test_change_during_preflight_cannot_reach_stop(self):
+        original = upgrade.validate
+        def change(base, stage):
+            original(base, stage)
+            config.save(base / "config.json", dict(config.read(base / "config.json"), recover=555))
+        with patch.object(upgrade, "validate", side_effect=change), self.assertRaisesRegex(RuntimeError, "изменились"):
+            self.perform()
+        self.assertTrue(all(call[0] == "show" for call in self.services.calls))
+        self.assertEqual(config.read(self.base / "config.json")["recover"], 555)
+        self.assertFalse((self.base / "backups").exists())
+
+    def test_change_while_stopping_restarts_old_services_without_overwriting_edit(self):
+        original = self.services
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", "udr-vless"):
+                path = self.base / "config.json"
+                config.save(path, dict(config.read(path), recover=777))
+            return result
+        self.services = change
+        with self.assertRaisesRegex(RuntimeError, "изменились"):
+            self.perform()
+        self.assertEqual((self.base / "app" / "VERSION").read_text(), "1.5.1\n")
+        self.assertEqual(config.read(self.base / "config.json")["recover"], 777)
+        self.assertTrue(all(original.active.values()))
+        self.assertNotIn(("daemon-reload",), original.calls)
+
+    def test_cache_refresh_while_stopping_is_included_in_snapshot(self):
+        original = self.services
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args == ("stop", "udr-vless"):
+                config.save(self.base / "route-lists.json", {"key":"refresh", "nets":[]})
+            return result
+        self.services = change
+        backup = self.perform()
+        self.assertEqual(upgrade.signature(backup / "state"), upgrade.signature(self.base))
+        self.assertEqual(config.read(self.base / "route-lists.json")["key"], "refresh")
+        self.assertTrue(all(original.active.values()))
 
     def test_inactive_panel_stays_inactive_and_credentials_survive(self):
         self.services.active["udr-vless-web"]=False
         self.perform()
         self.assertFalse(self.services.active["udr-vless-web"])
         self.assert_state()
+
+    def test_missing_panel_is_installed_without_stopping_or_starting_it(self):
+        del self.services.active["udr-vless-web"]
+        (self.units/"udr-vless-web.service").unlink()
+        self.perform()
+        self.assertTrue((self.units/"udr-vless-web.service").is_file())
+        self.assertNotIn(("stop", "udr-vless-web"), self.services.calls)
+        self.assertNotIn(("start", "udr-vless-web"), self.services.calls)
+        self.assertTrue(self.services.active["udr-vless"])
+
+    def test_uncertain_state_aborts_before_any_stop(self):
+        loaded = b"LoadState=loaded\nActiveState=active\n"
+        for code, output in ((1, b""), (1, loaded), (3, b""), (4, b""),
+                             (0, b"ActiveState=inactive\n"),
+                             (0, b"LoadState=loaded\nActiveState=activating\n")):
+            with self.subTest(code=code, output=output):
+                responses = [subprocess.CompletedProcess([], 0, stdout=loaded),
+                             subprocess.CompletedProcess([], code, stdout=output)]
+                with patch("vless.upgrade.subprocess.run", side_effect=responses) as run:
+                    with self.assertRaisesRegex(RuntimeError, "udr-vless-web"):
+                        upgrade.install_update(self.base, self.stage, self.units)
+                    self.assertEqual([c.args[0][1] for c in run.call_args_list], ["show", "show"])
+                self.assertFalse((self.base / "backups").exists())
+
+    def test_foreign_unit_is_refused_before_any_stop(self):
+        target = self.units / "udr-vless-web.service"
+        target.write_text("custom")
+        with self.assertRaisesRegex(ValueError, "udr-vless-web"):
+            self.perform()
+        self.assertEqual(target.read_text(), "custom")
+        self.assertFalse(any(call[0] == "stop" for call in self.services.calls))
+        self.assertFalse((self.base / "backups").exists())
 
     def test_refuses_concurrent_config_edit(self):
         with (self.base/".config.lock").open("a") as lock:

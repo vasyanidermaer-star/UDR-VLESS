@@ -45,6 +45,21 @@ class Deployment(unittest.TestCase):
     def apply(self, **data):
         vps.provision(data, self.path, self.messages.append)
 
+    def test_single_vps_then_add_second(self):
+        with self.assertRaises(ValueError):
+            self.apply(single=True, main=SPEC, backup=BACKUP)
+        self.ssh.assert_not_called()
+        self.apply(single=True, main=SPEC)
+        self.ssh.assert_called_once()
+        self.check.assert_called_once()
+        entry = config.read(self.target)
+        self.assertTrue(entry["single"])
+        self.assertEqual(entry["ips"], [SPEC["ip"]])
+        self.assertFalse(entry["backup"])
+        self.apply(backup=dict(SPEC, host="192.0.2.22", ip="192.0.2.22"))
+        self.assertEqual(config.read(self.target)["ips"], [SPEC["ip"], "192.0.2.22"])
+        self.assertNotIn("single", config.read(self.target))
+
     def test_new_pair_both_remote(self):
         second = dict(SPEC, host="192.0.2.22", ip="192.0.2.22", user="operator", port=8443, password="")
         self.ssh.side_effect = [REPLY, dict(REPLY, uuid="22222222-2222-4333-8444-555555555555")]
@@ -57,6 +72,10 @@ class Deployment(unittest.TestCase):
         self.assertEqual(primary["pbk"], REPLY["public_key"])
         self.assertEqual(spare["port"], 8443)
         self.assertNotEqual(primary["uuid"], spare["uuid"])
+        from vless import fleet
+        registered = fleet.listing(self.path)
+        self.assertEqual({x["ip"] for x in registered["servers"]}, set(cfg["ips"]))
+        self.assertNotIn(SPEC["password"], (self.path / fleet.FILE).read_text())
         self.assertEqual(cfg["ips"], ["192.0.2.10", "192.0.2.22"])
         for key in ("password", "fingerprint"):
             self.assertNotIn(SPEC[key], json.dumps(cfg) + repr(self.messages))
@@ -88,6 +107,35 @@ class Deployment(unittest.TestCase):
         self.assertEqual(config.read(self.target)["backup"], BACKUP)
         self.ssh.assert_called_once()
         self.assertIn(b"def install(", self.ssh.call_args.args[-1])
+
+    def test_manual_backup_checked_before_primary_deployment(self):
+        original = self.target.read_bytes()
+        with patch("vless.config.check", side_effect=ValueError("Xray")) as check:
+            with self.assertRaisesRegex(ValueError, "Xray"):
+                self.apply(main=SPEC, backup=BACKUP)
+        self.assertEqual(set(check.call_args.args[1]), {"vlbackup"})
+        self.ssh.assert_not_called()
+        self.check.assert_not_called()
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_retained_domain_is_resolved_and_pinned_before_deployment(self):
+        domain = MAIN.replace("192.0.2.11", "main.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.11"):
+            config.update(domain, BACKUP, directory=self.path)
+        original = self.target.read_bytes()
+        for address in (SPEC["ip"], "127.0.0.1"):
+            with self.subTest(address=address), patch("vless.config.socket.gethostbyname", return_value=address):
+                with self.assertRaises(ValueError):
+                    self.apply(backup=SPEC)
+                self.ssh.assert_not_called()
+                self.assertEqual(self.target.read_bytes(), original)
+        # The old address is now free. DNS changes again during installation.
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.33") as lookup:
+            self.check.side_effect = lambda *_: setattr(lookup, "return_value", "192.0.2.11")
+            self.apply(backup=dict(SPEC, host="192.0.2.11", ip="192.0.2.11"))
+            lookup.assert_called_once_with("main.example.test")
+        self.assertEqual(config.read(self.target)["ips"], ["192.0.2.33", "192.0.2.11"])
+        self.ssh.assert_called_once()
 
     def test_second_server_error_and_secret_handling(self):
         config.update(MAIN, BACKUP, directory=self.path)

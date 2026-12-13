@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import socket
 import tempfile
 import time
 import unittest
@@ -52,6 +53,48 @@ class Configuration(unittest.TestCase):
         self.update(rollback=True)
         self.assertEqual(config.read(self.path)["backup"], BACKUP)
 
+    def test_quality_limit_defaults_to_off_and_survives_role_swap(self):
+        self.update(MAIN, BACKUP)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+        self.assertEqual(config.status(self.base, self.base)["loss_limit_pct"], 0)
+        self.update(latency_limit_ms=1000, loss_limit_pct=30)
+        for bad in (-1, 101, False, "25", 0.1):
+            with self.assertRaises(ValueError):
+                self.update(loss_limit_pct=bad)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.update(latency_limit_ms=-1)
+        self.assertEqual(before, self.path.read_bytes())
+        config.swap_roles(self.base)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 1000)
+        self.assertEqual(config.status(self.base, self.base)["loss_limit_pct"], 30)
+        self.update(latency_limit_ms=0, loss_limit_pct=0)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+
+    def test_role_swap_follows_server_mtu_and_rollback_restores_role_settings(self):
+        self.update(MAIN, BACKUP, mtu_main=1330, preferred="backup")
+        before = config.read(self.path)
+        config.swap_roles(self.base)
+        after = config.read(self.path)
+        self.assertEqual((after["main"], after["backup"]), (BACKUP, MAIN))
+        self.assertEqual(after["ips"], before["ips"][::-1])
+        self.assertNotIn("mtu_main", after)
+        self.assertEqual(after["mtu_backup"], 1330)
+        self.assertEqual(after["preferred"], "auto")
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), before)
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), after)
+
+    def test_rejected_role_swap_leaves_old_pair_and_rollback_snapshot(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        with patch("vless.config.check", side_effect=ValueError("Xray")):
+            with self.assertRaises(ValueError):
+                config.swap_roles(self.base)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.base / "previous.json").exists())
+
     def test_bad_or_colliding_resolved_pair_preserves_known_good(self):
         self.update(MAIN, BACKUP)
         before = self.path.read_bytes()
@@ -65,10 +108,55 @@ class Configuration(unittest.TestCase):
         self.assertFalse((self.base / "previous.json").exists())
 
     def test_unavailable_dns_on_unchanged_server(self):
-        self.update(MAIN, BACKUP)
-        with patch("vless.config.resolve", side_effect=[ValueError(), "192.0.2.25"]):
+        domain = MAIN.replace("192.0.2.10", "one.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
             self.update("", BACKUP.replace(".20:", ".25:"))
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                self.update(domain.replace("one.example.test", "other.example.test"))
         self.assertEqual(config.read(self.path)["ips"], ["192.0.2.10", "192.0.2.25"])
+
+    def test_rollback_uses_only_valid_addresses_from_previous_snapshot(self):
+        domain = BACKUP.replace("192.0.2.20", "backup.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.20"):
+            self.update(MAIN, domain)
+        self.update("", BACKUP.replace(".20:", ".25:"))
+        original = self.path.read_bytes()
+        previous = self.base / "previous.json"
+        snapshot = config.read(previous)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
+            for ips in (None, [], ["192.0.2.10"], ["192.0.2.10", "127.0.0.1"],
+                        ["192.0.2.10", "198.18.253.2"], ["192.0.2.10", "192.0.2.10"],
+                        ["192.0.2.10", 123], ["192.0.2.10", "bad"]):
+                with self.subTest(ips=ips):
+                    config.save(previous, dict(snapshot, ips=ips))
+                    with self.assertRaises(ValueError):
+                        self.update(rollback=True)
+                    self.assertEqual(self.path.read_bytes(), original)
+            config.save(previous, snapshot)
+            with patch("vless.config.check", side_effect=ValueError("Xray")):
+                with self.assertRaisesRegex(ValueError, "Xray"):
+                    self.update(rollback=True)
+            self.assertEqual(self.path.read_bytes(), original)
+            self.update(rollback=True)
+        restored = config.read(self.path)
+        self.assertEqual((restored["backup"], restored["ips"]), (domain, snapshot["ips"]))
+
+    def test_rollback_does_not_mask_invalid_or_negative_dns_responses(self):
+        domain = MAIN.replace("192.0.2.10", "old.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        self.update(MAIN, BACKUP)
+        original = self.path.read_bytes()
+        for answer in ("invalid", "127.0.0.1", "192.0.2.20", socket.gaierror(socket.EAI_NONAME, "")):
+            with self.subTest(answer=answer), patch("vless.config.socket.gethostbyname", side_effect=[answer]):
+                with self.assertRaises(ValueError):
+                    self.update(rollback=True)
+                self.assertEqual(self.path.read_bytes(), original)
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.30"):
+            self.update(rollback=True)
+        self.assertEqual(config.read(self.path)["ips"], ["192.0.2.30", "192.0.2.20"])
 
     def test_sanitized_status_and_stale_state(self):
         self.update(MAIN, BACKUP)

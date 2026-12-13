@@ -1,5 +1,5 @@
 #!/bin/bash
-# UDR-VLESS. Run locally from a checkout or via bash <(curl -fsSL .../install.sh).
+# UDR-VLESS. Check install.sh.sha256 against the expected release before running.
 set -euo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.5.3
-MANIFEST=f5ff89e8abd4a872b964c5f6b84910e98e6242e7981f99e2456f2157ec365a15
+VERSION=1.6.0-rc.70
+MANIFEST=626ca8c58e1e732c0756f101f58703e4c2187da00ef50b052de8b81d0d7f3e19
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -52,16 +52,24 @@ parse_proxy() {
     fi
 }
 
+check_space() {
+    [[ $(df -Pk "$BASE" | awk 'NR==2 {print $4}') -ge 87040 ]] ||
+        die "Для подготовки обновления нужно не менее 85 МиБ в /data. Проверьте df -h /data."
+}
+
 download() {
+    local status
     local -a retries=(--retry 3 --retry-max-time 600)
     # Older curl versions lack --retry-all-errors. Preserve compatibility.
     if [[ "$(curl -q --help all 2>/dev/null)" == *--retry-all-errors* ]]; then
         retries+=(--retry-all-errors)
     fi
-    if ! curl -q -fSsL --proto '=https' --proto-redir '=https' "${retries[@]}" \
-        --connect-timeout 12 --max-time 240 "${PROXY_ARGS[@]}" "$1" -o "$2"; then
+    curl -q -fSsL --proto '=https' --proto-redir '=https' "${retries[@]}" \
+        --connect-timeout 12 --max-time 240 "${PROXY_ARGS[@]}" "$1" -o "$2" || {
+        status=$?
+        [[ $status != 23 ]] || die "Не удалось записать файл обновления. Проверьте место и права записи в /data."
         die "Загрузка не удалась. Проверьте SOCKS5 или используйте локальный архив Xray (XRAY_ZIP)."
-    fi
+    }
 }
 
 verify_kit() {
@@ -93,6 +101,7 @@ PY
 }
 
 register_services() {
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" vacant
     install -m 644 "$BASE"/app/systemd/*.service "$UNITS/"
     systemctl daemon-reload
     systemctl enable udr-vless
@@ -110,56 +119,84 @@ register_services() {
 }
 
 uninstall() {
-    [[ -x "$BASE/udr-vless" ]] || die "Нет установленного UDR-VLESS."
-    for unit in udr-vless-web udr-vless; do
-        if [[ -e "$UNITS/$unit.service" ]]; then systemctl disable --now "$unit"; fi
-    done
-    /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" cleanup
-    rm -f "$UNITS/udr-vless.service" "$UNITS/udr-vless-web.service"
-    systemctl daemon-reload
-    echo "Службы и правила UDR-VLESS удалены. Настройки в $BASE сохранены."
-    echo "Отдельный профиль и правило PBR можно удалить в UniFi."
+    [[ $EUID == 0 ]] || die "Запустите по SSH от root на UDR."
+    [[ ! -L "$BASE" && ! -L "$BASE/app" && ! -L "$BASE/app/vless" &&
+       -f "$BASE/app/vless/uninstall.py" && ! -L "$BASE/app/vless/uninstall.py" &&
+       -f "$BASE/install.lock" && ! -L "$BASE/install.lock" ]] ||
+        die "Нужна установленная версия UDR-VLESS с проверкой удаления."
+    exec 9<"$BASE/install.lock"
+    flock -n 9 || die "Установка или обслуживание уже выполняется."
+    exec /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/uninstall.py" "$@"
 }
 
 parse_proxy "$@"
 set -- "${INSTALL_ARGS[@]}"
 case "${1:-}" in
     --help|-h)
-        echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps]'
-        echo 'bash install.sh --update | --rail-file | --restore | --uninstall | --verify'
+        echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps] [--single]'
+        echo 'bash install.sh --update | --rail-file | --restore | --verify'
+        echo 'bash install.sh --uninstall [--dry-run]'
+        echo 'bash install.sh --purge [--dry-run | --confirm КОД]'
+        echo 'bash install.sh --dry-run [--rail wgcltN] [--web LAN_IP]'
+        echo 'bash install.sh --self-update --sha256 SHA256 [--channel stable|candidate] [--via auto|tunnel|direct]'
+        echo 'Для новой установки можно указать --record FILE или --answers FILE [--secrets FILE].'
         echo 'Дополнительно: --socks5 HOST:PORT или --proxy socks5h://HOST:PORT (DNS через прокси)'
         echo 'Можно задать UDR_VLESS_PROXY=socks5h://HOST:PORT; обычные curl proxy-переменные тоже поддерживаются.'
+        exit 0 ;;
+    --uninstall|--purge) uninstall "$@" ;;
+    --self-update)
+        [[ $EUID == 0 && -x "$BASE/udr-vless" && -e "$BASE/app/vless/updates.py" ]] ||
+            die "Сначала установите UDR-VLESS с поддержкой встроенного обновления."
+        [[ -z "$INSTALL_PROXY" ]] || die "Для встроенного обновления выберите --via tunnel или используйте локальный архив."
+        shift
+        exec "$BASE/udr-vless" update apply "$@" ;;
+    --dry-run)
+        [[ $EUID == 0 ]] || die "Запустите проверку по SSH от root на UDR."
+        KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+        [[ -s "$KIT/SHA256SUMS" ]] || die "Выполните проверку из распакованного архива."
+        verify_kit "$KIT"
+        /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup "$@"
         exit 0 ;;
     --verify)
         verify_kit "$(dirname -- "${BASH_SOURCE[0]}")"
         echo "Контрольные суммы UDR-VLESS совпадают."
         exit 0 ;;
 esac
+for option in "$@"; do
+    [[ "$option" != --dry-run && "$option" != --validate-only ]] || die "Для предварительной проверки укажите --dry-run первым аргументом."
+done
 [[ $EUID == 0 ]] || die "Запустите по SSH от root на UDR."
 [[ -d /data && -d /run/systemd/system && -c /dev/net/tun ]] || die "Нужны UniFi OS с /data, systemd и /dev/net/tun."
 [[ ! -L "$BASE" ]] || die "$BASE не должен быть ссылкой."
 install -d -m 700 "$BASE"
 exec 9>"$BASE/install.lock"
 flock -n 9 || die "Установщик уже работает."
+if [[ -e "$BASE/xray-pending.json" || -L "$BASE/xray-pending.json" ]]; then
+    die "Прервано обновление Xray. Сначала выполните $BASE/udr-vless xray recover."
+fi
 case "${1:-}" in
     --update)
         [[ $# == 1 ]] || die "Для обновления используйте только --update (и необязательный прокси)."
         [[ -s "$BASE/config.json" && -x "$BASE/xray" && -d "$BASE/app" && -x "$BASE/udr-vless" ]] ||
             die "Нет полной установленной версии UDR-VLESS." ;;
-    --uninstall) uninstall; exit 0 ;;
-    --restore)
+    --restore|--boot-restore)
+        [[ $# == 1 ]] || die "Для восстановления используйте только --restore."
         [[ -s "$BASE/config.json" && -x "$BASE/xray" ]] || die "Сначала запустите обычную установку."
-        register_services; exit 0 ;;
+        mode=manual
+        if [[ "$1" == --boot-restore ]]; then mode=boot; fi
+        /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" "$mode"
+        exit 0 ;;
     --rail-file) ;;
     *)
         if [[ -e "$BASE/config.json" || -L "$BASE/config.json" ]]; then
             die "Настройки UDR-VLESS уже существуют. Для обновления используйте --update, для восстановления служб --restore. Настройка панели: udr-vless web LAN_IP --port PORT."
         fi ;;
 esac
-for cmd in curl openssl sha256sum tar ip iptables ip6tables sysctl systemctl install; do
+for cmd in curl openssl sha256sum tar ip iptables ip6tables iptables-restore ip6tables-restore sysctl systemctl install; do
     command -v "$cmd" >/dev/null || die "Нет $cmd."
 done
 /usr/bin/python3 -I -c 'import ssl, sys, zipfile; sys.exit(sys.version_info < (3,9))' || die "Нужен Python 3.9+."
+[[ "${1:-}" == --rail-file ]] || check_space
 TMP=$(mktemp -d "$BASE/.stage.XXXXXX")
 if [[ -n "$INSTALL_PROXY" ]]; then echo "Загрузка через SOCKS5-прокси"; fi
 KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -175,8 +212,16 @@ if [[ "${1:-}" == --rail-file ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" rail
     exit 0
 fi
-[[ $(df -Pm "$BASE" | awk 'NR==2 {print $4}') -ge 85 ]] || die "Освободите 85 МБ в /data."
-get_core
+if [[ "${1:-}" != --update ]]; then
+    /usr/bin/python3 -X utf8 -IB "$KIT/vless/boot.py" "$BASE" "$UNITS" vacant
+    /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
+fi
+check_space
+if [[ "${1:-}" == --update && ( -e "$BASE/xray-selected.json" || -L "$BASE/xray-selected.json" ) ]]; then
+    /usr/bin/python3 -X utf8 -IB "$KIT/vless/core.py" "$BASE" "$TMP"
+else
+    get_core
+fi
 mkdir -p "$TMP/app/vless/static" "$TMP/app/systemd"
 while read -r _ file; do
     install -m 600 "$KIT/$file" "$TMP/app/$file"
@@ -188,20 +233,28 @@ install -m 700 "$KIT/install.sh" "$TMP/app/install.sh"
 cat > "$TMP/udr-vless" <<'CMD'
 #!/bin/bash
 set -eu
-cd /data/udr-vless
+BASE=/data/udr-vless
+if [[ "${1:-}" != "backup" && "${1:-}" != "xray" ]]; then cd "$BASE"; fi
 case "${1:-}" in
-    restore|uninstall) exec bash ./app/install.sh "--$1" ;;
+    restore|uninstall|purge)
+        action=$1
+        shift
+        exec bash ./app/install.sh "--$action" "$@" ;;
     *)
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
-        exec 8>install.lock
-        flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
-        exec /usr/bin/python3 -X utf8 -IB ./app/ctl.py "$@" ;;
+        # Restore and Xray maintenance acquire their own installer lock.
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-} ${2:-}" != "drift repair" && "${1:-} ${2:-}" != "boot recover" ]]; then
+            exec 8>"$BASE/install.lock"
+            flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
+        fi
+        exec /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" "$@" ;;
 esac
 CMD
 chmod 700 "$TMP/udr-vless"
 if [[ "${1:-}" == --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$TMP/app/vless/upgrade.py" "$BASE" "$TMP" "$UNITS"
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
     exit 0
 fi
 if [[ -e "$BASE/app" ]]; then mv "$BASE/app" "$TMP/old-app"; fi
@@ -210,4 +263,5 @@ mv -f "$TMP/xray" "$BASE/xray"
 mv -f "$TMP/udr-vless" "$BASE/udr-vless"
 /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" setup "$@"
 register_services
+/usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
 if ! command -v ssh >/dev/null; then echo 'Для автоматической установки на VPS нужен клиент OpenSSH. Ссылки vless:// можно вводить без него.'; fi
