@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from vless import boot, core, package, upgrade
+from vless import boot, core, package, upgrade, service_jobs as jobs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,6 +85,87 @@ class Maintenance(unittest.TestCase):
                 patch.object(upgrade, "service", side_effect=self.service), \
                 patch.object(upgrade, "service_state", return_value="active"), patch.object(boot.time, "sleep"):
             return boot.restore(self.base, self.units, mode, self.link)
+
+    def _service_env(self):
+        (self.base / "web.json").write_text("{}")
+        self.restore()
+        self.changes.clear()
+        for mocked in (patch.object(boot, "validate_install", return_value={"sha256":"d" * 64}),
+                       patch.object(upgrade, "validate"), patch.object(upgrade, "service", side_effect=self.service),
+                       patch.object(upgrade, "service_state", return_value="active"), patch.object(boot.time, "sleep"),
+                       patch.object(boot.selftest, "report", return_value={"profiles":{}})):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        self.args = (self.base, self.units, self.link)
+
+    def test_service_restart_allowlist_preview_locks_and_stale_acknowledgement(self):
+        self._service_env()
+        view = jobs.view(self.base, self.root, self.units, self.link)
+        self.assertEqual(view["allowed"], ["udr-vless", "udr-vless-web", "repair"])
+        fields = dict(action="udr-vless-web", expected=view["expected"])
+        with patch.object(jobs.subprocess, "run") as call:
+            for bad in (dict(fields, action="ssh"), dict(fields, action="stop"), dict(fields, args="reboot"),
+                        dict(fields, action=["udr-vless"]), dict(fields, expected="d"*64)):
+                with self.assertRaises(ValueError):
+                    jobs.launch(bad, *self.args)
+            for name in ("install.lock", ".app-job.lock", ".xray-job.lock", ".config.lock"):
+                with core._lock(self.base / name), self.assertRaises(ValueError):
+                    jobs.launch(fields, *self.args)
+            call.assert_not_called()
+            result = jobs.launch(fields, *self.args)
+            self.assertEqual(result["action"], "udr-vless-web")
+            args = call.call_args.args[0]
+            self.assertEqual(args[0], "systemd-run")
+            self.assertEqual(args[-2:], ["udr-vless-web", fields["expected"]])
+            self.assertNotIn("allowed", jobs.view(self.base, self.root, self.units, self.link))
+            self.assertFalse(jobs.worker("0"*32, *args[-2:], *self.args))
+            with self.assertRaises(ValueError):
+                jobs.launch(fields, *self.args)
+            self.assertTrue(jobs.worker(*args[-3:], *self.args))
+            self.assertFalse(jobs.worker(*args[-3:], *self.args))
+        self.assertEqual(self.changes, [("restart", "udr-vless-web")])
+        live = jobs.view(self.base, self.root, self.units, self.link)
+        self.assertTrue(live["job"]["ok"])
+        self.assertNotIn("id", live["job"])
+
+    def test_service_repair_recovers_missing_files_but_not_modified_or_foreign_ones(self):
+        self._service_env()
+        path = self.units / "udr-vless-web.service"
+        original = path.read_bytes()
+        path.unlink()
+        self.enabled.clear()
+        self.link.unlink()
+        view = jobs.view(self.base, self.root, self.units, self.link)
+        self.assertNotIn("udr-vless-web", view["allowed"])
+        with patch.object(jobs.subprocess, "run") as call:
+            jobs.launch(dict(action="repair", expected=view["expected"]), *self.args)
+            self.assertTrue(jobs.worker(*call.call_args.args[0][-3:], *self.args))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.enabled, set(upgrade.SERVICES))
+        self.assertTrue(self.link.is_symlink())
+        self.changes.clear()
+        for value in (b"foreign", original+b"# user edit\n"):
+            path.write_bytes(value)
+            self.assertNotIn("allowed", jobs.view(self.base, self.root, self.units, self.link))
+            with self.assertRaises(ValueError):
+                jobs.launch(dict(action="repair", expected=view["expected"]), *self.args)
+            self.assertEqual(path.read_bytes(), value)
+        self.assertFalse(self.changes)
+
+    def test_service_maintenance_checks_revision_again_in_worker(self):
+        self._service_env()
+        for action in ("repair", "udr-vless"):
+            with patch.object(jobs.subprocess, "run") as call:
+                fields = dict(action=action, expected=jobs.snapshot(*self.args)["expected"])
+                jobs.launch(fields, *self.args)
+                self.enabled.symmetric_difference_update({"udr-vless-web"})
+                self.assertFalse(jobs.worker(*call.call_args.args[0][-3:], *self.args))
+                self.assertFalse(jobs._last(self.base)["ok"])
+        self.assertFalse(self.changes)
+        fields = dict(action="repair", expected=jobs.snapshot(*self.args)["expected"])
+        with patch.object(jobs.subprocess, "run", side_effect=OSError), self.assertRaises(ValueError):
+            jobs.launch(fields, *self.args)
+        self.assertFalse(jobs._last(self.base)["running"])
 
     def test_lost_units_are_reinstalled_once_without_enabling_unused_web(self):
         result = self.restore()

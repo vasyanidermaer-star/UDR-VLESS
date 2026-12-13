@@ -35,6 +35,9 @@ def validate(action, fields):
     if action == "wan-fallback":
         from . import wan
         return wan.validate(fields)
+    if action == "services":
+        from . import service_jobs
+        return service_jobs.validate(fields)
     if action == "app-update":
         from . import app_jobs
         return app_jobs.validate(fields)
@@ -129,9 +132,9 @@ def _apply(action, fields):
     if action == "security":
         from . import security, wan_guard
         return dict(security.cached(), protection=wan_guard.summary(config.BASE, config.RUN))
-    if action == "drift":
-        from . import boot
-        return boot.drift()
+    if action in ("drift", "services"):
+        from . import service_jobs
+        return service_jobs.view() if action == "drift" else service_jobs.launch(fields)
     if action == "xray":
         from . import core_jobs
         return core_jobs.launch(fields)

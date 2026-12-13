@@ -185,6 +185,53 @@ def inspect(full=False):
     return report
 
 
+def panel_report():
+    """Only bounded checks and built-in advice may cross the local tool socket."""
+    from . import profiles
+
+    def revision():
+        versions = []
+        for name in ("config.json", profiles.REGISTRY):
+            try:
+                entry = (config.BASE / name).stat()
+                versions.append((entry.st_ino, entry.st_mtime_ns))
+            except FileNotFoundError:
+                versions.append(None)
+        return versions
+
+    version = revision()
+    report = inspect(full=True)
+    if revision() != version:
+        raise ValueError("Состав профилей изменился. Повторите самопроверку.")
+    result = {}
+    for slot in chain.SLOTS:
+        data = report["profiles"].get(slot, {})
+        if not data.get("enabled"):
+            continue
+        tests = {key: data.get(key) is True for key in ("binding", "blackhole", "guard_ipv4", "guard_ipv6")}
+        tests["route"] = data.get("effective_route") is True and data.get("selected_route") is True
+        tests["emergency"] = data.get("emergency_wan") is True
+        tests["channels"] = {}
+        for role, channel in data["diagnosis"]["channels"].items():
+            if role not in chain.ROLES:
+                continue
+            live = channel.get("live") or {}
+            ms = live.get("https_ms")
+            tests["channels"][role] = dict(
+                https_ms=ms if type(ms) is int and 0 <= ms < 2**64 else None,
+                **{key: live.get(key) is True for key in ("udp_dns", "doh", "external_ip", "mtu_ok")})
+        result[slot] = tests
+    findings = report["findings"]
+    advice = []
+    for item in findings[:12]:
+        code, slot, role = item.get("code"), item.get("profile"), item.get("role")
+        if code in EXPLANATIONS or code in selftest.CAUSES:
+            advice.append(_issue(code, slot if slot in chain.SLOTS else None, role if role in chain.ROLES else None))
+    checks = report.get("system_checks", {})
+    return dict(ok=report["ok"] is True, findings=advice, count=len(findings), profiles=result,
+                passed=sum(v is True for v in checks.values()), unknown=sum(v is None for v in checks.values()))
+
+
 def explain(report):
     lines = [selftest.explain(report)]
     for slot, data in report["profiles"].items():

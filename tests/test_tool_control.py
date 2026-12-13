@@ -58,6 +58,13 @@ class NetworkToolsTest(unittest.TestCase):
             self.assertEqual(switch.call_count, 1)
             self.assertEqual(switch.call_args.args[:2], ("1", ticket))
 
+    def test_full_system_check_accepts_no_targets_or_paths(self):
+        with patch("vless.inspection.panel_report", return_value={"ok":True}) as check:
+            with self.assertRaises(ValueError):
+                self.request("selftest", {"profile":"primary"})
+            self.assertEqual(self.request("selftest", {}), {"ok":True})
+            check.assert_called_once_with()
+
     def test_support_uses_only_fixed_local_checks(self):
         with patch("vless.support.cached", return_value={"schema":1}) as report:
             self.assertEqual(self.request("support", {}), {"schema":1})

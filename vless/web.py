@@ -444,6 +444,30 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Проверьте состояние маршрутов по SSH."})
+            if post and self.path == "/api/services/apply":
+                from . import service_jobs
+                if (set(data) != {"password", "confirm", "action", "expected"} or data["confirm"] is not True
+                        or not isinstance(data["password"], str)):
+                    return self.reply(400, {"error": "Подтвердите действие со службами."})
+                fields = dict(action=data["action"], expected=data["expected"])
+                try:
+                    service_jobs.validate(fields)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                    if code != 200 or server.auth.get(ip, token) != identity:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    result = profile_control.request("services", fields, timeout=30)
+                    return self.reply(202, result)
+                except ValueError as exc:
+                    return self.reply(409, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Нет ответа от службы. Проверьте журнал перед повтором."})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/router/reboot":
                 if set(data) != {"password", "confirm"} or data["confirm"] is not True:
                     return self.reply(400, {"error": "Подтвердите перезагрузку UDR."})
@@ -728,7 +752,7 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind in ("trace", "translate", "ping"):
                     valid = (set(data) == {"kind", "profile", "role"} and role in chain.ROLES
                              and profile in ("primary", *profiles.IDS))
-                elif kind == "bulk":
+                elif kind in ("bulk", "selftest"):
                     valid = set(data) == {"kind"}
                 else:
                     valid = (kind in ("diagnose", "speed", "mtu") and role in chain.ROLES
@@ -950,7 +974,7 @@ class _Panel(ThreadingHTTPServer):
         def progress(message):
             self.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message=message)
         def measure(**options):
-            fields = {} if kind == "bulk" else dict(role=role, profile=profile, **options)
+            fields = {} if kind in ("bulk", "selftest") else dict(role=role, profile=profile, **options)
             return self.network(kind, fields, progress)
 
         try:
@@ -968,6 +992,9 @@ class _Panel(ThreadingHTTPServer):
             elif kind in ("translate", "ping"):
                 progress("Трижды загружаю HTML Google Переводчика…" if kind == "translate" else
                          "Трижды проверяю задержку HTTPS…")
+                result = measure()
+            elif kind == "selftest":
+                progress("Проверяю службы, правила защиты и связь через каждый канал…")
                 result = measure()
             elif kind == "bulk":
                 progress("Проверяю полную загрузку через каналы всех включённых профилей…")
@@ -1001,6 +1028,8 @@ class _Panel(ThreadingHTTPServer):
             if kind == "diagnose" and (result["https_ms"] is None or not all(result.get(field) for field in
                                          ("udp_dns", "doh", "external_ip", "mtu_ok"))):
                 ok, message = False, "Не все сетевые проверки прошли."
+            elif kind == "selftest" and not result["ok"]:
+                ok, message = False, "Самопроверка выявила замечания."
             elif kind in ("bulk", "translate", "ping") and not result["ok"]:
                 ok, message = False, "Не все запросы завершились успешно."
             elif kind == "trace":

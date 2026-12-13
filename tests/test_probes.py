@@ -41,6 +41,39 @@ class ToolScope(unittest.TestCase):
                           mtu_actual={"vlr1m": 1400, "vlr1b": 1400, "vlr1e1": 1350})
         config.save(self.path, self.state)
 
+    def test_dashboard_report_projects_only_known_fields_and_limits_response(self):
+        from vless import localization, profile_control
+        checks = dict(https_ms=333, udp_dns=True, doh=False, mtu_ok=True, external_ip=True, address="private")
+        row = dict(enabled=True, active="main", selected_route=True, effective_route=True, binding=True,
+                   blackhole=True, guard_ipv4=True, guard_ipv6=True, host="private",
+                   diagnosis=dict(channels={role: dict(live=checks) for role in (*chain.ROLES, "private")}))
+        findings = [dict(code="doh", profile="1", role="backup", reason="private", command="private")] * 300
+        report = dict(ok=False, findings=findings, system_checks=dict(space=True, clock=None, io=False),
+                      profiles={s:row for s in (*chain.SLOTS, "private")})
+        with patch.object(inspection, "inspect", return_value=report) as query:
+            result = inspection.panel_report()
+        query.assert_called_once_with(full=True)
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(len(result["profiles"]), len(chain.SLOTS))
+        self.assertEqual(len(result["profiles"]["primary"]["channels"]), len(chain.ROLES))
+        self.assertLess(len(profile_control._line({"result":result})), profile_control.LIMIT)
+        self.assertEqual([result["count"], len(result["findings"]), result["passed"], result["unknown"]],
+                         [300, 12, 1, 1])
+        self.assertEqual(result["findings"][0]["command"], "udr-vless probe backup --profile 1")
+        self.assertEqual(localization.response(result)["findings"][0]["reason"], "No DNS over HTTPS response on this channel")
+        for code in (*inspection.EXPLANATIONS, *inspection.selftest.CAUSES):
+            problem = localization.response(inspection._issue(code))
+            self.assertNotRegex(problem["reason"], r"[А-Яа-яЁё]", code)
+            self.assertNotEqual(problem["reason"], inspection._issue(code)["reason"])
+
+    def test_dashboard_report_rejects_configuration_changes(self):
+        def changed(full=False):
+            self.assertTrue(full)
+            config.save(self.registry, {})
+            return {}
+        with patch.object(inspection, "inspect", side_effect=changed), self.assertRaisesRegex(ValueError, "изменился"):
+            inspection.panel_report()
+
     def test_scoped_name_profile_and_actual_mtu(self):
         self.assertEqual(probes.selected("active", "1"), ("main", "vlr1m"))
         self.assertEqual(diagnostics.speed_context("extra1", "1"),
