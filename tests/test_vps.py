@@ -72,6 +72,10 @@ class Deployment(unittest.TestCase):
         self.assertEqual(primary["pbk"], REPLY["public_key"])
         self.assertEqual(spare["port"], 8443)
         self.assertNotEqual(primary["uuid"], spare["uuid"])
+        from vless import fleet
+        registered = fleet.listing(self.path)
+        self.assertEqual({x["ip"] for x in registered["servers"]}, set(cfg["ips"]))
+        self.assertNotIn(SPEC["password"], (self.path / fleet.FILE).read_text())
         self.assertEqual(cfg["ips"], ["192.0.2.10", "192.0.2.22"])
         for key in ("password", "fingerprint"):
             self.assertNotIn(SPEC[key], json.dumps(cfg) + repr(self.messages))

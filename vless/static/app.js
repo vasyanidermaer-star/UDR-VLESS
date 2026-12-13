@@ -487,7 +487,8 @@ for (const key of ["main","backup"]) {
 }
 
 function clearSecrets() {
-  clearChainSecrets();
+  el("install-password").value = "";
+  clearFleetSecrets(); clearChainSecrets();
   for (const source of Object.values(sources)) {
     source.fields.password.value = source.link.value = "";
   }
@@ -541,7 +542,7 @@ function signedOut() {
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
   resetAccess();
-  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6(); resetChain(); syncStandbys(null);
+  resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6(); resetChain(); resetFleet(); syncStandbys(null);
   el("login").hidden = false;
   el("password").focus();
 }
@@ -554,13 +555,14 @@ function buttons() {
   const ready = edits.map(s => s.ready()).every(Boolean);
   el("editors").disabled = occupied();
   el("install-info").hidden = !install;
+  if (!install) el("install-password").value = "";
   el("confirm").disabled = !servers.every(s => s.checked());
   el("confirm-label").querySelector("span").textContent = servers.length === 1
     ? "Я сверил отпечаток ключа SSH и разрешаю установить Xray на этот VPS."
     : "Я сверил оба отпечатка SSH и разрешаю установить Xray на оба VPS.";
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
-    (install ? !el("confirm").checked : !edits.some(s => s.link.value.trim()));
+    (install ? !el("confirm").checked || !el("install-password").value : !edits.some(s => s.link.value.trim()));
   tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons();
 }
 
@@ -1119,7 +1121,10 @@ function displayJob(job) {
   previousJob = job;
   running = job.running;
   if (started) clearSecrets();
-  if (finished && job.ok) resetEditors();
+  if (finished && job.ok) {
+    resetEditors();
+    if (el("fleet-panel").open) requestFleet();
+  }
   if (running) result(job.message || "Устанавливаем Xray…", null, true);
   else if (finished || (changed && job.ok != null)) {
     result(job.message || (job.ok ? "Настройки сохранены." : "Проверьте состояние серверов."), job.ok);
@@ -1156,6 +1161,142 @@ function clearNotifications() {
   for (const id of ["token", "chat", "url", "header", "value", "confirm"]) el("notify-" + id).value = "";
   el("bot-viewers").value = "";
 }
+let fleetView = null, fleetGeneration = 0, fleetPin = null, fleetBusy = false;
+function clearFleetSecrets() {
+  el("fleet-login").value = el("fleet-password").value = "";
+}
+function fleetStatus(text, ok) {
+  const box = el("fleet-result");
+  box.textContent = text;
+  if (ok == null) delete box.dataset.ok; else box.dataset.ok = ok;
+}
+function clearFleetPin() {
+  fleetPin = null;
+  el("fleet-pin").textContent = "";
+  el("fleet-trust").checked = false;
+  el("fleet-trust").disabled = true;
+}
+function resetFleet() {
+  fleetGeneration++; fleetView = null; fleetBusy = false;
+  el("fleet-panel").open = false;
+  el("fleet-fields").disabled = true;
+  el("fleet-action").value = "audit";
+  el("fleet-user").value = "root"; el("fleet-port").value = "22";
+  el("fleet-id").replaceChildren(); el("fleet-channel").replaceChildren();
+  el("fleet-summary").textContent = el("fleet-name").value = "";
+  clearFleetSecrets(); clearFleetPin(); fleetStatus("");
+}
+const fleetTitle = row => (row.profile === "primary" ? "Основной профиль" : "Профиль " + row.profile) + " · " + names[row.role];
+function fleetSelect() {
+  const action = el("fleet-action").value, registering = action === "register";
+  const row = fleetView?.servers.find(s => s.id === el("fleet-id").value);
+  const channel = fleetView?.channels[el("fleet-channel").selectedIndex];
+  const key = action === "key";
+  el("fleet-register").hidden = !registering;
+  el("fleet-id-box").hidden = registering || key;
+  el("fleet-name-box").hidden = !registering && action !== "rename";
+  el("fleet-login-box").hidden = !registering && action !== "audit";
+  el("fleet-execute").textContent = el("fleet-action").selectedOptions[0].textContent;
+  el("fleet-scan").disabled = !channel;
+  el("fleet-execute").disabled = !el("fleet-password").value ||
+    (registering ? !channel || !fleetPin || !el("fleet-trust").checked : !key && !row);
+  el("fleet-summary").textContent = key ?
+    "Если ключа нет, UDR создаст Ed25519. На вашем VPS ничего не изменится. Для входа по ключу добавьте открытую часть нужному пользователю VPS." :
+    registering ? (channel ? "Выберите собственный сервер из мастера. Для подключения будет выполнена проверка по SSH." :
+      "Нет каналов VLESS TCP REALITY с Vision и закреплённым IPv4.") :
+    !row ? "В реестре пока нет серверов. Установите свой VPS или подключите ранее настроенный." :
+    [row.user + "@" + row.ip + ":" + row.ssh_port, row.fingerprint,
+      row.bindings.map(fleetTitle).join(", ") || "Нет привязанных каналов"].join(" · ");
+}
+function renderFleet(data, selected = "") {
+  fleetView = data;
+  el("fleet-id").replaceChildren(...data.servers.map(row =>
+    new Option((row.name || row.id) + " · " + row.ip + ":" + row.port, row.id)));
+  if (data.servers.some(s => s.id === selected)) el("fleet-id").value = selected;
+  el("fleet-channel").replaceChildren(...data.channels.map((row, i) =>
+    new Option(fleetTitle(row) + " · " + row.ip + ":" + row.port, String(i))));
+  const server = data.servers.find(s => s.id === el("fleet-id").value);
+  el("fleet-name").value = el("fleet-action").value === "rename" ? server?.name || "" : "";
+  clearFleetPin();
+  fleetSelect();
+}
+function fleetReport(data) {
+  const state = value => value ? "да" : "нет";
+  const options = [["active","Служба активна"],["enabled","Автозапуск"],["unit","Файл службы совпадает"],
+    ["config","Конфигурация проверена"],["listening","TCP-порт доступен локально"],["bbr","BBR в настройках"],
+    ["logs","Журнал Xray"],["auto_updates","Таймер APT"],["fail2ban","Служба Fail2ban"]];
+  return ["Xray " + data.version + " · свободно " + data.free_mib + " МиБ",
+    ...options.map(([k,label]) => label + " · " + state(data[k])),
+    ...data.bindings.map(row => fleetTitle(row) + " · " + (row.matches ? "данные VLESS совпадают" : "проверьте данные VLESS"))].join("\n");
+}
+async function requestFleet(action = "") {
+  if (fleetBusy || !el("fleet-panel").open || !token) return;
+  const gen = ++fleetGeneration, selected = el("fleet-id").value;
+  const payload = {operation:action, password:el("fleet-password").value};
+  const channel = fleetView?.channels[el("fleet-channel").selectedIndex];
+  const valid = () => gen === fleetGeneration && el("fleet-panel").open && token;
+  if (action === "forget" && !confirm("Убрать сервер из реестра? Каналы и настройки VPS останутся без изменений.")) return;
+  if (["audit","forget","rename"].includes(action)) payload.id = selected;
+  if (["register","rename"].includes(action)) payload.name = el("fleet-name").value.trim();
+  if (["register","audit"].includes(action)) payload.ssh_password = el("fleet-login").value;
+  if (action === "register") {
+    if (!fleetPin || !el("fleet-trust").checked || !channel || fleetPin.ip !== channel.ip) return;
+    Object.assign(payload, {ip:channel.ip, profile:channel.profile, role:channel.role, user:el("fleet-user").value.trim(),
+      ssh_port:el("fleet-port").value, fingerprint:fleetPin.fingerprint});
+  }
+  clearFleetSecrets();
+  fleetBusy = true; el("fleet-fields").disabled = true;
+  fleetStatus(action ? "Проверяю…" : "Загружаю список…");
+  try {
+    if (action === "scan") {
+      clearFleetPin();
+      const info = await api("vps/scan", {host:channel.ip, ssh_port:el("fleet-port").value});
+      if (valid() && info && info.ip === channel.ip) {
+        fleetPin = info; el("fleet-trust").disabled = false;
+        el("fleet-pin").textContent = info.fingerprint; fleetStatus("");
+      }
+      return;
+    }
+    const result = action ? await api("vps/manage", payload) : await api("vps");
+    if (!result || !valid()) return;
+    if (result.audit) {
+      if (action === "register") {
+        const updated = await api("vps");
+        if (!updated || !valid()) return;
+        el("fleet-action").value = "audit";
+        renderFleet(updated,result.id);
+      }
+      fleetStatus((action === "register" ? "Сервер добавлен.\n" : "") + fleetReport(result.audit), result.audit.healthy);
+    } else if (result.public_key) {
+      fleetStatus(result.public_key, true);
+    } else {
+      renderFleet(result,selected);
+      fleetStatus(action === "forget" ? "Сервер убран из реестра." : action === "rename" ? "Подпись сохранена." : "", true);
+    }
+  } catch(e) {if (valid()) fleetStatus(e.message, false);}
+  finally {
+    if (valid()) {
+      fleetBusy = false; el("fleet-fields").disabled = false; fleetSelect();
+    }
+  }
+}
+el("fleet-panel").ontoggle = () => {if (el("fleet-panel").open) requestFleet(); else resetFleet();};
+el("fleet-reload").onclick = () => requestFleet();
+el("fleet-scan").onclick = () => requestFleet("scan");
+el("fleet-execute").onclick = () => requestFleet(el("fleet-action").value);
+el("fleet-password").oninput = el("fleet-trust").onchange = fleetSelect;
+for (const id of ["fleet-id","fleet-channel","fleet-action","fleet-user","fleet-port"]) {
+  const changed = () => {
+    clearFleetPin(); clearFleetSecrets(); fleetStatus("");
+    if (id === "fleet-id" || id === "fleet-action") {
+      const row = fleetView?.servers.find(s => s.id === el("fleet-id").value);
+      el("fleet-name").value = el("fleet-action").value === "rename" ? row?.name || "" : "";
+    }
+    fleetSelect();
+  };
+  if (el(id).tagName === "SELECT") el(id).onchange = changed; else el(id).oninput = changed;
+}
+
 let chainView = null, chainBusy = false, chainGeneration = 0;
 const chainActions = {append:"Добавить", replace:"Заменить", up:"Поднять", down:"Опустить", remove:"Удалить"};
 function clearChainSecrets() {
@@ -1889,7 +2030,7 @@ el("config").oninput = event => {
     sources.backup.link.value = sources.backup.fields.password.value = "";
     sources.backup.reset();
   }
-  if (event.target !== el("confirm")) el("confirm").checked = false;
+  if (event.target !== el("confirm") && event.target !== el("install-password")) el("confirm").checked = false;
   result("");
   buttons();
 };
@@ -1900,6 +2041,7 @@ el("config").onsubmit = async event => {
   const single = el("single-mode").checked;
   const install = sources.main.isVps() || (!single && sources.backup.isVps());
   const request = {main:sources.main.payload(), backup:single ? "" : sources.backup.payload(), ...(single ? {single:true} : {})};
+  if (install) request.password = el("install-password").value;
   sequence++;
   clearTimeout(timer);
   clearSecrets();

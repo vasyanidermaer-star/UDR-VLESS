@@ -99,6 +99,43 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="fleet-panel">
+        <summary>Управляемые VPS</summary>
+        <p>Здесь собраны серверы, настроенные по SSH через мастер UDR-VLESS. Серверы из подписок и ручных ссылок не добавляются автоматически.</p>
+        <fieldset id="fleet-fields" disabled>
+          <div class="tuning-grid">
+            <label>Действие<select id="fleet-action">
+              <option value="audit">Проверить сервер</option>
+              <option value="register">Подключить ранее установленный VPS</option>
+              <option value="key">Показать или создать открытый ключ SSH</option>
+              <option value="rename">Изменить подпись</option>
+              <option value="forget">Убрать из реестра</option>
+            </select></label>
+            <label id="fleet-id-box">Сервер<select id="fleet-id"></select></label>
+          </div>
+          <p id="fleet-summary" class="small"></p>
+          <div id="fleet-register" hidden>
+            <label>Канал с вашего VPS<select id="fleet-channel"></select></label>
+            <div class="tuning-grid">
+              <label>Пользователь SSH<input id="fleet-user" value="root" autocomplete="off" spellcheck="false" maxlength="32"></label>
+              <label>Порт SSH<input id="fleet-port" value="22" inputmode="numeric" maxlength="5"></label>
+            </div>
+            <button type="button" class="quiet" id="fleet-scan">Получить отпечаток SSH</button>
+            <p class="small" id="fleet-pin"></p>
+            <label><input id="fleet-trust" type="checkbox" disabled> Я сверил отпечаток с консолью своего VPS</label>
+          </div>
+          <label id="fleet-name-box" hidden>Подпись<input id="fleet-name" maxlength="60" autocomplete="off"></label>
+          <div class="tuning-grid">
+            <label id="fleet-login-box">Пароль SSH, если вход без ключа<input type="password" id="fleet-login" maxlength="1024" autocomplete="new-password"></label>
+            <label>Пароль администратора панели<input type="password" id="fleet-password" autocomplete="current-password"></label>
+          </div>
+          <div class="row actions">
+            <button id="fleet-execute" type="button" disabled>Проверить сервер</button>
+            <button id="fleet-reload" type="button" class="quiet">Обновить список</button>
+          </div>
+        </fieldset>
+        <p id="fleet-result" role="status"></p>
+      </details>
       <details class="box tuning" id="chain-panel">
         <summary>Резервные каналы VLESS</summary>
         <p>Если у вас один сервер, здесь можно добавить первый резерв. После основной пары можно добавить ещё до шести каналов. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
@@ -603,6 +640,7 @@
               <p>Сверьте отпечаток с данными хостинга или получите его через консоль VPS. Для ключа Ed25519 выполните <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>.</p>
               <p>Для входа по ключу оставьте пароль SSH пустым. Закрытый ключ должен лежать на UDR в <code>/data/udr-vless/ssh/id_ed25519</code>, открытый — в <code>authorized_keys</code> пользователя VPS.</p>
             </details>
+            <label>Пароль администратора панели<input id="install-password" type="password" maxlength="256" autocomplete="current-password"></label>
             <label id="confirm-label"><input type="checkbox" id="confirm"><span>Я сверил отпечатки ключей SSH и разрешаю установку на выбранные VPS.</span></label>
           </div>
         </fieldset>

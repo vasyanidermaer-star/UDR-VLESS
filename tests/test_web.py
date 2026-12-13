@@ -836,6 +836,28 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(job["result"], result)
             trace.assert_called_once_with("1", "backup", directory=self.dir)
 
+    def test_managed_vps_admin_only_and_password_required(self):
+        from vless import fleet
+        path = "/api/vps/manage"
+        self.assertEqual(self.call("/api/vps")[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        self.assertEqual(json.loads(self.call("/api/vps")[1])["servers"], [])
+        job = dict(operation="audit", id="vps-synthetic", ssh_password="secret")
+        with patch.object(fleet, "run", return_value={"id": job["id"]}) as manage:
+            self.assertEqual(self.call(path, job)[0], 403)
+            self.assertEqual(self.call(path, dict(job, password="bad"))[0], 403)
+            manage.assert_not_called()
+            request = dict(job, password=self.login_data["password"])
+            code, reply = self.call(path, request)
+            self.assertEqual(code, 200)
+            self.assertNotIn(b"secret", reply)
+            manage.assert_called_once()
+            for role in ("viewer", "operator"):
+                with patch.object(self.panel.auth, "get", return_value={"role": role, "user": role, "csrf": ""}):
+                    self.assertEqual(self.call("/api/vps")[0], 403)
+                    self.assertEqual(self.call(path, request)[0], 403)
+            manage.assert_called_once()
+
     def test_vps_access_control_and_scan(self):
         host = {"host": "192.0.2.20", "ssh_port": 2222}
         job = {"main": host}
@@ -864,6 +886,8 @@ class TestHTTPS(unittest.TestCase):
             raise RuntimeError(data["main"]["password"])
 
         job = {"main": {"password": "secret-test-only"}}
+        self.assertEqual(self.call("/api/vps/setup", job)[0], 403)
+        job["password"] = self.login_data["password"]
         with patch("vless.web.vps.provision", side_effect=delayed):
             self.assertEqual(self.call("/api/vps/setup", job)[0], 202)
             try:

@@ -203,7 +203,7 @@ def scan(ip, ssh_port, directory):
         raise ValueError(_SCAN) from None
 
 
-def _response(code, output):
+def _response(code, output, action="install"):
     if code == 255:
         raise _Failure("Не удалось подключиться к VPS. Проверьте SSH, отпечаток и данные входа.")
     try:
@@ -215,13 +215,16 @@ def _response(code, output):
             return data
     if code:
         raise _Failure("Скрипт VPS не запущен. Нужны Python 3, root или sudo без пароля.")
-    if not isinstance(data, dict) or set(data) != {"uuid", "public_key", "short_id"}:
+    expected = {"audit"} if action == "audit" else {"uuid", "public_key", "short_id"}
+    if not isinstance(data, dict) or set(data) != expected:
         raise _Failure(_BAD)
     return data
 
 
-def deploy(spec, directory, script):
+def deploy(spec, directory, script, *, action="install"):
     try:
+        if action not in ("install", "audit"):
+            raise _Failure("Неизвестная операция VPS.")
         ip, port = spec["ip"], spec["ssh_port"]
         _endpoint(ip, port)
         user, password, sni = spec["user"], spec["password"].encode(), spec["sni"]
@@ -261,7 +264,11 @@ def deploy(spec, directory, script):
             args.append(user + "@" + ip)
             if user != "root":
                 args += ["sudo", "-n", "--"]
-            args += ["python3", "-I", "-", listen, sni, str(int(logs)), str(int(bbr))]
+            args += ["python3", "-I", "-"]
+            if action == "audit":
+                args += ["audit", listen, sni]
+                return _response(*_execute(args, work, script, password, timeout=60), action=action)
+            args += [listen, sni, str(int(logs)), str(int(bbr))]
             return _response(*_execute(args, work, script, password))
     except _Failure:
         raise

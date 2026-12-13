@@ -1,5 +1,4 @@
 """Provision one or both endpoints over SSH and commit a verified VLESS pair."""
-import fcntl
 import re
 import secrets
 import socket
@@ -196,13 +195,14 @@ def plan(data, old, directory=None):
 
 
 def provision(data, directory=config.BASE, progress=lambda message: None):
-    with (directory / ".vps.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Уже запущена настройка VPS.") from None
+    from . import fleet
+    with fleet.locked(directory):
         old = config.read(directory / "config.json", {})
         items, ips = plan(data, old, directory)
+        managed = fleet.records(directory)
+        for spec in items.values():
+            if isinstance(spec, dict):
+                fleet.add(managed, spec)
         script = Path(__file__).with_name("remote.py").read_bytes()
         done = []
         for role, spec in items.items():
@@ -225,3 +225,8 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
         progress("Сохраняю проверенные каналы на роутере…")
         config.update(items["main"], items.get("backup", ""), directory=directory, single=len(items) == 1,
                       expected=old, planned_ips=ips)
+        if done:
+            try:
+                config.save(directory / fleet.FILE, managed)
+            except OSError:
+                raise ValueError("Каналы настроены. Не удалось записать реестр VPS. Добавьте сервер вручную.") from None
