@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from . import dnswire
 
-COUNTRIES = frozenset("""ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tz ua ug um us uy uz va vc vg vi vn vu wf ws xk ye yt za zm zw""".split())
+COUNTRIES = frozenset("""ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg eh er es et fi fj fk fm fo fr ga gb gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mf mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw qa re ro rs ru rw sa sb sc sd se sg sh si sj sk sl sm sn so sr ss st sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws xk ye yt za zm zw""".split())
 GEO_URL = "https://raw.githubusercontent.com/ipverse/country-ip-blocks/master/country/%s/ipv4-aggregated.txt"
 BLOCKED_URL = "https://antifilter.download/list/allyouneed.lst"
 LOCAL4 = tuple(ipaddress.IPv4Network(x) for x in (
@@ -13,9 +13,9 @@ LOCAL4 = tuple(ipaddress.IPv4Network(x) for x in (
     "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"))
 LOCAL6 = ("::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8")
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", re.I)
-DEFAULT = dict(mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
+DEFAULT = dict(geoip_cn=True, geourl_cn=False, mode="all", countries="", list_urls=BLOCKED_URL, direct_domains="",
                tunnel_domains="", direct_subnets="", tunnel_subnets="", tunnel_clients="",
-               devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto")
+               devices="", extra_subnets="", extra_mode="all", list_path="auto", native_scope="auto", router_pbr="off")
 
 
 def words(value, limit=128, size=8192):
@@ -38,6 +38,25 @@ def cidrs(value, limit=128):
             raise ValueError("Маршрутизация: 0.0.0.0/0 недопустим; используйте общий режим.")
         out.append(str(net))
     return list(dict.fromkeys(out))
+
+
+VPN_SERVER = re.compile(r"(?:wgsrv|wgserver|tlprt)[0-9]+")
+
+
+def vpn_sources(value):
+    """Preserve old CIDRs. Discovered UniFi server networks can also pin their ingress."""
+    result = {}
+    for entry in words(value, 32):
+        raw, separator, iface = entry.partition("@")
+        if not raw or (separator and (len(iface) > 15 or not VPN_SERVER.fullmatch(iface))):
+            raise ValueError("Укажите IPv4/CIDR или IPv4/CIDR с интерфейсом VPN-сервера после @.")
+        cidr = ipaddress.IPv4Network(cidrs(raw, 1)[0])
+        if cidr in result and result[cidr] != iface:
+            raise ValueError("Для каждой VPN-подсети укажите только один интерфейс.")
+        if any(iface != peer and cidr.overlaps(other) for other, peer in result.items()):
+            raise ValueError("Пересекающиеся VPN-подсети должны иметь одинаковую привязку к интерфейсу.")
+        result[cidr] = iface
+    return {str(net): dev for net, dev in result.items()}
 
 
 def public4(ip):
@@ -92,31 +111,51 @@ def normalize(value=None):
         raise ValueError("Маршрутизация: неверный режим.")
     if d["extra_mode"] not in ("all", "policy") or d["list_path"] not in ("auto", "tunnel", "direct"):
         raise ValueError("Маршрутизация: неверный режим подсетей или загрузки.")
+    if d["router_pbr"] not in ("off", "primary", "all"):
+        raise ValueError("Выберите профили PBR для трафика самого роутера.")
     if d["native_scope"] not in ("auto", "full"):
         raise ValueError("Маршрутизация: неверный режим PBR.")
     cc = sorted(set(x.lower() for x in words(d["countries"], 64)))
     if any(x not in COUNTRIES for x in cc):
         raise ValueError("GeoIP: используйте двухбуквенные коды стран.")
     d["countries"] = " ".join(cc)
+    if any(type(d[k]) is not bool for k in ("geoip_cn", "geourl_cn")):
+        raise ValueError("Для баз CN нужны логические значения.")
+    if cn_selected(d) and not (d["geoip_cn"] or d["geourl_cn"]):
+        raise ValueError("Выберите хотя бы одну базу CN или снимите выбор Китая.")
     d["list_urls"] = "\n".join(source_url(x) for x in words(d["list_urls"], 8)) or BLOCKED_URL
     if d["mode"] in ("geoip", "only_countries") and not cc:
         raise ValueError("GeoIP: выберите хотя бы одну страну.")
     for key in ("direct_domains", "tunnel_domains"):
         d[key] = "\n".join(sorted(set(dnswire.hostname(x.lstrip(".").rstrip(".")) for x in words(d[key], 256))))
-    for key in ("direct_subnets", "tunnel_subnets", "tunnel_clients", "extra_subnets"):
-        d[key] = "\n".join(cidrs(d[key], 32 if key == "extra_subnets" else 128))
+    for key in ("direct_subnets", "tunnel_subnets", "tunnel_clients"):
+        d[key] = "\n".join(cidrs(d[key]))
+    d["extra_subnets"] = "\n".join(cidr + ("@" + iface if iface else "")
+                                     for cidr, iface in vpn_sources(d["extra_subnets"]).items())
     d["devices"] = "\n".join("%s %s" % pair for pair in sorted(device_map(d["devices"]).items()))
     return d
 
 
 def enabled(d):
+    return d["router_pbr"] != "off" or lan_enabled(d)
+
+
+def lan_enabled(d):
     return d["mode"] != "all" or any(d[x] for x in ("direct_domains", "tunnel_domains",
         "direct_subnets", "tunnel_subnets", "devices", "extra_subnets"))
 
 
+def cn_selected(d):
+    return d["mode"] in ("geoip", "only_countries") and "cn" in d["countries"].split()
+
+
+def use_domains(d):
+    return cn_selected(d) and d.get("geourl_cn", False)
+
+
 def list_sources(d):
     if d["mode"] in ("geoip", "only_countries"):
-        return [GEO_URL % x for x in d["countries"].split()]
+        return [GEO_URL % x for x in d["countries"].split() if x != "cn" or d.get("geoip_cn", True)]
     if d["mode"] == "blocked":
         return d["list_urls"].splitlines()
     return []

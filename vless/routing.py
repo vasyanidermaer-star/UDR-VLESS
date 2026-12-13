@@ -10,19 +10,20 @@ import subprocess
 import threading
 import time
 
-from . import config, dnswire, pbr, routeconfig as policy, routelists
+from . import chain, config, dnswire, geourl, netfilter, pbr, routeconfig as policy, routelists
 
 DIRECT = "UVR_DIRECT4"
 TUNNEL = "UVR_TUN4"
 TUNNEL6 = "UVR_TUN6"
-DOMSETS = (DIRECT, TUNNEL, TUNNEL6)
+CN4, CN6 = "UVR_CN4", "UVR_CN6"
+DOMSETS = (DIRECT, TUNNEL, TUNNEL6, CN4, CN6)
 KS = 0x10000
 TAG = "udr-vless-routing"
 SETNAME = re.compile(r"[A-Za-z0-9_.:-]{1,31}")
 TABLES = (
     ("iptables", "mangle", "PREROUTING", "UVR4P", ("UVR4P", "UVR4C", "UVR4V", "UVR4D", "UVR4E")),
-    ("iptables", "filter", "FORWARD", "UVR4G", ("UVR4G", "UVR4Q", "UVR4B", "UVR4H")),
-    ("ip6tables", "mangle", "PREROUTING", "UVR6P", ("UVR6P", "UVR6D")),
+    ("iptables", "filter", "FORWARD", "UVR4G", ("UVR4G", "UVR4Q", "UVR4B", "UVR4H", "UVR4U")),
+    ("ip6tables", "mangle", "PREROUTING", "UVR6P", ("UVR6P", "UVR6D", "UVR6V")),
     ("ip6tables", "filter", "FORWARD", "UVR6G", ("UVR6G", "UVR6Q")),
 )
 
@@ -80,51 +81,52 @@ def _dest_terms(args, sets):
     return terms, None
 
 
-def _native_local_dns_companion(chain, args, previous):
-    """Recognize the exact UniFi local DNS companion to an Internet PBR.
+def _native_local_dns_companions(chain, rules):
+    """Return MARK indices for complete UniFi 6.1.7 TCP + UDP DNS pairs.
 
-    UniFi OS 6.1.7 emits a non-local source-set MARK + RETURN and two
-    local-network-only TCP/UDP 53 MARK + RETURN rules for that same source
-    set and mark. Local destinations are already handled by our policy.
-    Do not ignore arbitrary port/protocol-specific routes, external DNS,
-    different source sets, or unfamiliar rule shapes.
+    Each MARK needs its own adjacent RETURN, and both local DNS rules must
+    refer to the same preceding non-local assignment, including its mask.
+    NFLOG lines preceding a MARK are immaterial. Unknown shapes are left
+    for the normal conservative selector checks.
     """
     if chain != "UBIOS_PREROUTING_PBR":
-        return False
+        return set()
 
     def without_comment(rule):
-        result = list(rule)
-        for i in range(len(result)-3):
-            if result[i:i+3] == ["-m", "comment", "--comment"]:
-                del result[i:i+4]
-                break
-        return result
+        for i in range(len(rule) - 3):
+            if rule[i:i+3] == ["-m", "comment", "--comment"]:
+                return rule[:i] + rule[i+4:]
+        return rule
 
-    a = without_comment(args)
-    if len(a) != 20 or a[0] != "-p" or a[1] not in ("tcp", "udp"):
-        return False
-    proto = a[1]
-    if (a[2:5] != ["-m", "set", "--match-set"]
-            or not re.fullmatch(r"UBIOS(?:4)?_?trafficroute_net4_[0-9]+", a[5], re.I)
-            or a[6:10] != ["src", "-m", "set", "--match-set"]
-            or not _local_set(a[10])
-            or a[11:16] != ["dst", "-m", proto, "--dport", "53"]
-            or a[16:19] != ["-j", "MARK", "--set-xmark"]):
-        return False
-    source, local, assignment = a[5], a[10], a[19]
-    broad = ["-m", "set", "--match-set", source, "src",
-             "-m", "set", "!", "--match-set", local, "dst"]
-    mark_rule = broad + ["-j", "MARK", "--set-xmark", assignment]
-    return_rule = broad + ["-j", "RETURN"]
-    # Require the preceding MARK and adjacent RETURN, not just another
-    # rule sharing the same masked PBR value. The raw assignment (including
-    # kill-switch bit and mask) must match exactly.
-    earlier = [without_comment(rule) for rule in previous]
-    return any(x == mark_rule and y == return_rule
-               for x, y in zip(earlier, earlier[1:]))
+    plain = [without_comment(rule) for rule in rules]
+    assignments, pairs = {}, {}
+    for index, args in enumerate(plain[:-1]):
+        if (args[-4:-1] != ["-j", "MARK", "--set-xmark"] or
+                plain[index+1] != args[:-4] + ["-j", "RETURN"]):
+            continue
+        if len(args) == 15:
+            assignments[tuple(args)] = index
+            continue
+        if len(args) != 20 or args[0] != "-p" or args[1] not in ("tcp", "udp"):
+            continue
+        proto, source, local = args[1], args[5], args[10]
+        if (args[2:5] != ["-m", "set", "--match-set"]
+                or not re.fullmatch(r"UBIOS(?:4)?_?trafficroute_net4_[0-9]+", source, re.I)
+                or args[6:10] != ["src", "-m", "set", "--match-set"]
+                or not _local_set(local)
+                or args[11:16] != ["dst", "-m", proto, "--dport", "53"]):
+            continue
+        broad = ("-m", "set", "--match-set", source, "src",
+                 "-m", "set", "!", "--match-set", local, "dst", *args[-4:])
+        parent = assignments.get(broad)
+        if parent is not None:
+            pairs.setdefault(parent, []).append((proto, index))
+    return {index for group in pairs.values()
+            if len(group) == 2 and {p for p, _ in group} == {"tcp", "udp"}
+            for _, index in group}
 
 
-def native_keep_detail(mark, lines, sets):
+def native_keep_detail(mark, lines, sets, *, exact=False):
     """Recognize native PBR marks, also in reachable nested chains.
 
     None means it is not safe to narrow PBR by countries/lists automatically.
@@ -171,6 +173,7 @@ def native_keep_detail(mark, lines, sets):
         if chain in trail or len(trail) >= 16:
             raise ValueError("Цикл или слишком глубокая цепочка PBR.")
         rules = chains.get(chain, ())
+        companions = _native_local_dns_companions(chain, rules) if not (inherited_error or inherited) else set()
         for index, args in enumerate(rules):
             visits += 1
             if visits > 20000:
@@ -192,15 +195,20 @@ def native_keep_detail(mark, lines, sets):
                 if changed & mask != mask:
                     raise ValueError("Метка PBR найдена, но маска неполная: " + raw)
                 found += 1
-                if (not inherited_error and not inherited and
-                        _native_local_dns_companion(chain, args, rules[:index])):
+                if index in companions:
                     local_dns += 1
                     continue
                 terms, error = _dest_terms(args, sets)
                 if inherited_error or error:
                     raise ValueError(inherited_error or error)
-                keep.extend(inherited)
-                keep.extend(terms)
+                if exact:
+                    from . import router_policy
+                    match = router_policy.conjunction((*inherited, *terms))
+                    if match:
+                        keep.append(match)
+                else:
+                    keep.extend(inherited)
+                    keep.extend(terms)
             elif jump in chains and native(jump):
                 terms, error = _dest_terms(args, sets)
                 walk(jump, (*inherited, *terms), inherited_error or error, (*trail, chain))
@@ -229,7 +237,7 @@ def read_keep_detail(cfg, sets):
         # Traffic PBR, NOT destination-specific policies.
         return [], "Оператор подтвердил PBR на весь интернет."
     try:
-        lines = pbr._run("iptables", "-w", "3", "-t", "mangle", "-S")
+        lines = pbr.rule_snapshot("iptables", "mangle")
     except RuntimeError as exc:
         return None, "Не удалось прочитать mangle: " + str(exc)[:140]
     return native_keep_detail(cfg["mark"], lines, sets)
@@ -239,34 +247,78 @@ def read_keep(cfg, sets):
     return read_keep_detail(cfg, sets)[0]
 
 
-def local_routes(cfg, d):
-    """Use only connected/explicit non-WAN routes, never a default route."""
+def _client_routes(cfg):
+    """Return candidate IPv4 routes from the main table and their interfaces."""
     bridges = {name for _, name in socket.if_nameindex()
                if name != cfg["wan"] and re.fullmatch(r"br[0-9]{1,10}", name)}
     rows = json.loads(pbr._run("ip", "-j", "-4", "route", "show", "table", "main"))
-    candidates, local = [], set(str(n) for n in policy.LOCAL4)
+    candidates = []
     for row in rows:
         try:
             net = ipaddress.IPv4Network(row["dst"], strict=False)
             iface = row["dev"]
         except (KeyError, ValueError):
             continue
-        if not net.prefixlen or iface in ("lo", cfg["wan"], *config.NAMES, cfg["rail"]):
+        if not net.prefixlen or iface in ("lo", cfg["wan"], cfg["rail"]) or chain.allowed(iface):
             continue
         if not pbr.IFNAME.fullmatch(iface) or iface.startswith("wgclt"):
             continue
-        if row.get("type", "unicast") != "unicast":
+        if (row.get("type", "unicast") != "unicast"
+                or any(flag in ("dead", "linkdown") for flag in row.get("flags", ()))):
             continue
-        if iface in bridges or iface.startswith(("wgsrv", "tun", "ppp", "wgserver")):
-            candidates.append((net, iface))
-            if not row.get("gateway"):
-                local.add(str(net))
+        if iface in bridges or iface.startswith(("wgsrv", "tun", "ppp", "wgserver", "tlprt")):
+            candidates.append((net, iface, not row.get("gateway")))
+    return bridges, candidates
+
+
+def _source_iface(net, candidates, pin=""):
+    """Never use the interface's lexical order to resolve an ambiguous source."""
+    matches = [(subnet.prefixlen, dev, connected) for subnet, dev, connected in candidates
+               if net.subnet_of(subnet)]
+    if not matches:
+        return None
+    longest = max(prefix for prefix, _, _ in matches)
+    owners = {dev for prefix, dev, _ in matches if prefix == longest}
+    if len(owners) != 1:
+        return None
+    iface = next(iter(owners))
+    if pin and (iface != pin or (longest, pin, True) not in matches):
+        return None
+    # A host route on a different link may cover just one client. Treat
+    # the whole advertised prefix as uncertain, including during reprovisioning.
+    if any(dev != iface and net.overlaps(other) and (connected or other.subnet_of(net))
+           for other, dev, connected in candidates):
+        return None
+    return iface
+
+
+def discover_vpn_subnets(directory=config.BASE):
+    """Suggest observed UniFi VPN routes without editing the saved policy."""
+    cfg = config.read(directory / "config.json")
+    saved = policy.vpn_sources(policy.normalize(cfg.get("routing"))["extra_subnets"])
+    _, candidates = _client_routes(cfg)
+    vpn = {(net, iface) for net, iface, connected in candidates if connected and
+           policy.VPN_SERVER.fullmatch(iface)}
+    suggestions = []
+    for net, iface in sorted(vpn):
+        if (_source_iface(net, candidates, iface) != iface
+                or any(iface == peer and net != other and net.subnet_of(other) for other, peer in vpn)):
+            continue
+        cidr = str(net)
+        suggestions.append({"cidr": cidr, "interface": iface, "configured": saved.get(cidr) in ("", iface),
+                            "kind": "teleport" if iface.startswith("tlprt") else "wireguard"})
+    return suggestions
+
+
+def local_routes(cfg, d):
+    """Use only connected/explicit non-WAN routes, never a default route."""
+    bridges, candidates = _client_routes(cfg)
+    local = {str(n) for n in policy.LOCAL4}
+    local.update(str(net) for net, _, connected in candidates if connected)
     extras, missing = [], []
-    for s in d["extra_subnets"].split():
-        net = ipaddress.IPv4Network(s)
-        matches = [(n.prefixlen, iface) for n, iface in candidates if net.subnet_of(n)]
-        if matches:
-            iface = max(matches)[1]
+    for s, pin in policy.vpn_sources(d["extra_subnets"]).items():
+        iface = _source_iface(ipaddress.IPv4Network(s), candidates, pin)
+        if iface:
             extras.append((iface, s))
             local.add(s)
         else:
@@ -329,6 +381,14 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         for dest in native:
             result.append(rule(("" if force_base else marked + " ") + dest,
                                vpn if force_base or guard else "-j RETURN"))
+        if keep is not None and d.get("_cn_ready"):
+            scope = "" if force_base else marked + " "
+            if d["mode"] == "geoip":
+                result.append(rule(scope + _match_set(CN4), direct_action))
+            else:
+                result.append(rule(scope + _match_set(CN4), vpn if guard or force_base else "-j RETURN"))
+                if not policy.list_sources(d):
+                    result.append(rule(scope, direct_action))
         if narrowing:
             spec = _match_set(listset)
             if d["mode"] in ("blocked", "only_countries"):
@@ -355,27 +415,69 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         "UVR4G": entry("UVR4Q"),
         "UVR4Q": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True),
         "UVR4H": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True, force_base=True),
-        "UVR4B": [("! -o " + active + " " if active in config.NAMES else "") + "-j DROP"],
+        "UVR4B": [("! -o " + active + " " if chain.primary(active) else "") + "-j DROP"],
     }
+    sources = policy.vpn_sources(d["extra_subnets"])
+    guard["UVR4U"] = []
+    if sources:
+        # A server interface can return between observations. Check ingress
+        # and source before ordinary exceptions or the implicit WAN route.
+        # Unknown LAN clients and unrelated VPN marks keep their usual policy.
+        guard["UVR4G"][1:1] = ["-i " + prefix + "+ -j UVR4U"
+                               for prefix in ("wgsrv", "wgserver", "tlprt")]
+        pending = guard["UVR4U"]
+        pending.append(rule(marked.replace("--mark", "! --mark") + " " +
+                            empty.replace("--mark", "! --mark"), "-j RETURN"))
+        pending += [rule("-i %s -s %s" % (dev, subnet), "-j RETURN")
+                    for dev, subnet in extras if policy.VPN_SERVER.fullmatch(dev)]
+        pending += [rule("-d " + dest, "-j RETURN") for dest in local]
+        pending += [rule("-s " + subnet, "-j DROP") for subnet in sources]
+    if cfg.get("_wan_lease") is True and active is None:
+        # Keep the independent guard closed to unmarked traffic. Only a
+        # packet still marked for this profile may use the live WAN lease.
+        guard["UVR4B"].insert(0, "-o %s %s -m set --match-set %s dst -j RETURN" %
+                               (cfg["wan"], marked, pbr.lease_name(cfg)))
     # Independent IPv6 guard for explicit device/domain VPN selections.
-    # No IPv6 VLESS transport is claimed. Native marked IPv6 stays blocked
-    # by the existing PBR firewall; direct MAC override may clear our mark.
-    m6, g6 = {"UVR6P": [], "UVR6D": []}, {"UVR6G": [], "UVR6Q": []}
+    # Mark positive selectors only when the verified IPv6 route is up.
+    # Otherwise the independent forwarding drops below remain in force.
+    v6 = bool(active and cfg.get("_active6") == active and cfg.get("ipv6") == "route")
+    m6, g6 = {"UVR6P": [], "UVR6D": [], "UVR6V": []}, {"UVR6G": [], "UVR6Q": []}
     m6["UVR6P"].append("-m conntrack --ctdir REPLY -j RETURN")
     g6["UVR6G"].append("-m conntrack --ctdir REPLY -j RETURN")
+    # Only the configured VPN server interfaces get a guard for external
+    # unmarked IPv6. IPv4 source prefixes cannot identify an IPv6 client.
+    vpn_ifaces = sorted({dev for dev, _ in extras if policy.VPN_SERVER.fullmatch(dev)}
+                        | {pin for pin in sources.values() if pin}
+                        | set(d.get("_previous_servers", ())))
+    for iface in vpn_ifaces:
+        for net in policy.LOCAL6:
+            g6["UVR6G"].append(rule("-i " + iface + " -d " + net, "-j RETURN"))
+        g6["UVR6G"].append(rule("-i " + iface, "-j DROP"))
     g6["UVR6G"] += [rule("-i " + iface, "-g UVR6Q") for iface in sorted(bridges)]
+    if v6:
+        m6["UVR6P"].append(rule(marked.replace("--mark", "! --mark") + " " + empty.replace("--mark", "! --mark"), "-j RETURN"))
+        m6["UVR6P"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
+        m6["UVR6V"] = ["-j CONNMARK --set-xmark " + clear, "-j MARK --set-xmark " + cfg["mark"]]
     g6["UVR6Q"].append(rule(marked.replace("--mark", "! --mark") + " " + empty.replace("--mark", "! --mark"), "-j RETURN"))
     g6["UVR6Q"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
     for mac, mode in sorted(devices.items()):
         for iface in bridges:
             src = "-i %s -m mac --mac-source %s" % (iface, mac)
             if mode == "direct":
-                m6["UVR6P"].append(rule(src + " " + marked, "-g UVR6D"))
+                m6["UVR6P"].append(rule(src, "-g UVR6D"))
+            elif v6:
+                m6["UVR6P"].append(rule(src, "-g UVR6V"))
             g6["UVR6Q"].append(rule(src, "-j DROP" if mode == "vpn" else "-j RETURN"))
+    if d.get("_cn_ready") and d["mode"] == "only_countries":
+        g6["UVR6Q"].append(rule(_match_set(CN6), "-j DROP"))
+        if v6:
+            m6["UVR6P"] += [rule("-i " + iface + " " + _match_set(CN6), "-g UVR6V") for iface in bridges]
     if d["tunnel_domains"]:
         # IPv4 client CIDRs have no safe IPv6 equivalent. Conservatively
         # prevent these learned IPv6 destinations on LAN for all clients.
         g6["UVR6Q"].append(rule(_match_set(TUNNEL6), "-j DROP"))
+        if v6 and not d["tunnel_clients"]:
+            m6["UVR6P"] += [rule("-i " + iface + " " + _match_set(TUNNEL6), "-g UVR6V") for iface in bridges]
     m6["UVR6D"] = [rule(marked, "-j CONNMARK --set-xmark " + clear),
                    rule(marked, "-j MARK --set-xmark " + clear)]
     return (m, guard, m6, g6)
@@ -396,15 +498,7 @@ def _owned(snapshot, parent, names, hook):
 
 
 def _restore(tool, table, lines):
-    executable = "iptables-restore" if tool == "iptables" else "ip6tables-restore"
-    payload = "*" + table + "\n" + "\n".join(lines) + "\nCOMMIT\n"
-    try:
-        proc = subprocess.run([executable, "-w", "5", "--noflush"], input=payload, text=True,
-                              capture_output=True, timeout=12)
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("Не удалось атомарно обновить " + tool + " " + table) from None
-    if proc.returncode:
-        raise RuntimeError(executable + ": " + proc.stderr.strip()[:200])
+    netfilter.commit(tool, table, lines)
 
 
 class Chains:
@@ -413,7 +507,7 @@ class Chains:
 
     def sync(self, tabledef, rules=None):
         tool, table, parent, hook, names = tabledef
-        snapshot = pbr._run(tool, "-w", "3", "-t", table, "-S")
+        snapshot = pbr.rule_snapshot(tool, table)
         own, parent_rows, hooks = _owned(snapshot, parent, names, hook)
         if rules is None:
             if not own and not hooks:
@@ -428,11 +522,14 @@ class Chains:
         tag = TAG + "." + signature
         # Mangle must come AFTER UniFi's marking. Guard must precede all
         # ordinary FORWARD decisions, but can follow our existing PBR block.
-        if table == "mangle":
+        def earlier(line):
+            return "udr-vless." in line or (parent == "POSTROUTING" and "udr-vless-dns." in line)
+
+        if table == "mangle" and parent != "POSTROUTING":
             pos = len(parent_rows)-1
         else:
             pos = next((i for i,l in enumerate(parent_rows)
-                        if "udr-vless." not in l), len(parent_rows))
+                        if not earlier(l)), len(parent_rows))
         same_place = len(hooks) == 1 and hooks[0][0] == pos and tag in hooks[0][1]
         if same_place and self.applied.get(tabledef) == (signature, own):
             return
@@ -442,14 +539,14 @@ class Chains:
         for n in names:
             ops += ["-A " + n + " " + r for r in rules[n]]
         comment = "-m comment --comment " + tag + " -j " + hook
-        if table == "mangle":
+        if table == "mangle" and parent != "POSTROUTING":
             ops.append("-A " + parent + " " + comment)
         else:
             remaining = [l for i,l in enumerate(parent_rows) if i not in {j for j,_ in hooks}]
-            pos = next((i for i,l in enumerate(remaining) if "udr-vless." not in l), len(remaining))
+            pos = next((i for i,l in enumerate(remaining) if not earlier(l)), len(remaining))
             ops.append("-I %s %d %s" % (parent, pos+1, comment))
         _restore(tool, table, ops)
-        own_after, _, _ = _owned(pbr._run(tool, "-w", "3", "-t", table, "-S"), parent, names, hook)
+        own_after, _, _ = _owned(pbr.rule_snapshot(tool, table), parent, names, hook)
         self.applied[tabledef] = signature, own_after
 
 
@@ -462,7 +559,7 @@ def ensure_domains(d):
     for name in DOMSETS:
         if name in existing:
             continue
-        family = "inet6" if name == TUNNEL6 else "inet"
+        family = "inet6" if name in (TUNNEL6, CN6) else "inet"
         pbr._run("ipset", "create", name, "hash:ip", "family", family, "timeout", "3600",
                  "hashsize", "1024", "maxelem", "16384", "-exist")
 
@@ -502,8 +599,12 @@ def answer_records(answer):
 class Manager:
     def __init__(self, base=config.BASE, runtime=config.RUN):
         self.lock = threading.RLock()
+        from . import router_policy
         self.chains = Chains()
+        self.origin = router_policy.Manager(base, runtime, self.chains)
         self.lists = routelists.Lists(base, runtime)
+        self.domains = geourl.Domains(self.lists.base)
+        self.cn_ready = False
         self.d = policy.normalize()
         self.error = None
         self.warning = None
@@ -514,21 +615,30 @@ class Manager:
         self.keep_reason = None
         self.protected = set()
         self.missing = []
+        self.servers = {}
         self.last_active = None
-        self.next_keep = 0
+        self.prune_pending = False
 
     def reconcile(self, cfg, active, ips, pbr_ok=True):
         d = policy.normalize(cfg.get("routing"))
         with self.lock:
-            if not policy.enabled(d) and self.initialized and not policy.enabled(self.d) and not self.error:
-                self.d = d
-                return
             try:
-                if not policy.enabled(d):
-                    self.cleanup()
+                self.origin.reconcile(cfg, active if pbr_ok else None, ips, d["router_pbr"])
+                if not policy.lan_enabled(d):
+                    if self.initialized and not policy.lan_enabled(self.d) and not self.error:
+                        # A worker may have been inside ipset swap during
+                        # cleanup. Wait for a later tick, never block failover.
+                        if self.prune_pending and not self.lists.busy():
+                            self.lists.prune()
+                            self.prune_pending = False
+                        self.d = d
+                        return
+                    self._cleanup_lan()
                     self.d, self.error, self.warning = d, None, None
                     self.listset, self.keep, self.last_active = None, None, active
                     self.keep_reason = None
+                    self.missing = []
+                    self.servers.clear()
                     self.initialized, self.ready = True, False
                     return
                 if not shutil.which("ipset"):
@@ -536,24 +646,43 @@ class Manager:
                 # Build list cache/sets separately from DNS rules. A failed
                 # list refresh does not take down either VLESS channel.
                 old = self.d
+                enabled = policy.use_domains(d)
+                if enabled:
+                    self.domains.prepare(active, d["list_path"])
+                dns = dnswire.normalize(cfg.get("dns"))
+                controlled = dns["router"] or (dns["intercept"] and dns["intercept_target"] == "proxy")
+                self.cn_ready = enabled and controlled and bool(self.domains.names)
                 ensure_domains(d)
+                if enabled and (not policy.use_domains(old) or old["mode"] != d["mode"]
+                                or old["tunnel_domains"] != d["tunnel_domains"] or not self.initialized):
+                    for n in (CN4, CN6):
+                        pbr._run("ipset", "flush", n)
                 if old["direct_domains"] != d["direct_domains"]:
                     pbr._run("ipset", "flush", DIRECT)
                 if old["tunnel_domains"] != d["tunnel_domains"]:
                     for n in (TUNNEL, TUNNEL6):
                         pbr._run("ipset", "flush", n)
                 self.d = d
-                protected = set(ips) | set(cfg.get("ips", []))
+                protected = set(ips) | set(chain.addresses(cfg))
                 for ip in protected - self.protected:
+                    pbr._run("ipset", "del", CN4, ip, "-exist")
                     pbr._run("ipset", "del", DIRECT, ip, "-exist")
                     pbr._run("ipset", "del", TUNNEL, ip, "-exist")
                 self.protected = protected
                 bridges, extras, local, self.missing = local_routes(cfg, d)
+                # Retain IPv6 protection for a temporarily missing unpinned
+                # network, but forget it immediately on removal or reassignment.
+                sources = policy.vpn_sources(d["extra_subnets"])
+                self.servers = {net: dev for net, dev in self.servers.items()
+                                if net in self.missing and sources.get(net) in ("", dev)}
+                self.servers.update({net: dev for dev, net in extras if policy.VPN_SERVER.fullmatch(dev)})
                 self.listset = self.lists.prepare(d, active)
                 # Re-check native destination sets each pass to avoid using
                 # an obsolete KEEP policy after UniFi reprovisioning.
-                self.keep, self.keep_reason = read_keep_detail(cfg, set_names()) if self.listset else ([], None)
-                effective = d
+                self.keep, self.keep_reason = read_keep_detail(cfg, set_names()) if self.listset or self.cn_ready else ([], None)
+                if enabled and d["mode"] == "only_countries" and not self.cn_ready:
+                    self.keep, self.keep_reason = None, "Ожидается Geo URL CN и контролируемый DNS."
+                effective = dict(d, _cn_ready=self.cn_ready)
                 if not pbr_ok:
                     # Don't clear an obsolete mark or force traffic using an
                     # unknown routing table. Keep the independent guards.
@@ -563,6 +692,7 @@ class Manager:
                     effective = dict(d, mode="all", direct_domains="", direct_subnets="",
                         devices="\n".join(mac+" vpn" for mac,mode in policy.device_map(d["devices"]).items()
                                           if mode == "vpn"), extra_mode="all")
+                effective["_previous_servers"] = tuple(self.servers.values())
                 rules = decision_rules(effective, cfg, bridges, extras, local,
                                        self.listset, self.keep, active)
                 if not pbr_ok:
@@ -575,38 +705,56 @@ class Manager:
                 self.last_active = active
                 self.warning = ("PBR не подтверждён: правила прямого доступа приостановлены." if not pbr_ok
                                 else "Нет готовых списков: пока всё выбранное PBR через VLESS."
-                                if d["mode"] != "all" and not self.listset
+                                if d["mode"] != "all" and not (self.listset or self.cn_ready)
                                 else "Сужение списков выключено: " + (self.keep_reason or "Не распознан PBR.")
-                                if self.listset and self.keep is None
+                                if (self.listset or self.cn_ready) and self.keep is None
                                 else "PBR на весь интернет подтверждён вручную; явные назначения UniFi не сохраняются."
                                 if self.listset and d["native_scope"] == "full" else None)
                 if self.missing:
-                    self.warning = (self.warning or "") + " Не найдены VPN-интерфейсы для: " + ", ".join(self.missing)
-                dns = dnswire.normalize(cfg.get("dns"))
-                if (d["direct_domains"] or d["tunnel_domains"]) and not (dns["router"] or
-                        (dns["intercept"] and dns["intercept_target"] == "proxy")):
+                    self.warning = (self.warning or "") + " Нет однозначного маршрута для VPN-подсетей: " + ", ".join(self.missing)
+                if (enabled or d["direct_domains"] or d["tunnel_domains"]) and not controlled:
                     self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
-                if not (self.lists.thread and self.lists.thread.is_alive()):
+                if not self.lists.busy():
                     key = routelists.key_for(d)
                     # A worker may have finished AFTER prepare() took its
                     # readiness snapshot. Never prune the current key.
                     self.lists.prune(self.listset or (routelists.PREFIX + key if key else None))
+                    self.prune_pending = False
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.error = str(exc)[:220]
                 self.ready = False
                 self.initialized = True
 
+    def use_ali(self, q):
+        if q[2] != 1 or any(b"." in label for label in q[0]):
+            return False
+        try:
+            name = b".".join(q[0]).decode("ascii").lower()
+        except UnicodeError:
+            return False
+        with self.lock:
+            if not self.ready or not policy.use_domains(self.d) or self.d["mode"] != "geoip":
+                return False
+            manual = policy.domain_kind(name, self.d)
+            if manual:
+                return manual == "direct"
+            return name.endswith(".cn") or self.domains.matches(name)
+
     def learn(self, msg, answer):
         # Called only by the controlled DNS resolver, before replying.
         with self.lock:
-            if not (self.d["direct_domains"] or self.d["tunnel_domains"]):
+            if not (self.cn_ready or self.d["direct_domains"] or self.d["tunnel_domains"]):
                 return
             q, _ = dnswire.question(msg)
             try:
                 name = b".".join(q[0]).decode("ascii").lower()
             except UnicodeError:
                 return
+            if any(b"." in label for label in q[0]):
+                return
             kind = policy.domain_kind(name, self.d)
+            if not kind and self.cn_ready and self.domains.matches(name):
+                kind = "cn"
             if not kind:
                 return
             if not self.ready:
@@ -615,7 +763,9 @@ class Manager:
             for addr, ttl in answer_records(answer):
                 if str(addr) in self.protected:
                     continue
-                target = (TUNNEL6 if addr.version == 6 and kind == "vpn"
+                target = (CN4 if kind == "cn" and addr.version == 4 else
+                          CN6 if kind == "cn" and self.d["mode"] == "only_countries" else
+                          TUNNEL6 if addr.version == 6 and kind == "vpn"
                           else TUNNEL if addr.version == 4 and kind == "vpn"
                           else DIRECT if addr.version == 4 else None)
                 if target:
@@ -624,6 +774,12 @@ class Manager:
                 routelists.restore("\n".join(lines) + "\n", timeout=3)
 
     def cleanup(self):
+        self.origin.cleanup()
+        self._cleanup_lan()
+
+    def _cleanup_lan(self):
+        self.cn_ready = False
+        self.lists.reset()
         for definition in reversed(TABLES):
             self.chains.sync(definition)
         if shutil.which("ipset"):
@@ -631,16 +787,18 @@ class Manager:
             for name in DOMSETS:
                 if name in names:
                     pbr._run("ipset", "destroy", name)
-            if not (self.lists.thread and self.lists.thread.is_alive()):
+            self.prune_pending = self.lists.busy()
+            if not self.prune_pending:
                 self.lists.prune()
 
     def status(self):
         with self.lock:
             return dict(ready=self.ready, error=self.error, warning=self.warning,
-                        effective_mode=self.d["mode"] if self.listset and self.keep is not None else "all",
+                        effective_mode=self.d["mode"] if (self.listset or self.cn_ready) and self.keep is not None else "all",
+                        cn_ready=self.cn_ready, geourl=self.domains.status() if policy.use_domains(self.d) else None,
                         lists=self.lists.status(), missing=self.missing,
                         native_keep=self.keep is not None, native_reason=self.keep_reason,
-                        listset=self.listset, active=self.last_active)
+                        listset=self.listset, active=self.last_active, router_pbr=self.origin.view)
 
 
 def cleanup():

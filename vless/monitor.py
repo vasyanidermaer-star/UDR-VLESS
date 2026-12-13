@@ -1,4 +1,4 @@
-"""One supervisor, two Xray processes. All decisions are based on end-to-end HTTPS."""
+"""One supervisor per ordered chain. All decisions use end-to-end HTTPS."""
 import functools
 import ipaddress
 import os
@@ -8,14 +8,16 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import pbr, telemetry, dns as dns_control, routing, routecheck
-from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference
+from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from .config import BASE, RUN, NAMES, TUN_IP, base_roles, reversed_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -23,36 +25,217 @@ FAILS = 3
 TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
 
 
-class Failover:
+class ProbeWindow:
+    """Bounded history of actual HTTPS checks for a single endpoint."""
     def __init__(self):
-        self.active = None
+        self.samples = deque(maxlen=20)
+        self.started = time.monotonic_ns()
+        self.check_count = self.error_count = self.latency_sum = 0
         self.failed = 0
-        self.healthy_since = None
+        self.retry_at = 0
+        self.failures = []
+        self.observed_ms = self.last_total_ms = self.received = None
+        self.skipped = 0
+        self.errors = deque(maxlen=20)
 
-    def choose(self, main_ok, backup_ok, now, recover, preferred=MAIN):
-        # The manual preference changes priority, not the kill switch.
-        first, second = (BACKUP, MAIN) if preferred == BACKUP else (MAIN, BACKUP)
-        first_ok, second_ok = (backup_ok, main_ok) if first == BACKUP else (main_ok, backup_ok)
-        if not first_ok:
-            self.healthy_since = None
-        elif self.healthy_since is None:
-            self.healthy_since = now
-        if self.active is None:
-            self.active = first if first_ok else second if second_ok else None
-        elif self.active == first:
-            self.failed = 0 if first_ok else self.failed + 1
-            if self.failed >= FAILS:
-                self.active = second if second_ok else None
-        else:
-            self.failed = 0 if second_ok else self.failed + 1
-            if self.failed >= FAILS:
-                self.active = first if first_ok else None
-            elif first_ok and now - self.healthy_since >= recover:
-                self.active = first
-                self.failed = 0
-        if self.failed >= FAILS or (self.active == first and first_ok):
-            self.failed = 0
+    def observe(self, now, ms, failures, elapsed=None):
+        self.last_total_ms = elapsed
+        self.failures = failures
+        self.samples.append((now, ms is None))
+        self.check_count += 1
+        self.error_count += int(ms is None)
+        self.latency_sum += ms or 0
+        self.observed_ms = ms
+        self.errors.append((now, tuple(failures), ms is None))
+        self.failed = self.failed + 1 if ms is None else 0
+        # Only failed standbys back off. The optional RX shortcut is independent.
+        delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
+        self.retry_at = now + delay
+
+    def counters(self):
+        # Cumulative completed HTTPS checks. Never sum overlapping 20-probe windows.
+        return [self.started, self.check_count, self.error_count, self.latency_sum, self.skipped]
+
+    def stats(self, now):
+        while self.samples and now - self.samples[0][0] > 120:
+            self.samples.popleft()
+        count = len(self.samples)
+        errors = sum(failed for _, failed in self.samples)
+        return {"samples": count, "failed": errors,
+                "loss_pct": round(errors * 100 / count, 1) if count else None,
+                "retry_in": max(0, round(self.retry_at - now))}
+
+    def details(self, now, source):
+        data = self.stats(now)
+        data["source"] = source
+        data["age_seconds"] = max(0, round(now - self.samples[-1][0])) if self.samples else None
+        data["skipped"] = self.skipped
+        # A failed first target followed by a successful second target is not a lost probe.
+        data["stages"] = dict(Counter(stage for t, stages, failed in self.errors
+                                     if failed and now - t <= 120 for stage in stages))
+        data["fallbacks"] = sum(bool(stages) and not failed for t, stages, failed in self.errors if now - t <= 120)
+        data["fallback_stages"] = dict(Counter(stage for t, stages, failed in self.errors
+                                                if not failed and now - t <= 120 for stage in stages))
+        data["last_total_ms"] = self.last_total_ms if self.samples else None
+        data["last_fallback"] = bool(self.samples and self.failures and self.observed_ms is not None)
+        return data
+
+    def can_defer(self, now, current, minimum, age):
+        if (not minimum or not current or not self.received or self.failed or self.observed_ms is None
+                or not self.samples or not 0 <= now - self.samples[-1][0] <= age - INTERVAL):
+            return False
+        stamp, previous = self.received
+        if not 0 < now - stamp <= 2 * INTERVAL or current[:2] != previous[:2]:
+            return False
+        delta, packets = current[2] - previous[2], current[3] - previous[3]
+        # An inbound TCP ACK from the local user-space stack is not evidence
+        # that traffic is arriving from the remote server.
+        return packets > 0 and delta >= minimum and delta >= packets * 512
+
+
+def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60):
+    latency = dict.fromkeys(tunnels)
+    elapsed = {}
+    failures = {name: window.failures for name, window in windows.items()}
+    deferred = None
+    if rx_min and active and not force:
+        current = tunnels[active].received(configs[active])
+        if windows[active].can_defer(now, current, rx_min, max_age):
+            deferred = active
+            windows[active].skipped += 1
+            latency[active] = windows[active].observed_ms
+    jobs = {name: pool.submit(tunnel.measure, configs[name]) for name, tunnel in tunnels.items()
+            if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
+    for name in tunnels:
+        if name in jobs:
+            latency[name], failures[name], elapsed[name] = jobs[name].result()
+    # Do not let a backoff postpone a hard failover, even for one cycle.
+    if active and latency[active] is None:
+        early = {name: pool.submit(tunnels[name].measure, configs[name])
+                 for name in tunnels.keys() - jobs.keys()}
+        jobs.update(early)
+        for name, result in early.items():
+            latency[name], failures[name], elapsed[name] = result.result()
+    for name in jobs:
+        windows[name].observe(now, latency[name], failures[name], elapsed[name])
+    if rx_min and active:
+        # Sample after the request so its bytes do not count as real traffic.
+        value = tunnels[active].received(configs[active])
+        windows[active].received = (now, value) if value else None
+    return latency, failures, set(jobs)
+
+
+class Failover:
+    def __init__(self, names=NAMES):
+        self.names = names
+        self.active = None
+        self.chosen_at = None
+        self.failed = 0
+        self.degraded = 0
+        self.healthy_since = {}
+        self.reason = None
+
+    def reset_quality(self):
+        self.degraded = 0
+        self.healthy_since = {}
+
+    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False, min_dwell=0):
+        first = preferred if preferred in self.names else self.names[0]
+        order = (first, *(name for name in self.names if name != first))
+        up = [name for name in order if latency.get(name) is not None]
+        # A separate recovery threshold keeps a borderline channel from flapping.
+        recovery_limit = limit * 4 // 5
+        def loss_state(name):
+            if not loss:
+                return False, True
+            stats = (quality or {}).get(name, {})
+            n = stats.get("samples", 0)
+            if n < 6:
+                return False, False
+            errors = stats["failed"] * 100
+            return errors >= loss * n, errors <= loss * n * 4 // 5
+
+        good = [name for name in up if not trial and (not limit or latency[name] <= recovery_limit)
+                and loss_state(name)[1]]
+        self.healthy_since = {name: self.healthy_since.get(name, now) for name in good}
+        self.reason = None
+        if self.active not in order:
+            self.active = up[0] if up else None
+            self.chosen_at = now if self.active else None
+            self.reason = "available"
+            return self.active
+
+        if self.chosen_at is None:
+            self.chosen_at = now
+        settled = now >= self.chosen_at + min_dwell
+        current_ms = latency[self.active]
+        self.failed = self.failed + 1 if current_ms is None else 0
+        losing = loss_state(self.active)[0]
+        slow = limit and (current_ms is None or current_ms > limit)
+        other = next((name for name in good if name != self.active), None)
+        quality_bad = other is not None and (slow or losing)
+        self.degraded = self.degraded + 1 if quality_bad else 0
+        recovered = next((name for name in order[:order.index(self.active)]
+                          if name in good and now >= self.healthy_since[name] + recover), None)
+        if self.failed >= FAILS:
+            self.active = next((name for name in up if name != self.active), None)
+            self.reason = "unavailable"
+        elif settled and self.degraded >= FAILS:
+            self.active = other
+            self.reason = "loss" if losing else "quality"
+        elif settled and recovered:
+            self.active = recovered
+            self.reason = "preferred"
+        if self.reason:
+            self.chosen_at = now if self.active else None
+            self.failed = self.degraded = 0
         return self.active
+
+
+def repair_token(runtime):
+    try:
+        job = read(runtime / "repair.json", {})
+        token = job.get("token")
+        if isinstance(token, str) and re.fullmatch(r"[a-f0-9]{32}", token):
+            return token
+    except (OSError, ValueError, RecursionError, AttributeError):
+        pass
+    return None
+
+
+def apply_route(cfg, policy, latency, *, active6=None):
+    """Confirm the real FIB before publishing a switch. Never try an untested alternative."""
+    wanted = policy.active
+    candidates = [wanted]
+    if wanted:
+        candidates.extend(n for n in policy.names if n != wanted and latency[n] is not None)
+    problem = None
+    for name in candidates:
+        try:
+            if active6 and active6 == name:
+                pbr.reconcile(cfg, name, policy.names, active6=active6)
+            else:
+                pbr.reconcile(cfg, name, policy.names)
+            if name and not pbr.effective_route(cfg, name):
+                raise RuntimeError("Ядро не подтвердило маршрут через " + name)
+        except RuntimeError as exc:
+            problem = str(exc)
+            continue
+        if name != wanted:
+            policy.active = name
+            policy.reason = "routing"
+            policy.failed = 0
+            policy.reset_quality()
+        return name, True, problem
+    policy.active = None
+    policy.failed = 0
+    policy.reset_quality()
+    if wanted:
+        try:
+            pbr.reconcile(cfg, None, policy.names)
+        except RuntimeError:
+            pass
+    return None, False, problem
 
 
 @functools.lru_cache(maxsize=1)
@@ -61,11 +244,25 @@ def _tls():
     return ssl.create_default_context()
 
 
-def https_status(name, url, timeout=2):
-    """Check a literal IPv4 destination on this TUN only. No proxy, DNS or redirects."""
+class _ProbeError(OSError):
+    def __init__(self, stage):
+        super().__init__(stage)
+        self.stage = stage
+
+
+def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None):
+    """Check a literal destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
-    ip = str(ipaddress.IPv4Address(target.hostname))
-    if name not in NAMES or target.scheme != "https" or target.port is not None:
+    if source6:
+        ip = str(ipaddress.IPv6Address(target.hostname))
+        if (ipaddress.IPv6Address(source6) not in ipv6.SOURCES or
+                (ip, server6) not in ((ipv6.TARGET, "one.one.one.one"), ("2001:4860:4860::8888", "dns.google"))):
+            raise ValueError("Недопустимый адрес проверки IPv6.")
+        label = server6
+    else:
+        ip = label = str(ipaddress.IPv4Address(target.hostname))
+    if (not chain.allowed(name)
+            or target.scheme != "https" or target.port is not None):
         raise ValueError("Проверьте интерфейс и адрес проверки.")
     deadline = time.monotonic() + timeout
 
@@ -75,41 +272,73 @@ def https_status(name, url, timeout=2):
             raise TimeoutError("HTTPS timeout")
         return left
 
-    request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", ip)).encode("ascii")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
-        sock.settimeout(remaining())
-        sock.connect((ip, 443))
-        sock.settimeout(remaining())
-        with _tls().wrap_socket(sock, server_hostname=ip) as conn:
-            conn.settimeout(remaining())
-            conn.sendall(request)
-            header = bytearray()
-            while b"\r\n" not in header:
-                if len(header) >= 4096:
-                    return False
+    request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", label)).encode("ascii")
+    stage = "tun_socket"
+    try:
+        with socket.socket(socket.AF_INET6 if source6 else socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+            if source6:
+                number = int(pbr._mark(mark6).split("/")[0], 16)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, number.to_bytes(4, sys.byteorder))
+                sock.bind((source6, 0))
+            stage = "tcp_connect"
+            sock.settimeout(remaining())
+            sock.connect((ip, 443))
+            stage = "tls_handshake"
+            sock.settimeout(remaining())
+            with _tls().wrap_socket(sock, server_hostname=label) as conn:
+                stage = "http_exchange"
                 conn.settimeout(remaining())
-                chunk = conn.recv(4096 - len(header))
-                if not chunk:
-                    return False
-                header.extend(chunk)
-            return bool(re.match(rb"HTTP/1\.[01] [234][0-9]{2}(?: |\r\n)", header))
+                conn.sendall(request)
+                header = bytearray()
+                while b"\r\n" not in header:
+                    if len(header) >= 4096:
+                        return False
+                    conn.settimeout(remaining())
+                    chunk = conn.recv(4096 - len(header))
+                    if not chunk:
+                        return False
+                    header.extend(chunk)
+                return bool(re.match(rb"HTTP/1\.[01] [234][0-9]{2}(?: |\r\n)", header))
+    except ssl.SSLCertVerificationError:
+        raise _ProbeError("tls_certificate") from None
+    except OSError:
+        raise _ProbeError(stage) from None
 
 
-def probe(name):
+def probe_result(name):
+    failures = []
     for url in TARGETS:
         start = time.monotonic()
         try:
             if https_status(name, url):
-                return max(1, round((time.monotonic() - start) * 1000))
+                return max(1, round((time.monotonic() - start) * 1000)), failures
+        except _ProbeError as error:
+            failures.append(error.stage)
         except (OSError, ValueError):
-            continue
-    return None
+            failures.append("probe_unknown")
+        else:
+            failures.append("http_status")
+    return None, failures
+
+
+def timed_probe(name):
+    """Time both targets together, leaving the failover latency signal unchanged."""
+    start = time.monotonic_ns()
+    ms, stages = probe_result(name)
+    elapsed = round((time.monotonic_ns() - start) / 1_000_000)
+    return ms, stages, max(1, ms or 0, elapsed)
+
+
+def probe(name):
+    return probe_result(name)[0]
 
 
 class Tunnel:
-    def __init__(self, name):
+    def __init__(self, name, runtime=RUN, address=None):
         self.name = name
+        self.runtime = runtime
+        self.address = address or TUN_IP[name]
         self.child = self.config = None
         self.dev = Path("/sys/class/net") / name
 
@@ -121,6 +350,8 @@ class Tunnel:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
+        if self.child:
+            (self.runtime / (self.name + ".json")).unlink(missing_ok=True)
         self.child = self.config = None
 
     def ensure(self, config):
@@ -131,9 +362,9 @@ class Tunnel:
         self.close()
         if self.dev.exists():
             raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
-        path = RUN / (self.name + ".json")
+        path = self.runtime / (self.name + ".json")
         save(path, config)
-        self.child = subprocess.Popen([str(BASE / "xray"), "run", "-c", str(path)],
+        self.child = subprocess.Popen(xray_worker.command(BASE / "xray", path),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       stdin=subprocess.DEVNULL)
         try:
@@ -146,7 +377,7 @@ class Tunnel:
             else:
                 raise RuntimeError("Нет интерфейса " + self.name)
             mtu = config["inbounds"][0]["settings"]["mtu"]
-            for args in (["ip", "-4", "addr", "replace", TUN_IP[self.name] + "/32", "dev", self.name],
+            for args in (["ip", "-4", "addr", "replace", self.address + "/32", "dev", self.name],
                          ["ip", "link", "set", "dev", self.name, "mtu", str(mtu), "up"],
                          ["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % self.name]):
                 subprocess.run(args, check=True, timeout=4)
@@ -154,6 +385,18 @@ class Tunnel:
         except Exception:
             self.close()
             raise
+
+    def received(self, config):
+        if not self.child or self.child.poll() is not None or self.config != config:
+            return None
+        try:
+            if not int((self.dev / "flags").read_text().strip(), 16) & 1:
+                return None
+            stats = self.dev / "statistics"
+            return (self.child.pid, int((self.dev / "ifindex").read_text()),
+                    int((stats / "rx_bytes").read_text()), int((stats / "rx_packets").read_text()))
+        except (OSError, ValueError):
+            return None
 
     def actual_mtu(self):
         if not self.child or self.child.poll() is not None:
@@ -166,175 +409,447 @@ class Tunnel:
     def measure(self, config):
         try:
             self.ensure(config)
-            return probe(self.name)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
-            return None
+            return None, ["tunnel_setup"], None
+        return timed_probe(self.name)
 
 
-def refresh(servers, ips):
+def refresh(servers, ips, followed=False):
     # A DNS outage shouldn't take down either already configured tunnel.
     result = list(ips)
     for i, srv in enumerate(servers):
         try:
-            result[i] = resolve(srv["host"])
+            candidate = resolve(srv["host"])
+            if not followed or (ipaddress.IPv4Address(candidate).is_global
+                                and not ipaddress.IPv4Address(candidate).is_multicast):
+                result[i] = candidate
         except ValueError:
             continue
-    if result[0] == result[1]:
-        print("DNS вернул один IP для двух серверов. Сохраняю прежнюю пару.", flush=True)
+    if len(set(result)) != len(result) or (len(result) > 2 and not chain.safe(result)):
+        print("DNS вернул недопустимое сочетание адресов. Сохраняю прежние IPv4.", flush=True)
         return ips
     return result
 
 
-def transient_config(cfg, generation, active):
+def updated_ips(cfg, candidate, ips):
+    """Adopt changed URLs and preflight IPs, keeping other live DNS results."""
+    if bool(cfg.get("single")) != bool(candidate.get("single")):
+        return chain.addresses(candidate)
+    kept = [candidate["ips"][i] if cfg[role] != candidate[role] or
+            cfg["ips"][i] != candidate["ips"][i] else ips[i]
+            for i, role in enumerate(base_roles(candidate))]
+    prior = {row["link"]: (row["ip"], live) for row, live in zip(chain.items(cfg), ips[2:])}
+    for row in chain.items(candidate):
+        cached, live = prior.get(row["link"], (None, None))
+        kept.append(live if cached == row["ip"] else row["ip"])
+    if len(kept) == 1:
+        return kept
+    if len(kept) == 2:
+        return kept if kept[0] != kept[1] else candidate["ips"]
+    return kept if chain.safe(kept) else chain.addresses(candidate)
+
+
+def boot_id():
+    """A monotonic deadline from a previous boot must never become valid again."""
+    value = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+        raise ValueError("Не удалось определить текущую загрузку UDR.")
+    return value
+
+
+def mtu_request(base, slot):
+    if slot not in chain.SLOTS:
+        raise ValueError("Неизвестный профиль для подбора MTU.")
+    return base / ("mtu-test.json" if slot == "primary" else "mtu-test-" + slot + ".json")
+
+
+def transient_config(cfg, generation, active, slot="primary"):
     """Only the inactive TUN can receive a temporary, expiring MTU override."""
     try:
-        job = read(RUN / "mtu-test.json", {})
+        job = read(mtu_request(BASE, slot), {})
         role = job.get("role")
-        if (role not in ("main", "backup") or job.get("generation") != generation
+        if (role not in chain.ROLES or job.get("generation") != generation
                 or type(job.get("deadline")) not in (int, float)
                 or not 0 < job["deadline"] - time.monotonic() <= 240
-                or not isinstance(job.get("token"), str)):
+                or not isinstance(job.get("token"), str)
+                or not re.fullmatch(r"[0-9a-f]{32}", job["token"])
+                or job.get("boot_id") != boot_id()):
             return cfg, None
-        name, other = (MAIN, BACKUP) if role == "main" else (BACKUP, MAIN)
-        if active != other:
+        name = chain.device(slot, role)
+        devices = chain.names(slot, cfg)
+        if (job.get("profile", "primary") != slot or name not in devices or active == name
+                or active not in devices or job.get("active", active) != active):
             return cfg, None
-        candidate = dict(cfg, **{"mtu_" + role: job.get("mtu")})
-        mtu_for(candidate, role)
+        candidate = chain.with_mtu(cfg, role, job.get("mtu"))
         return candidate, job["token"]
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return cfg, None
 
 
-def run():
+def _background(target, *args):
+    # Linux applies PRIO_PROCESS to the calling thread. Never raise an
+    # already lower scheduling priority or change the failover thread.
+    def invoke():
+        try:
+            if os.getpriority(os.PRIO_PROCESS, 0) < 5:
+                os.setpriority(os.PRIO_PROCESS, 0, 5)
+        except (OSError, AttributeError):
+            pass
+        target(*args)
+
+    worker = threading.Thread(target=invoke, daemon=True, name=target.__module__.split(".")[-1])
+    worker.start()
+    return worker
+
+
+def run(profile=None):
     os.umask(0o077)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
-    inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
-    inspector.start()
-    path = BASE / "config.json"
-    tunnels = {n: Tunnel(n) for n in NAMES}
+    primary = profile is None
+    names, addresses = (NAMES, TUN_IP) if primary else profiles.layout(profile)
+    main = names[0]
+    runtime = RUN if primary else RUN / ("profile-" + profile)
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    six = ipv6.Manager(profile or "primary", runtime, base=BASE)
+    workers = profiles.Workers() if primary else None
+    counter = mqtt_worker = report_worker = None
+    if primary:
+        from . import firmware, wan_guard
+        from . import accounting, backup_remote, backup_schedule, backup_telegram, mqtt, reports, notify, bot, maintenance, tool_control
+
+        report_worker = _background(reports.run, stop, BASE, RUN)
+        _background(notify.run, stop, BASE, RUN)
+        _background(bot.run, stop, BASE, RUN)
+        mqtt_worker = _background(mqtt.run, stop, BASE, RUN)
+        counter = _background(accounting.run, stop, BASE, RUN)
+
+        inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
+        inspector.start()
+        threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
+        _background(tool_control.serve, stop, RUN)
+        _background(wan_guard.run, stop, BASE, RUN)
+        _background(firmware.run, stop, BASE, RUN)
+        _background(subscriptions.run_refreshes, stop)
+        _background(backup_schedule.run_scheduled, stop, BASE, RUN)
+        _background(backup_remote.run_scheduled, stop, BASE, RUN)
+        _background(backup_telegram.run_scheduled, stop, BASE, RUN)
+        threading.Thread(target=maintenance.watch, args=(stop, BASE), daemon=True).start()
+    path = BASE / ("config.json" if primary else profiles.REGISTRY)
+    tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}
     generation = cfg = last_active = last_error = None
     dns = pending = None
-    policy = Failover()
-    sampler = telemetry.Sampler()
-    route_manager = routing.Manager()
-    dns_manager = dns_control.Manager(learn=route_manager.learn)
+    policy = Failover(names)
+    previous_priority = None
+    priority_applied = False
+    sampler = telemetry.Sampler(names)
+    route_manager = routing.Manager() if primary else None
+    dns_manager = (dns_control.Manager(learn=route_manager.learn, use_ali=route_manager.use_ali)
+                   if primary else None)
+    if dns_manager:
+        threading.Thread(target=dns_manager.warm_doh, args=(stop,), daemon=True).start()
     history = []
     ips = []
-    failed = {name: 0 for name in NAMES}
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    windows = {name: ProbeWindow() for name in names}
+    last_trial = last_identity = last_repair = None
+    drill = switch_trial.Trial()
+    last_restart = time.monotonic()
+    worker_error = None
+    published_ips = None
+    was_wan = False
+    cleanup_wan = (BASE / wan.FILE).exists()
+    installing = netfilter.installing(BASE)
+    with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool:
         try:
             while not stop.is_set():
                 start = time.monotonic()
+                if workers:
+                    try:
+                        workers.refresh()
+                        worker_error = None
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        if str(exc) != worker_error:
+                            worker_error = str(exc)
+                            print("PBR profiles:", worker_error, flush=True)
                 version = path.stat().st_mtime_ns
-                if version != generation:
+                proposal = roles.pending(runtime, version, start)
+                # A trial has a distinct generation. Readers must not attribute a
+                # provisional TUN, health sample or role to the persistent order.
+                next_generation = proposal["ticket"] if proposal else version
+                if next_generation != generation:
                     # A replacement is a complete snapshot. Never load URLs from
                     # two different generations in the same pair.
-                    candidate = read(path)
+                    candidate = read(path) if primary else profiles.read_registry(BASE).get(profile)
+                    if candidate is None:
+                        break
                     if path.stat().st_mtime_ns != version:
                         continue
+                    if proposal:
+                        if roles.revision(candidate) == proposal["expected"] and candidate.get("backup"):
+                            candidate = reversed_roles(candidate)
+                        else:
+                            proposal, next_generation = None, version
+                    next_names, next_addresses = chain.layout(profile or "primary", candidate)
+                    if next_names != names or chain.items(cfg or {}) != chain.items(candidate):
+                        # Withdraw the IPv6 route before retiring its device. Do
+                        # not restart unchanged Xray processes or the first pair.
+                        if was_wan:
+                            wan.revoke(cfg)
+                        if cfg and six.managed:
+                            six.close(cfg)
+                        for stale in set(names) - set(next_names):
+                            tunnels[stale].close()
+                        tunnels = {n: tunnels.get(n) or Tunnel(n, runtime, next_addresses[n]) for n in next_names}
+                        current = policy.active
+                        # Editing a different standby must not withdraw a healthy extra TUN.
+                        keep_extra = (current in names[2:] and current in next_names[2:]
+                                      and chain.items(cfg)[names.index(current) - 2] ==
+                                      chain.items(candidate)[next_names.index(current) - 2])
+                        names = six.names = next_names
+                        addresses = {**addresses, **next_addresses}
+                        sampler = telemetry.Sampler(names)
+                        policy = Failover(names)
+                        if current in names[:2] or keep_extra:
+                            policy.active = current
+                        elif current:
+                            try:
+                                pbr.reconcile(candidate, None, names)
+                            except RuntimeError as exc:
+                                print("PBR ещё не готов.", exc, flush=True)
                     if cfg and cfg.get("main") and candidate.get("main"):
-                        edits = [k for k in ("main", "backup") if cfg[k] != candidate[k]]
+                        edits = [k for k in ("main", "backup") if cfg.get(k) != candidate.get(k)]
                         changed = [k for k in ("main", "backup")
                                    if k in edits or mtu_for(cfg, k) != mtu_for(candidate, k)]
                         if preference(cfg) != preference(candidate):
-                            policy = Failover()
-                        elif changed:
-                            policy.healthy_since = None
-                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), NAMES)):
-                                policy = Failover()
-                        kept = [candidate["ips"][i] if role in edits else ips[i]
-                                for i, role in enumerate(("main", "backup"))]
-                        ips = kept if kept[0] != kept[1] else candidate["ips"]
+                            policy = Failover(names)
+                        elif (changed or latency_limit(cfg) != latency_limit(candidate)
+                              or loss_limit(cfg) != loss_limit(candidate)):
+                            policy.reset_quality()
+                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
+                                policy = Failover(names)
+                        ips = updated_ips(cfg, candidate, ips)
                     else:
-                        ips = candidate.get("ips", [])
-                    cfg, generation = candidate, version
+                        ips = chain.addresses(candidate)
+                    cfg, generation = candidate, next_generation
+                    if not proposal:
+                        priority.reconcile(runtime, cfg)
+                    if not primary and not cfg.get("enabled"):
+                        policy = Failover(names)
+                        for tunnel in tunnels.values():
+                            tunnel.close()
                     if cfg.get("main"):
-                        servers = settings(cfg)
+                        servers = chain.servers(cfg)
                     dns, pending = start + 300, None
-                    failed = {name: 0 for name in NAMES}
+                    windows = {name: ProbeWindow() for name in names}
                     if last_active is None:
                         try:
-                            pbr.reconcile(cfg, None)
+                            pbr.reconcile(cfg, None, names)
                         except RuntimeError as exc:
                             print("PBR ещё не готов.", exc, flush=True)
                     # Refresh endpoint exclusions before starting/restarting Xray.
-                    dns_manager.reconcile(cfg, last_active, ips)
-                latency = dict.fromkeys(NAMES)
-                test_token = None
-                if cfg.get("main"):
-                    if pending is not None and pending.done():
-                        ips, pending = pending.result(), None
+                    if dns_manager:
                         dns_manager.reconcile(cfg, last_active, ips)
+                latency = dict.fromkeys(names)
+                probe_failures = {}
+                test_token = None
+                measured = set()
+                requested = None if proposal else priority.current(runtime, generation, start, cfg)
+                repair = repair_token(runtime)
+                trial_job = switch_trial.pending(runtime, generation, start)
+                restart_role, last_restart = restart.take(runtime, generation, last_restart, start)
+                limits = checks(cfg)
+                if cfg.get("main") and (primary or cfg.get("enabled")):
+                    if pending is not None and pending.done():
+                        fresh_ips, pending = pending.result(), None
+                        if fresh_ips != ips:
+                            windows = {name: ProbeWindow() for name in names}
+                            policy.reset_quality()
+                        ips = fresh_ips
+                        if dns_manager:
+                            dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
-                        pending = pool.submit(refresh, servers, ips)
+                        pending = pool.submit(refresh, servers, ips, bool(cfg.get("follow")))
                         dns = start + 300
-                    dns_manager.protect_endpoints(ips)
-                    effective, test_token = transient_config(cfg, generation, last_active)
-                    configs = render(effective, ips)
-                    jobs = {n: pool.submit(tunnels[n].measure, configs[n]) for n in NAMES}
-                    latency = {n: jobs[n].result() for n in NAMES}
-                    for n in NAMES:
-                        failed[n] = failed[n] + 1 if latency[n] is None else 0
-                        if failed[n] >= 12:
+                    if not primary and ips != published_ips:
+                        save(runtime / "endpoints.json", list(ips))
+                        published_ips = list(ips)
+                    if dns_manager:
+                        dns_manager.protect_endpoints(ips)
+                    effective, test_token = transient_config(cfg, generation, last_active, profile or "primary")
+                    configs = chain.render(effective, ips, names)
+                    if test_token != last_trial:
+                        windows = {name: ProbeWindow() for name in names}
+                        policy.reset_quality()
+                        last_trial = test_token
+                    latency, probe_failures, measured = measure_pair(
+                        pool, tunnels, configs, windows, last_active if last_active in names else None, start,
+                        force=bool(test_token or trial_job or requested != previous_priority or restart_role
+                                   or repair != last_repair or last_error),
+                        rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
+                        max_age=limits["check_max_age"])
+                    for n in measured:
+                        if windows[n].failed and windows[n].failed % 12 == 0:
                             tunnels[n].close()
-                            failed[n] = 0
                             dns = 0
                 if stop.is_set():
                     break
-                active = policy.choose(latency[MAIN] is not None, latency[BACKUP] is not None,
-                                       time.monotonic(), cfg["recover"],
-                                       BACKUP if preference(cfg) == "backup" else MAIN)
-                pbr_ok = True
-                try:
-                    pbr.reconcile(cfg, active)
-                    last_error = None
-                except RuntimeError as exc:
-                    active = None
-                    pbr_ok = False
-                    if last_error != str(exc):
-                        print("Ошибка PBR.", exc, flush=True)
-                        last_error = str(exc)
+                now = time.monotonic()
+                if proposal and (path.stat().st_mtime_ns != version or
+                                 roles.pending(runtime, version, now) != proposal):
+                    # An interrupted or expired trial cannot publish a late probe.
+                    continue
+                quality = {name: window.details(now, "https" if name in measured else
+                                                "rx" if latency[name] is not None else "backoff" if window.failed else "idle")
+                           for name, window in windows.items()}
+                temporary = None if proposal else priority.current(runtime, generation, now, cfg)
+                if test_token is not None and temporary != previous_priority:
+                    temporary = None
+                if temporary != previous_priority:
+                    policy.reset_quality()
+                    previous_priority = temporary
+                    priority_applied = False
+                preferred = preference(cfg)
+                role = temporary["role"] if temporary else preferred
+                preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else main
+                apply_now = (temporary is not None and not priority_applied and test_token is None
+                             and latency[preferred_name] is not None)
+                policy.choose(latency, now, 0 if apply_now else limits["recover"], preferred_name,
+                              min_dwell=0 if apply_now else limits["min_dwell"],
+                              limit=0 if temporary else latency_limit(cfg),
+                              loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
+                repairing = repair != last_repair
+                last_repair = repair
+                target = restart.prepare(policy, restart_role, latency) if test_token is None else None
+                # A later update must not remove rules from a running worker.
+                installing = installing and netfilter.installing(BASE)
+                forwarding = pbr.startup_policy(cfg, installing)
+                with netfilter.snapshots():
+                    if trial_job or drill.receipt:
+                        drill.step(trial_job, runtime=runtime, path=path, generation=generation, cfg=cfg,
+                                   active6=six.previous(cfg), policy=policy, preferred=preferred_name, latency=latency,
+                                   pids={n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None},
+                                   busy=bool(last_active != policy.active or installing or was_wan or test_token
+                                             or temporary or requested or restart_role or repairing or last_error
+                                             or set(names) != measured))
+                    wan_until = wan_error = None
+                    if (policy.active is None and not restart_role and not proposal and
+                            wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
+                        try:
+                            wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)
+                        except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
+                            wan_error = "Не удалось подтвердить аварийный WAN. Прямой выход заблокирован."
+                    if wan_until:
+                        active, pbr_ok, problem = None, True, None
+                        policy.reason = "emergency"
+                    else:
+                        active, pbr_ok, problem = apply_route(forwarding, policy, latency, active6=six.previous(cfg))
+                        problem = problem or wan_error
+                        cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
+                    if restart_role:
+                        safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
+                        if safe:
+                            tunnels[target].close()
+                            latency[target] = None
+                            windows[target] = ProbeWindow()
+                            quality[target] = windows[target].details(now, "idle")
+                            priority_applied = False
+                        events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
+                    if active != last_active:
+                        policy.chosen_at = now if active else None
+                    if problem and last_error != problem:
+                        print("Ошибка PBR.", problem, flush=True)
+                    last_error = problem
+                    if (temporary and temporary.get("until_failure") and test_token is None
+                            and (windows[preferred_name].failed >= FAILS or (active != preferred_name and
+                                 (priority_applied or policy.reason == "routing" or not pbr_ok)))):
+                        if priority.withdraw(runtime, temporary):
+                            events.record("monitor", "priority.released", True, profile or "primary", BASE)
+                        temporary = None
+                    if temporary and apply_now and active == preferred_name:
+                        priority_applied = True
+                        if policy.reason in ("preferred", "available"):
+                            policy.reason = "manual" if temporary.get("until_failure") else "temporary"
+                    child = tunnels[active].child if active else None
+                    pid = child.pid if child and child.poll() is None else None
+                    status6 = six.reconcile(forwarding, active if pbr_ok else None, pid, pool)
+                    guard = None
+                    if pbr_ok:
+                        guard = pbr.kill_switch(forwarding, pbr.WAN if wan_until else active, names,
+                                                active6=status6.get("active"))
+                    if primary:
+                        route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
+                                                active, ips, pbr_ok=pbr_ok)
+                        dns_manager.reconcile(cfg, active, ips)
+                if cleanup_wan and not wan_until:
                     try:
-                        pbr.reconcile(cfg, None)
-                    except RuntimeError:
-                        pass
-                route_manager.reconcile(cfg, active, ips, pbr_ok=pbr_ok)
-                dns_manager.reconcile(cfg, active, ips)
-                if active != last_active:
+                        if pbr_ok:
+                            wan.cleanup(cfg)
+                            cleanup_wan = False
+                        else:
+                            wan.revoke(cfg)
+                    except (OSError, RuntimeError):
+                        problem = "Проверьте правила аварийного WAN."
+                if active != last_active or was_wan != bool(wan_until) or (active and pid != last_identity):
                     if last_active and shutil.which("conntrack"):
                         # Evict only NAT state belonging to the previous TUN.
                         try:
-                            subprocess.run(["conntrack", "-D", "-q", TUN_IP[last_active]],
+                            subprocess.run(["conntrack", "-D", "-q", addresses[last_active]],
                                            capture_output=True, timeout=3)
                         except (OSError, subprocess.TimeoutExpired):
                             pass
-                    print("Активный канал", active or "отсутствует", flush=True)
-                    history.append({"time": int(time.time()), "from": last_active, "to": active,
-                                    "preferred": preference(cfg)})
+                    label = "WAN" if wan_until else active
+                    print("Активный канал", label or "отсутствует", flush=True)
+                    history.append({"time": int(time.time()), "from": "WAN" if was_wan else last_active, "to": label,
+                                    "preferred": role,
+                                    "reason": (policy.reason or "routing") if pbr_ok else "routing"})
                     history = history[-50:]
-                    last_active = active
+                    target = "wan" if wan_until else (chain.role_for(names, active) or "blocked")
+                    events.record("monitor", "switch." + target + "." + history[-1]["reason"],
+                                  bool(active or wan_until), profile or "primary", BASE)
+                    was_wan = bool(wan_until)
+                    last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
-                save(RUN / "state.json", {"active": active, "latency": latency,
+                telemetry_snapshot = sampler.sample(pids)
+                save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
+                                         "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
+                                         "vision_pending": installing,
+                                         "failure_streak": {n: windows[n].failed for n in names},
+                                         "quality": quality, "repaired": repair if pbr_ok else None,
+                                         "probe_totals": {n: window.counters() for n, window in windows.items()},
                                          "pids": pids, "history": history,
                                          "mtu_actual": {n: t.actual_mtu() for n, t in tunnels.items()},
-                                         "telemetry": sampler.sample(pids), "mtu_test": test_token,
-                                         "dns": dns_manager.status(), "routing": route_manager.status(),
+                                         "telemetry": telemetry_snapshot, "counter_ids": sampler.counter_ids(),
+                                         "switch_trial": drill.result(active, pbr_ok, guard),
+                                         "mtu_test": test_token,
+                                         "temporary_priority": temporary,
+                                         "dns": dns_manager.status() if primary else None,
+                                         "routing": route_manager.status() if primary else None,
                                          "stamp": time.monotonic(), "generation": generation})
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
             stop.set()
-            dns_manager.close()
-            # Existing routing guards stay in place; closing both TUNs and
+            if counter:
+                counter.join(timeout=8)
+            if mqtt_worker:
+                mqtt_worker.join(timeout=2)
+            if report_worker:
+                report_worker.join(timeout=3)
+            if workers:
+                workers.close()
+            if dns_manager:
+                dns_manager.close()
+            # Existing routing guards stay in place; closing all TUNs and
             # the PBR blackhole prevents forced traffic using the WAN.
             if cfg:
                 try:
-                    pbr.reconcile(cfg, None)
-                except RuntimeError as exc:
+                    pbr.reconcile(cfg, None, names)
+                    six.close(cfg)
+                    if was_wan:
+                        wan.cleanup(cfg)
+                except (RuntimeError, OSError) as exc:
                     print("Не удалось проверить блокировку PBR.", exc, flush=True)
             for tunnel in tunnels.values():
                 tunnel.close()
-            (RUN / "state.json").unlink(missing_ok=True)
+            (runtime / "state.json").unlink(missing_ok=True)

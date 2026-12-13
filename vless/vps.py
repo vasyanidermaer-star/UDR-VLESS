@@ -1,5 +1,4 @@
 """Provision one or both endpoints over SSH and commit a verified VLESS pair."""
-import fcntl
 import re
 import secrets
 import socket
@@ -15,6 +14,20 @@ from . import config, links, monitor, ssh
 LABEL = {"main": "Основной", "backup": "Резервный"}
 DEFAULT_SNI = "www.microsoft.com"
 ERRORS = {
+    "APT": "Не удалось проверить пакеты или настройки APT на VPS.",
+    "APT_PLAN": "APT не подтвердил установку без удаления и обновления других пакетов. Проверьте индекс пакетов и состояние dpkg на VPS.",
+    "APT_INSTALL": "Установка пакетов прервана. Часть пакетов могла установиться. Проверьте dpkg и повторите проверку защиты.",
+    "PROTECT_CONFLICT": "На VPS найдены пользовательские или небезопасные файлы настройки. Проверьте APT и Fail2ban вручную.",
+    "PROTECT_CHANGED": "Состояние защиты VPS изменилось. Повторите проверку.",
+    "PROTECT_REBOOT": "В APT включена автоматическая перезагрузка. Проверьте политику VPS перед настройкой обновлений.",
+    "PROTECT_FIREWALL": "Для нового фильтра Fail2ban на VPS нужен iptables или nft. Проверьте межсетевой экран сервера.",
+    "PROTECT_PORT": "Порт SSH на сервере отличается от порта подключения. Проверьте настройки VPS.",
+    "PROTECTION": "Не удалось подтвердить защиту VPS. Пакеты и службы могли измениться. Проверьте APT и Fail2ban на сервере.",
+    "CURRENT": "На VPS уже установлена закреплённая версия Xray.",
+    "BINDING": "Параметры VPS изменились. Проверьте привязки через аудит.",
+    "EXCHANGE": "Файловая система VPS не поддерживает атомарную замену каталогов.",
+    "WATCHDOG": "VPS не подтвердил запуск таймера автоматического возврата.",
+    "STALE": "Пробный запуск на VPS истёк. Проверьте состояние каналов.",
     "ROOT": "Требуются root или sudo без запроса пароля.",
     "SYSTEM": "Нужны Debian или Ubuntu с Python 3.9+ и systemd 247+.",
     "ARCH": "Для сервера поддерживаются amd64 и arm64.",
@@ -101,14 +114,18 @@ def make_link(spec, reply):
     return "vless://%s@%s:%d?%s" % (uid, spec["ip"], spec["port"], urlencode(params))
 
 
-def verify_link(directory, link, wan):
-    """Test REALITY from the router with a short-lived private SOCKS listener.
+class LinkUnreachable(ValueError):
+    """Xray started, but neither fixed HTTPS target could be reached."""
+
+
+def verify_link(directory, link, wan, *, address=None):
+    """Test VLESS from the router with a short-lived private SOCKS listener.
 
     No TUN or routing changes. A successful TCP connect to the VPS or a working
     REALITY target alone does not prove the UUID and the keys are correct.
     """
     srv = links.parse_vless(link)
-    cfg = links.xray_conf("probe", srv, srv["host"], 1400, wan)
+    cfg = links.xray_conf("probe", srv, address or srv["host"], 1400, wan)
     token = secrets.token_hex(24)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -133,6 +150,8 @@ def verify_link(directory, link, wan):
                         time.sleep(.1)
                 else:
                     raise ValueError("Проверка Xray на UDR не запустилась вовремя.")
+                # Include the time lost on an unreachable first HTTPS destination.
+                start = time.monotonic()
                 for url in monitor.TARGETS:
                     try:
                         result = subprocess.run(
@@ -141,7 +160,7 @@ def verify_link(directory, link, wan):
                              "-w", "%{http_code}", url],
                             input=('proxy-user = "check:%s"\n' % token).encode(), capture_output=True, timeout=10)
                         if not result.returncode and result.stdout[:1] in (b"2", b"3", b"4"):
-                            return
+                            return max(1, round(1000 * (time.monotonic() - start)))
                     except subprocess.TimeoutExpired:
                         pass
             finally:
@@ -150,49 +169,61 @@ def verify_link(directory, link, wan):
                     child.wait(3)
                 except subprocess.TimeoutExpired:
                     child.kill()
-    raise ValueError("VPS настроен, но HTTPS через VLESS не прошёл. Проверьте внешний TCP-порт, "
+    raise LinkUnreachable("VPS настроен, но HTTPS через VLESS не прошёл. Проверьте внешний TCP-порт, "
                      "файрвол хостинга, доступность SNI и выход в интернет с VPS.")
 
 
-def plan(data, old):
+def plan(data, old, directory=None):
     """Check the full pair before sending any credentials or modifying a VPS."""
     if not old.get("rail") or not old.get("wan"):
         raise ValueError("Сначала выберите профиль PBR в установщике.")
-    prepared, ips = {}, []
-    for i, role in enumerate(config.ROLES):
+    single = data.get("single", False)
+    if type(single) is not bool or (single and (data.get("backup") or old.get("backup"))):
+        raise ValueError("Для одиночного режима нужен профиль без резервного канала.")
+    roles = config.ROLES[:1] if single or (old.get("single") and not data.get("backup")) else config.ROLES
+    prepared, ips, manual = {}, [], {}
+    for role, name in zip(roles, config.NAMES):
         item = data.get(role, "")
         try:
             if isinstance(item, dict):
                 item = normalize(item)
                 ip = item["ip"]
             elif isinstance(item, str):
-                item = item.strip()
-                server = links.parse_vless(item or old.get(role, ""))
-                if not item and old.get("ips"):
-                    ip = old["ips"][i]
-                else:
-                    ip = config.resolve(server["host"])
+                item = item.strip() or old.get(role, "")
+                server = links.parse_vless(item)
+                ip = config.link_ip(role, item, server["host"], old)
+                manual[name] = links.xray_conf(name, server, ip, config.mtu_for(old, role), old["wan"])
             else:
                 raise ValueError("Нужны данные SSH или ссылка vless://.")
         except ValueError as exc:
             raise ValueError("%s сервер. %s" % (LABEL[role], exc)) from None
         prepared[role] = item
         ips.append(ip)
-    if ips[0] == ips[1]:
+    if old.get("standbys"):
+        from . import chain
+        chain.validate_endpoints(old, ips)
+    if len(ips) == 2 and ips[0] == ips[1]:
         raise ValueError("Укажите два разных IPv4 для основного и резервного серверов.")
     if not any(isinstance(x, dict) for x in prepared.values()):
         raise ValueError("Выберите хотя бы один VPS.")
-    return prepared
+    # The CLI also calls plan before asking for confirmation. Always run the
+    # local Xray preflight on the final plan inside the provisioning lock.
+    if directory is not None and manual:
+        config.check(directory, manual)
+    return prepared, ips
 
 
-def provision(data, directory=config.BASE, progress=lambda message: None):
-    with (directory / ".vps.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("Уже запущена настройка VPS.") from None
+def provision(data, directory=config.BASE, progress=lambda message: None, *, verify=None):
+    from . import fleet, maintenance
+    with fleet.locked(directory):
+        if maintenance.pending(directory):
+            raise ValueError(maintenance.PENDING)
         old = config.read(directory / "config.json", {})
-        items = plan(data, old)
+        items, ips = plan(data, old, directory)
+        managed = fleet.records(directory)
+        for spec in items.values():
+            if isinstance(spec, dict):
+                fleet.add(managed, spec)
         script = Path(__file__).with_name("remote.py").read_bytes()
         done = []
         for role, spec in items.items():
@@ -204,7 +235,7 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
                 reply = ssh.deploy(spec, directory, script)
                 link = make_link(spec, reply)
                 progress(label + " сервер. Проверяю HTTPS через новый туннель…")
-                verify_link(directory, link, old["wan"])
+                (verify or verify_link)(directory, link, old["wan"])
                 items[role] = link
                 done.append(label)
             except ValueError as exc:
@@ -212,5 +243,11 @@ def provision(data, directory=config.BASE, progress=lambda message: None):
                 raise ValueError("%s%s сервер. %s Конфигурация UDR не изменена." % (note, label, exc)) from None
             finally:
                 spec["password"] = ""
-        progress("Сохраняю проверенную пару на роутере…")
-        config.update(items["main"], items["backup"], directory=directory, expected=old)
+        progress("Сохраняю проверенные каналы на роутере…")
+        config.update(items["main"], items.get("backup", ""), directory=directory, single=len(items) == 1,
+                      expected=old, planned_ips=ips)
+        if done:
+            try:
+                config.save(directory / fleet.FILE, managed)
+            except OSError:
+                raise ValueError("Каналы настроены. Не удалось записать реестр VPS. Добавьте сервер вручную.") from None
