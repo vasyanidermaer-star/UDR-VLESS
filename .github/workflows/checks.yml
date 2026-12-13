@@ -55,6 +55,7 @@ jobs:
       - name: Routing and failover packet path
         run: |
           sudo -n python3 tests/netfilter_netns.py
+          sudo -n python3 tests/wan_filter_netns.py
           sudo -n python3 tests/routing_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/ipv6_netns.py

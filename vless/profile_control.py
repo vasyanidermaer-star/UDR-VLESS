@@ -38,6 +38,9 @@ def validate(action, fields):
     if action == "app-update":
         from . import app_jobs
         return app_jobs.validate(fields)
+    if action == "security-unban":
+        from . import wan_guard
+        return wan_guard.validate_unban(fields)
     if action in ("drift", "security", "router-preview", "ipv6-status", "router-reboot") and fields == {}:
         return
     if action == "xray":
@@ -103,9 +106,15 @@ def _apply(action, fields):
     if action == "router-preview":
         from . import router_policy
         return router_policy.preview(config.BASE, config.RUN)
+    if action == "security-unban":
+        from . import wan_guard
+        try:
+            return wan_guard.unban(config.BASE, fields=fields)
+        except (OSError, RuntimeError):
+            raise ValueError("Не удалось снять блокировку WAN. Проверьте её по SSH.") from None
     if action == "security":
-        from . import security
-        return security.cached()
+        from . import security, wan_guard
+        return dict(security.cached(), protection=wan_guard.summary(config.BASE, config.RUN))
     if action == "drift":
         from . import boot
         return boot.drift()

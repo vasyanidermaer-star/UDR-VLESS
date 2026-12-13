@@ -248,7 +248,7 @@ def inspect(base=config.BASE, root=Path("/")):
     }
     _evaluate(result)
     # Keep the complete summary. Trim detail rows only for very long multiport rules.
-    while len(json.dumps(result, ensure_ascii=False).encode()) > 31500:
+    while len(json.dumps(result, ensure_ascii=False).encode()) > 27400:
         groups = [result[key]["rows"] for key in ("dnat", "ipv4", "ipv6") if result[key]]
         if not any(groups):
             raise ValueError("Отчёт не помещается в ответ контроллера.")

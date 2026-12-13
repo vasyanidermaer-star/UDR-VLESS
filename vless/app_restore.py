@@ -50,6 +50,9 @@ def remember(base, release, backup):
 
 def compatible(base, version):
     """An older worker must not silently drop a configured channel."""
+    from . import wan_policy
+    if package.number(version) < package.number("1.6.0-rc.50") and (base / wan_policy.FILE).exists():
+        raise ValueError("Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.")
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
     if package.number(version) < package.number("1.6.0-rc.35") and any(cfg.get("single") for cfg in entries):
         raise ValueError("Этот выпуск требует резервный канал в каждом профиле. Сначала добавьте резерв.")

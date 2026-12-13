@@ -476,8 +476,8 @@ def main():
             task.add_argument("--version")
     sub.add_parser("router", help="Ресурсы, службы и диагностика UDR")
     security = sub.add_parser("security", help="Проверить правила WAN, журналы SSH и состояние защиты UniFi")
-    security.add_argument("action", choices=("status",), default="status", nargs="?")
-    security.add_argument("--json", action="store_true", help="Вывести результат в JSON")
+    from vless import wan_guard
+    wan_guard.add_commands(security)
     audit = sub.add_parser("audit", help="Проверить программу, процессы, TUN, защиту и права файлов")
     audit.add_argument("--json", action="store_true", help="Вывести результат в JSON")
     audit.add_argument("--history-stdin", action="store_true", help="Проверить переданную историю на ссылки VLESS")
@@ -772,9 +772,8 @@ def dispatch(args):
     if args.cmd == "dashboard":
         dashboard.run(args.once, args.page)
     elif args.cmd == "security":
-        from vless import security
-        result = security.inspect()
-        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(security.lines(result)))
+        from vless import wan_guard
+        wan_guard.cli(args, BASE, config.RUN)
     elif args.cmd == "audit":
         from vless import host_audit
         if args.history_stdin and sys.stdin.isatty():
@@ -1207,6 +1206,8 @@ def dispatch(args):
         if args.cmd == "selftest" and not diagnostics["ok"]:
             raise SystemExit(1)
     elif args.cmd == "cleanup":
+        from vless import wan_guard
+        wan_guard.cleanup(BASE, config.RUN)
         from vless import web_sessions
         web_sessions.invalidate(BASE)
         from vless import priority

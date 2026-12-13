@@ -302,6 +302,20 @@ class _Handler(BaseHTTPRequestHandler):
                 slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
                 if slot in bot.SLOTS:
                     self.event_profile = slot
+            if post and self.path == "/api/security/unban":
+                from . import wan_guard
+                fields = dict(data)
+                password = fields.pop("password", None)
+                try:
+                    wan_guard.validate_unban(fields)
+                    code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                    if code != 200:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    return self.reply(200, profile_control.request("security-unban", fields, timeout=12))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except OSError:
+                    return self.reply(503, {"error": "Не удалось снять блокировку WAN. Проверьте её по SSH."})
             if post and self.path in ("/api/session/touch", "/api/session/revoke",
                                        "/api/session/policy", "/api/session/revoke-all",
                                        "/api/totp/begin", "/api/totp/finish", "/api/totp/disable",
