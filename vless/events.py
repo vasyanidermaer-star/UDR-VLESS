@@ -109,7 +109,7 @@ def cli_action(args):
         return None
     if command in ("routing", "dns") and not (args.off or args.config):
         return None
-    sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "schedule_action", "controller_action")]
+    sub = [getattr(args, field, None) for field in ("action", "backup_action", "remote_action", "telegram_action", "schedule_action", "controller_action")]
     if "list" in sub or "status" in sub or "traffic" in sub:
         return None
     return ".".join([command, *(value for value in sub if isinstance(value, str))])

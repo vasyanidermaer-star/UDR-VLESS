@@ -1,6 +1,20 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Разрешить копии в Telegram": "Enable Telegram backups",
+    "Остановить копии в Telegram": "Stop Telegram backups",
+    "Только новые зашифрованные архивы до 50 МБ. Получатель должен совпадать с личным чатом владельца в настройках уведомлений. Для доставки нужен работающий VLESS. Telegram хранит файл и видит его размер и время отправки.": "Only new encrypted archives up to 50 MB can be sent. The recipient must match the owner’s private chat in notifications. Delivery requires a working VLESS channel. Telegram stores the file and sees its size and delivery time.",
+    "ID личного чата владельца": "Owner’s private chat ID",
+    "Ротация SFTP": "SFTP retention",
+    "Доставлено в Telegram": "Delivered to Telegram",
+    "Последняя отправка": "Last delivery",
+    "Повтор отправки": "Next attempt",
+    "Получатель изменился. Заново подтвердите личный чат Telegram.": "Recipient changed. Confirm the private Telegram chat again.",
+    "Для доставки в Telegram сначала настройте уведомления в личный чат.": "Set up notifications to a private Telegram chat before enabling delivery.",
+    "Отправлять новые зашифрованные копии этому получателю в Telegram?": "Send new encrypted backups to this Telegram recipient?",
+    "Остановить доставку в Telegram? Очередь будет отменена. Сохранённые архивы останутся на UDR.": "Stop delivery to Telegram? Pending deliveries will be cancelled. Saved archives will stay on the UDR.",
+    "Разрешена отправка новых копий в личный чат.": "New backups can now be sent to the private chat.",
+    "Отправка копий в Telegram отключена.": "Telegram backup delivery disabled.",
     "Резервные копии по расписанию": "Scheduled backups",
     "UDR шифрует архивы CMS и проверяет их расшифровкой с одноразовым ключом. Для восстановления нужен ваш закрытый ключ и доступ по SSH. Храните ключ отдельно от UDR.": "The UDR encrypts each CMS archive and verifies it by decrypting it with a one-time key. Restoring requires SSH access and your private key. Store the key separately from the UDR.",
     "Обновить сведения": "Refresh details",
@@ -929,6 +943,19 @@ UI = {
 }
 
 MESSAGES = {
+    "Очереди доставки достигли лимита копий. Сначала завершите отправку.": "Delivery queues reached the backup limit. Complete delivery first.",
+    "Очередь Telegram достигла лимита копий. Проверьте отправку или отключите её.": "The Telegram queue reached the backup limit. Check or disable delivery.",
+    "Подтвердите ID владельца из настроек личного чата Telegram и проверьте расписание.": "Confirm the owner ID from your private Telegram chat settings and check the schedule.",
+    "Получатель или сертификат изменился. Повторно разрешите отправку копий.": "The recipient or certificate changed. Grant access to backup delivery again.",
+    "Повреждена очередь копий Telegram. Отключите отправку и разрешите её заново.": "Telegram backup queue is damaged. Disable delivery and enable it again.",
+    "Telegram не подтвердил доставку зашифрованной копии.": "Telegram did not confirm delivery of the encrypted backup.",
+    "Не удалось подтвердить список собственных файлов для ротации SFTP.": "Could not verify which SFTP files belong to this installation.",
+    "Содержимое удалённого файла изменилось. Ротация SFTP остановлена.": "Remote file contents changed. SFTP rotation stopped.",
+    "Для удаления старых копий на VPS требуется --confirm.": "Removing older VPS backups requires --confirm.",
+    "Для ротации настройте расписание и внешний VPS.": "Set up a schedule and remote VPS for rotation.",
+    "Не удалось выполнить ротацию SFTP. Проверьте права на VPS.": "SFTP rotation failed. Check VPS permissions.",
+    "Повреждены настройки доставки копий. Отключите её и настройте заново.": "Backup delivery settings are damaged. Disable and reconfigure delivery.",
+    "проверьте доставку копий в Telegram": "check backup delivery to Telegram",
     "не удалось подтвердить SHA-256 копии": "could not verify the backup’s SHA-256",
     "Нужен аутентифицированный архив UDR-VLESS.": "Select an authenticated UDR-VLESS archive.",
     "Архив превышает допустимый размер.": "Archive exceeds the size limit.",

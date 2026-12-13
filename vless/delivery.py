@@ -1,5 +1,6 @@
 """HTTPS delivery bound to a verified VLESS device, with explicit WAN fallback."""
 import json
+import os
 import re
 import subprocess
 from urllib.parse import urlsplit
@@ -46,6 +47,17 @@ def _quote(value):
 
 def post(url, body, headers, devices, timeout=12):
     """Only public HTTPS. The complete URL, headers and body are fed on stdin."""
+    if body.startswith("@") or len(body) > 32768:
+        raise Failure("request")
+    options = ["data-binary = " + _quote(body)]
+    for name, value in headers.items():
+        if not re.fullmatch(r"[a-zA-Z0-9-]{1,48}", name) or not re.fullmatch(r"[ -~]{1,1024}", value):
+            raise Failure("request")
+        options.append("header = " + _quote(name + ": " + value))
+    return _submit(url, options, devices, timeout)
+
+
+def _submit(url, options, devices, timeout, pass_fds=()):
     if not devices:
         raise Failure("offline")
     routeconfig.source_url(url)
@@ -56,14 +68,7 @@ def post(url, body, headers, devices, timeout=12):
         raise Failure("dns") from None
     if not ip or not routeconfig.public4(ip):
         raise Failure("dns")
-    if body.startswith("@") or len(body) > 32768:
-        raise Failure("request")
-    options = ["globoff", "url = " + _quote(url), "resolve = " + _quote(host + ":443:" + ip),
-               "data-binary = " + _quote(body)]
-    for name, value in headers.items():
-        if not re.fullmatch(r"[a-zA-Z0-9-]{1,48}", name) or not re.fullmatch(r"[ -~]{1,1024}", value):
-            raise Failure("request")
-        options.append("header = " + _quote(name + ": " + value))
+    options = ["globoff", "url = " + _quote(url), "resolve = " + _quote(host + ":443:" + ip), *options]
     payload = ("\n".join(options) + "\n").encode("utf-8")
     for device in devices:
         if not isinstance(device, str) or not pbr.IFNAME.fullmatch(device):
@@ -72,7 +77,7 @@ def post(url, body, headers, devices, timeout=12):
                 "--connect-timeout", "4", "--max-time", str(timeout), "--max-filesize", str(MAX_REPLY),
                 "--interface", "if!" + device, "--write-out", "\n%{http_code}", "--config", "-"]
         try:
-            result = subprocess.run(args, input=payload, capture_output=True, timeout=timeout + 2)
+            result = subprocess.run(args, input=payload, capture_output=True, timeout=timeout + 2, pass_fds=pass_fds)
         except (OSError, subprocess.SubprocessError):
             continue
         if result.returncode or len(result.stdout) > MAX_REPLY + 4:
@@ -94,13 +99,55 @@ def post(url, body, headers, devices, timeout=12):
 
 
 def telegram(cfg, method, params, devices, timeout=12):
-    if method not in ("getUpdates", "sendMessage", "answerCallbackQuery"):
+    if method not in ("getUpdates", "sendMessage", "answerCallbackQuery", "getChat"):
         raise Failure("request")
     response = post(TELEGRAM + cfg["token"] + "/" + method, json.dumps(params),
                     {"Content-Type": "application/json"}, devices, timeout=timeout)
     if not isinstance(response, dict) or response.get("ok") is not True:
         raise Failure("telegram")
     return response.get("result")
+
+
+DOCUMENT_LIMIT = 50_000_000
+
+
+def _private(chat, expected):
+    return (isinstance(chat, dict) and chat.get("type") == "private" and type(chat.get("id")) is int
+            and str(chat["id"]) == expected)
+
+
+def telegram_backup(cfg, archive, expected, device):
+    """The document must be a verified encrypted archive for one private chat."""
+    from . import backup_check
+
+    if not chain.allowed(device) or not re.fullmatch(r"[1-9][0-9]{0,17}", cfg["chat"]):
+        raise Failure("request")
+    data, digest = backup_check.checked_data(archive)
+    if expected != digest:
+        raise Failure("integrity")
+    if len(data) > DOCUMENT_LIMIT:
+        raise Failure("size")
+    chat = telegram(cfg, "getChat", {"chat_id": cfg["chat"]}, [device])
+    if not _private(chat, cfg["chat"]):
+        raise Failure("recipient")
+    filename = "udr-" + digest + ".cms"
+    with os.fdopen(os.memfd_create("udr-encrypted-backup", os.MFD_CLOEXEC), "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        fd = stream.fileno()
+        form = ["form-string = " + _quote("chat_id=" + cfg["chat"]),
+                "form-string = " + _quote("caption=UDR-VLESS SHA-256 " + digest),
+                "form-string = " + _quote("disable_content_type_detection=true"),
+                "form = " + _quote(f"document=@/proc/self/fd/{fd};type=application/octet-stream;filename={filename}")]
+        response = _submit(TELEGRAM + cfg["token"] + "/sendDocument", form, [device], 60, (fd,))
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        raise Failure("telegram")
+    result = response.get("result")
+    if not isinstance(result, dict) or not _private(result.get("chat"), cfg["chat"]):
+        raise Failure("recipient")
+    doc = result.get("document")
+    if not isinstance(doc, dict) or doc.get("file_name") != filename or doc.get("file_size") != len(data):
+        raise Failure("document")
 
 
 def send(kind, cfg, event, devices):

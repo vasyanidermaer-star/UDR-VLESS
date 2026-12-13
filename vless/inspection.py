@@ -104,6 +104,7 @@ EXPLANATIONS = {
     "external_ip": ("нет подтверждения внешнего IPv4", "udr-vless ip"),
     "backup_digest": ("не удалось подтвердить SHA-256 копии", "udr-vless backup schedule check"),
     "backup_local": ("проверьте создание резервных копий", "udr-vless backup schedule status"),
+    "backup_telegram": ("проверьте доставку копий в Telegram", "udr-vless backup telegram status"),
     "backup_sftp": ("не подтверждена отправка копии", "udr-vless backup remote status"),
     "mtu_ok": ("фактический MTU отличается от заданного", "udr-vless mtu"),
 }
@@ -140,6 +141,8 @@ def issues(report):
         yield _issue("backup_local")
     if backup.get("remote_error"):
         yield _issue("backup_sftp")
+    if backup.get("telegram_error"):
+        yield _issue("backup_telegram")
     for slot, data in report["profiles"].items():
         if any(data.get("duplicates", {}).values()):
             yield _issue("duplicates", slot)

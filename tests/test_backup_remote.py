@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from vless import backup, backup_remote as remote, backup_schedule as schedule, config
+from vless import backup, backup_remote as remote, backup_rotation as rotation, backup_schedule as schedule, backup_targets as targets, config
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CMS required")
@@ -119,6 +119,75 @@ class OffsiteBackup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote._send(path, plan, self.base / "unused")
             self.assertEqual((target / final).read_bytes(), b"existing file")
+
+    def test_retention_rejects_bad_limits_and_unconfirmed_changes(self):
+        for limit in (True, -1, 91, "7"):
+            with self.assertRaises(ValueError):
+                rotation.configure(limit, True, self.base)
+        with self.assertRaises(ValueError):
+            rotation.configure(2, False, self.base)
+        self.assertFalse(remote.status(**self.options)["rotation"]["enabled"])
+        rotation.configure(2, True, self.base)
+        self.assertEqual(remote.status(**self.options)["rotation"], {"enabled": True, "keep": 2, "managed": 0})
+        directory = schedule._directory(self.base)
+        auth = targets.grant(directory, targets.SFTP)
+        config.save(directory / rotation.LEDGER, {"grant": auth["id"], "files": ["../untouched.cms"]})
+        with patch.object(remote, "_batch") as send, self.assertRaises(ValueError):
+            rotation.prune(directory, self.plan, "unused", auth)
+        send.assert_not_called()
+        rotation.configure(0, False, self.base)
+        self.assertFalse(remote.status(**self.options)["rotation"]["enabled"])
+
+    @unittest.skipUnless(Path("/usr/lib/openssh/sftp-server").is_file() and shutil.which("sftp")
+                         and shutil.which("prlimit"), "OpenSSH SFTP components required")
+    def test_rotation_never_adopts_legacy_existing_or_modified_remote_data(self):
+        target = self.base / "incoming"
+        target.mkdir()
+        config.save(self.base / remote.PLAN, dict(self.plan, directory=str(target)))
+        cmd = ["sftp", "-q", "-f", "-D", "/usr/lib/openssh/sftp-server", "-b", "-"]
+        other = target / ("udr-" + "0" * 64 + ".cms")
+        other.write_bytes(b"untouched")
+        schedule.run_now(**self.options)
+        rotation.configure(1, True, self.base)
+        with patch.object(remote, "_command", return_value=cmd), \
+                patch.object(remote, "_identity", return_value=self.base / "unused"):
+            old = target / remote.sync(**self.options)
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 0)
+            preexisting = schedule.run_now(**self.options)
+            name = "udr-" + hashlib.sha256(preexisting.read_bytes()).hexdigest() + ".cms"
+            (target / name).write_bytes(preexisting.read_bytes())
+            self.assertEqual(remote.sync(**self.options), name)
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 0)
+            schedule.run_now(**self.options)
+            first = target / remote.sync(**self.options)
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 1)
+            original = first.read_bytes()
+            first.write_bytes(b"replaced")
+            schedule.run_now(**self.options)
+            with self.assertRaisesRegex(ValueError, "изменилось"):
+                remote.sync(**self.options)
+            self.assertEqual(first.read_bytes(), b"replaced")
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 2)
+            self.assertEqual(remote.status(**self.options)["pending"], 0)
+            first.write_bytes(original)
+            newest, = set(target.iterdir()) - {other, first, old, target / name}
+            recent = newest.read_bytes()
+            newest.write_bytes(b"damaged latest")
+            with self.assertRaisesRegex(ValueError, "изменилось"):
+                remote.sync(**self.options)
+            self.assertTrue(first.exists())
+            newest.write_bytes(recent)
+            remote.sync(**self.options)
+            self.assertFalse(first.exists())
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 1)
+            self.assertIsNone(remote.status(**self.options)["last_error"])
+            schedule.run_now(**self.options)
+            last = target / remote.sync(**self.options)
+            self.assertEqual(set(target.iterdir()), {old, target / name, other, last})
+            self.assertEqual(other.read_bytes(), b"untouched")
+            schedule.disable(**self.options)
+            self.assertFalse(remote.status(**self.options)["rotation"]["enabled"])
+            self.assertTrue(last.exists())
 
     def test_rejects_unpinned_key_and_unsafe_directory(self):
         fingerprint = self.plan["fingerprint"]

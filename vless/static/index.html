@@ -431,9 +431,15 @@
               <label>Действие<select id="copies-action">
                 <option value="set">Сохранить расписание</option>
                 <option value="run" disabled>Создать копию сейчас</option>
+                <option value="telegram-on" disabled>Разрешить копии в Telegram</option>
+                <option value="telegram-off" disabled>Остановить копии в Telegram</option>
                 <option value="off" disabled>Отключить расписание</option>
               </select></label>
               <label>Пароль администратора<input id="copies-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+            </div>
+            <div id="copies-telegram" hidden>
+              <p>Только новые зашифрованные архивы до 50 МБ. Получатель должен совпадать с личным чатом владельца в настройках уведомлений. Для доставки нужен работающий VLESS. Telegram хранит файл и видит его размер и время отправки.</p>
+              <label>ID личного чата владельца<input id="copies-chat" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,17}" maxlength="18" autocomplete="off" required disabled></label>
             </div>
             <div id="copies-setup">
               <div class="tuning-grid">

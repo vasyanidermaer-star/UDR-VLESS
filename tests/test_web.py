@@ -618,6 +618,19 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(code, 200, data)
             self.assertRegex(json.loads(data)["check"]["sha256"], "^[0-9a-f]{64}$")
             self.assertNotIn(str(self.dir).encode(), data)
+            from vless import notify
+            notify.configure("telegram", dict(chat="4567890", token="1234567:" + "f" * 36, wan=False,
+                                              daily=False, weekly=False), self.dir)
+            chat = dict(run, action="telegram-on", chat="4567890")
+            for invalid in (dict(chat="-4567890"), dict(chat="1234567"), dict(expected="off"), dict(confirm=False)):
+                self.assertEqual(self.call(path, dict(chat, **invalid))[0], 400)
+            self.assertEqual(self.call(path, dict(chat, password="invalid"))[0], 403)
+            code, data = self.call(path, chat)
+            self.assertEqual(code, 200, data)
+            self.assertTrue(json.loads(data)["telegram"]["enabled"])
+            self.assertEqual(json.loads(data)["telegram"]["pending"], 0)
+            self.assertNotIn(b"4567890", data)
+            self.assertFalse(json.loads(self.call(path, dict(run, action="telegram-off"))[1])["telegram"]["enabled"])
             self.assertEqual(self.call(path, dict(run, action="off", expected="off"))[0], 400)
             self.assertFalse(json.loads(self.call(path, dict(run, action="off"))[1])["enabled"])
             self.assertEqual(len(list((self.dir / "backups" / "scheduled").glob("*.cms"))), 1)

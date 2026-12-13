@@ -996,7 +996,13 @@ function copiesButtons() {
   el("copies-refresh").disabled = occupied();
   el("copies-check").disabled = occupied() || !enabled || !copiesView?.copies;
   el("copies-fields").disabled = occupied() || !copiesView;
-  for (const option of operation.options) option.disabled = option.value !== "set" && !enabled;
+  const tg = copiesView?.telegram;
+  for (const option of operation.options) {
+    option.disabled = option.value !== "set" && !enabled;
+    if (option.value === "telegram-on") option.disabled = !enabled || !tg?.ready || tg.enabled;
+    if (option.value === "telegram-off") option.disabled = !tg?.enabled && !tg?.paused;
+  }
+  el("copies-telegram").hidden = el("copies-chat").disabled = operation.value !== "telegram-on";
   el("copies-setup").hidden = !setup;
   for (const key of ["hours","keep","recipient"]) el("copies-" + key).disabled = !setup;
   el("copies-submit").textContent = operation.selectedOptions[0].text;
@@ -1012,7 +1018,8 @@ function resetCopies() {
 function showCopies(data) {
   copiesView = data;
   const stamp = time => time ? new Date(time * 1000).toLocaleString(locale) : "—";
-  const issue = data.failed || data.overdue || data.remote.failed;
+  const tg = data.telegram, rotation = data.remote.rotation;
+  const issue = data.failed || data.overdue || data.remote.failed || tg?.failed || tg?.paused;
   const lines = data.enabled ? [
     "Сохранено копий" + " · " + data.copies + " / " + data.keep + " · " + data.hours + " ч",
     "Последняя копия" + " · " + stamp(data.latest) + (data.latest ?
@@ -1023,6 +1030,13 @@ function showCopies(data) {
   if (data.failed || data.overdue) lines.push("Ошибка или задержка копирования. Проверьте расписание и место на диске.");
   if (data.remote.enabled) lines.push("Доставлено по SFTP" + " · " + data.remote.delivered + " · " + "В очереди" + " " + data.remote.pending);
   if (data.remote.failed) lines.push("SFTP не подтвердил копию. Проверьте очередь по SSH.");
+  if (rotation?.enabled) lines.push("Ротация SFTP" + " · " + rotation.managed + " / " + rotation.keep);
+  if (tg?.enabled) {
+    lines.push("Доставлено в Telegram" + " · " + tg.sent + " · " + "В очереди" + " " + tg.pending);
+    if (tg.latest) lines.push("Последняя отправка" + " · " + stamp(tg.latest));
+    if (tg.failed) lines.push("Повтор отправки" + " · " + stamp(tg.retry) + " · " + tg.failure);
+  } else if (tg?.paused) lines.push("Получатель изменился. Заново подтвердите личный чат Telegram.");
+  else if (data.enabled && !tg?.ready) lines.push("Для доставки в Telegram сначала настройте уведомления в личный чат.");
   el("copies-info").textContent = lines.join("\n");
   el("copies-info").dataset.ok = issue ? "false" : "";
   el("copies-hours").value = data.hours || 24;
@@ -1080,6 +1094,14 @@ async function changeCopies(action) {
         prompt = "Сохранить расписание для этого отпечатка? При следующем копировании старые копии сверх лимита будут удалены." +
           "\nSHA-256 · " + fields.fingerprint + "\n" + fields.hours + " ч · " + fields.keep;
       }
+      if (action === "telegram-on") {
+        fields.chat = el("copies-chat").value;
+        el("copies-chat").value = "";
+        prompt = "Отправлять новые зашифрованные копии этому получателю в Telegram?" +
+          "\nID " + fields.chat + "\nSHA-256 · " + current.recipient_sha256;
+      }
+      if (action === "telegram-off")
+        prompt = "Остановить доставку в Telegram? Очередь будет отменена. Сохранённые архивы останутся на UDR.";
       if (!valid() || !confirm(prompt)) return;
       Object.assign(fields,{password,confirm:true});
     }
@@ -1089,6 +1111,8 @@ async function changeCopies(action) {
     el("copies-recipient").value = "";
     showCopies(data);
     output.textContent = data.check ? "SHA-256 совпадает." + "\n" + data.check.sha256 :
+      action === "telegram-on" ? "Разрешена отправка новых копий в личный чат." :
+      action === "telegram-off" ? "Отправка копий в Telegram отключена." :
       action === "run" ? "Копия создана и проверена." :
       action === "set" ? "Расписание сохранено." : "Расписание выключено.";
     output.dataset.ok = "true";
@@ -1103,7 +1127,7 @@ async function changeCopies(action) {
 
 el("copies-panel").ontoggle = () => el("copies-panel").open ? refreshCopies() : resetCopies();
 el("copies-action").onchange = () => {
-  el("copies-recipient").value = el("copies-password").value = el("copies-result").textContent = "";
+  el("copies-chat").value = el("copies-recipient").value = el("copies-password").value = el("copies-result").textContent = "";
   copiesButtons();
 };
 el("copies-refresh").onclick = refreshCopies;

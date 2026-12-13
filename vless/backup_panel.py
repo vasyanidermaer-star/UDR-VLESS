@@ -4,12 +4,12 @@ import re
 import tempfile
 import time
 
-from . import backup_remote, backup_schedule as schedule, config
+from . import backup_remote, backup_schedule as schedule, backup_telegram, bot, config
 
 INVALID = "Проверьте параметры расписания и подтверждение операции."
 PUBLIC = "Загрузите один открытый сертификат PEM без закрытого ключа."
 PEM = re.compile(r"-----BEGIN CERTIFICATE-----\r?\n(?:[a-zA-Z0-9+/=]+\r?\n)+-----END CERTIFICATE-----(?:\r?\n)?")
-ACTIONS = ("set", "off", "check", "run")
+ACTIONS = ("set", "off", "check", "run", "telegram-on", "telegram-off")
 
 
 def validate(fields):
@@ -28,6 +28,10 @@ def validate(fields):
             raise ValueError(INVALID)
     if action == "set":
         keys.update(("hours", "keep", "recipient", "fingerprint"))
+    if action == "telegram-on":
+        keys.add("chat")
+        if not isinstance(fields.get("chat"), str) or not bot.CHAT.fullmatch(fields["chat"]):
+            raise ValueError(backup_telegram.DENIED)
     if set(fields) != keys:
         raise ValueError(INVALID)
     if action == "set":
@@ -46,8 +50,9 @@ def status(base, runtime):
     local = schedule.status(base=base, runtime=runtime)
     remote = backup_remote.status(base=base, runtime=runtime)
     view = {"enabled": local["enabled"], "revision": local.get("revision", "off"),
-            "remote": {k: remote[k] for k in ("enabled", "pending", "delivered") if k in remote}}
+            "remote": {k: remote[k] for k in ("enabled", "pending", "delivered", "rotation") if k in remote}}
     view["remote"]["failed"] = bool(remote.get("last_error"))
+    view["telegram"] = backup_telegram.status(base)
     if local["enabled"]:
         view.update({key: local[key] for key in ("hours", "keep", "recipient_sha256", "copies", "latest",
                                                  "next_due", "verified_at_creation")})
@@ -64,6 +69,8 @@ def health(base, runtime):
         return {"enabled": view["enabled"], "copies": view.get("copies", 0), "latest": view.get("latest"),
                 "verified_at_creation": view.get("verified_at_creation", False),
                 "local_error": bool(view.get("failed") or view.get("overdue")),
+                "telegram_error": bool(view["telegram"].get("failed") or view["telegram"].get("paused")),
+                "telegram_pending": view["telegram"].get("pending", 0),
                 "remote_error": view["remote"]["failed"], "pending": view["remote"].get("pending", 0)}
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         return {"invalid": True}
@@ -81,6 +88,10 @@ def apply(fields, base, runtime):
                                expected=fields["expected"], fingerprint=fields["fingerprint"])
     elif action == "run":
         schedule.run_now(base=base, runtime=runtime, expected=fields["expected"])
+    elif action == "telegram-on":
+        backup_telegram.enable(fields["chat"], fields["confirm"], base=base, expected=fields["expected"])
+    elif action == "telegram-off":
+        backup_telegram.disable(base=base, expected=fields["expected"])
     elif action == "off":
         schedule.disable(base=base, runtime=runtime, expected=fields["expected"])
     elif action == "check":

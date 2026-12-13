@@ -531,6 +531,12 @@ def main():
     schedule_set.add_argument("--keep", type=int, default=7)
     for action in ("status", "run", "check", "off"):
         schedule_actions.add_parser(action)
+    telegram = actions_backup.add_parser("telegram", help="Отправка новых копий в личный чат владельца через VLESS")
+    telegram_actions = telegram.add_subparsers(dest="telegram_action", required=True)
+    telegram_enable = telegram_actions.add_parser("enable")
+    telegram_enable.add_argument("--confirm", action="store_true", required=True)
+    for action in ("status", "sync", "off"):
+        telegram_actions.add_parser(action)
     remote = actions_backup.add_parser("remote", help="Отправка и восстановление копий по SFTP")
     remote_actions = remote.add_subparsers(dest="remote_action", required=True)
     remote_set = remote_actions.add_parser("set")
@@ -541,6 +547,9 @@ def main():
     remote_set.add_argument("--fingerprint", required=True)
     for action in ("key", "status", "sync", "off", "list"):
         remote_actions.add_parser(action)
+    rotation = remote_actions.add_parser("rotation", help="Хранить на VPS последние N новых копий. 0 отключает ротацию")
+    rotation.add_argument("--keep", type=int, required=True)
+    rotation.add_argument("--confirm", action="store_true", help="Разрешить удаление собственных копий сверх лимита")
     remote_restore = remote_actions.add_parser("restore")
     remote_restore.add_argument("archive")
     remote_restore.add_argument("--recipient", type=Path, required=True)
@@ -847,6 +856,16 @@ def dispatch(args):
             else:
                 backup_schedule.disable()
                 print("Расписание отключено.")
+        elif args.backup_action == "telegram":
+            from vless import backup_telegram
+            if args.telegram_action == "enable":
+                chat = secret("ID личного чата владельца из уведомлений Telegram  ")
+                backup_telegram.enable(chat, args.confirm)
+            elif args.telegram_action == "sync":
+                backup_telegram.sync()
+            elif args.telegram_action == "off":
+                backup_telegram.disable()
+            print(json.dumps(backup_telegram.status()))
         elif args.backup_action == "remote":
             if args.remote_action == "key":
                 print(backup_remote.public_key())
@@ -858,6 +877,10 @@ def dispatch(args):
             elif args.remote_action == "sync":
                 sent = backup_remote.sync()
                 print("Копия отправлена: " + sent if sent else "Очередь отправки пуста.")
+            elif args.remote_action == "rotation":
+                from vless import backup_rotation
+                backup_rotation.configure(args.keep, args.confirm)
+                print(json.dumps(backup_remote.status().get("rotation", {"enabled": False})))
             elif args.remote_action == "list":
                 print(json.dumps(backup_remote.list_archives()))
             else:

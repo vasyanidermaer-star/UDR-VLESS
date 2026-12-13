@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 
-from . import backup, backup_check, config, events, ssh, upgrade
+from . import backup, backup_check, backup_targets as targets, config, events, ssh, upgrade
 
 PLAN = config.BACKUP_REMOTE
 KEY = config.BACKUP_SFTP_KEY
@@ -101,6 +101,7 @@ def configure(ip, port, user, directory, fingerprint, *, base=config.BASE):
             if rc:
                 raise ValueError("Не удалось открыть каталог SFTP с новым ключом.")
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            targets.revoke(_directory(base), targets.SFTP)
             config.save(base / PLAN, plan)
             upgrade._sync_dir(base)
 
@@ -110,6 +111,7 @@ def disable(*, base=config.BASE, runtime=config.RUN):
 
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), backup_schedule._schedule_lock(base), _lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
+            targets.revoke(_directory(base), targets.SFTP)
             (base / PLAN).unlink(missing_ok=True)
             upgrade._sync_dir(base)
         (runtime / ERROR).unlink(missing_ok=True)
@@ -170,7 +172,7 @@ def restore(archive, recipient, key, passphrase=None, *, base=config.BASE):
         return backup.restore(downloaded, recipient, key, passphrase, base)
 
 
-def _send(source, plan, identity):
+def _send(source, plan, identity, *, on_create=None):
     data, digest = backup_check.checked_data(source, require_receipt=False)
     final = "udr-" + digest + ".cms"
     partial = "." + final + "-" + secrets.token_hex(8) + ".part"
@@ -195,6 +197,8 @@ def _send(source, plan, identity):
             raise ValueError("SFTP не подтвердил SHA-256 копии. Проверьте права на чтение и запись.")
         rc, _ = _batch(cmd, work, [cd, f"ln {partial} {final}", "-rm " + partial])
         if rc == 0:
+            if on_create:
+                on_create(final)
             return final
         # A previous attempt can have published the file before its reply was lost.
         existing = work / "existing.cms"
@@ -246,6 +250,8 @@ def _archives(directory):
 
 
 def status(*, base=config.BASE, runtime=config.RUN):
+    from . import backup_rotation
+
     plan = settings(base)
     if not plan:
         return {"enabled": False}
@@ -254,11 +260,14 @@ def status(*, base=config.BASE, runtime=config.RUN):
     delivered = names & _receipts(directory, plan["identity"])
     return {"enabled": True, "ip": plan["ip"], "port": plan["port"], "user": plan["user"],
             "directory": plan["directory"], "pending": len(names - delivered), "delivered": len(delivered),
-            "last_error": config.read(runtime / ERROR, {}) or None}
+            "last_error": config.read(runtime / ERROR, {}) or None,
+            "rotation": backup_rotation.info(directory, plan)}
 
 
 def sync(*, base=config.BASE, runtime=config.RUN, background=False):
-    with _lock(base):
+    from . import backup_rotation as rotation
+
+    with backup._lock(base / "install.lock", fcntl.LOCK_SH), _lock(base):
         plan = settings(base)
         if not plan:
             if background:
@@ -266,16 +275,39 @@ def sync(*, base=config.BASE, runtime=config.RUN, background=False):
             raise ValueError("Сначала настройте внешний VPS.")
         directory = _directory(base)
         receipts = _receipts(directory, plan["identity"])
-        items = _archives(directory)
-        pending = next((path for _, path in items if path.name not in receipts), None)
-        if pending is None:
-            return None
+        # Read the directory only after the scheduler has marked the new archive.
+        with backup._lock(base / ".backup-schedule.lock", fcntl.LOCK_SH):
+            items = _archives(directory)
+            pending = next((path for _, path in items if path.name not in receipts), None)
+        result = None
         try:
-            result = _send(pending, plan, _identity(base))
+            auth = rotation.current(directory, plan)
+            if auth and len(rotation._files(directory, auth)) > auth["keep"]:
+                remaining = rotation.prune(directory, plan, _identity(base), auth)
+                if not remaining:
+                    (runtime / ERROR).unlink(missing_ok=True)
+                return None  # Limit cleanup to one remote archive per pass.
+            if pending is None:
+                (runtime / ERROR).unlink(missing_ok=True)
+                return None
+            expected = targets.selected(pending, targets.SFTP, auth)
+            if expected:
+                def published(name):
+                    if name != "udr-" + expected + ".cms" or rotation.current(directory, plan) != auth:
+                        raise ValueError(rotation.INVALID)
+                    rotation.added(directory, auth, name)
+
+                if backup_check.expected(pending) != expected:
+                    raise ValueError(backup_check.MISMATCH)
+                result = _send(pending, plan, _identity(base), on_create=published)
+            else:
+                result = _send(pending, plan, _identity(base))
             receipts.add(pending.name)
             config.save(directory / RECEIPTS,
                         {"target": plan["identity"], "files": sorted(receipts & {path.name for _, path in items})})
             upgrade._sync_dir(directory)
+            if expected:
+                rotation.prune(directory, plan, _identity(base), auth)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             message = str(error) if isinstance(error, ValueError) else "Не удалось завершить отправку по SFTP."
             if not (runtime / ERROR).exists():
