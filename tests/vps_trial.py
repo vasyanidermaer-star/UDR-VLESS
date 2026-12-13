@@ -116,6 +116,50 @@ class Service:
         return self.command(*args, **kwargs)
 
 
+def protect_trial(root, router, server, server_id, original, service):
+    """Use the verified server files, real running Xray, and simulated package/service state."""
+    etc = root / "etc"
+    apt = etc / "apt/apt.conf.d/90udr-vless-periodic"
+    jail = etc / "fail2ban/jail.d/95-udr-vless.local"
+    for path in (apt, jail):
+        path.parent.mkdir(parents=True)
+    enabled = set()
+
+    def system(action, *args, **kwargs):
+        if not args or args[-1] not in (remote.BAN, *remote.DAILY):
+            return service.system(action, *args, **kwargs)
+        unit = args[-1]
+        if action == "enable":
+            assert args == ("--now", unit)
+            enabled.add(unit)
+        else:
+            assert action in ("is-active", "is-enabled")
+        return subprocess.CompletedProcess([], int(unit not in enabled))
+
+    def command(*args, **kwargs):
+        if args[0] == "fail2ban-client":
+            assert args[1:] in (("-t",), ("status", "sshd"))
+            assert jail.read_text() == remote._jail_text(22)
+            return subprocess.CompletedProcess([], 0)
+        assert args[0] not in ("apt-get", "systemctl", "dpkg")
+        return service.command_wrapper(*args, **kwargs)
+
+    pid = service.live.pid
+    before = remote._snapshot(server)
+    with patch.multiple(remote, ETC=etc, APT_FILE=apt, JAIL_FILE=jail, command=command, system=system,
+                        _pkg_missing=lambda:[], _apt_settings=lambda:(apt.is_file(),False)), \
+            patch.dict(os.environ, {"SSH_CONNECTION":"192.0.2.1 40000 192.0.2.10 22"}):
+        plan = fleet.run(dict(operation="protect-check", id=server_id), router)
+        assert not plan["protection"]["ok"] and not apt.exists() and not jail.exists() and not enabled
+        result = fleet.run(dict(operation="protect", id=server_id, expected=plan["expected"], confirm=True), router)
+        assert result["protection"]["ok"] and enabled == {remote.BAN, *remote.DAILY}
+        assert apt.read_text() == remote.PERIODIC and jail.read_text() == remote._jail_text(22)
+        assert remote._snapshot(server) == before and service.live.pid == pid
+        assert config.read(router / "config.json")["main"] == original
+        vps.verify_link(router, original, "lo")
+        print("Isolated VPS protection trial with unchanged Xray credentials, PID and live HTTPS verified.", flush=True)
+
+
 def scenario(root, net, mnt):
     assert os.stat("/proc/self/ns/net").st_ino != net and os.stat("/proc/self/ns/mnt").st_ino != mnt
     # Some kernels create inactive IP tunnel templates even in a new namespace.
@@ -156,6 +200,9 @@ def scenario(root, net, mnt):
     def dispatch(spec, base, script, *, action, **args):
         if action == "audit":
             return remote.audit(PORT, SNI)
+        if action in ("protect-check", "protect"):
+            assert spec["password"] == ""
+            return remote.protect(PORT, SNI, spec["ssh_port"], args["expected"] or "-")
         answer = remote.maintain(action, args["transaction"], args["expected"], PORT, SNI)
         if action in ("rotate", "update") and shutil.which("systemd-analyze"):
             directory = root / "units"
@@ -188,6 +235,7 @@ def scenario(root, net, mnt):
         service.start()
         remote.ready(PORT)
         vps.verify_link(router, original, "lo")
+        protect_trial(root, router, server, server_id, original, service)
         if os.getenv("XRAY_PREVIOUS"):
             assert fleet.run(dict(call, operation="update"), router)["applied"]
             assert remote.audit(PORT, SNI)["audit"]["version"] == m.PIN

@@ -15,7 +15,7 @@ from . import chain, config, profiles, ssh, versions, vps
 FILE = "managed-vps.json"
 FIELDS = ("ip", "port", "ssh_port", "user", "sni", "fingerprint")
 CHECKS = ("unit", "active", "enabled", "listening", "config", "bbr", "logs", "fail2ban", "auto_updates")
-ACTIONS = ("list", "key", "register", "audit", "rename", "forget")
+ACTIONS = ("list", "key", "register", "audit", "rename", "forget", "protect-check", "protect")
 MAX = 64
 IDENTITY = "id_ed25519"
 
@@ -182,6 +182,64 @@ def audit(spec, base):
     return report
 
 
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _protection(spec, base, expected=""):
+    from . import remote
+    script = Path(__file__).with_name("remote.py").read_bytes()
+    action = "protect" if expected else "protect-check"
+    reply = ssh.deploy(spec, base, script, action=action, expected=expected)
+    error = reply.get("error") if isinstance(reply, dict) else None
+    if isinstance(error, str):
+        raise ValueError(vps.ERRORS.get(error, vps.ERRORS["PROTECTION"]))
+    row = reply.get("protection") if isinstance(reply, dict) else None
+    flags = ("sshd", "fail2ban", "periodic", "timers", "managed_jail", "managed_apt")
+    if (not isinstance(row, dict) or set(row) != {*flags, "ssh_port", "ticket", "missing", "credential"}
+            or any(type(row[k]) is not bool for k in flags)
+            or type(row["ssh_port"]) is not int or row["ssh_port"] != spec["ssh_port"]
+            or not isinstance(row["missing"], list) or len(row["missing"]) > len(remote.PACKAGES)
+            or any(name not in remote.PACKAGES for name in row["missing"])
+            or row["missing"] != [name for name in remote.PACKAGES if name in row["missing"]]
+            or any(not valid_digest(row[k]) for k in ("ticket", "credential"))):
+        raise ValueError("Некорректный отчёт VPS.")
+    linked = bindings(spec, base, row["credential"])
+    if not linked or not all(item["matches"] for item in linked):
+        raise ValueError(vps.ERRORS["BINDING"])
+    # The browser only sees a confirmation digest, never the VLESS or SSH credentials.
+    status = {k: row[k] for k in (*flags, "ssh_port", "missing")}
+    status["ok"] = not row["missing"] and all(row[k] for k in ("sshd", "fail2ban", "periodic", "timers"))
+    if expected and not status["ok"]:
+        raise ValueError(vps.ERRORS["PROTECTION"])
+    binding = [row["ticket"], linked, status, {k: spec[k] for k in FIELDS}]
+    return status, chain.revision(binding), row["ticket"]
+
+
+def protect(fields, record, base, progress):
+    from . import maintenance
+    if maintenance.pending(base):
+        raise ValueError(maintenance.PENDING)
+    apply = fields["operation"] == "protect"
+    required = {"operation", "id", "expected", "confirm"} if apply else {"operation", "id"}
+    if (set(fields) != required or apply and (fields["confirm"] is not True
+            or not valid_digest(fields["expected"]))):
+        raise ValueError("Повторите проверку защиты VPS и подтвердите действие.")
+    spec = _spec(record)
+    if not bindings(spec, base):
+        raise ValueError(vps.ERRORS["BINDING"])
+    progress("Проверяю вход по ключу, привязку Xray, Fail2ban и APT…")
+    state, ticket, remote_ticket = _protection(spec, base)
+    if not apply:
+        return dict(id=fields["id"], protection=state, expected=ticket)
+    if not hmac.compare_digest(ticket, fields["expected"]):
+        raise ValueError(vps.ERRORS["PROTECT_CHANGED"])
+    if not state["ok"]:
+        progress("Настраиваю защиту SSH и автоматические обновления VPS…")
+        state, _, _ = _protection(spec, base, remote_ticket)
+    return dict(id=fields["id"], protection=state)
+
+
 def _register(fields, rows, base):
     slot, role = fields["profile"], fields["role"]
     if slot not in chain.SLOTS:
@@ -223,6 +281,8 @@ def run(fields, base=config.BASE, *, progress=lambda message: None, verify=None)
             return _register(fields, rows, base)
         server_id = fields.get("id")
         row = _get(rows, server_id)
+        if operation in ("protect-check", "protect"):
+            return protect(fields, row, base, progress)
         if operation == "audit" and set(fields) == {"operation", "id", "ssh_password"}:
             return {"id": server_id, "audit": audit(_spec(row, fields["ssh_password"]), base)}
         if operation == "forget" and set(fields) == {"operation", "id"}:

@@ -253,6 +253,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
   if (page === currentPage && !focus) return;
   if (currentPage === "router" && page !== "router") resetServices();
+  if (currentPage === "tunnels" && page !== "tunnels" && el("fleet-panel").open) resetFleet();
   if (currentPage === "tools" && page !== "tools") {
     el("switch-password").value = "";
     el("switch-apply").disabled = true;
@@ -2667,7 +2668,11 @@ function clearNotifications() {
   el("bot-viewers").value = "";
 }
 let fleetView = null, fleetGeneration = 0, fleetPin = null, fleetBusy = false;
+let protectionPlan = null;
+const protectionWarning = "Только для своего VPS. Возможны установка пакетов и запуск служб, автоматические обновления по действующим правилам APT и временная блокировка попыток входа по SSH. Подготовьте доступ к консоли провайдера. Настройки sshd и UFW не меняются.";
 function clearFleetSecrets() {
+  protectionPlan = null;
+  el("fleet-protect").hidden = el("fleet-protect").disabled = true;
   el("fleet-confirm").checked = false;
   el("fleet-login").value = el("fleet-password").value = "";
 }
@@ -2713,14 +2718,19 @@ function fleetSelect() {
   el("fleet-login-box").hidden = !registering && action !== "audit" && !maintenance;
   el("fleet-pending").hidden = !pending;
   el("fleet-pending").textContent = pending ? "Незавершённая операция на " + pending.id + ". Выберите этот сервер и завершите восстановление." : "";
-  el("fleet-maintenance").hidden = !maintenance;
-  el("fleet-warning").textContent = maintenance ? maintenanceWarnings[action] +
+  const checking = action === "protect-check";
+  const canProtect = checking && row && protectionPlan?.id === row.id && !pending;
+  el("fleet-maintenance").hidden = !maintenance && !canProtect;
+  el("fleet-protect").hidden = !canProtect;
+  el("fleet-protect").disabled = !canProtect || running || !el("fleet-password").value || !el("fleet-confirm").checked;
+  el("fleet-warning").textContent = canProtect ? protectionWarning : maintenance ? maintenanceWarnings[action] +
     (action === "recover" ? "" : " Сначала UDR проверит резерв. При единственном канале доступ прервётся на время проверки.") : "";
   el("fleet-execute").textContent = el("fleet-action").selectedOptions[0].textContent;
   el("fleet-scan").disabled = !channel;
   el("fleet-execute").disabled = running || !el("fleet-password").value ||
     (maintenance && (!el("fleet-confirm").checked ||
       (action === "recover" ? (!pending || pending.id !== row?.id) : Boolean(pending) || !row?.bindings.length))) ||
+    (checking && (pending || !row?.bindings.length)) ||
     (Boolean(pending) && ["register","forget"].includes(action)) ||
     (registering ? !channel || !fleetPin || !el("fleet-trust").checked : !key && !row);
   el("fleet-summary").textContent = key ?
@@ -2729,7 +2739,8 @@ function fleetSelect() {
       "Нет каналов VLESS TCP REALITY с Vision и закреплённым IPv4.") :
     !row ? "В реестре пока нет серверов. Установите свой VPS или подключите ранее настроенный." :
     [row.user + "@" + row.ip + ":" + row.ssh_port, row.fingerprint,
-      row.bindings.map(fleetTitle).join(", ") || "Нет привязанных каналов"].join(" · ");
+      row.bindings.map(fleetTitle).join(", ") || "Нет привязанных каналов"].join(" · ") +
+    (checking ? " · " + "Проверка без изменений. Нужен вход по ключу UDR. Пароль SSH не используется." : "");
 }
 function renderFleet(data, selected = "") {
   fleetView = data;
@@ -2752,6 +2763,16 @@ function fleetReport(data) {
     ...options.map(([k,label]) => label + " · " + state(data[k])),
     ...data.bindings.map(row => fleetTitle(row) + " · " + (row.matches ? "данные VLESS совпадают" : "проверьте данные VLESS"))].join("\n");
 }
+function protectionReport(data) {
+  const yes = ok => ok ? "да" : "нет";
+  return ["Вход по ключу UDR подтверждён.",
+    "Основные пакеты к установке с зависимостями · " + (data.missing.join(", ") || "нет"),
+    "Fail2ban · " + yes(data.fail2ban) + " · " + "Фильтр sshd · " + yes(data.sshd),
+    data.sshd && !data.managed_jail ? "Действующий фильтр сохранится. Проверьте охват порта SSH на VPS." :
+      "Порт SSH для Fail2ban · " + data.ssh_port,
+    "Автообновления APT · " + yes(data.periodic) + " · " + "Таймеры · " + yes(data.timers),
+    data.ok ? "Изменения не нужны." : "Для применения снова введите пароль панели и подтвердите действие."].join("\n");
+}
 async function requestFleet(action = "") {
   if (fleetBusy || !el("fleet-panel").open || !token) return;
   const gen = ++fleetGeneration, selected = el("fleet-id").value;
@@ -2764,7 +2785,17 @@ async function requestFleet(action = "") {
     if (!el("fleet-confirm").checked || running) return;
     Object.assign(payload, {confirm:true, ssh_password:el("fleet-login").value});
   }
-  if (maintenance || ["audit","forget","rename"].includes(action)) payload.id = selected;
+  if (action === "protect") {
+    if (el("fleet-protect").disabled || !protectionPlan || protectionPlan.id !== selected || !el("fleet-confirm").checked) return;
+    if (!confirm(protectionWarning + "\n" + el("fleet-summary").textContent + "\n" + "Продолжить?")) {
+      el("fleet-password").value = "";
+      el("fleet-confirm").checked = false;
+      fleetSelect();
+      return;
+    }
+    Object.assign(payload, {confirm:true, expected:protectionPlan.expected});
+  }
+  if (maintenance || ["audit","forget","rename","protect-check","protect"].includes(action)) payload.id = selected;
   if (["register","rename"].includes(action)) payload.name = el("fleet-name").value.trim();
   if (["register","audit"].includes(action)) payload.ssh_password = el("fleet-login").value;
   if (action === "register") {
@@ -2787,12 +2818,15 @@ async function requestFleet(action = "") {
     }
     const result = action ? await api("vps/manage", payload) : await api("vps");
     if (!result || !valid()) return;
-    if (maintenance && result.running) {
+    if ((maintenance || action === "protect") && result.running) {
       el("fleet-job").textContent = "Проверяю состояние VPS…";
       running = true; fleetStatus(""); buttons(); refresh();
       return;
     }
-    if (result.audit) {
+    if (result.protection && result.id === selected) {
+      if (!result.protection.ok && result.expected) protectionPlan = {id:result.id, expected:result.expected};
+      fleetStatus(protectionReport(result.protection), result.protection.ok);
+    } else if (result.audit) {
       if (action === "register") {
         const updated = await api("vps");
         if (!updated || !valid()) return;
@@ -2817,6 +2851,7 @@ el("fleet-panel").ontoggle = () => {if (el("fleet-panel").open) requestFleet(); 
 el("fleet-reload").onclick = () => requestFleet();
 el("fleet-scan").onclick = () => requestFleet("scan");
 el("fleet-execute").onclick = () => requestFleet(el("fleet-action").value);
+el("fleet-protect").onclick = () => requestFleet("protect");
 el("fleet-password").oninput = el("fleet-trust").onchange = el("fleet-confirm").onchange = fleetSelect;
 for (const id of ["fleet-id","fleet-channel","fleet-action","fleet-user","fleet-port"]) {
   const changed = () => {

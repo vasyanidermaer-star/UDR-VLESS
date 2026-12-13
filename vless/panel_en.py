@@ -1,6 +1,19 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Автообновления APT ·": "Automatic APT updates ·",
+    "Вход по ключу UDR подтверждён.": "UDR key login verified.",
+    "Действующий фильтр сохранится. Проверьте охват порта SSH на VPS.": "The existing jail will be kept. Check that it covers the SSH port on the VPS.",
+    "Для применения снова введите пароль панели и подтвердите действие.": "Enter your dashboard password again and confirm to apply.",
+    "Изменения не нужны.": "No changes needed.",
+    "Настроить защиту VPS": "Set up VPS protection",
+    "Основные пакеты к установке с зависимостями ·": "Requested packages plus dependencies ·",
+    "Порт SSH для Fail2ban ·": "SSH port for Fail2ban ·",
+    "Проверить защиту VPS": "Check VPS protection",
+    "Проверка без изменений. Нужен вход по ключу UDR. Пароль SSH не используется.": "Read-only check. Requires UDR key login. No SSH password will be used.",
+    "Таймеры ·": "Timers ·",
+    "Только для своего VPS. Возможны установка пакетов и запуск служб, автоматические обновления по действующим правилам APT и временная блокировка попыток входа по SSH. Подготовьте доступ к консоли провайдера. Настройки sshd и UFW не меняются.": "Only for your own VPS. This can install packages, start services, enable automatic updates under your APT policy and temporarily block SSH login attempts. Make sure your provider console is accessible. sshd and UFW settings will stay unchanged.",
+    "Фильтр sshd ·": "sshd jail ·",
     "Автозапуск включён": "Starts at boot",
     "Автозапуск выключен": "Disabled at boot",
     "Восстанавливает отсутствующие файлы служб UDR-VLESS, команду в PATH и автозапуск. Обе службы перезапустятся. Соединения могут прерваться.": "Restores missing UDR-VLESS service files, the command in PATH and startup at boot. Both services will restart. Connections may drop.",
@@ -1208,6 +1221,21 @@ UI = {
 }
 
 MESSAGES = {
+    "Не удалось проверить пакеты или настройки APT на VPS.": "Cannot check packages or APT settings on the VPS.",
+    "APT не подтвердил установку без удаления и обновления других пакетов. Проверьте индекс пакетов и состояние dpkg на VPS.": "APT could not plan an installation without removals or upgrades. Check the package index and dpkg state on the VPS.",
+    "Установка пакетов прервана. Часть пакетов могла установиться. Проверьте dpkg и повторите проверку защиты.": "Package installation was interrupted. Some packages may be installed. Check dpkg and run the security check again.",
+    "На VPS найдены пользовательские или небезопасные файлы настройки. Проверьте APT и Fail2ban вручную.": "The VPS has custom or unsafe configuration files. Check APT and Fail2ban manually.",
+    "Состояние защиты VPS изменилось. Повторите проверку.": "VPS protection changed. Run the check again.",
+    "В APT включена автоматическая перезагрузка. Проверьте политику VPS перед настройкой обновлений.": "Automatic reboot is enabled in APT. Review your VPS policy before enabling updates.",
+    "Для нового фильтра Fail2ban на VPS нужен iptables или nft. Проверьте межсетевой экран сервера.": "The new Fail2ban jail requires iptables or nft. Check your VPS firewall.",
+    "Порт SSH на сервере отличается от порта подключения. Проверьте настройки VPS.": "The SSH port on the VPS differs from the connection port. Check your VPS settings.",
+    "Не удалось подтвердить защиту VPS. Пакеты и службы могли измениться. Проверьте APT и Fail2ban на сервере.": "Could not verify VPS protection. Packages and services may have changed. Check APT and Fail2ban on the server.",
+    "Для защиты VPS нужны вход по ключу UDR и проверка настроек.": "VPS protection requires UDR key login and a settings check.",
+    "Повторите проверку защиты VPS и подтвердите действие.": "Check VPS protection again and confirm the operation.",
+    "Проверяю вход по ключу, привязку Xray, Fail2ban и APT…": "Checking key login, Xray binding, Fail2ban and APT…",
+    "Настраиваю защиту SSH и автоматические обновления VPS…": "Setting up SSH protection and automatic VPS updates…",
+    "Повторите проверку защиты VPS.": "Check VPS protection again.",
+    "Проверены вход по ключу, активный фильтр sshd и настройки автоматических обновлений VPS.": "Verified key login, the active sshd jail and the automatic update settings.",
     "Подтвердите действие со службами.": "Confirm the service operation.",
     "Состояние служб изменилось. Повторите сверку.": "Service state changed. Run the check again.",
     "Завершите обслуживание UDR-VLESS и повторите сверку.": "Finish UDR-VLESS maintenance and run the check again.",

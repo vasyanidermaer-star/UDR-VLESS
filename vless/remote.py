@@ -532,6 +532,219 @@ def maintain(operation, token, expected, port, sni):
         return _finish(port, sni, token, operation, expected)
 
 
+# Explicitly requested OS maintenance on a verified managed host. SSH configuration,
+# authorized_keys, Xray and the administrator's firewall policy are never edited.
+PACKAGES = ("fail2ban", "python3-systemd", "unattended-upgrades")
+ETC = Path("/etc")
+APT_FILE = ETC / "apt/apt.conf.d/90udr-vless-periodic"
+JAIL_FILE = ETC / "fail2ban/jail.d/95-udr-vless.local"
+DAILY = ("apt-daily.timer", "apt-daily-upgrade.timer")
+BAN = "fail2ban.service"
+RELOAD_JAIL = ("fail2ban-client", "reload", "--if-exists", "sshd")
+PERIODIC = ('APT::Periodic::Enable "1";\nAPT::Periodic::Update-Package-Lists "1";\n'
+            'APT::Periodic::Unattended-Upgrade "1";\n')
+APT = ("apt-get", "--assume-yes", "--no-install-recommends", "--no-upgrade", "--no-remove",
+       "-o", "DPkg::Lock::Timeout=15", "-o", "Acquire::Retries=1",
+       "-o", "Dpkg::Options::=--force-confold")
+
+
+def _pkg_missing():
+    missing = []
+    for package in PACKAGES:
+        probe = command("dpkg-query", "-W", "-f=${db:Status-Status}", package, check=False, error="APT")
+        if probe.returncode not in (0, 1):
+            raise Failure("APT")
+        if probe.returncode or probe.stdout.strip() != b"installed":
+            missing.append(package)
+    return missing
+
+
+def _apt_settings():
+    # Keep proxy credentials and all other local configuration off the wire.
+    raw = command("apt-config", "dump", error="APT").stdout.decode(errors="replace")
+    values = {k.lower(): v.lower() for k, v in re.findall(r'^([\w:-]+)\s+"([^"]*)";$', raw, re.MULTILINE)}
+
+    def on(key, default="0"):
+        value = values.get(key.lower(), default)
+        return value in ("yes", "on", "true", "always") or bool(re.fullmatch(r"[1-9][0-9]*", value))
+
+    return (on("APT::Periodic::Enable", "1") and on("APT::Periodic::Update-Package-Lists")
+            and on("APT::Periodic::Unattended-Upgrade")), on("Unattended-Upgrade::Automatic-Reboot")
+
+
+def _unit_ready(unit):
+    return all(not system(action, "--quiet", unit, check=False, error="PROTECTION").returncode
+               for action in ("is-active", "is-enabled"))
+
+
+def _jail():
+    return (not system("is-active", "--quiet", BAN, check=False, error="PROTECTION").returncode
+            and not command("fail2ban-client", "status", "sshd", check=False, error="PROTECTION").returncode)
+
+
+def _jail_text(ssh_port):
+    if shutil.which("iptables"):
+        action = "iptables-multiport"
+    elif shutil.which("nft"):
+        action = "nftables-multiport"
+    else:
+        raise Failure("PROTECT_FIREWALL")
+    return ("[sshd]\nenabled = true\nbackend = systemd\nport = %d\nbanaction = %s\n"
+            "maxretry = 6\nfindtime = 600\nbantime = 600\n") % (ssh_port, action)
+
+
+def _owned_dropin(path, text):
+    # No symlink in a parent and no foreign file at the chosen destination.
+    if ETC not in path.parents:
+        raise Failure("PROTECT_CONFLICT")
+    for folder in path.parents:
+        if os.path.lexists(folder):
+            meta = folder.lstat()
+            if (folder.is_symlink() or not folder.is_dir() or meta.st_uid != os.geteuid()
+                    or meta.st_mode & 0o022):
+                raise Failure("PROTECT_CONFLICT")
+        if folder == ETC:
+            break
+    if not os.path.lexists(path):
+        return False
+    meta = path.lstat()
+    if (path.is_symlink() or not path.is_file() or meta.st_uid != os.geteuid() or meta.st_nlink != 1
+            or meta.st_mode & 0o022 or meta.st_size != len(text) or path.read_bytes() != text.encode()):
+        raise Failure("PROTECT_CONFLICT")
+    return True
+
+
+def _install_plan(missing):
+    if not missing:
+        return ""
+    if command("dpkg", "--audit", error="APT_PLAN").stdout.strip():
+        raise Failure("APT_PLAN")
+    simulation = command(*APT, "--simulate", "install", *missing, error="APT_PLAN")
+    rows = [line for line in simulation.stdout.splitlines() if line.startswith((b"Inst ", b"Conf ", b"Remv ", b"Purg "))]
+    if (not rows or any(line.startswith((b"Remv ", b"Purg ")) or
+                        (line.startswith(b"Inst ") and re.match(rb"Inst \S+ \[", line)) for line in rows)):
+        raise Failure("APT_PLAN")
+    return hashlib.sha256(b"\n".join(rows)).hexdigest()
+
+
+def _security_plan(port, sni, ssh_port):
+    report = audit(port, sni)["audit"]
+    if not all(report[k] for k in ("active", "unit", "config", "listening")):
+        raise Failure("BINDING")
+    missing = _pkg_missing()
+    periodic, reboot = _apt_settings()
+    sshd = "fail2ban" not in missing and _jail()
+    # Existing custom jails may use an action other than iptables or nftables.
+    jail_text = _jail_text(ssh_port) if not sshd or os.path.lexists(JAIL_FILE) else ""
+    state = dict(credential=report["credential"], missing=missing, sshd=sshd, fail2ban=_unit_ready(BAN),
+                 periodic=periodic, timers=all(_unit_ready(unit) for unit in DAILY), ssh_port=ssh_port,
+                 managed_jail=_owned_dropin(JAIL_FILE, jail_text),
+                 managed_apt=_owned_dropin(APT_FILE, PERIODIC))
+    if reboot and not (state["periodic"] and state["timers"] and "unattended-upgrades" not in missing):
+        raise Failure("PROTECT_REBOOT")
+    if not sshd and not state["managed_jail"]:
+        local = JAIL_FILE.parent.parent / "jail.local"
+        if os.path.lexists(local) or any(JAIL_FILE.parent.glob("*.local")):
+            raise Failure("PROTECT_CONFLICT")
+    contents = [_snapshot(BASE), state, jail_text, _install_plan(missing)]
+    return dict(state, ticket=hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest())
+
+
+def _dropin(path, text, created):
+    if _owned_dropin(path, text):
+        return
+    if not path.parent.is_dir():
+        raise Failure("PROTECT_CONFLICT")
+    with path.open("x", encoding="ascii") as fp:
+        created.append((path, os.fstat(fp.fileno()).st_ino, text))
+        fp.write(text)
+        fp.flush()
+        os.fchmod(fp.fileno(), 0o644)
+        os.fsync(fp.fileno())
+
+
+def _add_packages(missing):
+    if not missing:
+        return
+    try:
+        # Keep existing configurations. Do not start a system upgrade.
+        subprocess.run([*APT, "install", *missing], check=True, timeout=360, umask=0o022,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                       env=dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l"))
+    except (OSError, subprocess.SubprocessError):
+        raise Failure("APT_INSTALL") from None
+
+
+def _apply_security(state):
+    _add_packages(state["missing"])
+    created = []
+    was_active = not system("is-active", "--quiet", BAN, check=False, error="PROTECTION").returncode
+    try:
+        if _pkg_missing():
+            raise Failure("APT_INSTALL")
+        if not state["sshd"]:
+            _dropin(JAIL_FILE, _jail_text(state["ssh_port"]), created)
+            command("fail2ban-client", "-t", error="PROTECTION")
+        if not state["periodic"]:
+            _dropin(APT_FILE, PERIODIC, created)
+        periodic, reboot = _apt_settings()
+        if not periodic or (reboot and not (state["periodic"] and state["timers"])):
+            raise Failure("PROTECTION")
+        if not _unit_ready(BAN):
+            system("enable", "--now", BAN, error="PROTECTION")
+        if was_active and not state["sshd"]:
+            # A running daemon may have started before the first sshd jail existed.
+            command(*RELOAD_JAIL, error="PROTECTION")
+        for _ in range(12):
+            if _jail():
+                break
+            time.sleep(.5)
+        else:
+            raise Failure("PROTECTION")
+        for timer in DAILY:
+            if not _unit_ready(timer):
+                system("enable", "--now", timer, error="PROTECTION")
+        if not all(_unit_ready(name) for name in (BAN, *DAILY)):
+            raise Failure("PROTECTION")
+    except (Failure, OSError):
+        # A package installation cannot safely be undone. Remove only files
+        # exclusively created here, never a pre-existing or changed administrator file.
+        for path, inode, text in reversed(created):
+            try:
+                if path.lstat().st_ino == inode and _owned_dropin(path, text):
+                    path.unlink()
+            except (OSError, Failure):
+                pass
+        raise Failure("PROTECTION") from None
+
+
+def protect(port, sni, ssh_port, expected):
+    if (type(ssh_port) is not int or not 1 <= ssh_port <= 65535 or ssh_port == port
+            or not isinstance(expected, str) or not re.fullmatch(r"-|[a-f0-9]{64}", expected)):
+        raise Failure("ARGUMENTS")
+    validate(port, sni)
+    platform_check()
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    if connection and (len(connection) != 4 or connection[-1] != str(ssh_port)):
+        raise Failure("PROTECT_PORT")
+    with LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("BUSY") from None
+        if _trial_id():
+            raise Failure("BUSY")
+        state = _security_plan(port, sni, ssh_port)
+        if expected != "-":
+            if expected != state["ticket"]:
+                raise Failure("PROTECT_CHANGED")
+            _apply_security(state)
+            state = _security_plan(port, sni, ssh_port)
+            if state["missing"] or not all(state[key] for key in ("periodic", "timers", "fail2ban", "sshd")):
+                raise Failure("PROTECTION")
+        return {"protection": state}
+
+
 def available(port):
     try:
         with socket.socket() as sock:
@@ -702,6 +915,15 @@ def parse_args(args):
     return int(args[0]), args[1].lower(), logs, bbr
 
 
+def parse_protection(args):
+    if len(args) != 5 or not re.fullmatch("[0-9]{1,5}", args[0]):
+        raise Failure("ARGUMENTS")
+    if args[-1] != args[0]:
+        raise Failure("PROTECT_PORT")
+    port, sni, _, _ = parse_args(args[2:4])
+    return port, sni, int(args[0]), args[1]
+
+
 def main():
     os.umask(0o077)
     os.environ.update(LC_ALL="C", PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
@@ -714,6 +936,8 @@ def main():
                 raise Failure("ARGUMENTS")
             port, sni, _, _ = parse_args(sys.argv[5:])
             result = maintain(*sys.argv[2:5], port, sni)
+        elif sys.argv[1:2] == ["protect"]:
+            result = protect(*parse_protection(sys.argv[2:]))
         elif sys.argv[1:2] == ["audit"]:
             port, sni, _, _ = parse_args(sys.argv[2:])
             result = audit(port, sni)

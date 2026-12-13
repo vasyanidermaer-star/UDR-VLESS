@@ -60,6 +60,43 @@ class Fleet(unittest.TestCase):
         self.assertEqual(config.read(self.root / "config.json")["backup"], self.link)
 
     @patch.object(ssh, "deploy", return_value=response())
+    def test_security_plan_is_bound_to_matching_registered_channels_and_hides_credentials(self, deploy):
+        server = fleet.run(self.fields, self.root)["id"]
+        credential = remote.credential_hash(REPLY)
+        plan = dict(credential=credential, ticket="a"*64, missing=["fail2ban"], ssh_port=22, managed_apt=False,
+                    managed_jail=False, fail2ban=False, sshd=False, timers=True, periodic=True)
+        deploy.return_value = {"protection":plan}
+        pre = self.call("protect-check", id=server)
+        self.assertFalse(pre["protection"]["ok"])
+        self.assertNotIn(credential, str(pre))
+        self.assertNotIn(plan["ticket"], str(pre))
+        self.assertEqual(deploy.call_args.args[0]["password"], "")
+        args = dict(id=server, confirm=True, expected=pre["expected"])
+        deploy.reset_mock()
+        for bad in (dict(args, ssh_password="x"), dict(args, command="id"), dict(args, expected="not-a-plan"),
+                    dict(args, confirm=1)):
+            with self.assertRaises(ValueError):
+                self.call("protect", **bad)
+        deploy.assert_not_called()
+        for changes in (dict(credential="f"*64), dict(ticket="c"*64), dict(sshd=True),
+                        dict(unexpected="secret"), dict(missing=["other-package"]), dict(ssh_port=443)):
+            deploy.return_value = {"protection":dict(plan, **changes)}
+            with self.assertRaises(ValueError):
+                self.call("protect", **args)
+            self.assertEqual(deploy.call_args.kwargs["action"], "protect-check")
+        done = dict(plan, sshd=True, fail2ban=True, missing=[], ticket="f"*64)
+        deploy.side_effect = [{"protection":plan}, {"protection":done}]
+        result = self.call("protect", **args)
+        self.assertTrue(result["protection"]["ok"])
+        self.assertEqual(deploy.call_args.kwargs, {"action":"protect","expected":plan["ticket"]})
+        self.assertNotIn(credential, str(result))
+        config.save(self.root / "config.json", {})
+        deploy.reset_mock()
+        with self.assertRaises(ValueError):
+            self.call("protect", **args)
+        deploy.assert_not_called()
+
+    @patch.object(ssh, "deploy", return_value=response())
     def test_strict_input_and_channel_ownership_before_ssh(self, deploy):
         for changes in ({"role": "backup"}, {"ip": "192.0.2.33"}, {"host": "other.example"},
                         {"role": "extra1"}, {"profile": "0"}, {"user": "bad user"}, {"fingerprint": "bad"},
@@ -90,6 +127,28 @@ class Fleet(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fleet.run(self.fields, self.root)
         self.assertFalse((self.root / fleet.FILE).exists())
+
+    def test_cli_protection_requires_matching_confirmation_and_never_prompts_for_ssh(self):
+        import ctl
+        from vless import events
+        parser = ctl.argument_parser()
+        args = ["vps", "protect", "a" * 16]
+        apply = ["--apply", "b" * 64]
+        with patch.object(fleet, "run", return_value={}) as run, patch.object(ctl, "secret") as secret, \
+                patch("builtins.print"):
+            for extra in (apply, ["--confirm"]):
+                with self.assertRaises(ValueError):
+                    ctl.dispatch(parser.parse_args(args + extra))
+            run.assert_not_called()
+            for extra in ([], apply + ["--confirm"]):
+                parsed = parser.parse_args(args + extra)
+                ctl.dispatch(parsed)
+                fields = dict(operation="protect-check", id=args[2])
+                if extra:
+                    fields.update(operation="protect", confirm=True, expected=apply[1])
+                self.assertEqual(run.call_args.args[0], fields)
+                self.assertEqual(events.cli_action(parsed), "vps.protect" if extra else None)
+            secret.assert_not_called()
 
     def test_validate_stored_fields(self):
         records = {}

@@ -637,8 +637,11 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
-                if data.get("operation") in ("rotate", "update", "recover"):
-                    if set(data) != {"operation", "id", "ssh_password", "confirm"} or data["confirm"] is not True:
+                if data.get("operation") in ("rotate", "update", "recover", "protect"):
+                    protect = data["operation"] == "protect"
+                    extra = "expected" if protect else "ssh_password"
+                    if (set(data) != {"operation", "id", extra, "confirm"} or data["confirm"] is not True
+                            or protect and not fleet.valid_digest(data["expected"])):
                         server.updating.release()
                         return self.reply(400, {"error": "Подтвердите обслуживание выбранного VPS."})
                     server.job = dict(running=True, maintenance=True, ok=None, message="Проверяю состояние VPS…")
@@ -1062,8 +1065,13 @@ class _Panel(ThreadingHTTPServer):
         operation = data["operation"]
         try:
             result = fleet.run(data, self.directory, progress=progress, verify=self.verify_vps)
-            message = ("Изменения применены." if result["applied"] else "Восстановлены прежние данные.")
-            message += " Затронуто профилей " + str(result["profiles"]) + "."
+            if operation == "protect":
+                if not result["protection"]["ok"]:
+                    raise ValueError("Повторите проверку защиты VPS.")
+                message = "Проверены вход по ключу, активный фильтр sshd и настройки автоматических обновлений VPS."
+            else:
+                message = ("Изменения применены." if result["applied"] else "Восстановлены прежние данные.")
+                message += " Затронуто профилей " + str(result["profiles"]) + "."
             success = True
         except ValueError as exc:
             message = str(exc)

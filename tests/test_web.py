@@ -1534,6 +1534,32 @@ class TestHTTPS(unittest.TestCase):
             self.assertTrue(json.loads(final)["ok"])
             self.assertNotIn(secret.encode(), final)
 
+    def test_vps_protection_requires_password_plan_confirmation_and_never_takes_ssh_password(self):
+        path = "/api/vps/manage"
+        fields = dict(operation="protect", id="vps-" + "0"*12, password=self.login_data["password"],
+                      expected="a"*64, confirm=True)
+        token = self.login()
+        self.assertEqual(self.call(path, fields)[0],403)
+        self.headers["X-CSRF"] = token
+        received = []
+        def secure(data, base, **kwargs):
+            received.append(data.copy())
+            return {"protection":{"ok":True}}
+        with patch("vless.fleet.run", side_effect=secure):
+            for bad in (dict(fields, confirm=1), dict(fields, expected=None), dict(fields, expected="z"*64),
+                        dict(fields, ssh_password="x")):
+                self.assertEqual(self.call(path, bad)[0],400)
+            self.assertEqual(self.call(path, dict(fields, password="wrong"))[0],403)
+            self.assertFalse(received)
+            self.assertEqual(self.call(path, fields)[0],202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            status = self.call("/api/vps/job")[1]
+            self.assertTrue(json.loads(status)["ok"])
+            self.assertNotIn(b"a"*64, status)
+            fields.pop("password")
+            self.assertEqual(received, [fields])
+
     def test_managed_vps_admin_only_and_password_required(self):
         from vless import fleet
         path = "/api/vps/manage"

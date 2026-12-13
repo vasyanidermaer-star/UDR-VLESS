@@ -61,6 +61,8 @@ function api(path) {
     {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"}
   ]};
   if (path === "/api/profiles") return {profiles, rails:[]};
+  if (path === "/api/vps") return {servers:[{id:"vps-synthetic", name:"Server", ip:"192.0.2.1",
+    port:443, ssh_port:22, user:"example", fingerprint:"test-pin", bindings:[{role:"main",profile:"primary"}]}], channels:[]};
   if (path === "/api/port/check") return {host:"127.0.0.1:19443", seconds:120};
   if (path === "/api/access") return {role, user:"example", users:[], sessions:[], port:4443,
     certificate_status:{state:"active",expires:1893456000,selected:{mode:"unifi-direct",hostname:"router.example"}}};
@@ -89,6 +91,18 @@ const server = createServer((req, res) => {
   if (req.method !== "GET") {
     if (path === "/api/session/touch") touches.push(req.headers["x-csrf"]);
     else writes.push(path);
+  }
+  if (path === "/api/vps/manage" && req.method === "POST") {
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      assert.deepEqual(JSON.parse(body), {operation:"protect-check",id:"vps-synthetic",password:"synthetic"});
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({id:"vps-synthetic",expected:"e".repeat(64),protection:{ok:false,ssh_port:22,
+        missing:["fail2ban","python3-systemd"],periodic:true,timers:true,sshd:false,fail2ban:false}}));
+    });
+    return;
   }
   if (path === "/api/tools/start" && req.method === "POST") {
     assert.equal(req.headers["x-csrf"], "test-session");
@@ -384,9 +398,29 @@ async function verify({call, ev, errors}) {
     await wait(erased,"erase expired enrollment");
     assert.equal(await ev("el('factor-finish').hidden"), true);
     assert.deepEqual(writes.splice(0), Array(3).fill("/api/totp/begin"));
+    await click("[data-page=tunnels]");
+    await loaded("tunnels");
+    await click("#fleet-panel summary");
+    await wait(() => ev("!fleetBusy && el('fleet-id').value==='vps-synthetic'"), "fleet ready");
+    await ev("el('fleet-action').value='protect-check';el('fleet-action').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("el('fleet-login-box').hidden && el('fleet-protect').hidden"));
+    await ev("el('fleet-password').value='synthetic';fleetSelect()");
+    await click("#fleet-execute");
+    await wait(() => ev("!fleetBusy && !el('fleet-protect').hidden && el('fleet-result').textContent.includes('fail2ban')"), "VPS protection plan");
+    assert.ok(await ev("el('fleet-protect').disabled && !el('fleet-password').value"));
+    await ev("el('fleet-password').value='synthetic';el('fleet-confirm').checked=true;fleetSelect();window.confirm=()=>false");
+    assert.equal(await ev("el('fleet-protect').disabled"),false);
+    await click("#fleet-protect");
+    await ev("delete window.confirm");
+    assert.ok(await ev("el('fleet-protect').disabled && !el('fleet-confirm').checked && !el('fleet-password').value"));
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth<=320"));
+    await viewport(1280);
+    assert.deepEqual(writes.splice(0), ["/api/vps/manage"]);
     await click("[data-page=logs]");
     await loaded("logs");
     assert.equal(await ev("el('language').hash"), "#/logs");
+    assert.ok(await ev("!protectionPlan && el('fleet-protect').hidden && !el('fleet-panel').open"));
     await wait(() => ev("el('events-list').children.length===3"), "service events");
     // Intercept the in-memory file before Chrome writes it, then check its exact contents.
     await ev("window.files=[]; window.diagBlobs=new Map();const makeURL=URL.createObjectURL.bind(URL);" +

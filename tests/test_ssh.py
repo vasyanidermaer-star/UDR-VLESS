@@ -125,6 +125,29 @@ class Transport(unittest.TestCase):
             execute.assert_called_once()
 
     @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_protection_uses_only_the_pinned_endpoint_and_key_authentication(self, discover):
+        spec = dict(SPEC, password="")
+        key = ssh._folder(self.base) / "id_ed25519"
+        key.write_bytes(b"synthetic-key")
+        key.chmod(0o600)
+        with patch.object(ssh, "_execute", return_value=(0, b'{"protection":{}}')) as execute:
+            for current, action, expected in ((SPEC, "protect-check", ""), (spec, "protect", ""),
+                                              (spec,"protect-check", "b"*64), (spec,"protect", "a;bad")):
+                with self.assertRaises(ValueError):
+                    ssh.deploy(current, self.base, SCRIPT, action=action, expected=expected)
+            execute.assert_not_called()
+            for action, expected in (("protect-check", ""), ("protect","c"*64)):
+                self.assertEqual(ssh.deploy(spec, self.base, SCRIPT, action=action, expected=expected), {"protection":{}})
+                cmd, _, script, pw = execute.call_args.args
+                self.assertEqual(pw, b"")
+                self.assertEqual(script, SCRIPT)
+                self.assertEqual(cmd[-6:], ["protect", "2222", expected or "-", "443", spec["sni"],
+                                            '"${SSH_CONNECTION##* }"'])
+                self.assertIn("-oBatchMode=yes", cmd)
+                self.assertIn("-oStrictHostKeyChecking=yes", cmd)
+                self.assertNotIn("synthetic-key", str(cmd))
+
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
     def test_maintenance_metadata_is_strict_and_secret_free(self, discover):
         with patch.object(ssh, "_execute", return_value=(0, b'{"trial":{}}')) as execute:
             params = dict(action="rotate", transaction="a" * 32, expected="b" * 64)

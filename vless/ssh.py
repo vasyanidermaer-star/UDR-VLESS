@@ -218,6 +218,8 @@ def _response(code, output, action="install"):
     expected = {"uuid", "public_key", "short_id"}
     if action == "audit":
         expected = {"audit"}
+    elif action in ("protect-check", "protect"):
+        expected = {"protection"}
     elif action in ("rotate", "update"):
         expected = {"trial"}
     elif action in ("confirm", "cancel"):
@@ -232,6 +234,10 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
         if action in ("rotate", "update", "confirm", "cancel"):
             if not re.fullmatch("[0-9a-f]{32}", transaction) or not re.fullmatch("[0-9a-f]{64}", expected):
                 raise _Failure("Некорректные данные операции VPS.")
+        elif action in ("protect-check", "protect"):
+            if (spec.get("password") != "" or transaction or not isinstance(expected, str)
+                    or (expected != "" if action == "protect-check" else not re.fullmatch("[a-f0-9]{64}", expected))):
+                raise _Failure("Для защиты VPS нужны вход по ключу UDR и проверка настроек.")
         elif action not in ("install", "audit"):
             raise _Failure("Неизвестная операция VPS.")
         ip, port = spec["ip"], spec["ssh_port"]
@@ -277,6 +283,12 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
             if action == "audit":
                 args += ["audit", listen, sni]
                 return _response(*_execute(args, work, script, password, timeout=60), action=action)
+            if action in ("protect-check", "protect"):
+                # Expand on the server before sudo clears SSH_CONNECTION. Only the server
+                # port is passed to the worker. No user-controlled shell fragment.
+                args += ["protect", _port(port), expected or "-", listen, sni, '"${SSH_CONNECTION##* }"']
+                limit = 60 if action == "protect-check" else 600
+                return _response(*_execute(args, work, script, password, timeout=limit), action=action)
             if action != "install":
                 args += ["maintain", action, transaction, expected, listen, sni]
                 return _response(*_execute(args, work, script, password, timeout=160), action=action)

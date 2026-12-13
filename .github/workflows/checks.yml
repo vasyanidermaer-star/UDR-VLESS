@@ -61,6 +61,16 @@ jobs:
           sudo -n chown "$(id -u):$(id -g)" "$broker_root"
           MQTT_TEST_ROOT="$broker_root" python3 -B tests/mqtt_broker.py
 
+      - name: Check both VPS jail backends with an unprivileged Fail2ban fixture
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/udr-f2b.XXXXXXXX")
+          (
+            cd "$fixture"
+            apt-get download fail2ban python3-systemd
+            for pkg in ./*.deb; do dpkg-deb -x "$pkg" package; done
+          )
+          /usr/bin/python3 -B tests/fail2ban_integration.py "$fixture/package"
+
       - name: Managed Xray REALITY trial, key rotation and rollback
         run: sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/vps_trial.py
 
