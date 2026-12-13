@@ -3191,19 +3191,26 @@ el("rt-find-vpn").onclick=async()=>{
     select.replaceChildren(new Option(data.subnets.length?"Выберите подсеть":"VPN-подсети не найдены",""));
     for(const subnet of data.subnets){
       const kind=subnet.kind==="teleport"?"Teleport":"WireGuard Server";
-      select.add(new Option(subnet.cidr+" · "+kind+" · "+subnet.interface,subnet.cidr));
+      select.add(new Option(subnet.cidr+" · "+kind+" · "+subnet.interface,subnet.cidr+"@"+subnet.interface));
     }
   }catch(e){rtResult(e.message,false);}
   finally{rtBusy=false;buttons();}
 };
 el("rt-add-vpn").onclick=()=>{
   if(el("rt-add-vpn").disabled)return;
-  const field=el("rt-extra_subnets"), cidr=el("rt-vpn-subnet").value;
+  const field=el("rt-extra_subnets"), entry=el("rt-vpn-subnet").value;
+  const cidr=entry.split("@")[0];
   const entries=new Set(field.value.split(/[\s,]+/).filter(Boolean));
-  if(entries.has(cidr)){rtResult("Подсеть уже добавлена.",true);return;}
+  if(entries.has(entry)){rtResult("Подсеть уже добавлена.",true);return;}
+  if(Array.from(entries).some(rule=>rule.startsWith(cidr+"@"))){
+    rtResult("Эта подсеть уже привязана к другому интерфейсу. Проверьте запись перед заменой.",false);
+    return;
+  }
+  entries.delete(cidr);
   if(entries.size>=32){rtResult("Можно добавить до 32 подсетей.",false);return;}
-  field.value=[field.value.trim(),cidr].filter(Boolean).join("\n");
+  field.value=Array.from(entries.add(entry)).join("\n");
   editRouting();
+  rtResult("Привязка добавлена в форму. Сохраните изменения для применения.",true);
 };
 el("rt-add-device").onclick = () => {
   const selected = new Set(devicesLAN.filter(item => item.input.checked).map(item => item.input.value));
@@ -3222,7 +3229,7 @@ el("rt-check").onclick=async()=>{
   if(occupied()||rtBusy)return;
   rtBusy=true;buttons();const out=el("rt-check-result");out.textContent="Проверяю DNS и таблицу маршрутов…";
   try{const d=await api("routing/check",{domain:el("rt-check-domain").value.trim(),mac:el("rt-check-mac").value.trim(),source:el("rt-check-source").value.trim()});if(!d)return;
-    const rows=d.rows.map(r=>r.ip+" → "+({vpn:"VLESS",direct:"напрямую",blocked:"блок"}[r.effective]||r.effective)+" ("+(r.interface||"нет маршрута")+") · "+r.reason);
+    const rows=d.rows.map(r=>r.ip+" → "+({vpn:"VLESS",direct:"напрямую",blocked:"блок",unknown:"нет данных"}[r.effective]||r.effective)+" ("+(r.interface||"нет маршрута")+") · "+r.reason);
     out.textContent=d.domain+" · "+(d.active||"нет активного канала")+"\n"+(rows.join("\n")||"DNS не вернул IPv4")+"\n"+d.note;
   }catch(e){out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };

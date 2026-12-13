@@ -90,7 +90,10 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
     sets = routing.set_names() if policy.enabled(d) and ready else set()
     addresses = resolve(domain)
     selected = policy.device_map(d["devices"]).get(mac.lower())
-    extra = bool(src and any(src in ipaddress.IPv4Network(n) for n in d["extra_subnets"].split()))
+    sources = policy.vpn_sources(d["extra_subnets"])
+    extra = [net for net in sources if src and src in ipaddress.IPv4Network(net)]
+    pinned = any(sources[net] for net in extra)
+    unresolved = bool(extra and all(net in (state.get("missing") or []) for net in extra))
     rows = []
     keep = routing.read_keep(cfg, sets) if ready and state.get("effective_mode") != "all" else None
     for ip in addresses:
@@ -99,7 +102,14 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
         if ready:
             if any(addr in net for net in policy.LOCAL4):
                 action, reason = "direct", "локальная сеть"
-            elif selected:
+            elif unresolved:
+                reason = ("Для VPN-подсети нет подтверждённого маршрута. "
+                          "На входе WireGuard Server и Teleport действует блокировка."
+                          if pinned else "Для VPN-подсети не удалось подтвердить интерфейс.")
+                rows.append(dict(ip=ip, requested="vpn", effective="blocked" if pinned else "unknown",
+                                 interface=None, reason=reason))
+                continue
+            elif selected and not pinned:
                 action, reason = selected, "ручное правило MAC"
             elif extra and d["extra_mode"] == "all":
                 action, reason = "vpn", "подсеть VPN-сервера: весь интернет"

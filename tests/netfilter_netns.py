@@ -30,20 +30,28 @@ def vpn_routes(cfg, base):
         config.save(base / "state.json", dict(generation=version, stamp=time.monotonic(), routing=status))
         now = int(time.time())
         checks = reports.vpn_check(base, base)
-        assert checks == {"vpn_subnets": expected}, checks
+        assert checks == {"vpn_subnets": expected}, (checks, status["missing"])
         config.save(base / reports.FILE, dict(day=now // reports.DAY, time=now, checks=checks, hours={}))
         notify.health(base, base, now)
 
     try:
         for index, name in enumerate(("tlprt0", "wgsrv0")):
-            pbr._run("ip", "tuntap", "add", "dev", name, "mode", "tun")
+            # An unattached persistent TUN has no carrier. Use a connected
+            # pair so carrier loss and deletion of the route are independent.
+            peer = "peer" + str(index)
+            pbr._run("ip", "link", "add", name, "type", "veth", "peer", "name", peer)
+            pbr._run("ip", "link", "set", peer, "up")
             pbr._run("ip", "link", "set", name, "up")
             pbr._run("ip", "addr", "add", f"10.{88+index}.0.1/24", "dev", name)
         observe(True)
+        pbr._run("ip", "link", "set", "peer1", "down")
+        observe(False)
         for action in ("del", "add"):
             pbr._run("ip", "addr", action, "10.89.0.1/24", "dev", "wgsrv0")
-            observe(action == "add")
-            observe(action == "add")
+            observe(False)
+        pbr._run("ip", "link", "set", "peer1", "up")
+        observe(True)
+        observe(True)
         jobs = config.read(base / notify.QUEUE)["jobs"]
         assert [j["event"]["level"] for j in jobs] == ["warning", "ok"], jobs
         assert "10.89." not in str(jobs) and "wgsrv0" not in str(jobs)

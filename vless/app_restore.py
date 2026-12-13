@@ -54,6 +54,9 @@ def compatible(base, version):
     if package.number(version) < package.number("1.6.0-rc.50") and (base / wan_policy.FILE).exists():
         raise ValueError("Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.")
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if (package.number(version) < package.number("1.6.0-rc.57")
+            and "@" in (entries[0].get("routing") or {}).get("extra_subnets", "")):
+        raise ValueError("Этот выпуск не поддерживает привязки VPN-подсетей к интерфейсам. Перед откатом проверьте маршруты и уберите привязки @ в настройках маршрутизации.")
     if package.number(version) < package.number("1.6.0-rc.35") and any(cfg.get("single") for cfg in entries):
         raise ValueError("Этот выпуск требует резервный канал в каждом профиле. Сначала добавьте резерв.")
     if package.number(version) < package.number("1.6.0-rc.34") and any(cfg.get("standbys") for cfg in entries):

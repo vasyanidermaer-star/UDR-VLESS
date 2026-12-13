@@ -1,6 +1,8 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "Эта подсеть уже привязана к другому интерфейсу. Проверьте запись перед заменой.": "This subnet is bound to another interface. Check the entry before replacing it.",
+    "Привязка добавлена в форму. Сохраните изменения для применения.": "Binding added to the form. Save the changes to apply it.",
     "Обход TSO IPv4 на LAN ·": "Wired LAN IPv4 TSO workaround ·",
     "На проводном порту switch0.1 включён TSO для IPv4. Если сайты через VLESS открываются медленно, сравните прямой доступ и SOCKS5.": "IPv4 TSO is on for wired port switch0.1. If VLESS pages load slowly, compare direct and SOCKS5 access.",
     "Нет свежих данных по одному из включённых профилей. Проверьте раздел «Обзор» и журнал службы.": "An enabled profile has stopped reporting. Check Overview and the service log.",
@@ -507,7 +509,7 @@ UI = {
     "Режим": "Mode",
     "Весь интернет через VLESS": "All internet traffic via VLESS",
     "По спискам и исключениям": "Use lists and exceptions",
-    "Интерфейс ищется по существующему маршруту в main. Не создаёт VPN-сервер и не изменяет его настройки. Нераспознанные подсети показываются в статусе.": "The interface is detected from an existing route in the main table. This leaves the VPN server and its settings untouched. Status shows any unrecognized subnets.",
+    "Поиск добавляет подсеть с привязкой к интерфейсу, например 10.8.0.0/24@wgsrv0. Без @ интерфейс выбирается по таблице main. Пока маршрут не подтверждён, выход в интернет с этой подсети через WireGuard Server или Teleport закрыт.": "Discovery binds a subnet to an interface, for example 10.8.0.0/24@wgsrv0. Without @ the main routing table determines the interface. Internet access from that subnet on WireGuard Server or Teleport stays blocked until the route is confirmed.",
     "Перечитать": "Reload",
     "Обновить списки": "Refresh lists",
     "Проверить маршрут домена": "Check domain route",
@@ -1035,6 +1037,13 @@ UI = {
 }
 
 MESSAGES = {
+    "Этот выпуск не поддерживает привязки VPN-подсетей к интерфейсам. Перед откатом проверьте маршруты и уберите привязки @ в настройках маршрутизации.": "This version cannot bind VPN subnets to interfaces. Check routes and remove @ bindings in routing settings before rolling back.",
+    "Для VPN-подсети нет подтверждённого маршрута. На входе WireGuard Server и Teleport действует блокировка.": "The VPN subnet route is unconfirmed. WireGuard Server and Teleport ingress is blocked.",
+    "Для VPN-подсети не удалось подтвердить интерфейс.": "The VPN subnet interface could not be confirmed.",
+    "Укажите IPv4/CIDR или IPv4/CIDR с интерфейсом VPN-сервера после @.": "Enter an IPv4 CIDR, optionally followed by @ and the VPN server interface.",
+    "Для каждой VPN-подсети укажите только один интерфейс.": "Specify only one interface per VPN subnet.",
+    "Пересекающиеся VPN-подсети должны иметь одинаковую привязку к интерфейсу.": "Overlapping VPN subnets must have the same interface binding.",
+    "Нет однозначного маршрута для VPN-подсетей:": "Missing or ambiguous VPN subnet routes:",
     "Проверьте старые соединения по SSH командой routing --router-reconnect.": "Check the existing connections over SSH with udr-vless routing --router-reconnect.",
     "Слишком много назначений для переподключения за один раз.": "Too many destinations to reconnect in one batch.",
     "Таблица соединений слишком велика для безопасной проверки.": "The connection table is too large to inspect safely.",

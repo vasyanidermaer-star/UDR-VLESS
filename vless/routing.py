@@ -22,7 +22,7 @@ TAG = "udr-vless-routing"
 SETNAME = re.compile(r"[A-Za-z0-9_.:-]{1,31}")
 TABLES = (
     ("iptables", "mangle", "PREROUTING", "UVR4P", ("UVR4P", "UVR4C", "UVR4V", "UVR4D", "UVR4E")),
-    ("iptables", "filter", "FORWARD", "UVR4G", ("UVR4G", "UVR4Q", "UVR4B", "UVR4H")),
+    ("iptables", "filter", "FORWARD", "UVR4G", ("UVR4G", "UVR4Q", "UVR4B", "UVR4H", "UVR4U")),
     ("ip6tables", "mangle", "PREROUTING", "UVR6P", ("UVR6P", "UVR6D", "UVR6V")),
     ("ip6tables", "filter", "FORWARD", "UVR6G", ("UVR6G", "UVR6Q")),
 )
@@ -263,29 +263,49 @@ def _client_routes(cfg):
             continue
         if not pbr.IFNAME.fullmatch(iface) or iface.startswith("wgclt"):
             continue
-        if row.get("type", "unicast") != "unicast":
+        if (row.get("type", "unicast") != "unicast"
+                or any(flag in ("dead", "linkdown") for flag in row.get("flags", ()))):
             continue
         if iface in bridges or iface.startswith(("wgsrv", "tun", "ppp", "wgserver", "tlprt")):
             candidates.append((net, iface, not row.get("gateway")))
     return bridges, candidates
 
 
+def _source_iface(net, candidates, pin=""):
+    """Never use the interface's lexical order to resolve an ambiguous source."""
+    matches = [(subnet.prefixlen, dev, connected) for subnet, dev, connected in candidates
+               if net.subnet_of(subnet)]
+    if not matches:
+        return None
+    longest = max(prefix for prefix, _, _ in matches)
+    owners = {dev for prefix, dev, _ in matches if prefix == longest}
+    if len(owners) != 1:
+        return None
+    iface = next(iter(owners))
+    if pin and (iface != pin or (longest, pin, True) not in matches):
+        return None
+    # A host route on a different link may cover just one client. Treat
+    # the whole advertised prefix as uncertain, including during reprovisioning.
+    if any(dev != iface and net.overlaps(other) and (connected or other.subnet_of(net))
+           for other, dev, connected in candidates):
+        return None
+    return iface
+
+
 def discover_vpn_subnets(directory=config.BASE):
     """Suggest observed UniFi VPN routes without editing the saved policy."""
     cfg = config.read(directory / "config.json")
-    saved = set(policy.normalize(cfg.get("routing"))["extra_subnets"].split())
-    bridges, candidates = _client_routes(cfg)
-    lan_nets = [net for net, iface, connected in candidates if connected and iface in bridges]
+    saved = policy.vpn_sources(policy.normalize(cfg.get("routing"))["extra_subnets"])
+    _, candidates = _client_routes(cfg)
     vpn = {(net, iface) for net, iface, connected in candidates if connected and
-           re.fullmatch(r"(?:wgsrv|wgserver|tlprt)[0-9]+", iface)}
+           policy.VPN_SERVER.fullmatch(iface)}
     suggestions = []
     for net, iface in sorted(vpn):
-        if (any(net.overlaps(local) for local in lan_nets)
-                or any(iface != peer and net.overlaps(other) for other, peer in vpn)
+        if (_source_iface(net, candidates, iface) != iface
                 or any(iface == peer and net != other and net.subnet_of(other) for other, peer in vpn)):
             continue
         cidr = str(net)
-        suggestions.append({"cidr": cidr, "interface": iface, "configured": cidr in saved,
+        suggestions.append({"cidr": cidr, "interface": iface, "configured": saved.get(cidr) in ("", iface),
                             "kind": "teleport" if iface.startswith("tlprt") else "wireguard"})
     return suggestions
 
@@ -296,11 +316,9 @@ def local_routes(cfg, d):
     local = {str(n) for n in policy.LOCAL4}
     local.update(str(net) for net, _, connected in candidates if connected)
     extras, missing = [], []
-    for s in d["extra_subnets"].split():
-        net = ipaddress.IPv4Network(s)
-        matches = [(n.prefixlen, iface) for n, iface, _ in candidates if net.subnet_of(n)]
-        if matches:
-            iface = max(matches)[1]
+    for s, pin in policy.vpn_sources(d["extra_subnets"]).items():
+        iface = _source_iface(ipaddress.IPv4Network(s), candidates, pin)
+        if iface:
             extras.append((iface, s))
             local.add(s)
         else:
@@ -399,6 +417,21 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         "UVR4H": decisions("-g UVR4B", "-j RETURN", "UVR4H", guard=True, force_base=True),
         "UVR4B": [("! -o " + active + " " if chain.primary(active) else "") + "-j DROP"],
     }
+    sources = policy.vpn_sources(d["extra_subnets"])
+    guard["UVR4U"] = []
+    if sources:
+        # A server interface can return between observations. Check ingress
+        # and source before ordinary exceptions or the implicit WAN route.
+        # Unknown LAN clients and unrelated VPN marks keep their usual policy.
+        guard["UVR4G"][1:1] = ["-i " + prefix + "+ -j UVR4U"
+                               for prefix in ("wgsrv", "wgserver", "tlprt")]
+        pending = guard["UVR4U"]
+        pending.append(rule(marked.replace("--mark", "! --mark") + " " +
+                            empty.replace("--mark", "! --mark"), "-j RETURN"))
+        pending += [rule("-i %s -s %s" % (dev, subnet), "-j RETURN")
+                    for dev, subnet in extras if policy.VPN_SERVER.fullmatch(dev)]
+        pending += [rule("-d " + dest, "-j RETURN") for dest in local]
+        pending += [rule("-s " + subnet, "-j DROP") for subnet in sources]
     if cfg.get("_wan_lease") is True and active is None:
         # Keep the independent guard closed to unmarked traffic. Only a
         # packet still marked for this profile may use the live WAN lease.
@@ -413,7 +446,9 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
     g6["UVR6G"].append("-m conntrack --ctdir REPLY -j RETURN")
     # Only the configured VPN server interfaces get a guard for external
     # unmarked IPv6. IPv4 source prefixes cannot identify an IPv6 client.
-    vpn_ifaces = sorted({dev for dev, _ in extras if re.fullmatch(r"(?:wgsrv|wgserver|tlprt)[0-9]+", dev)})
+    vpn_ifaces = sorted({dev for dev, _ in extras if policy.VPN_SERVER.fullmatch(dev)}
+                        | {pin for pin in sources.values() if pin}
+                        | set(d.get("_previous_servers", ())))
     for iface in vpn_ifaces:
         for net in policy.LOCAL6:
             g6["UVR6G"].append(rule("-i " + iface + " -d " + net, "-j RETURN"))
@@ -580,6 +615,7 @@ class Manager:
         self.keep_reason = None
         self.protected = set()
         self.missing = []
+        self.servers = {}
         self.last_active = None
         self.prune_pending = False
 
@@ -602,6 +638,7 @@ class Manager:
                     self.listset, self.keep, self.last_active = None, None, active
                     self.keep_reason = None
                     self.missing = []
+                    self.servers.clear()
                     self.initialized, self.ready = True, False
                     return
                 if not shutil.which("ipset"):
@@ -633,6 +670,12 @@ class Manager:
                     pbr._run("ipset", "del", TUNNEL, ip, "-exist")
                 self.protected = protected
                 bridges, extras, local, self.missing = local_routes(cfg, d)
+                # Retain IPv6 protection for a temporarily missing unpinned
+                # network, but forget it immediately on removal or reassignment.
+                sources = policy.vpn_sources(d["extra_subnets"])
+                self.servers = {net: dev for net, dev in self.servers.items()
+                                if net in self.missing and sources.get(net) in ("", dev)}
+                self.servers.update({net: dev for dev, net in extras if policy.VPN_SERVER.fullmatch(dev)})
                 self.listset = self.lists.prepare(d, active)
                 # Re-check native destination sets each pass to avoid using
                 # an obsolete KEEP policy after UniFi reprovisioning.
@@ -649,6 +692,7 @@ class Manager:
                     effective = dict(d, mode="all", direct_domains="", direct_subnets="",
                         devices="\n".join(mac+" vpn" for mac,mode in policy.device_map(d["devices"]).items()
                                           if mode == "vpn"), extra_mode="all")
+                effective["_previous_servers"] = tuple(self.servers.values())
                 rules = decision_rules(effective, cfg, bridges, extras, local,
                                        self.listset, self.keep, active)
                 if not pbr_ok:
@@ -667,7 +711,7 @@ class Manager:
                                 else "PBR на весь интернет подтверждён вручную; явные назначения UniFi не сохраняются."
                                 if self.listset and d["native_scope"] == "full" else None)
                 if self.missing:
-                    self.warning = (self.warning or "") + " Не найдены VPN-интерфейсы для: " + ", ".join(self.missing)
+                    self.warning = (self.warning or "") + " Нет однозначного маршрута для VPN-подсетей: " + ", ".join(self.missing)
                 if (enabled or d["direct_domains"] or d["tunnel_domains"]) and not controlled:
                     self.warning = (self.warning or "") + " Для доменных наборов включите контролируемый DNS."
                 if not self.lists.busy():

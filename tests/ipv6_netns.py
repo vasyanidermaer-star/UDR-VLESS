@@ -17,7 +17,7 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, ipv6, monitor, pbr
+from vless import config, ipv6, monitor, pbr, routing
 
 
 PY = sys.executable
@@ -53,7 +53,7 @@ class Echo(socketserver.TCPServer):
 class Marker(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.recv(20)
-        self.request.sendall(b"WAN" if self.client_address[0].startswith("fd02:7:") else b"VLESS")
+        self.request.sendall(b"WAN" if self.client_address[0].startswith("fd02:") else b"VLESS")
 
 
 def site(root):
@@ -76,6 +76,55 @@ def client(source):
             print(conn.recv(32).decode() or "BLOCK")
     except OSError:
         print("BLOCK")
+
+
+def vpn_clients(root, lan, wg, teleport):
+    """Ensure the unmarked IPv6 guard follows the selected server interfaces."""
+    policy = {"extra_subnets": "10.8.0.0/24@wgsrv0\n10.9.0.0/24@tlprt0"}
+    cfg = dict(CFG, routing=policy)
+    manager = routing.Manager(root, root)
+
+    def visit(space, idx, expected):
+        got = run("ip", "netns", "exec", space, PY, SCRIPT, "client", f"fd02:{idx}::10")
+        assert got == expected, (got, expected, idx, manager.status())
+
+    def observe(missing):
+        manager.reconcile(cfg, None, [])
+        state = manager.status()
+        assert state["ready"] and not state["error"] and len(state["missing"]) == missing, state
+        visit(lan, 7, "WAN")
+
+    def hits():
+        counters = run("ip6tables", "-nvxL", "UVR6G")
+        return sum(int(row.split()[0]) for row in counters.splitlines()
+                   if len(row.split()) > 2 and row.split()[2] == "DROP")
+
+    visit(wg, 8, "WAN")
+    visit(teleport, 9, "WAN")
+    try:
+        # Even on the first observation without any connected IPv4 route.
+        observe(2)
+        before = hits()
+        visit(wg, 8, "BLOCK")
+        visit(teleport, 9, "BLOCK")
+        assert hits() >= before + 2
+        for index, name in ((8, "wgsrv0"), (9, "tlprt0")):
+            run("ip", "addr", "add", f"10.{index}.0.1/24", "dev", name)
+        policy["extra_subnets"] = "10.8.0.0/24\n10.9.0.0/24"
+        observe(0)
+        run("ip", "addr", "del", "10.8.0.1/24", "dev", "wgsrv0")
+        observe(1)
+        before = hits()
+        visit(wg, 8, "BLOCK")
+        assert hits() > before
+        policy["extra_subnets"] = "10.9.0.0/24"
+        observe(0)
+        visit(wg, 8, "WAN")
+        visit(teleport, 9, "BLOCK")
+    finally:
+        manager.cleanup()
+    visit(teleport, 9, "WAN")
+    print("IPv6 for WireGuard Server and Teleport: binding, route loss and cleanup OK", flush=True)
 
 
 def scenario(root, lan):
@@ -179,7 +228,7 @@ def scenario(root, lan):
 
 def main():
     key = secrets.token_hex(4)
-    r, lan, srv = ["uv6-" + key + n for n in "rls"]
+    r, lan, srv, wg, teleport = ["uv6-" + key + n for n in "rlsgt"]
     spaces, jobs, links = [], [], []
 
     def ip(ns, *args):
@@ -211,7 +260,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         try:
-            for space in (r, lan, srv):
+            for space in (r, lan, srv, wg, teleport):
                 run("ip", "netns", "add", space)
                 spaces.append(space)
                 ip(space, "link", "set", "lo", "up")
@@ -219,6 +268,10 @@ def main():
                         "net.ipv6.conf.default.disable_ipv6=0", "net.ipv6.conf.default.accept_dad=0"))
             link("l", lan, "br7", "fd02:7::1/64", "fd02:7::10/64")
             link("w", srv, "wan6", "2001:db8:7::1/64", "2001:db8:7::2/64")
+            for index, peer, name in ((8, wg, "wgsrv0"), (9, teleport, "tlprt0")):
+                link(str(index), peer, name, f"fd02:{index}::1/64", f"fd02:{index}::10/64")
+                ip(peer, "-6", "route", "add", "default", "via", f"fd02:{index}::1")
+                ip(srv, "-6", "route", "add", f"fd02:{index}::/64", "via", "2001:db8:7::1")
             ip(lan, "-6", "addr", "add", "fd02:7::11/64", "dev", "eth0", "nodad")
             ip(lan, "-6", "route", "add", "default", "via", "fd02:7::1")
             ip(r, "-6", "route", "add", "default", "via", "2001:db8:7::2")
@@ -247,6 +300,7 @@ def main():
                 baseline = run(*ns(lan, PY, SCRIPT, "client", source))
                 assert baseline == "WAN", ("unfiltered baseline", baseline, source)
             print("Initial IPv6 forwarding verified before starting the controller", flush=True)
+            subprocess.run(ns(r, PY, SCRIPT, "vpn", tmp, lan, wg, teleport), check=True, timeout=60)
             subprocess.run(ns(r, PY, SCRIPT, "scenario", tmp, lan), check=True, timeout=90)
         finally:
             for job in jobs:
@@ -269,5 +323,7 @@ if __name__ == "__main__":
         site(Path(sys.argv[2]))
     elif sys.argv[1] == "client":
         client(sys.argv[2])
+    elif sys.argv[1] == "vpn":
+        vpn_clients(Path(sys.argv[2]), *sys.argv[3:])
     elif sys.argv[1] == "scenario":
         scenario(Path(sys.argv[2]), sys.argv[3])

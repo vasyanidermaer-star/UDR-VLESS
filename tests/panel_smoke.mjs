@@ -37,6 +37,10 @@ function api(path) {
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, mode:"doh"}
   };
+  if (path === "/api/routing/vpn-subnets") return {subnets:[
+    {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
+    {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"}
+  ]};
   if (path === "/api/profiles") return {profiles, rails:[]};
   if (path === "/api/access") return {role, user:"example", users:[], sessions:[]};
   if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles};
@@ -108,6 +112,23 @@ async function verify({call, ev, errors}) {
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);
     await ev("el('rt-direct_domains').value='example.net';el('rt-direct_domains').dispatchEvent(new Event('input',{bubbles:true}))");
+    await ev("el('rt-extra_subnets').closest('details').open=true;el('rt-extra_subnets').value='10.8.0.0/24'");
+    await click("#rt-find-vpn");
+    await wait(() => ev("el('rt-vpn-subnet').options.length===3 && !el('rt-find-vpn').disabled"),
+               "VPN routes");
+    const choose = async index => {
+      await ev("el('rt-vpn-subnet').selectedIndex=" + index +
+               ";el('rt-vpn-subnet').dispatchEvent(new Event('change'))");
+      await click("#rt-add-vpn");
+    };
+    await choose(1);
+    await choose(1);
+    assert.equal(await ev("el('rt-extra_subnets').value"), "10.8.0.0/24@wgsrv1");
+    await ev("el('rt-extra_subnets').value='10.8.0.0/24@wgsrv0'");
+    await choose(1);
+    assert.equal(await ev("el('rt-extra_subnets').value"), "10.8.0.0/24@wgsrv0");
+    assert.equal(await ev("el('rt-result').dataset.ok"), "false");
+    await choose(2);
     await click("[data-page=clients]");
     await loaded("clients");
     await click("#client-routes");
@@ -116,6 +137,7 @@ async function verify({call, ev, errors}) {
     await ev("refresh()");
     assert.equal(await ev("el('rt-direct_domains').value"), "example.net");
     assert.equal(await ev("location.hash"), "#/routing");
+    assert.equal(await ev("el('rt-extra_subnets').value"), "10.8.0.0/24@wgsrv0\n10.9.0.2/32@tlprt0");
     const names = await ev("Array.from(document.querySelectorAll('#page-links a:not([hidden])'),x=>x.dataset.page)");
     assert.equal(names.length, 9);
     for (const width of [320,375,721,1004,1280]) {

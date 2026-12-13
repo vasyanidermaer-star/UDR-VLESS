@@ -1,4 +1,5 @@
 """Root-only isolated network test: real marks, ip rules, ipsets and packet flow."""
+import json
 import os
 from pathlib import Path
 import secrets
@@ -227,7 +228,43 @@ def router(lan,extra,wireguard,base):
         apply("vlmain")
         ask("8.8.8.8","MAIN","10.88.0.2",extra)
         ask("8.8.8.8","MAIN","10.89.0.2",wireguard)
+        # Reprovisioning can briefly restore a connected route while the
+        # monitor still considers it absent. Assert a kernel DROP, not just
+        # a missing reply, and keep both local LAN and the other client up.
+        def dropped():
+            counters = cmd("iptables", "-nvxL", "UVR4U", capture=True)
+            return sum(int(row.split()[0]) for row in counters.splitlines()
+                       if len(row.split()) > 2 and row.split()[2] == "DROP")
+
+        for dev, octet, ns, peer, other in (("wgsrv0", "89", wireguard, "88", extra),
+                                             ("tlprt0", "88", extra, "89", wireguard)):
+            net = "10." + octet + ".0."
+            cmd("ip", "addr", "del", net + "1/24", "dev", dev)
+            assert apply("vlmain")["missing"] == [net + "0/24"]
+            assert "-i " + dev + " -j DROP" in cmd("ip6tables", "-S", "UVR6G", capture=True)
+            cmd("ip", "addr", "add", net + "1/24", "dev", dev)
+            before = dropped()
+            ask("9.9.9.9", "BLOCK", net + "2", ns)
+            ask("8.8.8.8", "BLOCK", net + "2", ns)
+            assert dropped() == before + 2
+            ask("9.9.9.9", "MAIN", "10." + peer + ".0.2", other)
+            ask("8.8.8.8", "WAN")
+            assert not apply("vlmain")["missing"]
+            ask("9.9.9.9", "MAIN", net + "2", ns)
+        # A saved nomination must not follow the source to a different
+        # interface. Confirmation is needed before intentional direct access.
+        cfg["routing"]["extra_subnets"]="10.88.0.0/24@tlprt9\n10.89.0.0/24@wgsrv0"
         cfg["routing"]["extra_mode"]="policy"
+        assert apply("vlmain")["missing"] == ["10.88.0.0/24"]
+        before = dropped()
+        ask("8.8.8.8", "BLOCK", "10.88.0.2", extra)
+        assert dropped() == before + 1
+        ask("8.8.8.8", "WAN", "10.89.0.2", wireguard)
+        cfg["routing"]["extra_subnets"]="10.88.0.0/24@tlprt0\n10.89.0.0/24@wgsrv0"
+        assert not apply("vlmain")["missing"]
+        ask("8.8.8.8", "WAN", "10.88.0.2", extra)
+        ask("9.9.9.9", "MAIN", "10.88.0.2", extra)
+        print("WireGuard Server and Teleport route loss: guard counters, binding and recovery OK", flush=True)
         cfg["routing"]["devices"]="02:00:00:00:00:10 direct"
         apply("vlmain")
         ask("9.9.9.9","WAN")
@@ -319,6 +356,7 @@ def router(lan,extra,wireguard,base):
         assert "UVS4M" not in cmd("iptables","-t","mangle","-S",capture=True)
         assert "UVS4G" not in cmd("iptables","-t","mangle","-S",capture=True)
         assert "UVR4P" not in cmd("iptables","-t","mangle","-S",capture=True)
+        assert "UVR4U" not in cmd("iptables","-t","filter","-S",capture=True)
         assert "UBIOS_PREROUTING_PBR" in cmd("iptables","-t","mangle","-S",capture=True)
         print("Module disable restores native PBR and preserves unrelated chains: OK",flush=True)
     finally:
@@ -335,6 +373,9 @@ def run():
     processes,names,interfaces=[],[],[]
     def ip(ns,*args): return cmd("ip","-n",ns,*args)
     def ns(ns,*args): return cmd("ip","netns","exec",ns,*args)
+    def mac(ns, dev):
+        snapshot = cmd("ip", "-n", ns, "-j", "link", "show", "dev", dev, capture=True)
+        return json.loads(snapshot)[0]["address"]
     def link(n,ns1,name1,addr1,ns2,name2,addr2):
         a,z="uv"+token+str(n)+"a","uv"+token+str(n)+"b"
         interfaces.extend([a,z])
@@ -371,8 +412,15 @@ def run():
         ip(x,"route","add","default","via","10.88.0.1")
         ip(g,"route","add","default","via","10.89.0.1")
         ip(r,"route","add","default","via","192.0.2.2")
-        ip(m,"route","add","198.18.253.1/32","dev","eth0","scope","link")
-        ip(b,"route","add","198.18.253.2/32","dev","eth0","scope","link")
+        # Production TUNs have no ARP. Our simulated /32 veth peers
+        # otherwise lose the return neighbour on kernels requiring an
+        # on-link ARP sender. Keep link-layer setup inside this fixture.
+        for space, name, tunnel in ((m, "vlmain", "198.18.253.1"), (b, "vlbackup", "198.18.253.2")):
+            ip(space, "route", "add", tunnel + "/32", "dev", "eth0", "scope", "link")
+            ip(space, "neigh", "replace", tunnel, "lladdr", mac(r, name), "nud", "permanent", "dev", "eth0")
+            peer_mac = mac(space, "eth0")
+            for dest in IPS:
+                ip(r, "neigh", "replace", dest, "lladdr", peer_mac, "nud", "permanent", "dev", name)
         for net in ("10.77.0.0/24","10.88.0.0/24","10.89.0.0/24"):
             ip(w,"route","add",net,"via","192.0.2.1")
         for space,marker in ((m,"MAIN"),(b,"BACKUP"),(w,"WAN")):
