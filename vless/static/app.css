@@ -43,6 +43,9 @@ article.active {box-shadow:inset 0 3px var(--blue)}
 [data-ok="true"] {color:var(--ok)}
 [data-ok="false"],#notice {color:var(--alert)}
 .ms {font-variant-numeric:tabular-nums}
+#channels button.ms {font-weight:600;line-height:1.35;padding:7px 10px;color:var(--focus-ink);background:var(--bg)}
+#channels button.ms:enabled:hover {text-decoration:underline;text-underline-offset:3px}
+#channels button.ms:disabled {background:none;color:var(--dim);opacity:1}
 input,button,select {display:block; font:inherit; border-radius:8px; padding:10px 13px}
 input,select {font-size:16px; width:100%; margin-top:6px; border:1px solid var(--line); background:var(--bg); color:inherit}
 label {font-size:14px; font-weight:500}
@@ -77,6 +80,13 @@ button:focus-visible,input:focus,select:focus {outline:2px solid var(--focus); o
 fieldset {margin:0; padding:0; border:0; min-width:0}
 legend {padding:0; font-weight:600; font-size:16px}
 #sources {gap:24px}
+#sources:has(#backup-editor[hidden]),#metrics .grid:has(.metric[hidden]) {grid-template-columns:minmax(0,1fr)}
+#single-mode-label,#profile-single-label,#sub-single-label,label:has(>#sub-follow),#fleet-panel label:has(>input[type=checkbox]) {
+  display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-block:8px 14px
+}
+#single-mode,#profile-single,#sub-single,#sub-follow,#fleet-confirm,#fleet-trust {
+  flex:none;width:18px;height:18px;padding:0;margin:2px 0;accent-color:var(--blue)
+}
 .source {min-width:0}
 .switch {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px; padding:4px; background:var(--bg); border-radius:10px; margin:10px 0 14px}
 .switch button {color:var(--dim); background:none; font-weight:500; line-height:1.3; padding:9px 3px; font-size:14px}
@@ -143,7 +153,8 @@ details p {padding-left:16px}
 #tuning-result[data-ok="false"],.mtu-details[data-ok="false"] {color:var(--alert)}
 #tuning-result[data-ok="true"] {color:var(--ok)}
 .mtu-details {margin-top:12px}
-.metric {min-width:0}
+.metric {min-width:0;display:flex;flex-direction:column}
+.metric [id$="-rates"] {flex:1;white-space:pre-line;font-variant-numeric:tabular-nums}
 .metric h3 {font-size:14px;margin:0 0 6px}
 .traffic-chart {width:100%;height:auto;margin-top:8px;display:block;background:var(--bg);border-radius:8px}
 .traffic-chart path {fill:none;stroke-width:1.6;vector-effect:non-scaling-stroke}
@@ -236,3 +247,58 @@ details p {padding-left:16px}
 #cn-bases input {width:17px;height:17px;accent-color:var(--blue)}
 #cn-bases small {grid-column:2;font-weight:400;line-height:1.45;overflow-wrap:anywhere}
 #cn-bases .routing-pair {margin-top:12px}
+
+/* Navigation is outside the forms. A page change leaves draft values intact. */
+header {margin-bottom:26px}
+header .wrap, main.wrap {width:min(1160px,93%)}
+#dashboard {display:grid;grid-template-columns:208px minmax(0,1fr);align-items:start;gap:26px}
+#page-body,.page {min-width:0}
+#panel-nav {position:sticky;top:18px;z-index:3;max-height:calc(100vh - 36px);overflow:auto;
+  padding:8px;background:var(--panel);border:1px solid var(--line);border-radius:14px}
+#page-links {display:grid;gap:3px}
+#page-links a {display:flex;align-items:center;gap:12px;padding:12px;color:var(--dim);font-size:15px;
+  font-weight:500;line-height:1.35;border-radius:8px;text-decoration:none}
+#page-links svg {flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;
+  stroke-linecap:round;stroke-linejoin:round}
+#page-links a:hover {color:var(--text);background:var(--bg)}
+#page-links a[aria-current] {background:color-mix(in srgb,var(--blue) 10%,var(--panel));color:var(--focus-ink);font-weight:650}
+#page-links a:focus-visible {outline:2px solid var(--focus-ink);outline-offset:-1px}
+#page-heading:focus {outline:none}
+#page-picker {display:none}
+#config {margin-bottom:18px}
+.page>.box>summary {color:var(--text);font-size:16px;font-weight:600}
+.page>.box>summary::marker {color:var(--focus-ink)}
+.page>.box[open]>summary {padding-bottom:14px;margin-bottom:12px;border-bottom:1px solid var(--line)}
+.page>.box[open]>p {padding-left:0}
+.page-jump {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.page-jump button.quiet,#other-routes .quiet {color:var(--focus-ink);background:var(--bg)}
+#other-routes section {display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;margin-top:12px}
+#other-routes section + section {border-top:1px solid var(--line);padding-top:12px}
+#other-routes h3 {margin:0;font:inherit;font-weight:600}
+.route-latency {display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+#other-routes .quiet {padding:8px 10px;font-size:14px;min-height:36px;font-variant-numeric:tabular-nums}
+#other-routes .quiet.selected {background:color-mix(in srgb,var(--ok) 10%,var(--panel));color:var(--ok)}
+#other-routes .quiet:hover {text-decoration:underline;text-underline-offset:3px}
+#page-overview .overview {font-variant-numeric:tabular-nums}
+#channels:has(article:not([hidden]):only-child),#channels:has(article[hidden]) {grid-template-columns:1fr}
+#page-overview .metric h3 {font-size:15px}
+@media (max-width:1000px) {
+  header .wrap,main.wrap {width:min(900px,93%)}
+  header {margin-bottom:12px}
+  #dashboard {display:block}
+  #page-links {display:none}
+  #panel-nav {top:0;padding:10px 0;background:var(--bg);border:none;overflow:visible;margin-bottom:8px;max-height:none}
+  #page-picker {display:flex;align-items:center;gap:12px;color:var(--dim);font-size:14px}
+  #page-select {margin:0;min-width:0;flex:1;background:var(--panel);font-weight:600;font-size:16px}
+  .page :is(input,summary,button,select,textarea,details) {scroll-margin-top:82px}
+  .route-latency {margin-left:0}
+}
+@media (max-width:720px) {
+  .page>.box>summary {font-size:15px}
+  #other-routes section {align-items:baseline;gap:6px 12px}
+  #other-routes h3 {font-size:14px}
+  .route-latency {width:100%;margin-top:5px}
+  #other-routes .quiet {flex:1 1 124px;padding:8px 5px;line-height:1.35;font-size:13px;white-space:normal;height:auto}
+  #config {margin-bottom:12px}
+}
+@media (forced-colors:active) {#page-links a[aria-current] {outline:2px solid LinkText}}

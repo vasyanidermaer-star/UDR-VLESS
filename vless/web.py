@@ -295,7 +295,8 @@ class _Handler(BaseHTTPRequestHandler):
                 used = {row["rail"] for row in current.values()} | {primary_rail}
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
-                targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail") if k in row}
+                targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
+                                                          "emergency_wan", "latency_ms") if k in row}
                            for slot, row in profiles.status(server.directory).items() if row["enabled"]}
                 return self.reply(200, dict(server.tool_job, targets=targets))
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
