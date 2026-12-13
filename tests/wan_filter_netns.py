@@ -142,7 +142,10 @@ def tests(base, runtime, rate_supported):
         probe(12001)  # rate only applies to forwarded traffic
         wan_guard.unban(base, ip=EDGE)
         probe(12003)
-        print("TCP rate threshold, bypass, unban and counter reset verified.", flush=True)
+        wan_guard.change(base, runtime, zone)
+        probe(12003, ok=False)
+        wan_guard.change(base, runtime, counter)
+        print("TCP rate, bypass, unban, counter reset and replacement verified.", flush=True)
     wan_guard.cleanup(base, runtime)
     pbr._firewall(cfg, None, remove=True, tunnels=names)
     assert not fw._owned() and not wan_policy.settings(base)

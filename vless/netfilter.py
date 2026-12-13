@@ -69,12 +69,8 @@ def _safe_command(line):
     if not isinstance(line, str) or any(c in line for c in "\x00\r\n"):
         return False
     if line.startswith(("-F ", "-X ", "-N ")):
-        # Ingress chains are versioned by a local installation identifier.
-        # Only exact deletes of tagged rows are allowed, never a flush.
-        if re.fullmatch(r"-(?:X|N) UVW[IF][a-f0-9]{12}", line):
-            return True
-        # Only the named routing, router policy and accounting chains.
-        return bool(re.fullmatch(r"-(?:F|X|N) UV(?:R[46][A-Z]|S4[MDGF]|T[0-9a-f]{12})", line))
+        # Routing, router policy, accounting and installation-private WAN chains only.
+        return bool(re.fullmatch(r"-(?:F|X|N) UV(?:R[46][A-Z]|S4[MDGF]|T[0-9a-f]{12}|W[IF][0-9a-f]{12})", line))
     return line.startswith(("-A ", "-I ", "-D "))
 
 

@@ -109,9 +109,17 @@ class Firewall:
         for name in sorted(self._owned() - live):
             pbr._run("ipset", "destroy", name)
 
+    @staticmethod
+    def _detach(old):
+        # A saved set/recent rule need not round-trip as a spec delete on
+        # iptables-nft. Only the two random, completely tagged chains passed
+        # _snapshot above. Parent hooks are still removed by exact value.
+        return (["-D " + row[3:] for row in old["hooks"]] +
+                ["-F " + name for name in old["chains"]])
+
     def remove(self):
         old = self._snapshot()
-        ops = ["-D " + row[3:] for row in old["hooks"] + old["body"]]
+        ops = self._detach(old)
         ops.extend("-X " + name for name in old["chains"])
         if ops:
             netfilter.commit("iptables", "filter", ops)
@@ -196,7 +204,7 @@ class Firewall:
         clean = (last and last.get("signature") == signature and last.get("observed") == _digest(old)
                  and len(old["hooks"]) == 2 and all(old["first"].values()))
         if not clean:
-            ops = ["-D " + row[3:] for row in old["hooks"] + old["body"]]
+            ops = self._detach(old)
             ops.extend("-N " + name for name in self.chains.values() if name not in old["chains"])
             netfilter.commit("iptables", "filter", ops + desired)
             old = self._snapshot()

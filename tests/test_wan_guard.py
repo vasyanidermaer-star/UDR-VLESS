@@ -141,7 +141,9 @@ class Guard(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.fw.remove()
                 commit.assert_not_called()
-        self.assertFalse(netfilter._safe_command("-F UVWI" + self.owner))
+        self.assertTrue(netfilter._safe_command("-F UVWI" + self.owner))
+        self.assertFalse(netfilter._safe_command("-F UVWI" + self.owner + "0"))
+        self.assertFalse(netfilter._safe_command("-F INPUT"))
         self.assertTrue(netfilter._safe_command("-N UVWI" + self.owner))
         self.assertFalse(netfilter._safe_command("-X INPUT"))
         self.assertFalse(pbr.inbound_hook(("-i wan1 -m comment --comment " + self.fw.tag + " -j ACCEPT").split()))
