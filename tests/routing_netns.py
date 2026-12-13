@@ -48,7 +48,8 @@ def client(ip,source):
             sock.connect((ip,5300))
             sock.sendall(b"test")
             print(sock.recv(1024).decode())
-        except OSError:
+        except OSError as exc:
+            print("Client socket:", str(exc), file=sys.stderr)
             print("BLOCK")
 
 
@@ -120,6 +121,14 @@ def router(lan,extra,wireguard,base):
 
     def local_packet(ip, expected):
         got = cmd(PY, SCRIPT, "client", ip, "0.0.0.0", capture=True, timeout=5).strip()
+        if got != expected:
+            for table, chain in (("mangle", "OUTPUT"), ("mangle", "UVS4M"), ("mangle", "UVS4D"),
+                                 ("filter", "UVS4G"), ("filter", "UVS4F"), ("nat", "POSTROUTING")):
+                subprocess.run(["iptables", "-t", table, "-nvxL", chain])
+            subprocess.run(["ip", "-4", "route", "get", ip, "from", "192.0.2.1",
+                            "mark", cfg["mark"].split("/")[0]])
+            subprocess.run(["ip", "-4", "neigh", "show"])
+            subprocess.run(["ip", "-s", "link", "show", "vlmain"])
         assert got == expected, (ip, got, expected, mgr.status())
 
     def ask(ip,expected,src="10.77.0.10",ns=lan):
