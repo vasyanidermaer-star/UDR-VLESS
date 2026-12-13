@@ -45,6 +45,7 @@ const supportReport = {schema:1, audit:{version:"1.6.0-rc.59", xray:"26.11.9", o
   profiles:{primary:{ready:true, kill_switch:true, active:"main", channels:{main:{ms:728, loss_pct:0}}}},
   logs:{journal:false, limited:false, sources:{}}};
 const writes = [], touches = [];
+let readiness = null;
 function api(path) {
   const hidden = setup || role !== "admin";
   if (path === "/api/status") return {
@@ -63,7 +64,7 @@ function api(path) {
   if (path === "/api/port/check") return {host:"127.0.0.1:19443", seconds:120};
   if (path === "/api/access") return {role, user:"example", users:[], sessions:[], port:4443,
     certificate_status:{state:"active",expires:1893456000,selected:{mode:"unifi-direct",hostname:"router.example"}}};
-  if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles};
+  if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles, ...(!hidden && readiness)};
   if (path === "/api/events") return {events:[]};
   if (path === "/api/logs") return logView;
   if (path === "/api/channels/history") return dayView;
@@ -85,6 +86,19 @@ const server = createServer((req, res) => {
   if (req.method !== "GET") {
     if (path === "/api/session/touch") touches.push(req.headers["x-csrf"]);
     else writes.push(path);
+  }
+  if (path === "/api/tools/start" && req.method === "POST") {
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      assert.deepEqual(JSON.parse(body), {kind:"switch-check", profile:"primary"});
+      readiness = {ok:true, kind:"switch-check", profile:"primary", confirmation:"a".repeat(32),
+                   result:{mode:"preview", source:"main", target:"backup", cycles:3, recover:60, min_dwell:10}};
+      res.writeHead(202, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({running:true}));
+    });
+    return;
   }
   if (path === "/api/totp/begin" && req.method === "POST") {
     assert.equal(req.headers["x-csrf"], "test-session");
@@ -205,6 +219,22 @@ async function verify({call, ev, errors}) {
     await click("#channels .ms");
     await loaded("tools");
     assert.deepEqual(await ev("[el('tool-role').value,el('tool-profile').value]"), ["main","primary"]);
+    await ev("el('tool-kind').value='switch-check';toolButtons()");
+    assert.ok(await ev("el('tool-role-label').hidden && el('switch-preview').hidden"));
+    await click("#tool-start");
+    await wait(() => ev("!el('switch-preview').hidden"), "readiness");
+    assert.ok(await ev("el('switch-apply').disabled && el('tool-result').textContent.includes('→')"));
+    assert.equal(await ev("el('switch-apply').textContent"), lang === "ru" ? "Перевести трафик на резерв" : "Switch traffic to standby");
+    await ev("el('switch-password').value='synthetic';toolButtons()");
+    assert.equal(await ev("el('switch-apply').disabled"),false);
+    await ev("window.confirm=()=>false");
+    await click("#switch-apply");
+    await ev("delete window.confirm");
+    assert.ok(await ev("!el('switch-password').value && el('switch-apply').disabled"));
+    await ev("el('switch-password').value='synthetic';el('tool-profile').value='1';toolButtons()");
+    assert.ok(await ev("el('switch-preview').hidden && !el('switch-password').value"));
+    readiness = null;
+    assert.deepEqual(writes.splice(0), ["/api/tools/start"]);
     await click("#domain-routes");
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);

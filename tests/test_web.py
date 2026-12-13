@@ -1307,6 +1307,58 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(json.loads(body)["targets"], {"1": expected, "3": rows["3"]})
         self.assertNotIn(b"private", body)
 
+    def test_live_failover_requires_a_recent_preview_same_session_password_and_confirmation(self):
+        check = {"profile": "1", "kind": "switch-check"}
+        fields = dict(check, kind="switch-test", password=self.login_data["password"],
+                      confirmation="0" * 32, confirm=True)
+        preview = dict(mode="preview", source="main", target="backup", recover=60, min_dwell=5, cycles=3)
+        start = "/api/tools/start"
+
+        def job():
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            self.assertNotIn(b"ticket", body)
+            self.assertNotIn(fields["password"].encode(), body)
+            return json.loads(body)
+
+        csrf = self.login()
+        self.assertEqual(self.call(start, fields)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        for bad in (dict(check, role="main"), dict(check, profile="9"), dict(fields, confirm=1),
+                    dict(fields, ticket="x"), dict(fields, password=None), dict(fields, confirm=False)):
+            self.assertEqual(self.call(start, bad)[0], 400)
+        self.assertEqual(self.call(start, fields)[0], 409)
+        with patch("vless.switch_trial.preview", return_value=dict(preview, ticket="a"*24)) as preflight, \
+                patch("vless.switch_trial.run", return_value=dict(preview, mode="switched")) as switch:
+            self.assertEqual(self.call(start, check)[0], 202)
+            status = job()
+            self.assertEqual(status["result"], preview)
+            fields["confirmation"] = status["confirmation"]
+            preflight.assert_called_once_with("1")
+            self.assertEqual(self.call(start, dict(fields, profile="primary"))[0], 409)
+            self.assertEqual(self.call(start, dict(fields, password="wrong"))[0], 403)
+            self.headers["X-CSRF"] = self.login()
+            self.assertNotIn("confirmation", job())
+            self.assertEqual(self.call(start, fields)[0], 409)
+            self.assertEqual(self.call(start, check)[0], 202)
+            fields["confirmation"] = job()["confirmation"]
+            self.panel.switch_ready["time"] -= 121
+            self.assertNotIn("confirmation", job())
+            self.assertEqual(self.call(start, fields)[0], 409)
+            switch.assert_not_called()
+            self.assertEqual(self.call(start, check)[0], 202)
+            fields["confirmation"] = job()["confirmation"]
+            self.assertEqual(self.call(start, fields)[0], 202)
+            result = job()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["result"]["mode"], "switched")
+            self.assertNotIn("confirmation", result)
+            self.assertEqual(self.call(start, fields)[0], 409)
+            self.assertEqual(switch.call_count, 1)
+            self.assertEqual(switch.call_args.args[:2], ("1", "a" * 24))
+
     def test_tools_authorization_and_validation(self):
         data = {"kind": "diagnose", "role": "main"}
         self.assertEqual(self.call("/api/tools/job")[0], 401)

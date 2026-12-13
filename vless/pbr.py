@@ -451,16 +451,27 @@ def reconcile_wan(cfg, tunnels, gateway):
 
 def effective_route(cfg, active, gateway=None):
     """Ask the kernel which route a marked packet would use, without sending it."""
-    target = "1.1.1.1" if active == WAN else "192.0.2.1"
-    raw = _run("ip", "-j", "-4", "-N", "route", "get", target,
-               "mark", cfg["mark"].split("/", 1)[0], "fibmatch")
-    try:
-        routes = json.loads(raw)
-    except (ValueError, RecursionError):
+    targets = ("1.1.1.1",) if active == WAN else ("192.0.2.1", "198.51.100.1")
+    for target in targets:
+        raw = _run("ip", "-j", "-4", "-N", "route", "get", target,
+                   "mark", cfg["mark"].split("/", 1)[0], "fibmatch")
+        try:
+            routes = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
+            return False
+        entry = routes[0]
+        # An address owned by this router hits the local table before policy
+        # routing. Only this exact case permits a different documentation IP.
+        if (str(entry.get("table")) in ("255", "local") and str(entry.get("type")) in ("2", "local")
+                and entry.get("dst") == target):
+            continue
+        if str(entry.get("type", "unicast")) not in ("1", "unicast"):
+            return False
+        break
+    else:
         return False
-    if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
-        return False
-    entry = routes[0]
     if active == WAN:
         return (entry.get("dev") == cfg["wan"] and entry.get("dst") == "default"
                 and str(entry.get("table")) == str(cfg["table"])

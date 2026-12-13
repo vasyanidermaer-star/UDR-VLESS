@@ -9,7 +9,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import chain, bench, config, monitor, profiles
+from . import chain, bench, config, dnswire, monitor, profiles
 
 CANDIDATES = (1280, 1380, 1400, 1420, 1500)
 
@@ -64,22 +64,52 @@ def external_ip(name):
     return None
 
 
+def _question():
+    return struct.pack("!6H", secrets.randbelow(65536), 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00\x00\x01\x00\x01"
+
+
+def _answer(query, answer):
+    """Match the transaction and require an actual A record, not just a successful status."""
+    try:
+        if dnswire.validate_answer(query, answer) & 0x020f:
+            return False
+        count = struct.unpack_from("!H", answer, 6)[0]
+        if not 1 <= count <= 128:
+            return False
+        (name, _, _), pos = dnswire.question(answer, True)
+        found = False
+        for _ in range(count):
+            owner, kind, cls, _, start, pos = dnswire.rr_at(answer, pos)
+            if owner == name and kind == 1 and cls == 1 and pos - start == 4:
+                found = True
+        return found
+    except (ValueError, struct.error):
+        return False
+
+
 def dns_probe(name):
-    # A real UDP DNS query, not the router's resolver or a DoH substitute.
-    ident = secrets.randbelow(65536)
-    question = b"\x07example\x03com\x00\x00\x01\x00\x01"
-    query = struct.pack("!6H", ident, 0x0100, 1, 0, 0, 0) + question
+    query = _question()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode() + b"\0")
         sock.settimeout(4)
         sock.connect(("1.1.1.1", 53))
         sock.send(query)
         answer = sock.recv(4096)
-    if len(answer) < 12 + len(question):
-        return False
-    tid, flags, qd, an, _, _ = struct.unpack("!6H", answer[:12])
-    return (tid == ident and bool(flags & 0x8000) and not flags & 0x020f
-            and qd == 1 and an > 0 and answer[12:12+len(question)] == question)
+    return _answer(query, answer)
+
+
+def doh_probe(name):
+    if not chain.allowed(name):
+        raise ValueError("Неизвестный туннель.")
+    query = _question()
+    result = subprocess.run(["curl", "-q", "-4", "--silent", "--fail", "--interface", "if!" + name,
+                             "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3",
+                             "--max-time", "6", "--max-filesize", "65535",
+                             "--header", "Accept: application/dns-message",
+                             "--header", "Content-Type: application/dns-message",
+                             "--data-binary", "@-", "https://1.1.1.1/dns-query"],
+                            input=query, capture_output=True, timeout=8)
+    return result.returncode == 0 and _answer(query, result.stdout)
 
 
 def safe(fn, *args):
@@ -92,12 +122,17 @@ def safe(fn, *args):
 def diagnose(role, profile="primary"):
     name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = [pool.submit(safe, f, name) for f in (monitor.probe, dns_probe, external_ip)]
-        ms, dns, ip = [job.result() for job in jobs]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(safe, f, name) for f in (monitor.probe, dns_probe, doh_probe, external_ip)]
+        ms, dns, doh, ip = [job.result() for job in jobs]
     if bench.snapshot(name)[0] != identity:
         raise ValueError("Туннель изменился во время диагностики.")
-    return {"https_ms": ms, "udp_dns": dns is True, "external_ip": ip}
+    cfg, state, generation, _ = channel(role, profile)
+    if identity[2] != generation:
+        raise ValueError("Туннель изменился во время диагностики.")
+    mtu = state.get("mtu_actual", {}).get(name)
+    return dict(https_ms=ms, udp_dns=dns is True, doh=doh is True, external_ip=ip,
+                mtu=mtu, mtu_ok=mtu == chain.mtu_for(cfg, role))
 
 
 def upload(name, ip, mib):

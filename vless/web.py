@@ -329,7 +329,13 @@ class _Handler(BaseHTTPRequestHandler):
                 targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
                                                           "emergency_wan", "kill_switch", "latency_ms") if k in row}
                            for slot, row in profiles.status(server.directory).items() if row["enabled"]}
-                return self.reply(200, dict(server.tool_job, targets=targets))
+                job = dict(server.tool_job, targets=targets)
+                ready = server.switch_ready
+                if (job.get("kind") == "switch-check" and job.get("ok") and ready
+                        and ready["csrf"] == csrf and ready["profile"] == job["profile"]
+                        and 0 <= time.monotonic() - ready["time"] < 120):
+                    job["confirmation"] = ready["nonce"]
+                return self.reply(200, job)
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
@@ -707,7 +713,19 @@ class _Handler(BaseHTTPRequestHandler):
                 kind, role = data.get("kind"), data.get("role")
                 profile = data.get("profile", "primary")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
-                if kind in ("trace", "translate", "ping"):
+                ticket = None
+                if kind == "switch-check":
+                    valid = set(data) == {"kind", "profile"} and profile in chain.SLOTS
+                elif kind == "switch-test":
+                    valid = (set(data) == {"kind", "profile", "password", "confirm", "confirmation"}
+                             and data["confirm"] is True and profile in chain.SLOTS
+                             and isinstance(data["password"], str) and isinstance(data["confirmation"], str)
+                             and len(data["confirmation"]) == 32)
+                    if valid:
+                        code, _ = server.auth.login(ip, identity["user"], data.pop("password"), check_only=True)
+                        if code != 200:
+                            return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                elif kind in ("trace", "translate", "ping"):
                     valid = (set(data) == {"kind", "profile", "role"} and role in chain.ROLES
                              and profile in ("primary", *profiles.IDS))
                 elif kind == "bulk":
@@ -723,9 +741,17 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "Неверные параметры теста или нет подтверждения."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
+                if kind == "switch-test":
+                    ready = server.switch_ready
+                    if (not ready or ready["csrf"] != csrf or ready["profile"] != profile
+                            or ready["nonce"] != data["confirmation"] or not 0 <= time.monotonic() - ready["time"] < 120):
+                        server.updating.release()
+                        return self.reply(409, {"error": "Повторите проверку готовности."})
+                    ticket = ready["ticket"]
+                server.switch_ready = None
                 server.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message="Запускаю тест…")
                 try:
-                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile),
+                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile, csrf, ticket),
                                      daemon=True).start()
                 except RuntimeError:
                     server.updating.release()
@@ -920,7 +946,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
-    def run_tool(self, kind, role, streams, mib, mode, profile):
+    def run_tool(self, kind, role, streams, mib, mode, profile, csrf=None, ticket=None):
         def progress(message):
             self.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message=message)
         def measure(**options):
@@ -928,8 +954,16 @@ class _Panel(ThreadingHTTPServer):
             return self.network(kind, fields, progress)
 
         try:
-            if kind == "diagnose":
-                progress("Проверяю HTTPS, DNS через UDP и внешний IPv4…")
+            if kind == "switch-check":
+                progress("Проверяю маршрут и готовность резерва…")
+                result = self.network(kind, {"profile": profile}, progress).copy()
+                self.switch_ready = dict(profile=profile, csrf=csrf, ticket=result.pop("ticket"),
+                                         time=time.monotonic(), nonce=secrets.token_hex(16))
+            elif kind == "switch-test":
+                progress("Имитирую отказ активного канала…")
+                result = self.network(kind, {"profile": profile, "ticket": ticket}, progress)
+            elif kind == "diagnose":
+                progress("Проверяю HTTPS, UDP DNS, DoH, внешний IPv4 и MTU…")
                 result = measure()
             elif kind in ("translate", "ping"):
                 progress("Трижды загружаю HTML Google Переводчика…" if kind == "translate" else
@@ -964,7 +998,8 @@ class _Panel(ThreadingHTTPServer):
             else:
                 result = measure(confirm=True)
             ok, message = True, "Тест завершён."
-            if kind == "diagnose" and (result["https_ms"] is None or not result["udp_dns"] or not result["external_ip"]):
+            if kind == "diagnose" and (result["https_ms"] is None or not all(result.get(field) for field in
+                                         ("udp_dns", "doh", "external_ip", "mtu_ok"))):
                 ok, message = False, "Не все сетевые проверки прошли."
             elif kind in ("bulk", "translate", "ping") and not result["ok"]:
                 ok, message = False, "Не все запросы завершились успешно."
@@ -1036,6 +1071,7 @@ class _Panel(ThreadingHTTPServer):
         self.directory = Path(directory)
         self.job = dict(running=False, ok=None, message="")
         self.tool_job = dict(running=False, ok=None, message="")
+        self.switch_ready = None
         self.speed_runs = {}
         self.network = tool_control.request
         self.scanning = threading.BoundedSemaphore(2)

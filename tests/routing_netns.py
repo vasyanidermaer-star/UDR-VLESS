@@ -54,6 +54,68 @@ def client(ip,source,port=5300):
             print("REFUSED" if isinstance(exc, ConnectionRefusedError) and int(port)==443 else "BLOCK")
 
 
+def failover_drill(root, apply, ask):
+    """Send marked packets through a real transition, including the readiness/receipt protocol."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+    from vless import monitor, switch_trial
+
+    path = root / "config.json"
+    cfg = config.read(path)
+    generation = path.stat().st_mtime_ns
+    runtime = root / "run"
+    runtime.mkdir()
+    policy = monitor.Failover()
+    policy.active = "vlmain"
+    latency = dict(vlmain=33, vlbackup=44)
+    pids = dict.fromkeys(policy.names, os.getpid())
+    trial = switch_trial.Trial()
+
+    def publish():
+        guard = pbr.kill_switch(cfg, policy.active)
+        assert guard is True and pbr.effective_route(cfg, policy.active)
+        config.save(runtime / "state.json", dict(stamp=time.monotonic(), generation=generation,
+                    active=policy.active, pbr_ok=True, kill_switch=guard, latency=latency, pids=pids,
+                    switch_trial=trial.result(policy.active, True, guard)))
+
+    publish()
+    with patch.object(config, "BASE", root), patch.object(config, "RUN", runtime), ThreadPoolExecutor(1) as pool:
+        report = switch_trial.preview()
+        assert report["source"] == "main" and report["target"] == "backup"
+        assert not (runtime / switch_trial.FILE).exists()
+        future = pool.submit(switch_trial.run, "primary", report["ticket"])
+        deadline = time.monotonic() + 5
+        while not (runtime / switch_trial.FILE).exists():
+            if future.done():
+                future.result()
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        for i in range(monitor.FAILS):
+            now = time.monotonic()
+            job = switch_trial.pending(runtime, generation, now)
+            assert job
+            policy.choose(latency, now, report["recover"])
+            trial.step(job, runtime=runtime, path=path, generation=generation, cfg=cfg, active6=None,
+                       policy=policy, preferred="vlmain", latency=latency, pids=pids, busy=False)
+            last = i == monitor.FAILS - 1
+            assert policy.active == ("vlbackup" if last else "vlmain"), trial.receipt
+            apply(policy.active)
+            publish()
+            ask("8.8.8.8", "BACKUP" if last else "MAIN")
+        assert future.result(timeout=5)["mode"] == "switched"
+        assert not (runtime / switch_trial.FILE).exists()
+        assert latency == dict(vlmain=33, vlbackup=44) and policy.reason == "test"
+        now = time.monotonic()
+        assert policy.choose(latency, now, report["recover"]) == "vlbackup"
+        assert policy.choose(latency, now + report["recover"], report["recover"]) == "vlmain"
+        assert policy.reason == "preferred"
+        apply(policy.active)
+        assert pbr.kill_switch(cfg, "vlmain") is True
+        ask("8.8.8.8", "MAIN")
+        assert config.read(path) == cfg
+        print("Failover preview, guarded switch, live packets and normal recovery verified.", flush=True)
+
+
 def router(lan,extra,wireguard,base):
     cfg=dict(rail="wgclt1",table=179,mark="0x200000/0x3ffe0000",wan="wan0",
              routing=dict(mode="geoip",countries="cn",direct_domains="direct.example",
@@ -212,6 +274,7 @@ def router(lan,extra,wireguard,base):
         ask("8.8.4.4","WAN")
         ask("4.2.2.2","WAN")
         ask("8.8.8.8","MAIN")
+        failover_drill(trace_dir, apply, ask)
         # A listener exists on every egress. Only plain Vision should refuse a
         # marked packet. A timeout, silent DROP or usable WAN path would fail.
         vision = link.replace("security=none", "security=tls&sni=example.com&flow=xtls-rprx-vision")

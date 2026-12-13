@@ -575,7 +575,7 @@
             <h2>Диагностика и тестирование</h2>
             <fieldset id="tools-fields" class="tuning-grid">
               <label id="tool-role-label">Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-              <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / внешний IPv4</option><option value="ping">Задержка HTTPS</option><option value="translate">Google Переводчик</option><option value="bulk">Полная загрузка по всем профилям</option><option value="trace">TCP-трассировка до VPS</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
+              <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / DoH / IPv4 / MTU</option><option value="switch-check">Тест переключения</option><option value="ping">Задержка HTTPS</option><option value="translate">Google Переводчик</option><option value="bulk">Полная загрузка по всем профилям</option><option value="trace">TCP-трассировка до VPS</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
               <label id="tool-profile-label">Профиль<select id="tool-profile"><option value="primary">Основной профиль</option></select></label>
               <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
               <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
@@ -585,6 +585,13 @@
             <button id="tool-start" type="submit" disabled>Запустить</button>
             <pre id="tool-result" role="status"></pre>
           </form>
+          <section class="box tuning" id="switch-preview" hidden>
+            <h2>Проверка с переключением</h2>
+            <p id="switch-route"></p>
+            <p>Трафик перейдёт на резерв. Открытые соединения могут прерваться. Возврат зависит от состояния каналов и настроек профиля. Подтверждение действует две минуты.</p>
+            <label>Пароль администратора<input type="password" id="switch-password" autocomplete="current-password"></label>
+            <button type="button" class="danger" id="switch-apply" disabled>Перевести трафик на резерв</button>
+          </section>
           <details class="box tuning" id="support-panel">
             <summary>Диагностика для поддержки</summary>
             <p>Проверка служб, маршрутов и каналов. В отчёте нет адресов, имён устройств, ключей и текстов журналов. Файл остаётся у вас.</p>

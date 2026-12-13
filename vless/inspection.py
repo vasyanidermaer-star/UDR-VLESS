@@ -51,13 +51,14 @@ def _live(pair):
         before, _ = bench.snapshot(name)
         ms, stages = monitor.probe_result(name)
         dns = diagnostics.safe(diagnostics.dns_probe, name) is True
+        doh = diagnostics.safe(diagnostics.doh_probe, name) is True
         address = diagnostics.safe(diagnostics.external_ip, name)
         cfg, state, generation, _ = diagnostics.channel(role, slot)
         if generation != before[2] or bench.snapshot(name)[0] != before:
             raise ValueError
         saved = chain.mtu_for(cfg, role)
         actual = state.get("mtu_actual", {}).get(name)
-        return dict(https_ms=ms, udp_dns=dns, external_ip=bool(address), mtu_ok=saved == actual,
+        return dict(https_ms=ms, udp_dns=dns, doh=doh, external_ip=bool(address), mtu_ok=saved == actual,
                     failed_stages=[stage for stage in stages if stage in selftest.STAGES][:2])
     except (OSError, ValueError, RuntimeError):
         return {"error": "channel_state"}
@@ -104,6 +105,7 @@ EXPLANATIONS = {
     "channel_state": ("нет стабильного снимка процесса Xray", "udr-vless dashboard --once"),
     "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),
     "udp_dns": ("нет ответа UDP DNS через канал", "udr-vless probe"),
+    "doh": ("нет ответа DNS-over-HTTPS через канал", "udr-vless probe"),
     "external_ip": ("нет подтверждения внешнего IPv4", "udr-vless ip"),
     "backup_digest": ("не удалось подтвердить SHA-256 копии", "udr-vless backup schedule check"),
     "backup_local": ("проверьте создание резервных копий", "udr-vless backup schedule status"),
@@ -128,7 +130,7 @@ def _issue(code, slot=None, role=None):
     if slot in chain.SLOTS and role in chain.ROLES:
         if code in ("active_probe_failed", "standby_failed"):
             command = "udr-vless probe " + role + " --profile " + slot
-        elif code in ("live_https", "udp_dns", "external_ip", "mtu_ok"):
+        elif code in ("live_https", "udp_dns", "doh", "external_ip", "mtu_ok"):
             command += " " + role + " --profile " + slot
     return dict(code=code, reason=description, command=command, profile=slot, role=role)
 
@@ -165,7 +167,7 @@ def issues(report):
                 continue
             if live["https_ms"] is None:
                 yield _issue("live_https", slot, role)
-            for code in ("udp_dns", "external_ip", "mtu_ok"):
+            for code in ("udp_dns", "doh", "external_ip", "mtu_ok"):
                 if not live[code]:
                     yield _issue(code, slot, role)
 
@@ -192,7 +194,7 @@ def explain(report):
                 continue
             ms = live.get("https_ms")
             parts = [slot + "/" + role, "HTTPS " + (str(ms) + " мс" if ms is not None else "—")]
-            for key, label in (("udp_dns", "UDP DNS"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
+            for key, label in (("udp_dns", "UDP DNS"), ("doh", "DoH"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
                 parts.append(label + (" OK" if live.get(key) else " —"))
             lines.append(" · ".join(parts))
     if "system_checks" in report:
