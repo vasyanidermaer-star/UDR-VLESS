@@ -122,7 +122,9 @@ def listing(base=config.BASE):
             except ValueError:
                 continue
             channels.append(dict(target, profile=slot, role=role))
-    return {"servers": [dict(row, id=key, bindings=bindings(row, base)) for key, row in sorted(rows.items())],
+    from . import maintenance
+    return {"pending": maintenance.public(base),
+            "servers": [dict(row, id=key, bindings=bindings(row, base)) for key, row in sorted(rows.items())],
             "channels": channels}
 
 
@@ -200,13 +202,19 @@ def _register(fields, rows, base):
     return {"id": server_id, "audit": report}
 
 
-def run(fields, base=config.BASE):
+def run(fields, base=config.BASE, *, progress=lambda message: None):
+    from . import maintenance
     operation = fields.get("operation")
     if operation == "list" and set(fields) == {"operation"}:
         return listing(base)
-    if operation not in ACTIONS:
+    if operation not in (*ACTIONS, *maintenance.ACTIONS):
         raise ValueError("Неизвестная операция VPS.")
     with locked(base):
+        if operation in maintenance.ACTIONS:
+            record = _get(records(base), fields.get("id"))
+            return maintenance.execute(fields, record, base, progress=progress)
+        if operation in ("register", "forget") and maintenance.pending(base):
+            raise ValueError(maintenance.PENDING)
         if operation == "key" and set(fields) == {"operation"}:
             return key(base)
         rows = records(base)

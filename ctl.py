@@ -624,10 +624,13 @@ def main():
     register.add_argument("--fingerprint", required=True, help="Сверенный SHA256 ключа SSH на VPS")
     register.add_argument("--name", default="")
     register.add_argument("--password", action="store_true", help="Запросить одноразовый ввод пароля SSH")
-    for action in ("audit", "rename", "forget"):
+    for action in ("audit", "rename", "forget", "rotate", "update", "recover"):
         command = vps_actions.add_parser(action)
         command.add_argument("id", help="Идентификатор из vps list")
-        if action == "audit":
+        if action in ("rotate", "update", "recover"):
+            command.add_argument("--confirm", required=True, action="store_true",
+                                 help="Подтверждаю обслуживание своего VPS и возможный перерыв VLESS")
+        if action in ("audit", "rotate", "update", "recover"):
             command.add_argument("--password", action="store_true", help="Ввести пароль SSH вместо ключа")
         if action == "rename":
             command.add_argument("--name", required=True)
@@ -943,13 +946,16 @@ def dispatch(args):
             target, _ = fleet.endpoint(versions.current(BASE, args.profile), args.role)
             fields.update(ip=target["ip"], profile=args.profile, role=args.role, name=args.name,
                           user=args.user, ssh_port=args.ssh_port, fingerprint=args.fingerprint)
-        if args.action in ("audit", "forget", "rename"):
+        if args.action in ("rotate", "update", "recover"):
+            fields["confirm"] = args.confirm
+        if args.action in ("audit", "forget", "rename", "rotate", "update", "recover"):
             fields["id"] = args.id
-        if args.action in ("register", "audit"):
+        if args.action in ("register", "audit", "rotate", "update", "recover"):
             fields["ssh_password"] = secret("Пароль SSH: ") if args.password else ""
         if args.action == "rename":
             fields["name"] = args.name
-        print(json.dumps(fleet.run(fields), indent=2, ensure_ascii=False))
+        report = fleet.run(fields, progress=lambda message: print(message, file=sys.stderr, flush=True))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
     elif args.cmd == "bench":
         measured = bench.run(args.role, args.streams, args.mib, profile=args.profile)
         reports.record_speed(args.profile or "primary", args.role, measured)

@@ -470,6 +470,18 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
+                if data.get("operation") in ("rotate", "update", "recover"):
+                    if set(data) != {"operation", "id", "ssh_password", "confirm"} or data["confirm"] is not True:
+                        server.updating.release()
+                        return self.reply(400, {"error": "Подтвердите обслуживание выбранного VPS."})
+                    server.job = dict(running=True, maintenance=True, ok=None, message="Проверяю состояние VPS…")
+                    try:
+                        threading.Thread(target=server.maintain, args=(data,), daemon=True).start()
+                    except RuntimeError:
+                        server.updating.release()
+                        server.job = dict(running=False, maintenance=True, ok=False, message="Не удалось начать обслуживание.")
+                        return self.reply(503, {"error": server.job["message"]})
+                    return self.reply(202, {"running": True})
                 try:
                     return self.reply(200, fleet.run(data, server.directory))
                 except ValueError as exc:
@@ -754,6 +766,30 @@ class _Panel(ThreadingHTTPServer):
                                  message="Ошибка теста. Проверьте доступность TUN и настройки.")
         finally:
             self.updating.release()
+
+    def maintain(self, data):
+        from . import fleet
+
+        def progress(message):
+            self.job = dict(running=True, maintenance=True, ok=None, message=message)
+
+        success = False
+        message = "Проверьте незавершённое обслуживание VPS."
+        operation = data["operation"]
+        try:
+            result = fleet.run(data, self.directory, progress=progress)
+            message = ("Изменения применены." if result["applied"] else "Восстановлены прежние данные.")
+            message += " Затронуто профилей " + str(result["profiles"]) + "."
+            success = True
+        except ValueError as exc:
+            message = str(exc)
+        except Exception:
+            message = "Не удалось обслужить VPS. Проверьте незавершённые операции в реестре."
+        finally:
+            data.clear()
+            self.job = dict(running=False, maintenance=True, ok=success, message=message)
+            self.updating.release()
+        events.record("panel", "vps." + operation, success, directory=self.directory)
 
     def setup(self, data):
         # Only sanitized progress is visible to the browser. A refresh never

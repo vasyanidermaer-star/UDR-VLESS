@@ -1121,6 +1121,13 @@ function displayJob(job) {
   previousJob = job;
   running = job.running;
   if (started) clearSecrets();
+  if (job.maintenance) {
+    el("fleet-job").textContent = job.message || "";
+    el("fleet-job").dataset.ok = job.ok;
+    el("fleet-fields").disabled = running || fleetBusy;
+    if (finished && el("fleet-panel").open) requestFleet();
+    return;
+  }
   if (finished && job.ok) {
     resetEditors();
     if (el("fleet-panel").open) requestFleet();
@@ -1163,6 +1170,7 @@ function clearNotifications() {
 }
 let fleetView = null, fleetGeneration = 0, fleetPin = null, fleetBusy = false;
 function clearFleetSecrets() {
+  el("fleet-confirm").checked = false;
   el("fleet-login").value = el("fleet-password").value = "";
 }
 function fleetStatus(text, ok) {
@@ -1181,12 +1189,19 @@ function resetFleet() {
   el("fleet-panel").open = false;
   el("fleet-fields").disabled = true;
   el("fleet-action").value = "audit";
+  el("fleet-pending").textContent = el("fleet-job").textContent = "";
+  el("fleet-pending").hidden = el("fleet-maintenance").hidden = true;
   el("fleet-user").value = "root"; el("fleet-port").value = "22";
   el("fleet-id").replaceChildren(); el("fleet-channel").replaceChildren();
   el("fleet-summary").textContent = el("fleet-name").value = "";
   clearFleetSecrets(); clearFleetPin(); fleetStatus("");
 }
 const fleetTitle = row => (row.profile === "primary" ? "Основной профиль" : "Профиль " + row.profile) + " · " + names[row.role];
+const maintenanceWarnings = {
+  rotate:"Новые UUID, short ID и ключи REALITY заменят прежние данные во всех привязанных профилях. Ссылки вне этого UDR перестанут работать. Разрешение аварийного WAN после смены ссылок сбрасывается.",
+  update:"Сервер будет переведён на закреплённый Xray 26.11.9. Проверка и обновление поддерживают управляемые установки 26.10.31.",
+  recover:"UDR проверит, какие данные закреплены на сервере, отменит незавершённый пробный запуск и согласует локальные профили."
+};
 function fleetSelect() {
   const action = el("fleet-action").value, registering = action === "register";
   const row = fleetView?.servers.find(s => s.id === el("fleet-id").value);
@@ -1195,10 +1210,20 @@ function fleetSelect() {
   el("fleet-register").hidden = !registering;
   el("fleet-id-box").hidden = registering || key;
   el("fleet-name-box").hidden = !registering && action !== "rename";
-  el("fleet-login-box").hidden = !registering && action !== "audit";
+  const maintenance = Object.hasOwn(maintenanceWarnings, action);
+  const pending = fleetView?.pending;
+  el("fleet-login-box").hidden = !registering && action !== "audit" && !maintenance;
+  el("fleet-pending").hidden = !pending;
+  el("fleet-pending").textContent = pending ? "Незавершённая операция на " + pending.id + ". Выберите этот сервер и завершите восстановление." : "";
+  el("fleet-maintenance").hidden = !maintenance;
+  el("fleet-warning").textContent = maintenance ? maintenanceWarnings[action] +
+    (action === "recover" ? "" : " Сначала UDR проверит резерв. При единственном канале доступ прервётся на время проверки.") : "";
   el("fleet-execute").textContent = el("fleet-action").selectedOptions[0].textContent;
   el("fleet-scan").disabled = !channel;
-  el("fleet-execute").disabled = !el("fleet-password").value ||
+  el("fleet-execute").disabled = running || !el("fleet-password").value ||
+    (maintenance && (!el("fleet-confirm").checked ||
+      (action === "recover" ? (!pending || pending.id !== row?.id) : Boolean(pending) || !row?.bindings.length))) ||
+    (Boolean(pending) && ["register","forget"].includes(action)) ||
     (registering ? !channel || !fleetPin || !el("fleet-trust").checked : !key && !row);
   el("fleet-summary").textContent = key ?
     "Если ключа нет, UDR создаст Ed25519. На вашем VPS ничего не изменится. Для входа по ключу добавьте открытую часть нужному пользователю VPS." :
@@ -1236,7 +1261,12 @@ async function requestFleet(action = "") {
   const channel = fleetView?.channels[el("fleet-channel").selectedIndex];
   const valid = () => gen === fleetGeneration && el("fleet-panel").open && token;
   if (action === "forget" && !confirm("Убрать сервер из реестра? Каналы и настройки VPS останутся без изменений.")) return;
-  if (["audit","forget","rename"].includes(action)) payload.id = selected;
+  const maintenance = Object.hasOwn(maintenanceWarnings, action);
+  if (maintenance) {
+    if (!el("fleet-confirm").checked || running) return;
+    Object.assign(payload, {confirm:true, ssh_password:el("fleet-login").value});
+  }
+  if (maintenance || ["audit","forget","rename"].includes(action)) payload.id = selected;
   if (["register","rename"].includes(action)) payload.name = el("fleet-name").value.trim();
   if (["register","audit"].includes(action)) payload.ssh_password = el("fleet-login").value;
   if (action === "register") {
@@ -1259,6 +1289,11 @@ async function requestFleet(action = "") {
     }
     const result = action ? await api("vps/manage", payload) : await api("vps");
     if (!result || !valid()) return;
+    if (maintenance && result.running) {
+      el("fleet-job").textContent = "Проверяю состояние VPS…";
+      running = true; fleetStatus(""); buttons(); refresh();
+      return;
+    }
     if (result.audit) {
       if (action === "register") {
         const updated = await api("vps");
@@ -1276,7 +1311,7 @@ async function requestFleet(action = "") {
   } catch(e) {if (valid()) fleetStatus(e.message, false);}
   finally {
     if (valid()) {
-      fleetBusy = false; el("fleet-fields").disabled = false; fleetSelect();
+      fleetBusy = false; el("fleet-fields").disabled = running; fleetSelect();
     }
   }
 }
@@ -1284,7 +1319,7 @@ el("fleet-panel").ontoggle = () => {if (el("fleet-panel").open) requestFleet(); 
 el("fleet-reload").onclick = () => requestFleet();
 el("fleet-scan").onclick = () => requestFleet("scan");
 el("fleet-execute").onclick = () => requestFleet(el("fleet-action").value);
-el("fleet-password").oninput = el("fleet-trust").onchange = fleetSelect;
+el("fleet-password").oninput = el("fleet-trust").onchange = el("fleet-confirm").onchange = fleetSelect;
 for (const id of ["fleet-id","fleet-channel","fleet-action","fleet-user","fleet-port"]) {
   const changed = () => {
     clearFleetPin(); clearFleetSecrets(); fleetStatus("");
