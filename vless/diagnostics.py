@@ -1,4 +1,5 @@
 """Opt-in tools on a named TUN; never allow a WAN fallback or arbitrary URL."""
+import fcntl
 import ipaddress
 import secrets
 import socket
@@ -8,15 +9,46 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import chain, bench, config, monitor
+from . import chain, bench, config, monitor, profiles
 
 CANDIDATES = (1280, 1380, 1400, 1420, 1500)
 
 
-def name_for(role):
-    if role not in chain.ROLES:
-        raise ValueError("Неизвестный канал.")
-    return chain.device('primary', role)
+def name_for(role, profile="primary"):
+    return chain.device(profile, role)
+
+
+def locations(profile):
+    if profile not in chain.SLOTS:
+        raise ValueError("Неизвестный профиль VLESS.")
+    if profile == "primary":
+        return config.BASE / "config.json", config.RUN
+    return config.BASE / profiles.REGISTRY, config.RUN / ("profile-" + profile)
+
+
+def channel(role, profile="primary"):
+    """Match the current named TUN, saved MTU and settings without exporting a link."""
+    name = name_for(role, profile)
+    path, runtime = locations(profile)
+    generation = path.stat().st_mtime_ns
+    cfg = config.read(path) if profile == "primary" else profiles.read_registry(config.BASE).get(profile, {})
+    if profile != "primary" and not cfg.get("enabled"):
+        raise ValueError("Выбранный профиль VLESS не включён.")
+    if name not in chain.names(profile, cfg):
+        raise ValueError("В профиле нет такого канала.")
+    state = config.read(runtime / "state.json", {})
+    if (path.stat().st_mtime_ns != generation or state.get("generation") != generation
+            or not 0 <= time.monotonic() - state.get("stamp", -100) <= 25):
+        raise ValueError("Нет свежих данных монитора.")
+    return cfg, state, generation, name
+
+
+def speed_context(role, profile):
+    cfg, state, generation, name = channel(role, profile)
+    mtu = chain.mtu_for(cfg, role)
+    if state.get("mtu_test") or state.get("mtu_actual", {}).get(name) != mtu:
+        raise ValueError("Дождитесь применения сохранённого MTU перед замером.")
+    return chain.revision(cfg), mtu, generation
 
 
 def external_ip(name):
@@ -57,8 +89,8 @@ def safe(fn, *args):
         return None
 
 
-def diagnose(role):
-    name = name_for(role)
+def diagnose(role, profile="primary"):
+    name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(safe, f, name) for f in (monitor.probe, dns_probe, external_ip)]
@@ -84,10 +116,10 @@ def upload(name, ip, mib):
     return round(size * 8 / max(time.monotonic() - start, .001) / 1e6, 2)
 
 
-def speed(role, streams, mib):
-    name = name_for(role)
+def speed(role, streams, mib, profile="primary"):
+    name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
-    result = bench.run(role, streams, mib)
+    result = bench.run(role, streams, mib, profile=None if profile == "primary" else profile)
     upload_mib = min(mib, 16)
     result["upload_mib"] = upload_mib
     result["upload_mbps"] = safe(upload, name, result["target_ip"], upload_mib)
@@ -96,24 +128,22 @@ def speed(role, streams, mib):
     return result
 
 
-def state_for(role, generation):
-    name = name_for(role)
-    state = config.read(config.RUN / "state.json", {})
-    if (config.BASE / "config.json").stat().st_mtime_ns != generation:
+def state_for(role, generation, profile="primary", *, active=None):
+    cfg, state, current, name = channel(role, profile)
+    if current != generation:
         raise ValueError("Конфигурация изменилась. Подбор остановлен.")
-    if state.get("generation") != generation or not 0 <= time.monotonic() - state.get("stamp", -100) <= 25:
-        raise ValueError("Нет свежих данных монитора.")
     other = state.get("active")
-    if other == name or not chain.primary(other) or state.get("latency", {}).get(other) is None:
-        raise ValueError("Подбор разрешён только на неактивном канале при исправном втором.")
+    if (other == name or other not in chain.names(profile, cfg) or state.get("pbr_ok") is not True
+            or state.get("latency", {}).get(other) is None or active is not None and other != active):
+        raise ValueError("Подбор возможен, пока выбран другой исправный канал и его маршрут подтверждён.")
     return state
 
 
-def wait_candidate(role, generation, token, mtu, seconds=30):
-    name = name_for(role)
+def wait_candidate(role, generation, token, mtu, seconds=30, *, profile="primary", active=None):
+    name = name_for(role, profile)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        state = state_for(role, generation)
+        state = state_for(role, generation, profile, active=active)
         if state.get("mtu_test") == token and state.get("mtu_actual", {}).get(name) == mtu:
             if state.get("latency", {}).get(name) is not None:
                 return state
@@ -121,8 +151,8 @@ def wait_candidate(role, generation, token, mtu, seconds=30):
     raise ValueError("Туннель не подтвердил новый MTU и HTTPS.")
 
 
-def score(role, ip):
-    name = name_for(role)
+def score(role, ip, profile="primary"):
+    name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
     rates = []
     for _ in range(2):
@@ -146,43 +176,60 @@ def recommend(rows, original):
     return best["mtu"] if best["mbps"] > baseline["mbps"] * 1.10 else original
 
 
-def tune(role, progress=lambda message: None):
-    """Never writes config.json; an expiring runtime override is restored even if panel dies."""
-    name = name_for(role)
-    path = config.BASE / "config.json"
+def tune(role, progress=lambda message: None, *, profile="primary"):
+    """Serialize panel and SSH trials for this profile, allow restoration on interruption."""
+    from .backup import _lock
+
+    override = monitor.mtu_request(config.BASE, profile)
+    with _lock(config.BASE / "install.lock", fcntl.LOCK_SH), _lock(override.with_suffix(".lock"), fcntl.LOCK_EX):
+        return _tune(role, progress, profile, override)
+
+
+def _tune(role, progress, profile, override):
+    name = name_for(role, profile)
+    path, _ = locations(profile)
     generation = path.stat().st_mtime_ns
-    cfg = config.read(path)
+    cfg = config.read(path) if profile == "primary" else profiles.read_registry(config.BASE).get(profile, {})
     original = chain.mtu_for(cfg, role)
-    state_for(role, generation)
+    initial = state_for(role, generation, profile)
+    active = initial.get("active")
+    if initial.get("mtu_test"):
+        raise ValueError("Дождитесь завершения предыдущего подбора MTU.")
+
+    def check():
+        return state_for(role, generation, profile, active=active)
+
     candidates = [original] + [n for n in CANDIDATES if n != original]
     ip = config.resolve(bench.HOST)
     # The panel cannot write the controller's /run directory. Like the route
     # check, submit a short-lived request through its private data directory.
-    override = config.BASE / "mtu-test.json"
     boot = monitor.boot_id()
     rows = []
     owned = set()
     try:
         for mtu in candidates:
-            state_for(role, generation)
+            check()
             progress("Проверяю MTU %d через %s…" % (mtu, name))
             token = secrets.token_hex(16)
             owned.add(token)
             try:
-                config.save(override, dict(role=role, mtu=mtu, generation=generation, token=token,
+                config.save(override, dict(profile=profile, active=active, role=role, mtu=mtu,
+                                           generation=generation, token=token,
                                            boot_id=boot, deadline=time.monotonic() + 235))
             except OSError:
                 raise ValueError("Не удалось записать запрос подбора MTU. Проверьте права и место в /data.") from None
             try:
-                state = wait_candidate(role, generation, token, mtu)
+                state = wait_candidate(role, generation, token, mtu, profile=profile, active=active)
                 dns_ok = sum(safe(dns_probe, name) is True for _ in range(3))
-                state_for(role, generation)
-                rate = score(role, ip)
-                state_for(role, generation)
+                check()
+                rate = score(role, ip, profile)
+                final = check()
+                if active and (final.get("mtu_test") != token or final.get("mtu_actual", {}).get(name) != mtu):
+                    raise ValueError("Срок временного MTU истёк.")
                 rows.append(dict(mtu=mtu, mbps=rate, https_ms=state["latency"][name], udp_dns_ok=dns_ok))
             except ValueError:
                 # A switch of the active channel or a concurrent edit aborts the whole run.
-                state_for(role, generation)
+                check()
                 rows.append(dict(mtu=mtu, mbps=None))
     finally:
         if owned and config.read(override, {}).get("token") in owned:

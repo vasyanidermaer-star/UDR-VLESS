@@ -59,6 +59,9 @@ class TestHTTPS(unittest.TestCase):
                                          "main": {"host": "vpn.test", "uuid": "hidden"}})
         self.configure = Mock()
         self.panel = web._Panel("127.0.0.1", 0, self.dir, self.status, self.configure)
+        # Run the same allowlisted network worker in-process with mocked I/O.
+        self.panel.network = lambda action, fields, progress=lambda m: None: web.tool_control.execute(
+            action, fields, progress, self.dir)
         thread = threading.Thread(target=self.panel.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         self.addCleanup(self.panel.server_close)
@@ -865,7 +868,7 @@ class TestHTTPS(unittest.TestCase):
         sample = {"ok": False, "http": 200, "received": 2000000, "seconds": 12,
                   "first_byte_seconds": 1.1, "error": "timeout"}
         report = {"ok": False, "bytes": 3145728, "profiles": {"1": {"backup": [sample]}}}
-        with patch("vless.web.bulkcheck.run", return_value=report) as run:
+        with patch("vless.tool_control.bulkcheck.run", return_value=report) as run:
             self.assertEqual(self.call("/api/tools/start", {"kind": "bulk"})[0], 202)
             self.assertTrue(self.panel.updating.acquire(timeout=3))
             self.panel.updating.release()
@@ -875,6 +878,50 @@ class TestHTTPS(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["result"], report)
             run.assert_called_once_with(mib=3, samples=1, timeout=12)
+
+    def test_profile_tools_reject_wrong_slot_and_record_actual_role(self):
+        self.headers["X-CSRF"] = self.login()
+
+        def run(fields):
+            self.assertEqual(self.call("/api/tools/start", fields)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            code, body = self.call("/api/tools/job")
+            self.assertEqual(code, 200)
+            result = json.loads(body)
+            self.assertEqual((result["profile"], result["role"]), ("1", "extra1"))
+            return result
+
+        for kind in ("mtu", "diagnose", "speed", "ping", "translate"):
+            fields = {"role": "extra1", "kind": kind, "profile": "1"}
+            for invalid in (dict(fields, profile="9"), dict(fields, profile=1),
+                            dict(fields, role="wan"), dict(fields, url="https://invalid")):
+                self.assertEqual(self.call("/api/tools/start", invalid)[0], 400)
+        with patch("vless.probes.translate", return_value={"ok": True}) as page:
+            self.assertTrue(run(fields)["ok"])
+            page.assert_called_once_with("extra1", "1")
+        with patch("vless.probes.ping", return_value={"ok": False}) as probe:
+            self.assertFalse(run(dict(fields, kind="ping"))["ok"])
+            probe.assert_called_once_with("extra1", "1")
+        with patch("vless.web.diagnostics.tune", return_value={"original": 1380}) as tune:
+            self.assertTrue(run(dict(fields, kind="mtu", confirm=True))["ok"])
+            self.assertEqual(tune.call_args.kwargs, {"profile": "1"})
+        sample = {"target_ip": "192.0.2.1", "samples": [{"mbps": 50}], "upload_mbps": 8}
+        with patch("vless.web.diagnostics.speed_context", return_value=("private", 1350, 10)) as ctx, \
+                patch("vless.web.diagnostics.speed", side_effect=lambda *a: sample.copy()) as speed, \
+                patch("vless.web.reports.record_speed") as history:
+            first = run(dict(fields, kind="speed", mode="bbr"))
+            self.assertTrue(first["ok"])
+            self.assertNotIn("private", json.dumps(first))
+            self.assertNotIn("comparison", first["result"])
+            self.assertEqual(first["result"]["mtu"], 1350)
+            speed.assert_called_once_with("extra1", 4, 16, "1")
+            self.assertEqual(history.call_args.args[:2], ("1", "extra1"))
+            second = run(dict(fields, kind="speed", mode="cubic"))
+            self.assertEqual(set(second["result"]["comparison"]), {"bbr", "cubic"})
+            ctx.side_effect = [("private", 1350, 10), ("private", 1350, 12)]
+            self.assertFalse(run(dict(fields, kind="speed"))["ok"])
+            self.assertEqual(history.call_count, 2)
 
     def test_trace_job_requires_session_csrf_and_fixed_parameters(self):
         data = {"kind": "trace", "profile": "1", "role": "backup"}
@@ -910,7 +957,8 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call(path, dict(fields, confirm=True, password="invalid"))[0], 403)
         enter, finish = threading.Event(), threading.Event()
 
-        def run(data, base, progress):
+        def run(data, base, progress, *, verify):
+            self.assertEqual(verify, self.panel.verify_vps)
             self.assertNotIn("password", data)
             self.assertEqual(data["ssh_password"], secret)
             progress("Проверка")
@@ -977,7 +1025,8 @@ class TestHTTPS(unittest.TestCase):
         self.headers["X-CSRF"] = self.login()
         entered, finish = threading.Event(), threading.Event()
 
-        def delayed(data, directory, progress):
+        def delayed(data, directory, progress, *, verify):
+            self.assertEqual(verify, self.panel.verify_vps)
             progress("Подключение")
             entered.set()
             finish.wait(5)

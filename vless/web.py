@@ -1,6 +1,5 @@
 """Небольшая локальная HTTPS-панель для двух туннелей UDR-VLESS."""
 
-import hashlib
 import hmac
 import ipaddress
 import json
@@ -11,7 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import chain, vps, config, diagnostics, bench, bulkcheck, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
+from . import chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
@@ -266,7 +265,9 @@ class _Handler(BaseHTTPRequestHandler):
                 used = {row["rail"] for row in current.values()} | {primary_rail}
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
-                return self.reply(200, server.tool_job.copy())
+                targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail") if k in row}
+                           for slot, row in profiles.status(server.directory).items() if row["enabled"]}
+                return self.reply(200, dict(server.tool_job, targets=targets))
             if post and not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), csrf.encode()):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
@@ -593,9 +594,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"message": message if isinstance(message, str) else "Настройки сохранены."})
             if post and self.path == "/api/tools/start":
                 kind, role = data.get("kind"), data.get("role")
-                profile = data.get("profile")
+                profile = data.get("profile", "primary")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
-                if kind == "trace":
+                if kind in ("trace", "translate", "ping"):
                     valid = (set(data) == {"kind", "profile", "role"} and role in chain.ROLES
                              and profile in ("primary", *profiles.IDS))
                 elif kind == "bulk":
@@ -605,12 +606,13 @@ class _Handler(BaseHTTPRequestHandler):
                              and type(streams) is int and streams in bench.STREAMS
                              and type(mib) is int and mib in bench.SIZES and mode in ("", "bbr", "cubic")
                              and (kind != "mtu" or data.get("confirm") is True)
-                             and set(data) <= {"kind", "role", "streams", "mib", "mode", "confirm"})
+                             and profile in chain.SLOTS
+                             and set(data) <= {"kind", "role", "profile", "streams", "mib", "mode", "confirm"})
                 if not valid:
                     return self.reply(400, {"error": "Неверные параметры теста или нет подтверждения."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
-                server.tool_job = dict(running=True, ok=None, kind=kind, role=role, message="Запускаю тест…")
+                server.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message="Запускаю тест…")
                 try:
                     threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile),
                                      daemon=True).start()
@@ -718,10 +720,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not server.updating.acquire(blocking=False):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
         try:
-            if action == "set":
-                subscriptions.set_source(data["name"], data["url"], data["path"], directory)
-            elif action == "refresh":
-                subscriptions.refresh(data["name"], directory)
+            if action in ("set", "refresh"):
+                server.network("subscription-" + action, data)
             elif action == "remove":
                 subscriptions.remove(data["name"], directory)
             elif action == "unfollow":
@@ -741,34 +741,37 @@ class _Handler(BaseHTTPRequestHandler):
 class _Panel(ThreadingHTTPServer):
     def run_tool(self, kind, role, streams, mib, mode, profile):
         def progress(message):
-            self.tool_job = dict(running=True, ok=None, kind=kind, role=role, message=message)
+            self.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message=message)
+        def measure(**options):
+            fields = {} if kind == "bulk" else dict(role=role, profile=profile, **options)
+            return self.network(kind, fields, progress)
+
         try:
             if kind == "diagnose":
                 progress("Проверяю HTTPS, DNS через UDP и внешний IPv4…")
-                result = diagnostics.diagnose(role)
+                result = measure()
+            elif kind in ("translate", "ping"):
+                progress("Трижды загружаю HTML Google Переводчика…" if kind == "translate" else
+                         "Трижды проверяю задержку HTTPS…")
+                result = measure()
             elif kind == "bulk":
                 progress("Проверяю полную загрузку через каналы всех включённых профилей…")
-                result = bulkcheck.run(mib=3, samples=1, timeout=12)
+                result = measure()
             elif kind == "trace":
                 progress("Выполняю TCP-трассировку по WAN…")
                 result = routecheck.request_trace(profile, role, directory=self.directory)
             elif kind == "speed":
                 progress("Замер загрузки и отдачи через выбранный TUN…")
-                cfg = config.read(self.directory / "config.json")
-                fingerprint = hashlib.sha256(cfg[role].encode()).hexdigest()
-                mtu = config.mtu_for(cfg, role)
-                actual = self.status().get(role, {}).get("mtu_actual")
-                if actual != mtu:
-                    raise ValueError("Дождитесь применения сохранённого MTU перед замером.")
-                result = diagnostics.speed(role, streams, mib)
-                if self.status().get(role, {}).get("mtu_actual") != mtu:
-                    raise ValueError("MTU изменился во время замера.")
-                reports.record_speed("primary", role, result, self.directory)
+                fingerprint, mtu, generation = diagnostics.speed_context(role, profile)
+                result = measure(streams=streams, mib=mib)
+                if diagnostics.speed_context(role, profile) != (fingerprint, mtu, generation):
+                    raise ValueError("Конфигурация изменилась во время замера.")
+                reports.record_speed(profile, role, result, self.directory)
                 result["mtu"] = mtu
                 result["mode"] = mode
                 if mode:
                     # Only compare the same endpoint, MTU, size, number of streams and test IP.
-                    key = (role, fingerprint, mtu, streams, mib, result["target_ip"])
+                    key = (profile, role, fingerprint, mtu, streams, mib, result["target_ip"])
                     pair = self.speed_runs.setdefault(key, {})
                     pair[mode] = result.copy()
                     if len(self.speed_runs) > 24:
@@ -778,23 +781,30 @@ class _Panel(ThreadingHTTPServer):
                                                     "upload_mbps": row["upload_mbps"]}
                                                 for m, row in pair.items()}
             else:
-                result = diagnostics.tune(role, progress)
+                result = measure(confirm=True)
             ok, message = True, "Тест завершён."
-            if kind == "bulk" and not result["ok"]:
-                ok, message = False, "Часть загрузок завершилась с ошибкой."
+            if kind == "diagnose" and (result["https_ms"] is None or not result["udp_dns"] or not result["external_ip"]):
+                ok, message = False, "Не все сетевые проверки прошли."
+            elif kind in ("bulk", "translate", "ping") and not result["ok"]:
+                ok, message = False, "Не все запросы завершились успешно."
             elif kind == "trace":
                 ok = result["reached"]
                 if not ok:
                     message = "Трассировка завершилась без подтверждения адреса назначения."
-            self.tool_job = dict(running=False, ok=ok, kind=kind, role=role,
+            self.tool_job = dict(running=False, ok=ok, kind=kind, role=role, profile=profile,
                                  message=message, result=result)
         except ValueError as exc:
-            self.tool_job = dict(running=False, ok=False, kind=kind, role=role, message=str(exc))
+            self.tool_job = dict(running=False, ok=False, kind=kind, role=role, profile=profile, message=str(exc))
         except Exception:
-            self.tool_job = dict(running=False, ok=False, kind=kind, role=role,
+            self.tool_job = dict(running=False, ok=False, kind=kind, role=role, profile=profile,
                                  message="Ошибка теста. Проверьте доступность TUN и настройки.")
         finally:
             self.updating.release()
+
+    def verify_vps(self, directory, link, wan):
+        if directory != self.directory:
+            raise ValueError("Неверный каталог проверки.")
+        return self.network("verify-vps", dict(link=link, wan=wan))["ms"]
 
     def maintain(self, data):
         from . import fleet
@@ -806,7 +816,7 @@ class _Panel(ThreadingHTTPServer):
         message = "Проверьте незавершённое обслуживание VPS."
         operation = data["operation"]
         try:
-            result = fleet.run(data, self.directory, progress=progress)
+            result = fleet.run(data, self.directory, progress=progress, verify=self.verify_vps)
             message = ("Изменения применены." if result["applied"] else "Восстановлены прежние данные.")
             message += " Затронуто профилей " + str(result["profiles"]) + "."
             success = True
@@ -826,7 +836,7 @@ class _Panel(ThreadingHTTPServer):
         def progress(message):
             self.job = dict(running=True, ok=None, message=message)
         try:
-            vps.provision(data, self.directory, progress)
+            vps.provision(data, self.directory, progress, verify=self.verify_vps)
         except ValueError as exc:
             self.job = dict(running=False, ok=False, message=str(exc))
         except Exception:
@@ -846,6 +856,7 @@ class _Panel(ThreadingHTTPServer):
         self.job = dict(running=False, ok=None, message="")
         self.tool_job = dict(running=False, ok=None, message="")
         self.speed_runs = {}
+        self.network = tool_control.request
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
         self.workers = threading.BoundedSemaphore(12)

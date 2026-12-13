@@ -183,7 +183,12 @@ class _Handler(StreamRequestHandler):
 
 
 def serve(stop, runtime=config.RUN):
-    path = runtime / SOCKET
+    serve_local(stop, runtime, SOCKET, _Handler)
+
+
+def serve_local(stop, runtime, filename, handler):
+    """Single-consumer private socket. Never replace a foreign file or live server."""
+    path = runtime / filename
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
@@ -199,7 +204,7 @@ def serve(stop, runtime=config.RUN):
                 path.unlink()
             else:
                 return
-    with UnixStreamServer(str(path), _Handler) as server:
+    with UnixStreamServer(str(path), handler) as server:
         try:
             path.chmod(0o600)
             server.timeout = .2

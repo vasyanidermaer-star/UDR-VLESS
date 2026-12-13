@@ -1,0 +1,205 @@
+import fcntl
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from vless import bench, chain, config, diagnostics, inspection, monitor, probes, profiles
+
+
+class ToolScope(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for obj, name in ((config, "BASE"), (config, "RUN"), (monitor, "BASE")):
+            update = patch.object(obj, name, self.root)
+            update.start()
+            self.addCleanup(update.stop)
+        self.cfg = dict(enabled=True, main="a", backup="b", mtu=1400,
+                        standbys=[dict(link="private-link", ip="192.0.2.1", mtu=1350)])
+        self.registry = self.root / profiles.REGISTRY
+        config.save(self.registry, {"1": self.cfg, "2": self.cfg, "3": dict(self.cfg, enabled=False)})
+        self.generation = self.registry.stat().st_mtime_ns
+        self.path = self.root / "profile-1" / "state.json"
+        self.path.parent.mkdir()
+        self.state = dict(generation=self.generation, stamp=time.monotonic(), active="vlr1m",
+                          latency={"vlr1m": 10, "vlr1b": 12, "vlr1e1": 15}, pbr_ok=True,
+                          mtu_actual={"vlr1m": 1400, "vlr1b": 1400, "vlr1e1": 1350})
+        config.save(self.path, self.state)
+
+    def test_scoped_name_profile_and_actual_mtu(self):
+        self.assertEqual(probes.selected("active", "1"), ("main", "vlr1m"))
+        self.assertEqual(diagnostics.speed_context("extra1", "1"),
+                         (chain.revision(self.cfg), 1350, self.generation))
+        for role, slot in (("blah", "1"), ("extra2", "1"), ("main", "3"), ("main", "../")):
+            with self.assertRaises(ValueError):
+                diagnostics.speed_context(role, slot)
+        for field in (dict(mtu_test="1"), dict(generation=0), dict(stamp=-1000), dict(mtu_actual={})):
+            config.save(self.path, dict(self.state, **field))
+            with self.assertRaises(ValueError):
+                diagnostics.speed_context("extra1", "1")
+
+    def test_mtu_blocked_on_missing_path_or_active_change(self):
+        for field in (dict(pbr_ok=False), dict(active="vlr1e1"), dict(active="vlr1b"),
+                      dict(active="vlmain"), dict(latency={}), dict(active=None)):
+            config.save(self.path, dict(self.state, **field))
+            with self.assertRaises(ValueError):
+                diagnostics.state_for("extra1", self.generation, "1", active="vlr1m")
+        with self.assertRaises(ValueError):
+            probes.selected("active", "1")
+
+    def test_scoped_override_and_abort_on_failover(self):
+        original = self.registry.read_bytes()
+        guard = self.root / "mtu-test.json"
+        config.save(guard, {"token": "untouched"})
+        request = monitor.mtu_request(self.root, "1")
+        verified = []
+
+        def accept(role, generation, token, mtu, **parameters):
+            self.assertEqual(parameters, dict(active="vlr1m", profile="1"))
+            self.assertEqual(config.read(request)["token"], token)
+            test, marker = monitor.transient_config(self.cfg, generation, "vlr1m", "1")
+            self.assertEqual((chain.mtu_for(test, role), marker), (mtu, token))
+            for active, slot in (("vlr1e1", "1"), ("vlr1b", "1"), ("vlr2m", "2"), ("vlmain", "primary")):
+                self.assertEqual(monitor.transient_config(self.cfg, generation, active, slot), (self.cfg, None))
+            verified.append(mtu)
+            row = dict(self.state, mtu_test=token, mtu_actual={"vlr1e1": mtu})
+            if len(verified) > 1:
+                row["active"] = "vlr1b"
+            config.save(self.path, row)
+            return row
+
+        with patch.object(config, "resolve", return_value="192.0.2.1"), \
+                patch.object(diagnostics, "wait_candidate", side_effect=accept), \
+                patch.object(diagnostics, "dns_probe", return_value=True), \
+                patch.object(diagnostics, "score", return_value=42) as measure:
+            with self.assertRaises(ValueError):
+                diagnostics.tune("extra1", profile="1")
+            measure.assert_called_once_with("extra1", "192.0.2.1", "1")
+        self.assertEqual(verified, [1350, 1280])
+        self.assertEqual(guard.read_text().count("untouched"), 1)
+        self.assertFalse(request.exists())
+        self.assertEqual(original, self.registry.read_bytes())
+
+    def test_prevent_same_slot_trial_and_upgrade_races(self):
+        for filename in ("mtu-test-1.lock", "install.lock"):
+            with (self.root / filename).open("a") as lock, patch.object(config, "resolve") as resolve:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with self.assertRaises(ValueError):
+                    diagnostics.tune("backup", profile="1")
+                resolve.assert_not_called()
+
+    def test_same_profile_download_upload_and_target(self):
+        with patch.object(bench, "snapshot", return_value=((1, 2, 3), 0)) as snap, \
+                patch.object(bench, "run", return_value={"target_ip": "192.0.2.2"}) as run, \
+                patch.object(diagnostics, "upload", return_value=5) as upload:
+            result = diagnostics.speed("extra1", 2, 32, "1")
+        run.assert_called_once_with("extra1", 2, 32, profile="1")
+        upload.assert_called_once_with("vlr1e1", "192.0.2.2", 16)
+        self.assertTrue(all(call.args == ("vlr1e1",) for call in snap.call_args_list))
+        self.assertEqual(result["upload_mbps"], 5)
+
+    def test_ping_reports_https_failures_and_never_switches(self):
+        with patch.object(bench, "snapshot", return_value=((1, 2, 3), 0)), \
+                patch.object(monitor, "probe", side_effect=[120, None, 100]) as probe:
+            value = probes.ping("extra1", "1")
+            self.assertTrue(all(call.args == ("vlr1e1",) for call in probe.call_args_list))
+        self.assertEqual((value["ok"], value["received"], value["median_ms"], value["failed_pct"]),
+                         (False, 2, 110, 33.3))
+        for n in (False, 0, 11):
+            with self.assertRaises(ValueError):
+                probes.ping("main", "1", n)
+
+    def test_wan_requires_route_and_explicit_choice(self):
+        with patch.object(probes.pbr, "_validate", return_value={"wan": "eth3"}), \
+                patch.object(probes.wantrace, "_route_uses_wan", side_effect=[False, True]) as check, \
+                patch.object(probes, "_icmp", side_effect=FileNotFoundError), \
+                patch.object(probes, "_tcp", return_value=8) as tcp:
+            with self.assertRaises(ValueError):
+                probes.ping("wan", "1", 1)
+            tcp.assert_not_called()
+            self.assertEqual(probes.ping("wan", "1", 1)["method"], "tcp_connect")
+            tcp.assert_called_once_with("eth3")
+            check.assert_called_with("1.1.1.1", "eth3")
+            with self.assertRaises(ValueError):
+                probes.ping("wan", "3", 1)
+
+    def test_wan_keeps_icmp_samples_separate_from_tcp(self):
+        reply = SimpleNamespace(returncode=0, stdout=b"64 bytes from 1.1.1.1: icmp_seq=1 ttl=50 time=13.7 ms")
+        missed = SimpleNamespace(returncode=1, stdout=b"100% packet loss, time 0ms")
+        with patch.object(probes.pbr, "_validate", return_value={"wan": "eth3"}), \
+                patch.object(probes.wantrace, "_route_uses_wan", return_value=True), \
+                patch.object(probes.subprocess, "run", side_effect=[reply, missed, reply]) as run, \
+                patch.object(probes, "_tcp") as tcp:
+            result = probes.ping("wan", "1", 3)
+            self.assertEqual(result["method"], "icmp")
+            self.assertEqual(result["samples_ms"], [13.7, None, 13.7])
+            self.assertFalse(result["ok"])
+            self.assertEqual(run.call_args.args[0][-1], "1.1.1.1")
+            tcp.assert_not_called()
+
+    def test_ip_is_explicit_and_checks_identity(self):
+        with patch.object(bench, "snapshot", return_value=((1, 2, 3), 0)) as snap, \
+                patch.object(diagnostics, "external_ip", return_value="192.0.2.12"):
+            self.assertEqual(probes.ip("backup", "1")["external_ip"], "192.0.x.x")
+            self.assertEqual(probes.ip("backup", "1", True)["external_ip"], "192.0.2.12")
+            snap.side_effect = [((1,), 0), ((2,), 0)]
+            with self.assertRaises(ValueError):
+                probes.ip("backup", "1")
+
+    def test_translate_pins_dns_and_excludes_redirects_and_failures(self):
+        good = SimpleNamespace(returncode=0, stdout=b"200 0.1 0.3 0.4 1.2 3200 2")
+        redirect = SimpleNamespace(returncode=0, stdout=b"302 0.1 0.3 0.4 1.2 300 2")
+        bad = SimpleNamespace(returncode=0, stdout=b"200 0.1 0.3 0.4 nan 300 2")
+        with patch.object(bench, "snapshot", return_value=((1, 2, 3), 0)), \
+                patch.object(config, "resolve", return_value="8.8.8.8") as resolve, \
+                patch.object(probes.subprocess, "run", side_effect=[good, redirect, bad]) as run:
+            value = probes.translate("extra1", "1")
+        resolve.assert_called_once_with(probes.SITE)
+        self.assertEqual((value["received"], value["ok"], value["median"]["total_ms"]), (1, False, 1200))
+        self.assertEqual(value["samples"][-1]["error"], "invalid_result")
+        for call in run.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[args.index("--interface") + 1], "if!vlr1e1")
+            self.assertIn("translate.google.com:443:8.8.8.8", args)
+            self.assertEqual(args[-1], "https://translate.google.com/")
+            self.assertFalse(any(flag in args for flag in ("-L", "-k", "--location", "--insecure")))
+
+    def test_translate_fails_on_local_resolution_or_replaced_process(self):
+        with patch.object(bench, "snapshot", side_effect=[((1,), 0), ((1,), 0), ((2,), 0)]), \
+                patch.object(config, "resolve", side_effect=["127.0.0.1", "1.1.1.1"]), \
+                patch.object(probes, "_page", return_value={}) as page:
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    probes.translate("main", "1", 1)
+            page.assert_called_once_with("vlr1m", "1.1.1.1")
+
+    def test_full_report_hides_external_address_and_checks_process(self):
+        with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)) as snap, \
+                patch.object(monitor, "probe_result", return_value=(321, ["tls_handshake", "secret"])), \
+                patch.object(diagnostics, "external_ip", return_value="192.0.2.5"), \
+                patch.object(diagnostics, "dns_probe", return_value=True):
+            result = inspection._live(("1", "extra1"))
+            self.assertEqual(result, dict(https_ms=321, mtu_ok=True, udp_dns=True,
+                                          failed_stages=["tls_handshake"], external_ip=True))
+            self.assertNotIn("192.0.", json.dumps(result))
+            snap.side_effect = [((1, 2, self.generation), 0), ((1, 3, self.generation), 0)]
+            self.assertEqual(inspection._live(("1", "extra1")), {"error": "channel_state"})
+
+    def test_full_checks_only_enabled_channels_and_reports_action(self):
+        sample = dict(https_ms=10, udp_dns=False, external_ip=True, mtu_ok=False)
+        profile = dict(enabled=True, active="main", diagnosis={"causes": [], "channels": {"extra1": {}}})
+        report = dict(ok=True, system_issues=[], profiles={"1": profile, "2": dict(profile, enabled=False, diagnosis={"causes": [], "channels": {"main": {}}})})
+        with patch.object(inspection.selftest, "report", return_value=report), \
+                patch.object(inspection, "system", return_value={"panel": True, "clock": None}), \
+                patch.object(inspection, "_live", return_value=sample) as live:
+            result = inspection.inspect(True)
+            live.assert_called_once_with(("1", "extra1"))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["first"]["command"], "udr-vless probe extra1 --profile 1")
+            result["system_issues"] = ["service"]
+            self.assertEqual(next(inspection.issues(result))["code"], "service")
