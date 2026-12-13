@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
-from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, wan as emergency
+from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, wan as emergency
 from vless.config import BASE, read, save
 
 
@@ -279,6 +279,7 @@ def _install_route(route, old, changing):
             dns.cleanup()
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(old)
+            ipv6.cleanup(BASE, "primary", old)
             pbr.cleanup(old)
         return config.update(route=route, expected=old)
     except (Exception, KeyboardInterrupt):
@@ -382,6 +383,11 @@ def main():
         sub.add_parser(name)
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
+    v6 = sub.add_parser("ipv6", help="Проверить IPv6, выбрать маршрут через VLESS или блокировку")
+    v6cmd = v6.add_subparsers(dest="action", required=True)
+    v6cmd.add_parser("status")
+    for mode in ("route", "block"):
+        v6cmd.add_parser(mode).add_argument("--profile", choices=("primary", *profiles.IDS), required=True)
     failopen = sub.add_parser("wan-fallback", help="Явно разрешить или запретить аварийный прямой выход")
     fallback = failopen.add_subparsers(dest="action", required=True)
     fallback.add_parser("status")
@@ -654,6 +660,11 @@ def dispatch(args):
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "ipv6":
+        if args.action != "status":
+            entry = versions.current(BASE, args.profile)
+            ipv6.configure(dict(profile=args.profile, current=ipv6.revision(entry), mode=args.action))
+        print(json.dumps(ipv6.inspect(), indent=2))
     elif args.cmd == "wan-fallback":
         if args.action != "status":
             entry = versions.current(BASE, args.profile)
@@ -973,10 +984,12 @@ def dispatch(args):
             cfg = read(BASE / "config.json")
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(cfg)
+            ipv6.cleanup(BASE, "primary", cfg)
             pbr.cleanup(cfg)
         for profile_id, entry in profiles.read_registry(BASE).items():
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(entry)
+            ipv6.cleanup(BASE, profile_id, entry)
             pbr.cleanup(entry, profiles.layout(profile_id)[0])
     elif args.cmd == "certificate":
         selected = certificates.read() if args.mode == "status" else certificates.choice(args.mode, args.hostname)

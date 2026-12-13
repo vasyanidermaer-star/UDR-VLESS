@@ -172,6 +172,9 @@ def remove(profile, *, rail=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
         route = _entry(registry, profile, rail)
+        if not route["enabled"]:
+            from . import ipv6
+            ipv6.cleanup(base, profile, route)
         if route["enabled"] or pbr.rail_in_use(route):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
         from . import wan

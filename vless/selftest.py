@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import time
 
-from . import config, pbr, profiles, wan
+from . import config, pbr, profiles, wan, ipv6
 
 
 def command(*args):
@@ -51,7 +51,9 @@ CAUSES = {
     "effective_route": "ядро не подтвердило ожидаемый маршрут для метки профиля",
     "blackhole": "нет ожидаемого блокирующего маршрута",
     "guard_ipv4": "не подтверждена блокировка IPv4",
-    "guard_ipv6": "правила блокировки IPv6 отличаются от ожидаемых",
+    "guard_ipv6": "правила защиты IPv6 отличаются от ожидаемых",
+    "ipv6_route": "ядро не подтвердило маршрут IPv6 через активный TUN",
+    "ipv6_probe": "для IPv6 ещё нет успешной проверки HTTPS",
     "forward_ipv4": "правила IPv4 FORWARD отличаются от ожидаемых",
     "tcp_mss": "правила TCP MSS отличаются от ожидаемых",
     "masquerade": "правила NAT отличаются от ожидаемых",
@@ -74,10 +76,10 @@ def _firewall_snapshot():
     return snapshot
 
 
-def _firewall_checks(cfg, active, names, snapshot):
+def _firewall_checks(cfg, active, names, snapshot, *, active6=None):
     result = {"guard_ipv4": False}
     tag = pbr.firewall_tag(cfg)
-    for tool, table, chain, specs in pbr.firewall_rules(cfg, active, names):
+    for tool, table, chain, specs in pbr.firewall_rules(cfg, active, names, active6=active6):
         key = (tool, table, chain)
         expected = [(label, pbr.normalize_rule(spec.split())) for label, spec in specs]
         found, head = [], True
@@ -181,7 +183,17 @@ def _route(cfg, names, state, enabled, generation, snapshot):
         except (RuntimeError, ValueError):
             result["effective_route"] = False
     result["duplicates"] = duplicate_rules(route, snapshot)
-    result.update(_firewall_checks(route, path, names, snapshot))
+    status6 = state.get("ipv6") or {}
+    active6 = active if fresh and active in names and cfg.get("ipv6") == "route" and status6.get("active") == active else None
+    result.update(_firewall_checks(route, path, names, snapshot, active6=active6))
+    result["ipv6"] = {"mode": cfg.get("ipv6", "block"), "active": False}
+    if cfg.get("ipv6") == "route" and enabled and active in names:
+        if active6:
+            result["ipv6"]["active"] = ipv6.effective(route, active6)
+            if not result["ipv6"]["active"]:
+                result["issues"].append("ipv6_route")
+        else:
+            result["issues"].append("ipv6_probe")
     if emergency:
         result["issues"].append("emergency_wan")
     elif enabled and not result["active"]:

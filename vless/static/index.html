@@ -99,6 +99,23 @@
         <div id="session-list"></div>
         <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
       </details>
+      <details class="box tuning" id="ipv6-panel">
+        <summary>IPv6 через VLESS и проверка маршрутов</summary>
+        <p>По умолчанию профиль блокирует IPv6 с меткой UniFi. Режим VLESS откроет его только после проверки HTTPS через активный туннель. Для адресов без метки продолжает действовать политика UniFi.</p>
+        <div class="tuning-grid">
+          <label>Профиль<select id="ipv6-profile"></select></label>
+          <label>Пароль администратора<input id="ipv6-password" type="password" maxlength="256" autocomplete="current-password"></label>
+        </div>
+        <p id="ipv6-state"></p>
+        <p id="ipv6-path"></p>
+        <p id="ipv6-warning" role="status"></p>
+        <div class="row actions">
+          <button type="button" class="quiet" id="ipv6-refresh">Сверить маршруты</button>
+          <button type="button" id="ipv6-route" disabled>Через VLESS</button>
+          <button type="button" class="quiet" id="ipv6-block" disabled>Блокировать</button>
+        </div>
+        <p id="ipv6-result" role="status"></p>
+      </details>
       <details class="box tuning" id="wan-panel">
         <summary>Аварийный выход через WAN</summary>
         <p>По умолчанию профиль блокирует трафик при отказе обоих каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>

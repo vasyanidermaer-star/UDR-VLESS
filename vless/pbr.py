@@ -35,6 +35,9 @@ def _run(*cmd):
         if (cmd[:6] == ("ip", "-4", "-N", "route", "show", "table")
                 and "FIB table does not exist" in proc.stderr):
             return ""
+        if (cmd[:7] == ("ip", "-j", "-6", "-N", "route", "show", "table")
+                and "FIB table does not exist" in proc.stderr):
+            return "[]"
         raise RuntimeError("%s: %s" % (" ".join(cmd), proc.stderr.strip()[:200] or proc.returncode))
     return proc.stdout
 
@@ -194,7 +197,16 @@ def lease_name(cfg):
     return "uvw_" + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
 
 
-def firewall_rules(cfg, active, tunnels=TUNNELS):
+def forward6(cfg, active=None):
+    marked = "-m mark --mark " + cfg["mark"]
+    rules = []
+    if active:
+        rules = [("out6" + active, "-o %s %s -j ACCEPT" % (active, marked)),
+                 ("in6" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active)]
+    return rules + [("block6", marked + " -j DROP")]
+
+
+def firewall_rules(cfg, active, tunnels=TUNNELS, *, active6=None):
     mark = cfg["mark"]
     marked = "-m mark --mark " + mark
     forward = []
@@ -223,15 +235,15 @@ def firewall_rules(cfg, active, tunnels=TUNNELS):
                         "-j TCPMSS --clamp-mss-to-pmtu" % (direction, dev)))
     return [
         ("iptables", "filter", "FORWARD", forward),
-        ("ip6tables", "filter", "FORWARD", [("block6", marked + " -j DROP")]),
+        ("ip6tables", "filter", "FORWARD", forward6(cfg, active6 if active6 == active else None)),
         ("iptables", "mangle", "FORWARD", mss),
         ("iptables", "nat", "POSTROUTING", nat),
     ]
 
 
-def _firewall(cfg, active, remove=False, tunnels=TUNNELS):
+def _firewall(cfg, active, remove=False, tunnels=TUNNELS, *, active6=None):
     tag = firewall_tag(cfg)
-    chains = firewall_rules(cfg, active, tunnels)
+    chains = firewall_rules(cfg, active, tunnels, active6=active6)
     for cmd, table, chain, rules in (reversed(chains) if remove else chains):
         _sync_chain(cmd, table, chain, tag, [] if remove else rules)
 
@@ -298,7 +310,7 @@ def _routes(cfg, active, remove=False, tunnels=TUNNELS, check_only=False, gatewa
         change("del", None)
 
 
-def reconcile(cfg, active, tunnels=TUNNELS):
+def reconcile(cfg, active, tunnels=TUNNELS, *, active6=None):
     """Вызывать до запуска (None), после каждой проверки и при остановке (None)."""
     cfg = _validate(cfg)
     if active is not None and active not in tunnels:
@@ -310,7 +322,7 @@ def reconcile(cfg, active, tunnels=TUNNELS):
         # Не пишем маршруты в таблицу, которую UniFi мог отдать другому профилю.
         _firewall(cfg, None, tunnels=tunnels)
         raise
-    _firewall(cfg, active, tunnels=tunnels)
+    _firewall(cfg, active, tunnels=tunnels, active6=active6)
     _routes(cfg, active, tunnels=tunnels)
 
 

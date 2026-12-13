@@ -8,6 +8,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import events, restart, pbr, wan, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import events, restart, pbr, wan, ipv6, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
 from .config import BASE, RUN, NAMES, TUN_IP, read, save, render, resolve, settings, mtu_for, preference, latency_limit, loss_limit
 
 MAIN, BACKUP = NAMES
@@ -144,7 +145,7 @@ def repair_token(runtime):
     return None
 
 
-def apply_route(cfg, policy, latency):
+def apply_route(cfg, policy, latency, *, active6=None):
     """Confirm the real FIB before publishing a switch. Never try an untested alternative."""
     wanted = policy.active
     candidates = [wanted]
@@ -153,7 +154,10 @@ def apply_route(cfg, policy, latency):
     problem = None
     for name in candidates:
         try:
-            pbr.reconcile(cfg, name, policy.names)
+            if active6 and active6 == name:
+                pbr.reconcile(cfg, name, policy.names, active6=active6)
+            else:
+                pbr.reconcile(cfg, name, policy.names)
             if name and not pbr.effective_route(cfg, name):
                 raise RuntimeError("Ядро не подтвердило маршрут через " + name)
         except RuntimeError as exc:
@@ -188,10 +192,17 @@ class _ProbeError(OSError):
         self.stage = stage
 
 
-def https_status(name, url, timeout=2):
-    """Check a literal IPv4 destination on this TUN only. No proxy, DNS or redirects."""
+def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None):
+    """Check a literal destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
-    ip = str(ipaddress.IPv4Address(target.hostname))
+    if source6:
+        ip = str(ipaddress.IPv6Address(target.hostname))
+        if (ipaddress.IPv6Address(source6) not in ipv6.SOURCES or
+                (ip, server6) not in ((ipv6.TARGET, "one.one.one.one"), ("2001:4860:4860::8888", "dns.google"))):
+            raise ValueError("Недопустимый адрес проверки IPv6.")
+        label = server6
+    else:
+        ip = label = str(ipaddress.IPv4Address(target.hostname))
     if (name not in NAMES and not re.fullmatch(r"vlr[1-8][mb]", name)
             or target.scheme != "https" or target.port is not None):
         raise ValueError("Проверьте интерфейс и адрес проверки.")
@@ -203,17 +214,21 @@ def https_status(name, url, timeout=2):
             raise TimeoutError("HTTPS timeout")
         return left
 
-    request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", ip)).encode("ascii")
+    request = ("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target.path or "/", label)).encode("ascii")
     stage = "tun_socket"
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with socket.socket(socket.AF_INET6 if source6 else socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+            if source6:
+                number = int(pbr._mark(mark6).split("/")[0], 16)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, number.to_bytes(4, sys.byteorder))
+                sock.bind((source6, 0))
             stage = "tcp_connect"
             sock.settimeout(remaining())
             sock.connect((ip, 443))
             stage = "tls_handshake"
             sock.settimeout(remaining())
-            with _tls().wrap_socket(sock, server_hostname=ip) as conn:
+            with _tls().wrap_socket(sock, server_hostname=label) as conn:
                 stage = "http_exchange"
                 conn.settimeout(remaining())
                 conn.sendall(request)
@@ -385,6 +400,7 @@ def run(profile=None):
     main, backup = names
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    six = ipv6.Manager(profile or "primary", runtime, base=BASE)
     workers = profiles.Workers() if primary else None
     counter = mqtt_worker = report_worker = None
     if primary:
@@ -548,7 +564,7 @@ def run(profile=None):
                     active, pbr_ok, problem = None, True, None
                     policy.reason = "emergency"
                 else:
-                    active, pbr_ok, problem = apply_route(cfg, policy, latency)
+                    active, pbr_ok, problem = apply_route(cfg, policy, latency, active6=six.previous(cfg))
                     problem = problem or wan_error
                     cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
                 if restart_role:
@@ -567,8 +583,12 @@ def run(profile=None):
                     priority_applied = True
                     if policy.reason in ("preferred", "available"):
                         policy.reason = "temporary"
+                child = tunnels[active].child if active else None
+                pid = child.pid if child and child.poll() is None else None
+                status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)
                 if primary:
-                    route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until)), active, ips, pbr_ok=pbr_ok)
+                    route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
+                                            active, ips, pbr_ok=pbr_ok)
                     dns_manager.reconcile(cfg, active, ips)
                 if cleanup_wan and not wan_until:
                     try:
@@ -599,7 +619,7 @@ def run(profile=None):
                     was_wan = bool(wan_until)
                     last_active = active
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
-                save(runtime / "state.json", {"active": active, "wan_until": wan_until, "latency": latency,
+                save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "quality": quality, "repaired": repair if pbr_ok else None,
@@ -628,6 +648,7 @@ def run(profile=None):
             if cfg:
                 try:
                     pbr.reconcile(cfg, None, names)
+                    six.close(cfg)
                     if was_wan:
                         wan.cleanup(cfg)
                 except (RuntimeError, OSError) as exc:

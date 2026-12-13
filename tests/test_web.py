@@ -400,6 +400,24 @@ class TestHTTPS(unittest.TestCase):
         with patch("vless.app_jobs.status", return_value={"current": "1.6.0-rc.30"}):
             self.assertEqual(json.loads(self.call(path)[1])["current"], "1.6.0-rc.30")
 
+    def test_ipv6_modes_are_admin_only_and_password_confirmed(self):
+        path = "/api/ipv6"
+        fields = dict(profile="primary", mode="route", current="b" * 64)
+        self.assertEqual(self.call(path)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = token
+        with patch("vless.profile_control.request", return_value={"profiles": {}}) as check:
+            self.assertEqual(json.loads(self.call(path)[1]), {"profiles": {}})
+            check.assert_called_once_with("ipv6-status", {}, timeout=15)
+            check.reset_mock()
+            self.assertEqual(self.call("/api/profiles/ipv6", fields)[0], 400)
+            self.assertEqual(self.call(path, fields)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, mode="direct"))[0], 400)
+            check.assert_not_called()
+            self.assertEqual(self.call(path, dict(fields, password=self.login_data["password"]))[0], 200)
+            check.assert_called_once_with("ipv6", fields, timeout=20)
+
     def test_router_preview_uses_admin_mailbox(self):
         path = "/api/routing/router-preview"
         self.assertEqual(self.call(path)[0], 401)
@@ -457,6 +475,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
             self.assertEqual(self.call("/api/routing/router-preview")[0], 403)
+            self.assertEqual(self.call("/api/ipv6")[0], 403)
+            self.assertEqual(self.call("/api/ipv6", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)

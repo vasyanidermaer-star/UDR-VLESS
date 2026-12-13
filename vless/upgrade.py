@@ -97,7 +97,7 @@ def backup_dir(base):
 
 def validate(base, stage):
     """Check existing config and auth without changing anything."""
-    from vless import backup_remote, backup_schedule
+    from vless import backup_remote, backup_schedule, ipv6
 
     access.records(base)
     certificates.read(base)
@@ -111,6 +111,7 @@ def validate(base, stage):
     backup_remote.settings(base)
     cfg = config.read(base / "config.json")
     pbr._validate(cfg)
+    ipv6.mode(cfg)
     config.preference(cfg)
     config.latency_limit(cfg)
     config.loss_limit(cfg)
@@ -127,6 +128,7 @@ def validate(base, stage):
     for profile, entry in registry.items():
         names, _ = profiles.layout(profile)
         pbr._validate(entry)
+        ipv6.mode(entry)
         profiles.require_available(entry, registry, profile)
         config.integer(entry.get("recover", 60), 0, 86400, "Время возврата")
         config.latency_limit(entry)

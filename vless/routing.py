@@ -23,7 +23,7 @@ SETNAME = re.compile(r"[A-Za-z0-9_.:-]{1,31}")
 TABLES = (
     ("iptables", "mangle", "PREROUTING", "UVR4P", ("UVR4P", "UVR4C", "UVR4V", "UVR4D", "UVR4E")),
     ("iptables", "filter", "FORWARD", "UVR4G", ("UVR4G", "UVR4Q", "UVR4B", "UVR4H")),
-    ("ip6tables", "mangle", "PREROUTING", "UVR6P", ("UVR6P", "UVR6D")),
+    ("ip6tables", "mangle", "PREROUTING", "UVR6P", ("UVR6P", "UVR6D", "UVR6V")),
     ("ip6tables", "filter", "FORWARD", "UVR6G", ("UVR6G", "UVR6Q")),
 )
 
@@ -405,26 +405,44 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active):
         guard["UVR4B"].insert(0, "-o %s %s -m set --match-set %s dst -j RETURN" %
                                (cfg["wan"], marked, pbr.lease_name(cfg)))
     # Independent IPv6 guard for explicit device/domain VPN selections.
-    # No IPv6 VLESS transport is claimed. Native marked IPv6 stays blocked
-    # by the existing PBR firewall; direct MAC override may clear our mark.
-    m6, g6 = {"UVR6P": [], "UVR6D": []}, {"UVR6G": [], "UVR6Q": []}
+    # Mark positive selectors only when the verified IPv6 route is up.
+    # Otherwise the independent forwarding drops below remain in force.
+    v6 = bool(active and cfg.get("_active6") == active and cfg.get("ipv6") == "route")
+    m6, g6 = {"UVR6P": [], "UVR6D": [], "UVR6V": []}, {"UVR6G": [], "UVR6Q": []}
     m6["UVR6P"].append("-m conntrack --ctdir REPLY -j RETURN")
     g6["UVR6G"].append("-m conntrack --ctdir REPLY -j RETURN")
+    # Only the configured VPN server interfaces get a guard for external
+    # unmarked IPv6. IPv4 source prefixes cannot identify an IPv6 client.
+    vpn_ifaces = sorted({dev for dev, _ in extras if re.fullmatch(r"(?:wgsrv|wgserver|tlprt)[0-9]+", dev)})
+    for iface in vpn_ifaces:
+        for net in policy.LOCAL6:
+            g6["UVR6G"].append(rule("-i " + iface + " -d " + net, "-j RETURN"))
+        g6["UVR6G"].append(rule("-i " + iface, "-j DROP"))
     g6["UVR6G"] += [rule("-i " + iface, "-g UVR6Q") for iface in sorted(bridges)]
+    if v6:
+        m6["UVR6P"].append(rule(marked.replace("--mark", "! --mark") + " " + empty.replace("--mark", "! --mark"), "-j RETURN"))
+        m6["UVR6P"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
+        m6["UVR6V"] = ["-j CONNMARK --set-xmark " + clear, "-j MARK --set-xmark " + cfg["mark"]]
     g6["UVR6Q"].append(rule(marked.replace("--mark", "! --mark") + " " + empty.replace("--mark", "! --mark"), "-j RETURN"))
     g6["UVR6Q"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
     for mac, mode in sorted(devices.items()):
         for iface in bridges:
             src = "-i %s -m mac --mac-source %s" % (iface, mac)
             if mode == "direct":
-                m6["UVR6P"].append(rule(src + " " + marked, "-g UVR6D"))
+                m6["UVR6P"].append(rule(src, "-g UVR6D"))
+            elif v6:
+                m6["UVR6P"].append(rule(src, "-g UVR6V"))
             g6["UVR6Q"].append(rule(src, "-j DROP" if mode == "vpn" else "-j RETURN"))
     if d.get("_cn_ready") and d["mode"] == "only_countries":
         g6["UVR6Q"].append(rule(_match_set(CN6), "-j DROP"))
+        if v6:
+            m6["UVR6P"] += [rule("-i " + iface + " " + _match_set(CN6), "-g UVR6V") for iface in bridges]
     if d["tunnel_domains"]:
         # IPv4 client CIDRs have no safe IPv6 equivalent. Conservatively
         # prevent these learned IPv6 destinations on LAN for all clients.
         g6["UVR6Q"].append(rule(_match_set(TUNNEL6), "-j DROP"))
+        if v6 and not d["tunnel_clients"]:
+            m6["UVR6P"] += [rule("-i " + iface + " " + _match_set(TUNNEL6), "-g UVR6V") for iface in bridges]
     m6["UVR6D"] = [rule(marked, "-j CONNMARK --set-xmark " + clear),
                    rule(marked, "-j MARK --set-xmark " + clear)]
     return (m, guard, m6, g6)

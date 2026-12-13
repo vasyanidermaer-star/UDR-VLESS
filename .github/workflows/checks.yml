@@ -50,6 +50,7 @@ jobs:
         run: |
           sudo -n python3 tests/routing_netns.py
           sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
+          sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/ipv6_netns.py
 
       - name: Full upgrades from 1.5.2, 1.5.3 and 1.6.0-rc.29 with preserved admin credentials
         run: |
