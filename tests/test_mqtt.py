@@ -58,7 +58,12 @@ class MqttTest(unittest.TestCase):
         self.assertEqual(values["p1_priority"], "auto")
         self.assertEqual(values["pprimary_active"], "backup")
         self.assertEqual(values["p1_up"], "ON")
-        self.assertEqual(len(commands), 10)
+        self.assertEqual(len(commands), 14)
+        held = commands["udrvless/udrvless/cmd/1/wgclt2/priority", "backup_until_failure"]
+        self.assertEqual(held, ("priority", dict(id="1", rail="wgclt2", role="backup", seconds=0, until_failure=True)))
+        state = snapshot()
+        state["profiles"]["1"]["temporary_priority"] = {"role": "backup", "until_failure": True}
+        self.assertEqual(mqtt.message(settings(), state)[1]["p1_priority"], "backup_until_failure")
         self.assertEqual(commands["udrvless/udrvless/cmd/1/wgclt2/priority", "backup"][1],
                          dict(id="1", rail="wgclt2", role="backup", seconds=300))
         self.assertFalse(any(action == "reboot" for action, _ in commands.values()))

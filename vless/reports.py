@@ -130,7 +130,7 @@ def observe(base, runtime):
         endpoints = {}
         for role, row in profile["channels"].items():
             name = chain.device(slot, role)
-            endpoints[role] = {"ms": row["latency_seconds"] * 1000 if row["up"] else None,
+            endpoints[role] = {"ms": row["latency_seconds"] * 1000 if row["up"] and not row.get("probe_rx") else None,
                                "rx": row["rx_bytes"], "tx": row["tx_bytes"],
                                "pid": state.get("pids", {}).get(name)}
         records[slot] = {"active": active, "channels": endpoints}

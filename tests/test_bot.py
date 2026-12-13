@@ -75,7 +75,7 @@ class BotTest(unittest.TestCase):
 
     @patch.object(integrations, "operate")
     def test_one_time_action_bound_to_owner_and_latest_profile(self, op):
-        for command in ("/auto", "/switch backup", "/restart main", "/route primary auto"):
+        for command in ("/auto", "/switch backup", "/hold backup", "/restart main", "/route primary auto"):
             reply = self.bot.reply(OWNER, "control", command)
             code = reply["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
             self.bot.reply(VIEWER, "read", code, callback=True)
@@ -83,6 +83,10 @@ class BotTest(unittest.TestCase):
             self.bot.reply(OWNER, "control", code, callback=True)
             self.bot.reply(OWNER, "control", code, callback=True)
             self.assertEqual(op.call_count, 1)
+            if command == "/hold backup":
+                self.assertTrue(op.call_args.args[2]["until_failure"])
+                self.assertEqual(op.call_args.args[2]["seconds"], 0)
+                self.assertIn("до отказа", reply["text"])
             op.reset_mock()
         self.bot.reply(OWNER, "control", "/switch backup")
         key = self.bot.pending[OWNER]["key"]

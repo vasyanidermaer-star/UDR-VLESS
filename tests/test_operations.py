@@ -73,6 +73,17 @@ class Operations(unittest.TestCase):
         output = "\n".join(dashboard.overview(host))
         self.assertNotIn("secret", output)
         self.assertIn("*150 мс", output)
+        primary = host["profiles"]["primary"]
+        primary["temporary_priority"] = {"role": "main", "until_failure": True}
+        primary["channels"]["main"].update(probe_rx=True, probe_age_seconds=35)
+        output = "\n".join(dashboard.overview(host))
+        self.assertIn("HTTPS 35 с назад", output)
+        self.assertIn("до отказа", output)
+        with patch.object(config, "BASE", self.root), patch.object(dashboard.profile_control, "request") as send:
+            config.save(self.root / "config.json", {"rail": "wgclt1"})
+            dashboard._priority("primary", "backup", True)
+            send.assert_called_once_with("priority", dict(id="primary", rail="wgclt1", role="backup",
+                                                          seconds=0, until_failure=True))
 
     def test_counters_attribution_wraparound_expiry_and_reassignment(self):
         totals = {"10": {MAC: {"rx": 100, "tx": 999}}}

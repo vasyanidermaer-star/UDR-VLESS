@@ -122,9 +122,14 @@ def message(cfg, snapshot):
             device_class="connectivity")
         selectable = cfg["control"] and len(profile["channels"]) > 1
         if selectable:
-            choice = (profile["temporary_priority"] or {}).get("role", "auto")
-            add(prefix + "priority", rail + " priority 5 min", "select", choice,
-                options=["auto", *profile["channels"]], command_topic=cmd + "priority", retain=False)
+            manual = profile["temporary_priority"] or {}
+            choice = manual.get("role", "auto") + ("_until_failure" if manual.get("until_failure") else "")
+            held = [role + "_until_failure" for role in profile["channels"]]
+            add(prefix + "priority", rail + " priority (5 min or until failure)", "select", choice,
+                options=["auto", *profile["channels"], *held], command_topic=cmd + "priority", retain=False)
+            for role in profile["channels"]:
+                commands[cmd + "priority", role + "_until_failure"] = ("priority",
+                    dict(id=slot, rail=rail, role=role, seconds=0, until_failure=True))
             for role in (*profile["channels"], "auto"):
                 commands[cmd + "priority", role] = ("priority", dict(id=slot, rail=rail, role=role,
                                                                       seconds=0 if role == "auto" else 300))

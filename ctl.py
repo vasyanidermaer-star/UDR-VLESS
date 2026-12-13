@@ -378,6 +378,13 @@ def _setup_channels(args, old):
                     raise
 
 
+def check_options(parser):
+    parser.add_argument("--recover", type=int, help="Стабильная работа до возврата на приоритетный канал, с")
+    parser.add_argument("--min-dwell", type=int, help="Минимальный интервал между сменами по качеству, с (0–3600)")
+    parser.add_argument("--check-rx-min", type=int, help="Пропуск HTTPS при приёме от 16384 байт за цикл, 0 выключает")
+    parser.add_argument("--check-max-age", type=int, help="Предельный возраст проверки при приёме трафика, 10–60 с")
+
+
 def main():
     # UniFi SSH environments may advertise a non-UTF-8 locale. The client
     # terminal should be configured to decode UTF-8.
@@ -516,6 +523,13 @@ def main():
     remote_restore.add_argument("archive")
     remote_restore.add_argument("--recipient", type=Path, required=True)
     decryption_options(remote_restore)
+    manual = sub.add_parser("switch", help="Выбрать канал до отмены, отказа или перезагрузки UDR")
+    manual.add_argument("role", choices=chain.ROLES)
+    automatic = sub.add_parser("auto", help="Вернуть автоматический выбор канала")
+    automatic.set_defaults(role="auto")
+    for choice in (manual, automatic):
+        choice.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
+        choice.set_defaults(seconds=0)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=(*chain.ROLES, "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
@@ -577,6 +591,7 @@ def main():
         actions.add_parser(action).add_argument("id", choices=profiles.IDS)
     quality = actions.add_parser("quality", help="Задать пороги качества HTTPS для профиля")
     quality.add_argument("id", choices=profiles.IDS)
+    check_options(quality)
     quality.add_argument("--latency-limit-ms", type=int, help="0 отключает порог")
     quality.add_argument("--loss-limit-pct", type=int, help="Доля неудачных проб HTTPS в процентах, 0 отключает")
     feeds = sub.add_parser("subscriptions", help="Подписки и выбор узлов VLESS")
@@ -692,7 +707,7 @@ def main():
     modes.add_argument("--off", action="store_true")
     modes.add_argument("--config", type=Path, metavar="JSON_FILE")
     p = sub.add_parser("set")
-    p.add_argument("--recover", type=int)
+    check_options(p)
     p.add_argument("--mtu", type=int)
     p.add_argument("--mtu-main", type=int)
     p.add_argument("--mtu-backup", type=int)
@@ -828,14 +843,15 @@ def dispatch(args):
             else:
                 backup.unpack(args.archive, args.destination, args.recipient, args.key, passphrase)
                 print("Настройки распакованы в отдельный каталог.")
-    elif args.cmd == "priority":
+    elif args.cmd in ("priority", "switch", "auto"):
         entry = (profiles.read_registry().get(args.profile, {}) if args.profile
                  else read(BASE / "config.json", {}))
         if not entry.get("rail"):
             raise ValueError("Сначала настройте профиль.")
         duration = args.seconds if args.seconds is not None else (0 if args.role == "auto" else 300)
         profile_control.request("priority", {"id": args.profile or "primary", "rail": entry["rail"],
-                                             "role": args.role, "seconds": duration})
+                                             "role": args.role, "seconds": duration,
+                                             **({"until_failure": True} if args.cmd == "switch" else {})})
         print("Временный приоритет отменён." if args.role == "auto" else "Команда принята. Дождитесь следующей пробы.")
     elif args.cmd == "metrics":
         data = metrics.snapshot()
@@ -923,7 +939,8 @@ def dispatch(args):
             profiles.swap_roles(args.id)
             print("Основной и резервный каналы профиля поменялись ролями.")
         elif args.action == "quality":
-            profiles.set_quality(args.id, args.latency_limit_ms, args.loss_limit_pct)
+            profiles.set_quality(args.id, args.latency_limit_ms, args.loss_limit_pct,
+                                 **{k: getattr(args, k) for k in config.CHECK_BOUNDS})
             print("Пороги качества сохранены.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
@@ -988,6 +1005,7 @@ def dispatch(args):
     elif args.cmd == "set":
         print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred,
+                                  min_dwell=args.min_dwell, check_rx_min=args.check_rx_min, check_max_age=args.check_max_age,
                                   latency_limit_ms=args.latency_limit_ms, loss_limit_pct=args.loss_limit_pct))
     elif args.cmd == "domain":
         print(json.dumps(routecheck.check(args.domain, args.mac, args.source), indent=2, ensure_ascii=False))
@@ -1085,6 +1103,8 @@ def dispatch(args):
     elif args.cmd == "cleanup":
         from vless import web_sessions
         web_sessions.invalidate(BASE)
+        from vless import priority
+        priority.clear(BASE)
         traffic = accounting.settings()
         if traffic:
             accounting.cleanup(traffic["key"])

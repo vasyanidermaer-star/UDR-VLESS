@@ -276,7 +276,9 @@ def _restore_state(base, staged):
         for name in reversed(active):
             stopped.append(name)
             upgrade.service("stop", name)
+        from . import priority
         web_sessions.invalidate(base)
+        priority.clear(base)
         before = upgrade.snapshot(base, backup)
         expected = upgrade.signature(staged)
         for name in PORTABLE_STATE:

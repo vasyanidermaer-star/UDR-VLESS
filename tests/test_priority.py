@@ -7,6 +7,67 @@ from vless import config, priority
 
 
 class TestPriority(unittest.TestCase):
+    def test_hold_is_bound_to_channels_not_registry_mtime_and_revocation_is_conditional(self):
+        from vless import profile_control
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "run"
+            run.mkdir()
+            cfg = {"rail": "wgclt1", "main": "main", "backup": "backup"}
+            path = root / "config.json"
+            config.save(path, cfg)
+            gen = path.stat().st_mtime_ns
+            config.save(run / "state.json", dict(generation=gen, stamp=98, active="vlmain",
+                                                 latency={"vlmain": 70, "vlbackup": 100}))
+            with patch.object(priority.time, "monotonic", return_value=100):
+                def request(role, active=True, seconds=0):
+                    priority.set_priority("primary", cfg["rail"], role, seconds, directory=root, runtime=run,
+                                          until_failure=active)
+                for role, seconds, active in (("auto", 0, True), ("main", 1, True), ("main", 0, 1),
+                                              ("main", False, True), ("unknown", 0, True), ("main", 0, False)):
+                    with self.assertRaises(ValueError):
+                        profile_control.validate("priority", dict(id="primary", rail=cfg["rail"], role=role,
+                                                                  seconds=seconds, until_failure=active))
+                request("backup")
+                held = priority.current(run, gen, 900000)
+                self.assertEqual(priority.public(held), dict(role="backup", until_failure=True, remaining_seconds=None))
+                self.assertNotIn("binding", priority.public(held))
+                self.assertEqual(priority.current(run, gen+1, 900000, dict(cfg, recover=120)), held)
+                self.assertIsNone(priority.current(run, gen+1, 900000, dict(cfg, backup="new")))
+                request("backup")
+                self.assertFalse(priority.withdraw(run, held))
+                other = priority.current(run, gen, 101)
+                self.assertTrue(priority.withdraw(run, other))
+                self.assertIsNone(priority.current(run, gen, 102))
+                request("main")
+                priority.reconcile(run, dict(cfg, main="other"))
+                self.assertIsNone(priority.current(run, gen, 103))
+                request("backup")
+                request("main", False, 120)
+                self.assertIsNone(priority.current(run, gen, 221))
+                self.assertEqual(priority.current(run, gen, 101)["role"], "main")
+                request("backup")
+                request("auto", False)
+                self.assertIsNone(priority.current(run, gen, 101))
+            self.assertEqual(config.read(path), cfg)
+
+    def test_worker_restart_retains_only_manually_held_choices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "run"
+            run.mkdir()
+            workers = root / "manual"
+            with patch.object(priority, "LIVE", run), patch.object(priority, "MANUAL", workers):
+                held = {"role": "main", "generation": 1, "id": "0"*32, "until_failure": True}
+                priority._write(run, held)
+                self.assertEqual(workers.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((workers / "primary.json").stat().st_mode & 0o777, 0o600)
+                run.rename(root / "retired")
+                run.mkdir()
+                self.assertEqual(priority.current(run, 1, 100000), held)
+                priority.clear(root)
+                self.assertIsNone(priority.current(run, 1, 100000))
+
     def test_primary_priority_is_temporary_and_needs_recent_health(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

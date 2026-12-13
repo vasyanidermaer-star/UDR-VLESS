@@ -178,7 +178,7 @@ def on_event(item, base):
             return
         reason_text = {"loss": "ошибки HTTPS", "quality": "задержка", "routing": "проверка PBR",
                        "preferred": "возврат на приоритетный", "available": "канал доступен",
-                       "temporary": "временный приоритет", "restart": "перезапуск",
+                       "temporary": "временный приоритет", "manual": "ручной выбор", "restart": "перезапуск",
                        "emergency": "все туннели недоступны", "unavailable": "отказ канала"}.get(reason, "переключение")
         level = ("critical" if channel in ("blocked", "wan") else "info" if reason in ("temporary", "restart")
                  else "warning" if reason in ("quality", "loss", "unavailable", "routing") else "ok")
@@ -186,6 +186,8 @@ def on_event(item, base):
     elif item["origin"] == "monitor" and operation.startswith("restart."):
         text = "Перезапуск принят" if item["ok"] else "Перезапуск отменён"
         enqueue("info" if item["ok"] else "warning", operation, label + " · " + text, slot, base)
+    elif operation == "priority.released":
+        enqueue("warning", operation, label + " · ручной выбор снят, работает автовыбор", slot, base)
     elif operation == "reboot.request" and item["ok"]:
         channel = "панель" if item["origin"] == "panel" else "MQTT"
         enqueue("warning", operation, "Запрошена перезагрузка UDR · " + channel, base=base)

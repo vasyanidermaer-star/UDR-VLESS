@@ -14,7 +14,7 @@ SOCKET = "profiles.sock"
 LIMIT = 32768
 ACTIONS = {
     "set": {"id", "rail", "main", "backup", "existing"},
-    "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct"},
+    "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct", *config.CHECK_BOUNDS},
     "priority": {"id", "rail", "role", "seconds"},
     "restart": {"id", "rail", "role"},
     "swap": {"id", "rail"},
@@ -43,6 +43,9 @@ def validate(action, fields):
     if action == "quality":
         if not {"id", "rail"} < set(fields) <= ACTIONS[action]:
             raise ValueError("Укажите пороги качества профиля.")
+    elif action == "priority" and "until_failure" in fields:
+        if set(fields) != ACTIONS[action] | {"until_failure"}:
+            raise ValueError("Проверьте параметры ручного выбора.")
     elif action == "set" and "single" in fields:
         if set(fields) != ACTIONS[action] | {"single"} or type(fields["single"]) is not bool:
             raise ValueError("Проверьте режим профиля.")
@@ -65,8 +68,9 @@ def validate(action, fields):
     elif action == "quality":
         config.latency_limit(fields)
         config.loss_limit(fields)
+        config.checks(fields)
     elif action == "priority":
-        priority.validate(fields["role"], fields["seconds"])
+        priority.validate(fields["role"], fields["seconds"], fields.get("until_failure", False))
     elif action == "restart" and fields["role"] not in chain.ROLES:
         raise ValueError("Выберите канал.")
 
@@ -101,9 +105,11 @@ def _apply(action, fields):
         profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],
                              existing=fields["existing"], **({"single": True} if fields.get("single") else {}))
     elif action == "quality":
-        profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail)
+        profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail,
+                             **{k: fields[k] for k in config.CHECK_BOUNDS if k in fields})
     elif action == "priority":
-        priority.set_priority(slot, rail, fields["role"], fields["seconds"])
+        priority.set_priority(slot, rail, fields["role"], fields["seconds"],
+                              **({"until_failure": True} if fields.get("until_failure") else {}))
     elif action == "restart":
         restart.request(slot, rail, fields["role"], config.BASE, config.RUN)
     else:

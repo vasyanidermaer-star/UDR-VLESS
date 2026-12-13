@@ -35,6 +35,17 @@ def password_login(app,base):
     command([sys.executable,"-I","-B","-c",code,app,base],input=PASSWORD)
 
 
+def verify_browser_session(app, base, cookie=None):
+    """Use a separate interpreter for each old/new release, as during an upgrade."""
+    code = ("import sys; sys.path.insert(0,sys.argv[1]); from vless import web; "
+            "auth=web._Auth(sys.argv[2]); ip='192.168.84.50'; ")
+    if cookie is None:
+        code += "ok,token=auth.login(ip,'admin',sys.stdin.read()); assert ok==200; print(token,auth.session(ip,token))"
+        return command([sys.executable, "-IB", "-c", code, app, base], input=PASSWORD).stdout.strip()
+    code += "token,csrf=sys.stdin.read().split(); assert auth.session(ip,token)==csrf; assert not auth.session('10.0.0.1',token)"
+    command([sys.executable, "-IB", "-c", code, app, base], input=cookie)
+
+
 def run():
     with tempfile.TemporaryDirectory() as tmp:
         tmp=Path(tmp)
@@ -69,6 +80,7 @@ def run():
         (base/"custom.conf").write_text("keep")
         before=upgrade.signature(base)
         password_login(base/"app",base)
+        session = verify_browser_session(base/"app", base) if (OLD / "vless/web_sessions.py").is_file() else None
         manifest=(ROOT/"SHA256SUMS").read_text()
         for line in manifest.splitlines():
             _,name=line.split("  ",1)
@@ -126,6 +138,9 @@ p.write_text(json.dumps(s))
         assert (base/"custom.conf").read_text()=="keep"
         assert json.loads(state.read_text())=={"udr-vless":True,"udr-vless-web":True}
         password_login(base/"app",base)
+        if session:
+            verify_browser_session(base/"app", base, session)
+            print("Prior login, same IP and CSRF verified across upgrade")
         backups=list((base/"backups").glob("pre-update-*"))
         assert len(backups)==2
         assert all(upgrade.signature(p/"state")==before for p in backups)
@@ -153,7 +168,7 @@ p.write_text(json.dumps(s))
             assert log.read_bytes()==operations
             assert upgrade.signature(base)==before
             (base/name).unlink()
-        if OLD_VERSION=="1.6.0-rc.29":
+        if OLD_VERSION in ("1.6.0-rc.29", "1.6.0-rc.39"):
             # Use only the temporary service executable, including during local
             # rollback. No host systemd or external downloads are needed.
             from unittest.mock import patch
@@ -169,6 +184,9 @@ p.write_text(json.dumps(s))
             assert upgrade.signature(base)==before
             assert json.loads(state.read_text())=={"udr-vless":False,"udr-vless-web":False}
             password_login(base/"app",base)
+            if session:
+                verify_browser_session(base/"app", base, session)
+                print("Prior login verified across rollback")
         print(f"Full installer {OLD_VERSION} -> {NEW_VERSION}: rollback, exact state, same admin password, reinstall guard OK")
 
 
