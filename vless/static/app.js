@@ -12,7 +12,7 @@ function channelOptions(select, roles, operator = false) {
   if (Array.from(select.options, o => o.value).join(",") === values.join(",")) return;
   const old = select.value;
   select.replaceChildren(...values.map(key => new Option(key === "auto" ? "Отменить приоритет" :
-    names[key] + (operator ? " на 5 минут" : ""), key)));
+    names[key], key)));
   if (values.includes(old)) select.value = old;
 }
 function syncStandbys(data) {
@@ -39,7 +39,15 @@ let token = "", timer, busy = false, running = false, sequence = 0;
 let previousJob = null;
 let toolRunning = false, previousTool = "", tuningSaved = null, latest = null;
 let profileView = null, profileLoading = false;
-const tuningIds = {mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input",
+const checkIds = {min_dwell:"min-dwell", check_rx_min:"check-rx", check_max_age:"check-age"};
+const checkDefaults = {recover:60, min_dwell:0, check_rx_min:0, check_max_age:60};
+const extraChecks = {...checkIds, recover:"recover"};
+function checkThreshold(id) {
+  const field = el(id);
+  field.setCustomValidity(field.valueAsNumber > 0 && field.valueAsNumber < 16384 ?
+    "Укажите 0 или не менее 16384 байт." : "");
+}
+const tuningIds = {...checkIds, mtu_main:"mtu_main", mtu_backup:"mtu_backup", recover:"recover-input",
   preferred:"preferred-input", latency_limit_ms:"latency-limit", loss_limit_pct:"loss-limit"};
 const tuningDirty = new Set();
 const occupied = () => busy || running || toolRunning;
@@ -197,6 +205,7 @@ function showDNS(data) {
 function tuningValue(key) { const field = el(tuningIds[key]); return key === "preferred" ? field.value : field.valueAsNumber; }
 function tuningResult(text, ok = null) { el("tuning-result").textContent = text; el("tuning-result").dataset.ok = ok; }
 function tuningButtons() {
+  checkThreshold("check-rx");
   const disabled = occupied() || !tuningSaved;
   const edited = [...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]);
   el("tuning-fields").disabled = disabled;
@@ -210,6 +219,7 @@ function tuningButtons() {
 function showTuning(data) {
   el("tuning").hidden = !data.rail;
   tuningSaved = data.rail ? {mtu_main:data.main.mtu, mtu_backup:data.backup.mtu, recover:data.recover,
+    min_dwell:data.min_dwell ?? 0, check_rx_min:data.check_rx_min ?? 0, check_max_age:data.check_max_age ?? 60,
     preferred:data.preferred || "auto", latency_limit_ms:data.latency_limit_ms ?? 0, loss_limit_pct:data.loss_limit_pct ?? 0} : null;
   if (tuningSaved) for (const [k,id] of Object.entries(tuningIds)) if (!tuningDirty.has(k)) el(id).value = tuningSaved[k];
 }
@@ -245,7 +255,7 @@ function showMetrics(data) {
     el(name+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
   const reason = {emergency:"аварийный WAN без VLESS", loss:"ошибки HTTPS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
-    temporary:"временный приоритет", restart:"перезапуск канала",
+    temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   el("switch-history").textContent = history.slice().reverse().map(e =>
     new Date(e.time * 1000).toLocaleString("ru-RU") + "  " + (e.from || "нет") + " → " +
@@ -507,6 +517,7 @@ function signedOut() {
   touchTime = 0;
   el("reboot-dialog").close();
   el("reboot-password").value = "";
+  el("operator-seconds").value = el("primary-priority-seconds").value = el("profile-priority-seconds").value = "300";
   el("reboot-overview").hidden = el("reboot-report").hidden = true;
   sequence++;
   clearTimeout(timer);
@@ -586,6 +597,9 @@ function profileButtons() {
   el("profile-refresh").disabled = locked;
   el("profile-rail").disabled = Boolean(row);
   el("profile-loss").disabled = el("profile-latency").disabled = !row;
+  const checks = Object.entries(extraChecks);
+  for (const [,id] of checks) el("profile-" + id).disabled = !row;
+  checkThreshold("profile-check-rx");
   el("profile-single-label").hidden = Boolean(row && row.roles?.length !== 1);
   const single = el("profile-single").checked;
   el("profile-main").required = !row;
@@ -595,8 +609,10 @@ function profileButtons() {
   el("profile-save").disabled = disabled || !el("profile-rail").value || (row?.enabled && !hasLinks);
   el("profile-save").textContent = row && !row.enabled ? "Включить профиль" : "Сохранить профиль";
   el("profile-quality").disabled = disabled || !row || !el("profile-latency").validity.valid ||
-    !el("profile-loss").validity.valid || (el("profile-latency").valueAsNumber === (row.latency_limit_ms ?? 0) &&
-      el("profile-loss").valueAsNumber === (row.loss_limit_pct ?? 0));
+    !el("profile-loss").validity.valid || checks.some(([,id]) => !el("profile-" + id).validity.valid) ||
+    (el("profile-latency").valueAsNumber === (row.latency_limit_ms ?? 0) &&
+      el("profile-loss").valueAsNumber === (row.loss_limit_pct ?? 0) &&
+      checks.every(([k,id]) => el("profile-" + id).valueAsNumber === (row[k] ?? checkDefaults[k])));
   el("profile-swap").disabled = disabled || !row || row.roles?.length === 1;
   el("profile-disable").disabled = disabled || !row?.enabled;
   el("profile-remove").disabled = disabled || !row || row.enabled;
@@ -607,21 +623,23 @@ function priorityButtons(prefix, disabled, current, observedAt = Date.now()) {
   channelOptions(el(prefix + "-priority-role"), prefix === "primary" ? primaryRoles(latest) :
     selectedProfile()?.roles || ["main","backup"]);
   const until = current ? observedAt + current.remaining_seconds * 1000 : 0;
-  const temporary = until > Date.now();
+  const temporary = current?.until_failure || until > Date.now();
   for (const control of ["role", "seconds", "set", "restart"]) el(prefix + "-priority-" + control).disabled = disabled;
   if (el(prefix + "-priority-role").options.length === 1) {
     for (const control of ["role","seconds","set","restart"]) el(prefix + "-priority-" + control).disabled = true;
   }
   el(prefix + "-priority-clear").disabled = disabled || !temporary;
-  el(prefix + "-priority-status").textContent = temporary
+  el(prefix + "-priority-status").textContent = current?.until_failure ? names[current.role] + " до отказа или отмены" : temporary
     ? names[current.role] + " до " + new Date(until).toLocaleTimeString("ru-RU")
     : "";
 }
 
+function priorityChoice(role, term) {
+  if (role === "auto") return {role, seconds:0};
+  return term === "hold" ? {role, seconds:0, until_failure:true} : {role, seconds:Number(term)};
+}
 function priorityFields(prefix, clear) {
-  return clear ? {role:"auto", seconds:0} : {
-    role:el(prefix + "-priority-role").value, seconds:Number(el(prefix + "-priority-seconds").value)
-  };
+  return priorityChoice(clear ? "auto" : el(prefix + "-priority-role").value, el(prefix + "-priority-seconds").value);
 }
 
 async function changePrimaryPriority(clear, restart = false) {
@@ -644,7 +662,13 @@ async function changePrimaryPriority(clear, restart = false) {
 
 function probeSummary(sample) {
   if (!sample?.samples) return "";
+  const stages = {tls_handshake:"TLS", tcp_connect:"TCP", http_exchange:"ответ HTTP", http_status:"статус HTTP",
+    tunnel_setup:"запуск TUN", tun_socket:"сокет TUN", probe_unknown:"прочее"};
+  const detail = Object.entries(sample.stages || {}).map(([k,n]) => (stages[k] || k) + " × " + n);
   return "Ошибки HTTPS " + sample.failed + " из " + sample.samples + " (" + sample.loss_pct + "%)" +
+    (sample.source === "rx" ? " · идёт трафик, проба " + sample.age_seconds + " с назад" : "") +
+    (detail.length ? " · сбои по целям — " + detail.join(", ") : "") +
+    (sample.fallbacks ? " · помогла вторая цель " + sample.fallbacks : "") +
     (sample.retry_in ? " · повтор через " + sample.retry_in + " с" : "");
 }
 
@@ -655,6 +679,7 @@ function showProfileSelection() {
   el("profile-single").checked = row?.roles?.length === 1;
   el("profile-latency").value = row?.latency_limit_ms ?? 0;
   el("profile-loss").value = row?.loss_limit_pct ?? 0;
+  for (const [k,id] of Object.entries(extraChecks)) el("profile-" + id).value = row?.[k] ?? checkDefaults[k];
   el("profile-samples").textContent = Object.keys(names).filter(role => row?.quality?.[role]?.samples)
     .map(role => names[role] + " · " + probeSummary(row.quality[role])).join(" / ");
   el("profile-main").value = el("profile-backup").value = "";
@@ -734,9 +759,17 @@ el("profiles-form").onsubmit = event => {
   if (row?.enabled && !confirm("Изменить серверы профиля? Соединения могут прерваться.")) return;
   changeProfile("set", {main, backup, existing:Boolean(row), ...(el("profile-single").checked ? {single:true} : {})}, "Профиль сохранён.");
 };
-el("profile-quality").onclick = () => changeProfile("quality",
-  {latency_limit_ms:el("profile-latency").valueAsNumber,
-    loss_limit_pct:el("profile-loss").valueAsNumber}, "Пороги качества сохранены.");
+el("profile-quality").onclick = () => {
+  const row = selectedProfile();
+  if (!row || el("profile-quality").disabled) return;
+  const changes = {latency_limit_ms:el("profile-latency").valueAsNumber,
+    loss_limit_pct:el("profile-loss").valueAsNumber};
+  for (const [k,id] of Object.entries(extraChecks)) {
+    const value = el("profile-" + id).valueAsNumber;
+    if (value !== (row[k] ?? checkDefaults[k])) changes[k] = value;
+  }
+  changeProfile("quality", changes, "Пороги качества сохранены.");
+};
 el("profile-priority-set").onclick = () => changeProfile("priority", priorityFields("profile", false),
   "Команда принята. Дождитесь следующей пробы.");
 el("profile-priority-clear").onclick = () => changeProfile("priority", priorityFields("profile", true),
@@ -1957,10 +1990,12 @@ function resetAccess() {
 async function showLimited(state) {
   const view = await api("profiles");
   if (!view) return;
-  operatorEntries = {primary:{rail:state.rail, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
+  operatorEntries = {primary:{rail:state.rail, temporary_priority:state.temporary_priority, emergency_wan:state.emergency_wan, enabled:!!state.rail, roles:primaryRoles(state), active:roleByDevice(state.active)},
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
-  el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " + (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала")).join("\n");
+  el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " +
+    (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала") +
+    (item.temporary_priority?.until_failure ? " · ручной выбор до отказа" : "")).join("\n");
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(item.rail, slot)));
   if (operatorEntries[old]?.enabled) select.value = old;
@@ -1968,6 +2003,10 @@ async function showLimited(state) {
     const roles = operatorEntries[select.value]?.roles || ["main","backup"];
     channelOptions(el("operator-role"), roles, true);
     el("operator-role").disabled = el("operator-submit").disabled = roles.length === 1;
+    el("operator-role").onchange = () => {
+      el("operator-seconds").disabled = roles.length === 1 || el("operator-role").value === "auto";
+    };
+    el("operator-role").onchange();
   };
   select.onchange();
 }
@@ -1976,7 +2015,7 @@ el("operator-submit").onclick = async () => {
   if (!operatorEntries[id] || !confirm("Изменить временный приоритет " + operatorEntries[id].rail + "?")) return;
   el("operator-submit").disabled = true;
   try {
-    if (await api("profiles/priority", {id, rail:operatorEntries[id].rail, role, seconds:role === "auto" ? 0 : 300}))
+    if (await api("profiles/priority", {id, rail:operatorEntries[id].rail, ...priorityChoice(role, el("operator-seconds").value)}))
       el("operator-result").textContent = "Команда принята.";
   } catch (error) { el("operator-result").textContent = error.message; }
   finally { el("operator-submit").disabled = false; }

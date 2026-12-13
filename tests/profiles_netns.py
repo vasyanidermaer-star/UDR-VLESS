@@ -154,6 +154,17 @@ def scenario():
             action("priority", role="auto", seconds=0)
             wait_active(names[0], "preferred")
             assert not temporary_file.exists()
+            action("priority", role="backup", seconds=0, until_failure=True)
+            wait_active(names[1], "manual")
+            assert profiles.status()["1"]["temporary_priority"]["until_failure"]
+            (root / "fail-backup").touch()
+            wait_active(names[0], "unavailable")
+            assert profiles.status()["1"]["temporary_priority"] is None
+            (root / "fail-backup").unlink()
+            # Recovery of the old manual choice must not reinstate it.
+            time.sleep(3)
+            assert config.read(state)["active"] == names[0]
+            assert registry.read_bytes() == saved_registry
             (root / "slow-main").touch()
             wait_active(names[1], "quality")
             (root / "slow-main").unlink()

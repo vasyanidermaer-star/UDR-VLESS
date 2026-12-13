@@ -141,6 +141,19 @@ def preference(cfg):
     return value
 
 
+CHECK_BOUNDS = {"recover": (0, 86400), "min_dwell": (0, 3600),
+                "check_rx_min": (0, 1073741824), "check_max_age": (10, 60)}
+CHECK_DEFAULTS = dict(recover=60, min_dwell=0, check_rx_min=0, check_max_age=60)
+
+
+def checks(cfg):
+    values = {key: integer(cfg.get(key, CHECK_DEFAULTS[key]), lo, hi, key)
+              for key, (lo, hi) in CHECK_BOUNDS.items()}
+    if 0 < values["check_rx_min"] < 16384:
+        raise ValueError("Для учёта трафика укажите от 16384 байт или 0 для отключения.")
+    return values
+
+
 def loss_limit(cfg):
     return integer(cfg.get("loss_limit_pct", 0), 0, 100, "Порог неудачных проб HTTPS, %")
 
@@ -220,7 +233,8 @@ def swap_roles(directory=BASE):
 
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
            mtu_backup=None, preferred=None, latency_limit_ms=None, loss_limit_pct=None, rollback=False,
-           directory=BASE, expected=None, planned_ips=None, follow=None, single=False):
+           directory=BASE, expected=None, planned_ips=None, follow=None, single=False,
+           min_dwell=None, check_rx_min=None, check_max_age=None):
     from . import versions
     from .profiles import check_primary_endpoints, read_registry, require_available
 
@@ -240,6 +254,10 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
             raise ValueError("Сначала выберите отдельный профиль PBR в мастере установки.")
         cfg["recover"] = integer(recover if recover is not None else cfg.get("recover", 60),
                                  0, 86400, "Время возврата")
+        for key, value in (("min_dwell", min_dwell), ("check_rx_min", check_rx_min), ("check_max_age", check_max_age)):
+            if value is not None:
+                cfg[key] = value
+        checks(cfg)
         if mtu is not None and (mtu_main is not None or mtu_backup is not None):
             raise ValueError("Выберите общий или индивидуальный MTU.")
         cfg["mtu"] = integer(mtu if mtu is not None else cfg.get("mtu", 1400), 1280, 1500, "MTU")
@@ -260,7 +278,7 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         latency_limit(cfg)
         loss_limit(cfg)
         tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred,
-                                              latency_limit_ms, loss_limit_pct))
+                                              latency_limit_ms, loss_limit_pct, min_dwell, check_rx_min, check_max_age))
         snapshot = old
         restore_roles = False
         if rollback:
@@ -404,10 +422,10 @@ def status(directory=BASE, runtime=RUN):
         current = None
     fresh = (bool(cfg) and version == current == state.get("generation")
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
-    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
+    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), **checks(cfg),
                following=bool(cfg.get("follow")), running=fresh, active=state.get("active") if fresh else None,
                preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
-               temporary_priority=priority.public(priority.current(runtime, current, time.monotonic())) if fresh else None,
+               temporary_priority=priority.public(priority.current(runtime, current, time.monotonic(), cfg)) if fresh else None,
                telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),

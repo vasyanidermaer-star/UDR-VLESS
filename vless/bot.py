@@ -86,6 +86,10 @@ def _status(data, control):
         name = "Основной" if slot == "primary" else "Профиль " + slot
         path = "WAN без VLESS" if profile.get("emergency_wan") else profile["active"]
         lines.append(name + " · " + (path or ("блокировка" if profile["ready"] else "нет данных")))
+        choice = profile.get("temporary_priority") or {}
+        if choice and choice.get("role"):
+            duration = "до отказа" if choice.get("until_failure") else str(choice.get("remaining_seconds", 0)) + " с"
+            lines.append("Ручной выбор · " + choice["role"] + " · " + duration)
         for key, channel in profile["channels"].items():
             ms = channel["latency_seconds"]
             lines.append(key + " · " + (str(round(ms * 1000)) + " мс" if ms is not None else "нет ответа"))
@@ -102,10 +106,13 @@ def _menu(slot, extras=()):
     return _view("Профиль " + slot, [
         [_button("Основной на 5 мин", "/route " + slot + " main"),
          _button("Резерв на 5 мин", "/route " + slot + " backup")],
+        [_button("Основной до отказа", "/hold " + slot + " main"),
+         _button("Резерв до отказа", "/hold " + slot + " backup")],
         [_button("Автовыбор", "/auto " + slot), _button("Поменять роли", "/swap " + slot)],
         [_button("Перезапуск main", "/restart " + slot + " main"),
          _button("Перезапуск backup", "/restart " + slot + " backup")],
         *[[_button(role + " на 5 мин", "/route " + slot + " " + role),
+           _button("До отказа", "/hold " + slot + " " + role),
            _button("Перезапуск " + role, "/restart " + slot + " " + role)] for role in extras],
         [_button("Назад", "/status")]])
 
@@ -118,11 +125,13 @@ def _intent(parts):
         return "priority", args[0] if args else "primary", {"role": "auto", "seconds": 0}
     if name == "/swap" and len(args) <= 1:
         return "swap", args[0] if args else "primary", {}
-    if name in ("/switch", "/route", "/restart") and len(args) in (1, 2):
+    if name in ("/switch", "/route", "/restart", "/hold") and len(args) in (1, 2):
         slot, role = (args[0], args[1]) if len(args) == 2 else ("primary", args[0])
         if role in chain.ROLES:
             if name == "/restart":
                 return "restart", slot, {"role": role}
+            if name == "/hold":
+                return "priority", slot, {"role": role, "seconds": 0, "until_failure": True}
             return "priority", slot, {"role": role, "seconds": 300}
         if name == "/route" and role == "auto":
             return "priority", slot, {"role": "auto", "seconds": 0}
@@ -182,7 +191,9 @@ class Bot:
         title = {"priority": "Изменить временный приоритет", "restart": "Перезапустить канал",
                  "swap": "Постоянно поменять роли серверов", "mute": "Изменить паузу уведомлений"}[action]
         detail = " · ".join(str(x) for x in (slot, fields.get("role")) if x is not None)
-        if "seconds" in fields:
+        if fields.get("until_failure"):
+            detail += " · до отказа или отмены"
+        elif "seconds" in fields and fields.get("role") != "auto":
             detail += " · " + str(fields["seconds"] // 60) + " мин"
         return _view(title + " · " + detail + "?\nПодтвердите в течение минуты.",
                      [[_button("Подтвердить", "yes:" + key), _button("Отмена", "no:" + key)]])
@@ -199,7 +210,7 @@ class Bot:
         if command in ("/start", "/status", "/routes"):
             return _status(integrations.snapshot(self.base, self.runtime), mode == "control")
         if command == "/help":
-            extra = ("\n/switch main|backup|extra1…6, /route ID канал|auto, /auto [ID], /restart [ID] канал,"
+            extra = ("\n/switch main|backup|extra1…6, /route ID канал|auto, /hold [ID] канал до отказа, /auto [ID], /restart [ID] канал,"
                      " /swap [ID], /mute минуты, /ip" if mode == "control" else "")
             return _view("/status, /routes, /events, /stats, /week, /router, /clients, /selftest" + extra)
         if command == "/events":

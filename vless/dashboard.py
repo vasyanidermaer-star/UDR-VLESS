@@ -5,7 +5,7 @@ import shutil
 import sys
 import time
 
-from . import config, events, metrics, profiles, profile_control, selftest
+from . import config, events, integrations, profiles, profile_control, selftest
 
 
 def _size(n):
@@ -53,6 +53,12 @@ def overview(snapshot, selected="primary"):
                            for key in ("rx_bps", "tx_bps"))
         spare = _channel(backup) if backup else "без резерва"
         lines.append(head + f"{_channel(main):<21}{spare:<21}{rates}")
+        choice = profile.get("temporary_priority") or {}
+        if choice.get("role"):
+            ttl = "до отказа" if choice.get("until_failure") else str(choice["remaining_seconds"]) + " с"
+            lines.append("              Ручной выбор · " + choice["role"] + " · " + ttl)
+        if active.get("probe_rx"):
+            lines.append(f"              Идёт трафик · HTTPS {active.get('probe_age_seconds')} с назад")
         for role, channel in list(profile["channels"].items())[2:]:
             lines.append(f"              {role} · {_channel(channel)}")
     return [" · ".join(resources), "", *lines, "", "* активный канал, рядом задержка и доля ошибок HTTPS"]
@@ -66,17 +72,18 @@ def journal(limit=16):
         (" · ок" if item["ok"] else " · ошибка") for item in events.recent(limit)]]
 
 
-def _priority(slot, role):
+def _priority(slot, role, hold=False):
     entry = config.read(config.BASE / "config.json") if slot == "primary" else profiles.read_registry().get(slot)
     if not entry or not entry.get("enabled", True):
         raise ValueError("Профиль отсутствует или отключён.")
     profile_control.request("priority", {"id": slot, "rail": entry["rail"], "role": role,
-                                         "seconds": 0 if role == "auto" else 300})
+                                         "seconds": 0 if role == "auto" or hold else 300,
+                                         **({"until_failure": True} if hold and role != "auto" else {})})
 
 
 def run(once=False):
     if once or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print("\n".join(overview(metrics.snapshot())))
+        print("\n".join(overview(integrations.snapshot())))
         return
     import termios
     import tty
@@ -85,20 +92,22 @@ def run(once=False):
     original = termios.tcgetattr(fd)
     selected, page, pending, message = "primary", "c", None, ""
     roles = {"m": "main", "b": "backup", "a": "auto"}
-    selecting_extra = False
+    hold = selecting_extra = False
     try:
         tty.setcbreak(fd)
         print("\033[?1049h\033[?25l", end="")
         while True:
             width, height = shutil.get_terminal_size((92, 24))
             content = (journal() if page == "j" else selftest.explain(selftest.report()).splitlines()
-                       if page == "d" else overview(metrics.snapshot(), selected))
+                       if page == "d" else overview(integrations.snapshot(), selected))
             lines = ["UDR-VLESS  ·  " + time.strftime("%d.%m.%Y %H:%M:%S"), "", *content]
-            prompt = (f"Профиль {selected} · {pending} · подтвердить Y, отменить N" if pending else message)
+            term = "до отказа" if hold else "на 5 мин"
+            action = "автовыбор" if pending == "auto" else f"{pending} {term}"
+            prompt = (f"Профиль {selected} · {action} · подтвердить Y, отменить N" if pending else message)
             if selecting_extra:
-                prompt = "Дополнительный резерв 1–6 на 5 мин, отменить N"
+                prompt = f"Дополнительный резерв 1–6 {term}, отменить N"
             footer = ["", prompt, "0–8 профиль  c каналы  j события  d диагностика  q выход",
-                      "m основной  b резерв  e доп. резерв  (5 мин)  a автовыбор"]
+                      f"m основной  b резерв  e доп. резерв  h срок ({term})  a автовыбор"]
             plain = ["".join(c if c.isprintable() else " " for c in line)[:max(1, width - 1)]
                      for line in [*lines[:max(1, height - 5)], *footer]]
             print("\033[H\033[2J" + "\n".join(plain), end="", flush=True)
@@ -115,13 +124,15 @@ def run(once=False):
             elif pending:
                 if key == "y":
                     try:
-                        _priority(selected, pending)
+                        _priority(selected, pending, hold)
                         events.record("cli", "dashboard.priority", True, selected)
                         message = "Запрос принят."
                     except (OSError, ValueError):
                         events.record("cli", "dashboard.priority", False, selected)
                         message = "Изменение не подтверждено. Проверьте профиль и контроллер."
                 pending = None
+            elif key == "h":
+                hold = not hold
             elif key == "e":
                 selecting_extra = True
             elif key in ("c", "j", "d"):

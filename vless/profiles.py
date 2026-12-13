@@ -122,7 +122,8 @@ def disable(profile, *, rail=None):
         registry = read_registry(base)
         entry = _entry(registry, profile, rail)
         if entry.get("enabled"):
-            from . import wan
+            from . import priority, wan
+            priority.clear(base, profile)
             wan.forget(base, profile, entry)
             entry["enabled"] = False
             config.save(base / REGISTRY, registry)
@@ -144,10 +145,13 @@ def swap_roles(profile, *, rail=None):
         config.save(base / REGISTRY, registry)
 
 
-def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=None):
+def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=None, **options):
     from . import versions
 
-    if latency_limit_ms is None and loss_limit_pct is None:
+    if set(options) - config.CHECK_BOUNDS.keys():
+        raise ValueError("Проверьте параметры контроля каналов.")
+    options = {k: v for k, v in options.items() if v is not None}
+    if latency_limit_ms is None and loss_limit_pct is None and not options:
         raise ValueError("Укажите хотя бы один порог качества.")
     layout(profile)
     base = config.BASE
@@ -159,6 +163,8 @@ def set_quality(profile, latency_limit_ms=None, loss_limit_pct=None, *, rail=Non
             entry["latency_limit_ms"] = latency_limit_ms
         if loss_limit_pct is not None:
             entry["loss_limit_pct"] = loss_limit_pct
+        entry.update(options)
+        config.checks(entry)
         config.latency_limit(entry)
         config.loss_limit(entry)
         if entry != registry[profile]:
@@ -181,7 +187,8 @@ def remove(profile, *, rail=None):
             ipv6.cleanup(base, profile, route)
         if route["enabled"] or pbr.rail_in_use(route):
             raise ValueError("Отключите маршрут и удалите связанное правило PBR в UniFi.")
-        from . import wan
+        from . import priority, wan
+        priority.clear(base, profile)
         wan.forget(base, profile, route)
         from . import chain
         pbr.cleanup(route, chain.names(profile, route))
@@ -212,6 +219,7 @@ def status(directory=None, runtime=None):
                                      if fresh and entry["enabled"] and active in names else None)
         if fresh and entry["enabled"] and wan.leased(state):
             result[profile]["emergency_wan"] = True
+        result[profile].update(config.checks(entry))
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
         result[profile]["following"] = bool(entry.get("follow"))
@@ -220,7 +228,7 @@ def status(directory=None, runtime=None):
         result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
                                         for role, name in zip(chain.ROLES, names)}
                                        if fresh and entry["enabled"] else {})
-        request = priority.current(worker, generation, time.monotonic()) if fresh and entry["enabled"] else None
+        request = priority.current(worker, generation, time.monotonic(), entry) if fresh and entry["enabled"] else None
         result[profile]["temporary_priority"] = priority.public(request)
     return result
 

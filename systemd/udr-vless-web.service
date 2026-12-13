@@ -12,6 +12,7 @@ RuntimeDirectory=udr-vless-web
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 UMask=0077
+Nice=5
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

@@ -92,7 +92,7 @@ def snapshot(directory=config.BASE, runtime=config.RUN):
         worker = runtime if slot == "primary" else runtime / ("profile-" + slot)
         path = directory / ("config.json" if slot == "primary" else profiles.REGISTRY)
         try:
-            request = priority.current(worker, path.stat().st_mtime_ns, time.monotonic())
+            request = priority.current(worker, path.stat().st_mtime_ns, time.monotonic(), entries.get(slot))
         except FileNotFoundError:
             request = None
         row["temporary_priority"] = priority.public(request)

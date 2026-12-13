@@ -233,6 +233,13 @@ def _profile(cfg, names, state, enabled, generation, snapshot):
     latency = latency if isinstance(latency, dict) else {}
     failures = failures if isinstance(failures, dict) else {}
     channels = {role: _channel(name, enabled, latency, failures) for role, name in zip(chain.ROLES, names)}
+    for role, name in zip(chain.ROLES, names):
+        stats = state.get("quality")
+        observed = stats.get(name) if isinstance(stats, dict) else None
+        if isinstance(observed, dict) and observed.get("source") == "rx":
+            age = observed.get("age_seconds")
+            if type(age) is int and 0 <= age <= 120:
+                channels[role]["probe_age_seconds"] = age
     causes = view["issues"].copy()
     if state.get("pbr_ok") is False:
         causes.append("pbr_reconcile")
@@ -273,6 +280,8 @@ def explain(result):
                 parts.append("выбран")
             if channel["latency_ms"] is not None:
                 parts.append(f"{channel['latency_ms']} мс")
+            if "probe_age_seconds" in channel:
+                parts.append(f"идёт трафик, HTTPS {channel['probe_age_seconds']} с назад")
             lines.append("  " + " · ".join(parts))
             for attempt, stage in enumerate(channel["failed_stages"], 1):
                 lines.append(f"    Сбой пробы {attempt} · {STAGES[stage]}")

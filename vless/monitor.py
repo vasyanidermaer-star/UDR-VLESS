@@ -11,13 +11,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import events, restart, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit
+from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -32,12 +32,17 @@ class ProbeWindow:
         self.failed = 0
         self.retry_at = 0
         self.failures = []
+        self.observed_ms = self.received = None
+        self.skipped = 0
+        self.errors = deque(maxlen=20)
 
     def observe(self, now, ms, failures):
         self.failures = failures
         self.samples.append((now, ms is None))
+        self.observed_ms = ms
+        self.errors.append((now, tuple(failures), ms is None))
         self.failed = self.failed + 1 if ms is None else 0
-        # Only a persistently down standby may be skipped. Never cache success.
+        # Only failed standbys back off. The optional RX shortcut is independent.
         delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
         self.retry_at = now + delay
 
@@ -50,12 +55,42 @@ class ProbeWindow:
                 "loss_pct": round(errors * 100 / count, 1) if count else None,
                 "retry_in": max(0, round(self.retry_at - now))}
 
+    def details(self, now, source):
+        data = self.stats(now)
+        data["source"] = source
+        data["age_seconds"] = max(0, round(now - self.samples[-1][0])) if self.samples else None
+        data["skipped"] = self.skipped
+        # A failed first target followed by a successful second target is not a lost probe.
+        data["stages"] = dict(Counter(stage for t, stages, failed in self.errors
+                                     if failed and now - t <= 120 for stage in stages))
+        data["fallbacks"] = sum(bool(stages) and not failed for t, stages, failed in self.errors if now - t <= 120)
+        return data
 
-def measure_pair(pool, tunnels, configs, windows, active, now, force=False):
+    def can_defer(self, now, current, minimum, age):
+        if (not minimum or not current or not self.received or self.failed or self.observed_ms is None
+                or not self.samples or not 0 <= now - self.samples[-1][0] <= age - INTERVAL):
+            return False
+        stamp, previous = self.received
+        if not 0 < now - stamp <= 2 * INTERVAL or current[:2] != previous[:2]:
+            return False
+        delta, packets = current[2] - previous[2], current[3] - previous[3]
+        # An inbound TCP ACK from the local user-space stack is not evidence
+        # that traffic is arriving from the remote server.
+        return packets > 0 and delta >= minimum and delta >= packets * 512
+
+
+def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60):
     latency = dict.fromkeys(tunnels)
     failures = {name: window.failures for name, window in windows.items()}
+    deferred = None
+    if rx_min and active and not force:
+        current = tunnels[active].received(configs[active])
+        if windows[active].can_defer(now, current, rx_min, max_age):
+            deferred = active
+            windows[active].skipped += 1
+            latency[active] = windows[active].observed_ms
     jobs = {name: pool.submit(tunnel.measure, configs[name]) for name, tunnel in tunnels.items()
-            if force or not active or name == active or windows[name].retry_at <= now}
+            if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
     for name in tunnels:
         if name in jobs:
             latency[name], failures[name] = jobs[name].result()
@@ -68,6 +103,10 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False):
             latency[name], failures[name] = result.result()
     for name in jobs:
         windows[name].observe(now, latency[name], failures[name])
+    if rx_min and active:
+        # Sample after the request so its bytes do not count as real traffic.
+        value = tunnels[active].received(configs[active])
+        windows[active].received = (now, value) if value else None
     return latency, failures, set(jobs)
 
 
@@ -75,6 +114,7 @@ class Failover:
     def __init__(self, names=NAMES):
         self.names = names
         self.active = None
+        self.chosen_at = None
         self.failed = 0
         self.degraded = 0
         self.healthy_since = {}
@@ -84,7 +124,7 @@ class Failover:
         self.degraded = 0
         self.healthy_since = {}
 
-    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False):
+    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False, min_dwell=0):
         first = preferred if preferred in self.names else self.names[0]
         order = (first, *(name for name in self.names if name != first))
         up = [name for name in order if latency.get(name) is not None]
@@ -106,9 +146,13 @@ class Failover:
         self.reason = None
         if self.active not in order:
             self.active = up[0] if up else None
+            self.chosen_at = now if self.active else None
             self.reason = "available"
             return self.active
 
+        if self.chosen_at is None:
+            self.chosen_at = now
+        settled = now - self.chosen_at >= min_dwell
         current_ms = latency[self.active]
         self.failed = self.failed + 1 if current_ms is None else 0
         losing = loss_state(self.active)[0]
@@ -121,13 +165,14 @@ class Failover:
         if self.failed >= FAILS:
             self.active = next((name for name in up if name != self.active), None)
             self.reason = "unavailable"
-        elif self.degraded >= FAILS:
+        elif settled and self.degraded >= FAILS:
             self.active = other
             self.reason = "loss" if losing else "quality"
-        elif recovered:
+        elif settled and recovered:
             self.active = recovered
             self.reason = "preferred"
         if self.reason:
+            self.chosen_at = now if self.active else None
             self.failed = self.degraded = 0
         return self.active
 
@@ -318,6 +363,18 @@ class Tunnel:
             self.close()
             raise
 
+    def received(self, config):
+        if not self.child or self.child.poll() is not None or self.config != config:
+            return None
+        try:
+            if not int((self.dev / "flags").read_text().strip(), 16) & 1:
+                return None
+            stats = self.dev / "statistics"
+            return (self.child.pid, int((self.dev / "ifindex").read_text()),
+                    int((stats / "rx_bytes").read_text()), int((stats / "rx_packets").read_text()))
+        except (OSError, ValueError):
+            return None
+
     def actual_mtu(self):
         if not self.child or self.child.poll() is not None:
             return None
@@ -399,6 +456,22 @@ def transient_config(cfg, generation, active):
         return cfg, None
 
 
+def _background(target, *args):
+    # Linux applies PRIO_PROCESS to the calling thread. Never raise an
+    # already lower scheduling priority or change the failover thread.
+    def invoke():
+        try:
+            if os.getpriority(os.PRIO_PROCESS, 0) < 5:
+                os.setpriority(os.PRIO_PROCESS, 0, 5)
+        except (OSError, AttributeError):
+            pass
+        target(*args)
+
+    worker = threading.Thread(target=invoke, daemon=True, name=target.__module__.split(".")[-1])
+    worker.start()
+    return worker
+
+
 def run(profile=None):
     os.umask(0o077)
     stop = threading.Event()
@@ -415,23 +488,18 @@ def run(profile=None):
     if primary:
         from . import accounting, backup_remote, backup_schedule, mqtt, reports, notify, bot, maintenance
 
-        report_worker = threading.Thread(target=reports.run, args=(stop, BASE, RUN), daemon=True)
-        report_worker.start()
-        threading.Thread(target=notify.run, args=(stop, BASE, RUN), daemon=True).start()
-        threading.Thread(target=bot.run, args=(stop, BASE, RUN), daemon=True).start()
-
-        mqtt_worker = threading.Thread(target=mqtt.run, args=(stop, BASE, RUN), daemon=True)
-        mqtt_worker.start()
-
-        counter = threading.Thread(target=accounting.run, args=(stop, BASE, RUN), daemon=True)
-        counter.start()
+        report_worker = _background(reports.run, stop, BASE, RUN)
+        _background(notify.run, stop, BASE, RUN)
+        _background(bot.run, stop, BASE, RUN)
+        mqtt_worker = _background(mqtt.run, stop, BASE, RUN)
+        counter = _background(accounting.run, stop, BASE, RUN)
 
         inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
         inspector.start()
         threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
-        threading.Thread(target=subscriptions.run_refreshes, args=(stop,), daemon=True).start()
-        threading.Thread(target=backup_schedule.run_scheduled, args=(stop, BASE, RUN), daemon=True).start()
-        threading.Thread(target=backup_remote.run_scheduled, args=(stop, BASE, RUN), daemon=True).start()
+        _background(subscriptions.run_refreshes, stop)
+        _background(backup_schedule.run_scheduled, stop, BASE, RUN)
+        _background(backup_remote.run_scheduled, stop, BASE, RUN)
         threading.Thread(target=maintenance.watch, args=(stop, BASE), daemon=True).start()
     path = BASE / ("config.json" if primary else profiles.REGISTRY)
     tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}
@@ -449,7 +517,7 @@ def run(profile=None):
     history = []
     ips = []
     windows = {name: ProbeWindow() for name in names}
-    last_trial = last_identity = None
+    last_trial = last_identity = last_repair = None
     last_restart = time.monotonic()
     worker_error = None
     published_ips = None
@@ -514,6 +582,7 @@ def run(profile=None):
                     else:
                         ips = chain.addresses(candidate)
                     cfg, generation = candidate, version
+                    priority.reconcile(runtime, cfg)
                     if not primary and not cfg.get("enabled"):
                         policy = Failover(names)
                         for tunnel in tunnels.values():
@@ -533,7 +602,11 @@ def run(profile=None):
                 latency = dict.fromkeys(names)
                 probe_failures = {}
                 test_token = None
-                requested = priority.current(runtime, generation, start)
+                measured = set()
+                requested = priority.current(runtime, generation, start, cfg)
+                repair = repair_token(runtime)
+                restart_role, last_restart = restart.take(runtime, generation, last_restart, start)
+                limits = checks(cfg)
                 if cfg.get("main") and (primary or cfg.get("enabled")):
                     if pending is not None and pending.done():
                         fresh_ips, pending = pending.result(), None
@@ -559,7 +632,10 @@ def run(profile=None):
                         last_trial = test_token
                     latency, probe_failures, measured = measure_pair(
                         pool, tunnels, configs, windows, last_active if last_active in names else None, start,
-                        force=test_token is not None or requested != previous_priority)
+                        force=bool(test_token or requested != previous_priority or restart_role
+                                   or repair != last_repair or last_error),
+                        rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
+                        max_age=limits["check_max_age"])
                     for n in measured:
                         if windows[n].failed and windows[n].failed % 12 == 0:
                             tunnels[n].close()
@@ -567,8 +643,10 @@ def run(profile=None):
                 if stop.is_set():
                     break
                 now = time.monotonic()
-                quality = {name: window.stats(now) for name, window in windows.items()}
-                temporary = priority.current(runtime, generation, now)
+                quality = {name: window.details(now, "https" if name in measured else
+                                                "rx" if latency[name] is not None else "backoff" if window.failed else "idle")
+                           for name, window in windows.items()}
+                temporary = priority.current(runtime, generation, now, cfg)
                 if test_token is not None and temporary != previous_priority:
                     temporary = None
                 if temporary != previous_priority:
@@ -580,11 +658,11 @@ def run(profile=None):
                 preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else main
                 apply_now = (temporary is not None and not priority_applied and test_token is None
                              and latency[preferred_name] is not None)
-                policy.choose(latency, now, 0 if apply_now else cfg["recover"], preferred_name,
+                policy.choose(latency, now, 0 if apply_now else limits["recover"], preferred_name,
+                              min_dwell=0 if apply_now else limits["min_dwell"],
                               limit=0 if temporary else latency_limit(cfg),
                               loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
-                repair = repair_token(runtime)
-                restart_role, last_restart = restart.take(runtime, generation, last_restart, now)
+                last_repair = repair
                 target = restart.prepare(policy, restart_role, latency) if test_token is None else None
                 wan_until = wan_error = None
                 if (policy.active is None and not restart_role and
@@ -606,16 +684,24 @@ def run(profile=None):
                         tunnels[target].close()
                         latency[target] = None
                         windows[target] = ProbeWindow()
-                        quality[target] = windows[target].stats(now)
+                        quality[target] = windows[target].details(now, "idle")
                         priority_applied = False
                     events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
+                if active != last_active:
+                    policy.chosen_at = now if active else None
                 if problem and last_error != problem:
                     print("Ошибка PBR.", problem, flush=True)
                 last_error = problem
-                if apply_now and active == preferred_name:
+                if (temporary and temporary.get("until_failure") and test_token is None
+                        and (windows[preferred_name].failed >= FAILS or (active != preferred_name and
+                             (priority_applied or policy.reason == "routing" or not pbr_ok)))):
+                    if priority.withdraw(runtime, temporary):
+                        events.record("monitor", "priority.released", True, profile or "primary", BASE)
+                    temporary = None
+                if temporary and apply_now and active == preferred_name:
                     priority_applied = True
                     if policy.reason in ("preferred", "available"):
-                        policy.reason = "temporary"
+                        policy.reason = "manual" if temporary.get("until_failure") else "temporary"
                 child = tunnels[active].child if active else None
                 pid = child.pid if child and child.poll() is None else None
                 status6 = six.reconcile(cfg, active if pbr_ok else None, pid, pool)

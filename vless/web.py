@@ -59,7 +59,7 @@ def verify_password(directory, password):
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", "recover", "preferred", "following", "emergency_wan", "single",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "single",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
     for role in chain.ROLES:
@@ -567,10 +567,14 @@ class _Handler(BaseHTTPRequestHandler):
                 finally:
                     self.route_slot.release()
             if post and self.path == "/api/tuning":
-                bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), "recover": (0, 86400),
+                bounds = {"mtu_main": (1280, 1500), "mtu_backup": (1280, 1500), **config.CHECK_BOUNDS,
                           "latency_limit_ms": (0, config.MAX_LATENCY_MS), "loss_limit_pct": (0, 100)}
                 if not data:
                     return self.reply(400, {"error": "Нет настроек."})
+                try:
+                    config.checks(data)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
                 for k, v in data.items():
                     if k == "preferred":
                         valid = v in ("auto", "main", "backup")

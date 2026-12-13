@@ -56,7 +56,8 @@
         <div id="operator-controls" hidden>
           <div class="tuning-grid">
             <label>Профиль<select id="operator-profile"></select></label>
-            <label>Приоритет<select id="operator-role"><option value="main">Основной на 5 минут</option><option value="backup">Резервный на 5 минут</option><option value="auto">Отменить приоритет</option></select></label>
+            <label>Приоритет<select id="operator-role"><option value="main">Основной</option><option value="backup">Резервный</option><option value="auto">Отменить приоритет</option></select></label>
+            <label>Срок<select id="operator-seconds"><option value="300">5 мин</option><option value="hold">До отказа или отмены</option></select></label>
           </div>
           <div class="row actions"><button type="button" id="operator-submit">Применить приоритет</button><span id="operator-result" role="status"></span></div>
         </div>
@@ -339,7 +340,12 @@
             <label>Резервная ссылка VLESS<input id="profile-backup" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
             <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="profile-latency" type="number" min="0" max="2000" step="1" value="0" required></label>
             <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="profile-loss" type="number" min="0" max="100" step="1" value="0" required></label>
+            <label>Возврат на приоритетный, с<input id="profile-recover" type="number" min="0" max="86400" step="1" value="60" required></label>
+            <label>Интервал между сменами по качеству, с<input id="profile-min-dwell" type="number" min="0" max="3600" step="1" value="0" required></label>
+            <label>Порог приёма за цикл, байт<input id="profile-check-rx" type="number" min="0" max="1073741824" step="1" value="0" required></label>
+            <label>Срок пробы HTTPS, с<input id="profile-check-age" type="number" min="10" max="60" step="1" value="60" required></label>
           </fieldset>
+          <p class="small">При пороге приёма от 16384 байт активный канал может пропустить проверку, пока через него поступают данные. Реальная проба нужна не реже раза в 60 секунд. При нулевом пороге или включённых порогах задержки и ошибок проверка идёт каждый цикл.</p>
           <p id="profile-status"></p>
           <p id="profile-samples"></p>
           <div class="row actions tuning-actions">
@@ -352,7 +358,7 @@
           </div>
           <div class="tuning-grid">
             <label>Временный приоритет<select id="profile-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-            <label>Срок<select id="profile-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option></select></label>
+            <label>Срок<select id="profile-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option><option value="hold">До отказа или отмены</option></select></label>
           </div>
           <div class="row actions tuning-actions">
             <span id="profile-priority-status" role="status"></span>
@@ -481,11 +487,15 @@
           <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
           <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="loss-limit" type="number" min="0" max="100" step="1" required></label>
           <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="latency-limit" type="number" min="0" max="2000" step="1" required></label>
+          <label>Интервал между сменами по качеству, с<input id="min-dwell" type="number" min="0" max="3600" step="1" value="0" required></label>
+          <label>Порог приёма за цикл, байт<input id="check-rx" type="number" min="0" max="1073741824" step="1" value="0" required></label>
+          <label>Срок пробы HTTPS, с<input id="check-age" type="number" min="10" max="60" step="1" value="60" required></label>
         </fieldset>
+        <p class="small">При пороге приёма от 16384 байт активный канал может пропустить проверку, пока через него поступают данные. Реальная проба нужна не реже раза в 60 секунд. При нулевом пороге или включённых порогах задержки и ошибок проверка идёт каждый цикл.</p>
         <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="button" class="quiet" id="tuning-swap" disabled>Поменять роли</button><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
         <div class="tuning-grid">
           <label>Временный приоритет<select id="primary-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-          <label>Срок<select id="primary-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option></select></label>
+          <label>Срок<select id="primary-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option><option value="hold">До отказа или отмены</option></select></label>
         </div>
         <div class="row actions tuning-actions">
           <span id="primary-priority-status" role="status"></span>
