@@ -94,6 +94,9 @@ class NotificationsTest(unittest.TestCase):
         self.assertFalse(notify.send_one(self.root, self.root, now + 120, deliver=send))
         self.assertTrue(notify.send_one(self.root, self.root, now + 121, deliver=send))
         self.assertEqual([x[0] for x in jobs], ["webhook", "ntfy", "webhook"])
+        entries = notify.events.recent(directory=self.root)
+        self.assertEqual([(x["operation"], x["ok"]) for x in entries if x["origin"] == "notify"],
+                         [("delivery.webhook", True), ("delivery.ntfy", True), ("delivery.webhook", False)])
         self.assertEqual(len(set(x[1] for x in jobs)), 1)
         self.assertEqual(notify.status(self.root)["targets"]["webhook"]["outcome"], "ok")
 

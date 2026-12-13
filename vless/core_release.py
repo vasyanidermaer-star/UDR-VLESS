@@ -9,7 +9,7 @@ import stat
 import subprocess
 import zipfile
 
-from . import chain, config, integrations
+from . import chain, config, integrations, storage
 
 API = "https://api.github.com/repos/XTLS/Xray-core/releases/"
 DOWNLOAD = "https://github.com/XTLS/Xray-core/releases/download/"
@@ -102,10 +102,19 @@ def download(url, dest, limit, devices, origins, project):
             args.extend(["--interface", "if!" + device])
         try:
             job = subprocess.run([*args, url], capture_output=True, timeout=185)
-            if job.returncode == 0 and job.stdout == b"200" and 0 < dest.stat().st_size <= limit:
-                return
-        except (OSError, subprocess.SubprocessError):
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            if storage.message(exc):
+                raise storage.LocalError(storage.message(exc)) from None
+            continue
+        if job.returncode == 23:
+            # curl cannot write to the destination. A different route cannot fix it.
+            raise storage.LocalError(storage.WRITE)
+        if job.returncode == 0 and job.stdout == b"200":
+            try:
+                if 0 < dest.stat().st_size <= limit:
+                    return
+            except OSError:
+                raise storage.LocalError(storage.WRITE) from None
     raise ValueError("Официальный релиз " + project + " недоступен. Проверьте сеть и лимит GitHub.")
 
 

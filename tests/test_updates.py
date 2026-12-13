@@ -1,14 +1,16 @@
 """Release selection, verified download, application upgrade and offline rollback."""
+import errno
 import io
 import json
 from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from vless import app_jobs, app_release, app_restore, boot, config, core, core_release, package, updates, upgrade
+from vless import app_jobs, app_release, app_restore, boot, config, core, core_release, package, storage, updates, upgrade
 
 PREVIOUS = "1.6.0-rc.29"
 CURRENT = "1.6.0-rc.30"
@@ -67,6 +69,19 @@ def bundle(data, *, extra=None, prefix=None):
 
 
 class Selection(unittest.TestCase):
+    def test_download_write_error_never_tries_another_interface(self):
+        with tempfile.TemporaryDirectory() as root:
+            for failure in (subprocess.CompletedProcess([], 23, b"000"), OSError(errno.ENOSPC, "private")):
+                with patch.object(core_release.subprocess, "run", side_effect=[failure]) as curl:
+                    with self.assertRaises(storage.LocalError) as error:
+                        app_release._json(Path(root), "test.json", app_release.API + "meta", ["vlmain", None])
+                    self.assertIn(str(error.exception), (storage.WRITE, storage.LOW))
+                    self.assertEqual(curl.call_count, 1)
+            with patch.object(core_release.subprocess, "run", return_value=subprocess.CompletedProcess([], 7, b"000")) as curl:
+                with self.assertRaisesRegex(ValueError, "сведения о выпуске"):
+                    app_release._json(Path(root), "test.json", app_release.API + "meta", ["vlmain", None])
+                self.assertEqual(curl.call_count, 2)
+
     def test_select_latest_numeric_and_stable(self):
         rows = refs(FUTURE, CURRENT, STABLE, PREVIOUS)
         self.assertEqual(app_release.select(rows, "stable"), (STABLE, HEAD))
@@ -136,6 +151,40 @@ class Upgrade(unittest.TestCase):
     def command(self, action="status", **kw):
         return updates.run(action, base=self.base, units=self.units, runtime=self.root, **kw)
 
+    def test_insufficient_space_before_staging_or_after_download_keeps_services(self):
+        empty = SimpleNamespace(free=0)
+        enough = SimpleNamespace(free=storage.STAGE)
+        with patch("vless.storage.shutil.disk_usage", return_value=empty):
+            self.assertEqual(self.command()["current"], PREVIOUS)
+            for op in ("check", "verify", "apply", "rollback"):
+                with self.assertRaises(storage.LocalError):
+                    self.command(op, sha256=self.sum)
+            core_release.download.assert_not_called()
+        with patch("vless.storage.shutil.disk_usage", side_effect=[enough, SimpleNamespace(free=storage.MIB)]):
+            with self.assertRaisesRegex(storage.LocalError, "резервной копии"):
+                self.command("apply", sha256=self.sum)
+        self.assertTrue(core_release.download.called)
+        self.assertFalse((self.base / "backups").exists())
+        self.assertFalse(list(self.base.glob(".release-*")))
+        self.assertFalse(self.calls)
+        self.assertEqual(self.command()["current"], PREVIOUS)
+
+    def test_panel_storage_failure_keeps_a_specific_safe_message(self):
+        query = dict(operation="check", version=None, sha256=None, expected=self.command()["installed"], channel="candidate")
+        with patch.object(app_jobs.subprocess, "run") as process:
+            with patch("vless.storage.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+                with self.assertRaises(storage.LocalError):
+                    app_jobs.launch(query, self.base)
+                process.assert_not_called()
+                self.assertIsNone(app_jobs.last(self.base))
+            app_jobs.launch(query, self.base)
+            args = process.call_args[0][0][-6:]
+        with patch.object(updates, "run", side_effect=OSError(errno.ENOSPC, "private")):
+            self.assertEqual(app_jobs.worker(*args, base=self.base), 1)
+        self.assertEqual(app_jobs.last(self.base)["message"], storage.LOW)
+        self.assertIsNone(storage.message(ValueError("private")))
+        self.assertEqual(storage.message(OSError(errno.EROFS, "private")), storage.WRITE)
+
     def test_checks_then_roundtrip_using_same_settings(self):
         before = upgrade.signature(self.base)
         self.assertEqual(self.command()["channel"], "candidate")
@@ -146,6 +195,8 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(self.calls)
         result = self.command("apply", sha256=self.sum)
         self.assertEqual(result["version"], CURRENT)
+        self.assertTrue(upgrade.events.recent(1, self.base)[0]["ok"])
+        self.assertEqual(upgrade.events.recent(1, self.base)[0]["origin"], "installer")
         self.assertTrue((self.base / "backups" / result["backup"] / "kit/install.sh").exists())
         self.assertEqual(upgrade.signature(self.base), before)
         old = self.command()["previous"]

@@ -7,7 +7,7 @@ import time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, core, core_release as release, events
+from vless import config, core, core_release as release, events, storage
 
 JOB = "xray-job.json"
 UNIT = "udr-vless-xray-maintenance"
@@ -62,6 +62,7 @@ def launch(fields, base=config.BASE):
             raise ValueError("Проверьте версию комплекта.")
         if action == "rollback" and (view["previous"] or {}).get("version") != version:
             raise ValueError("Предыдущая версия недоступна.")
+        storage.prepare(base, metadata=action == "latest")
         key = secrets.token_hex(16)
         job = dict(id=key, running=True, started=int(time.time()), action=action, expected=fields["expected"],
                    version=version, message="Операция Xray выполняется.")
@@ -101,9 +102,11 @@ def worker(key, action, expected, version, base=config.BASE):
         else:
             message = ("Установлен Xray " if result["changed"] else "Сохранён Xray ") + result["current"]["version"] + "."
         ok = True
-    except (OSError, RuntimeError, ValueError, TypeError, RecursionError, KeyError, KeyboardInterrupt):
+    except (OSError, RuntimeError, ValueError, TypeError, RecursionError, KeyError, KeyboardInterrupt) as exc:
         if (base / core.PENDING).exists():
             message = "Нужна команда udr-vless xray recover по SSH."
+        elif storage.message(exc):
+            message = storage.message(exc)
         elif action in ("check", "latest"):
             message = "Проверка не прошла. Проверьте доступность GitHub через основной профиль и настройки каналов."
         else:

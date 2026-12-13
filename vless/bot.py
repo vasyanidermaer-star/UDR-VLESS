@@ -316,20 +316,30 @@ def poll(bot):
 
 def run(stop, directory, runtime):
     bot = None
+    offline = False
     delay = 5
     while not stop.is_set():
         try:
             target = access(directory)
             if not target:
                 bot = None
+                offline = False
                 stop.wait(5)
                 continue
             if not bot or bot.target != target:
+                if bot:
+                    offline = False
                 bot = Bot(target, directory, runtime)
             poll(bot)
+            if offline:
+                events.record("bot", "poll", True, directory=directory)
+                offline = False
             delay = 5
             stop.wait(.5)
         except (OSError, ValueError, RuntimeError, TypeError, RecursionError, KeyError,
                 AttributeError, delivery.Failure) as exc:
+            if not offline:
+                events.record("bot", "poll", False, directory=directory)
+                offline = True
             stop.wait(max(delay, min(600, getattr(exc, "retry", 0))))
             delay = min(delay * 2, 300)

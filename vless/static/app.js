@@ -253,6 +253,8 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin";
   if (page === currentPage && !focus) return;
   if (currentPage === "settings" && page !== "settings") el("access-panel").open = false;
+  if (currentPage === "logs" && page !== "logs") el("events-panel").open = false;
+  if (currentPage === "tools" && page !== "tools") el("support-panel").open = false;
   for (const item of pageLinks) {
     const active = item === link;
     if (active) item.setAttribute("aria-current", "page");
@@ -571,7 +573,7 @@ function result(text, ok = null, waiting = false) {
 async function api(path, body, etag) {
   const session = token;
   const signal = new AbortController();
-  const timeout = setTimeout(() => signal.abort(), body ? 90000 : 12000);
+  const timeout = setTimeout(() => signal.abort(), body ? 90000 : path === "support" ? 35000 : 12000);
   try {
     const options = {cache:"no-store", mode:"same-origin", signal:signal.signal};
     if (body) Object.assign(options, {method:"POST", body:JSON.stringify(body),
@@ -745,7 +747,7 @@ function signedOut() {
   el("history-list").replaceChildren(); el("history-form").reset();
   el("traffic-panel").open = false; el("traffic-rows").replaceChildren();
   el("traffic-status").textContent = ""; counting = null;
-  el("events-panel").open = false; el("events-list").textContent = "";
+  clearDiagnostics();
   resetReport();
   resetSecurity();
   el("history-result").textContent = ""; el("history-panel").open = false;
@@ -1360,22 +1362,172 @@ el("report-panel").ontoggle = () => {
   else { el("reconnect-panel").open = false; resetReconnect(); }
 };
 
-async function showEvents() {
-  const box = el("events-list"), button = el("events-refresh");
-  if (button.disabled) return;
-  button.disabled = true;
-  try {
-    const data = await api("events");
-    if (!data) return;
-    box.textContent = data.events.map(row =>
-      new Date(row.time * 1000).toLocaleString(locale) + " · " + row.origin + " · " +
-      row.operation + (row.profile ? " · " + (row.profile === "primary" ? "основной" : row.profile) : "") +
-      (row.ok ? " · выполнено" : " · ошибка")).join("\n") || "Пока нет событий.";
-  } catch (error) { box.textContent = error.message; }
-  finally { button.disabled = false; }
+function saveDiagnostic(filename, data) {
+  if (!token || !data || el("dashboard").hasAttribute("data-limited")) return;
+  const file = new Blob([JSON.stringify(data, null, 2)], {type:"application/json"});
+  const link = document.createElement("a");
+  link.download = filename;
+  const url = URL.createObjectURL(file);
+  link.href = url;
+  try { link.click(); }
+  finally { setTimeout(() => URL.revokeObjectURL(url), 5000); }
 }
-el("events-panel").ontoggle = () => { if (el("events-panel").open) showEvents(); };
+
+let logView = null, logSelection = [], supportData = null, logSequence = 0, supportSequence = 0;
+const logSources = {cli:"CLI", panel:"Панель", monitor:"Мониторинг", api:"API", bot:"Telegram", mqtt:"MQTT",
+  installer:"Установщик", notify:"Уведомления", controller:"Служба маршрутизации", web:"Служба панели",
+  updates:"Обновление приложения", core:"Обновление Xray"};
+const logLevels = {ok:"Успешно", error:"Ошибка", warning:"Предупреждение", info:"Информация"};
+for (const [value, label] of Object.entries(logSources)) el("events-source").add(new Option(label, value));
+for (const [value, label] of Object.entries(logLevels)) el("events-level").add(new Option(label, value));
+for (const slot of ["primary", ..."12345678"]) el("events-profile").add(new Option(readableProfile(slot), slot));
+
+function clearLogs() {
+  logSequence++;
+  logView = null; logSelection = [];
+  el("events-download").disabled = true;
+  el("events-refresh").disabled = false;
+  el("events-list").replaceChildren();
+  el("events-info").textContent = "";
+}
+
+function filterEvents() {
+  if (!logView) return;
+  const source = el("events-source").value, level = el("events-level").value;
+  const profile = el("events-profile").value, seconds = Number(el("events-hours").value) * 3600;
+  const query = el("events-find").value.trim().toLowerCase();
+  logSelection = logView.events.filter(row =>
+    (!source || row.origin === source) && (!level || row.level === level) &&
+    (!profile || row.profile === profile) && (!query || row.operation.includes(query)) &&
+    (!seconds || (row.time <= logView.time && row.time >= logView.time - seconds)));
+  el("events-download").disabled = !logSelection.length;
+  const counts = Object.entries(logLevels).map(([key, text]) =>
+    text + " " + logSelection.filter(row => row.level === key).length);
+  const info = [("Показано " + logSelection.length + " / " + logView.events.length) + " · " + counts.join(" · ")];
+  if (!logView.journal) info.push("Журнал служб недоступен. Показаны действия приложения.");
+  if (logView.limited) info.push("Показана только часть последних записей.");
+  if (!logSelection.length) info.push(logView.events.length ? "Нет совпадений." : "Пока нет событий.");
+  el("events-info").textContent = info.join("\n");
+  el("events-list").replaceChildren(...logSelection.map(row => {
+    const item = document.createElement("li"), time = document.createElement("time");
+    const status = document.createElement("strong"), detail = document.createElement("span");
+    const when = new Date(row.time * 1000);
+    time.dateTime = when.toISOString();
+    time.textContent = when.toLocaleString(locale);
+    status.dataset.level = row.level;
+    status.textContent = logLevels[row.level];
+    detail.textContent = [logSources[row.origin], row.operation, row.profile && readableProfile(row.profile)]
+      .filter(Boolean).join(" · ");
+    item.append(time, status, detail);
+    return item;
+  }));
+}
+
+async function showEvents() {
+  const button = el("events-refresh");
+  if (!token || button.disabled || !el("events-panel").open || el("dashboard").hasAttribute("data-limited")) return;
+  clearLogs();
+  const id = logSequence;
+  button.disabled = true;
+  el("events-info").textContent = "Загружаем журнал…";
+  try {
+    const data = await api("logs");
+    if (!data || id !== logSequence || !el("events-panel").open) return;
+    logView = data;
+    filterEvents();
+  } catch (error) {
+    if (id === logSequence) el("events-info").textContent = error.message;
+  } finally { if (id === logSequence) button.disabled = false; }
+}
+el("events-panel").ontoggle = () => el("events-panel").open ? showEvents() : clearLogs();
 el("events-refresh").onclick = showEvents;
+el("events-filters").oninput = filterEvents;
+el("events-filters").onchange = filterEvents;
+el("events-filters").onsubmit = event => { event.preventDefault(); filterEvents(); };
+// A real reset button restores controls after the reset listener returns.
+el("events-filters").onreset = () => setTimeout(filterEvents, 0);
+el("events-download").onclick = () => {
+  if (logSelection.length) saveDiagnostic("udr-vless-events.json", logSelection);
+};
+
+const auditTitles = {private_state:"Права и владелец настроек", installation:"Программа и Xray",
+  units:"Файлы служб и автозапуск", service:"Служба маршрутизации", panel:"Служба панели",
+  clock:"Синхронизация часов", space:"Место на диске", oom:"Сбои памяти", io:"Ошибки диска",
+  configuration:"Чтение профилей", fresh:"Состояние контроллера", route:"Маршрут и защита",
+  duplicates:"Повторы правил", process:"Процесс Xray", tun:"Активный TUN",
+  owner:"Связь TUN с процессом", mtu:"MTU", https:"Проба HTTPS", backup:"Резервное копирование"};
+
+function clearSupport() {
+  supportSequence++;
+  supportData = null;
+  el("support-run").disabled = false;
+  el("support-download").disabled = true;
+  el("support-status").textContent = el("support-json").textContent = "";
+  el("support-results").replaceChildren();
+  el("support-preview").hidden = true;
+  el("support-preview").open = false;
+}
+function clearDiagnostics() {
+  el("events-panel").open = el("support-panel").open = false;
+  clearLogs(); clearSupport();
+  el("events-filters").reset();
+}
+window.addEventListener("pagehide", clearDiagnostics);
+
+function displaySupport(data) {
+  const audit = data.audit, counts = audit.counts, output = el("support-results");
+  const summary = ["UDR-VLESS " + (audit.version || "—") + " · Xray " + (audit.xray || "—"),
+    ["Пройдено " + counts.passed, "Ошибок " + counts.failed, "Без данных " + counts.unknown].join(" · ")];
+  if (!audit.ok) summary.push("Для подробной проверки по SSH выполните udr-vless diagnose и udr-vless drift.");
+  if (!data.profiles) summary.push("Текущая статистика каналов недоступна.");
+  if (!data.logs.journal) summary.push("Системный журнал недоступен.");
+  el("support-status").textContent = summary.join("\n");
+  function checksFor(label, checks, details = []) {
+    const item = document.createElement("div");
+    const parts = Object.entries(checks).map(([key, value]) =>
+      (value === true ? "✓ " : value === false ? "✗ " : "? ") + auditTitles[key]);
+    if (Object.values(checks).includes(false)) item.dataset.failed = "";
+    item.textContent = [[label, ...details].join(" · "), parts.join(" · ")].filter(Boolean).join("\n");
+    output.append(item);
+  }
+  checksFor("Роутер", audit.checks);
+  for (const [slot, profile] of Object.entries(audit.profiles)) {
+    const status = data.profiles?.[slot];
+    const state = !profile.enabled ? "Выключен" : status?.ready ? "Работает" : "Нет свежих данных";
+    const guard = status?.kill_switch;
+    const details = [state];
+    if (profile.enabled) details.push("Kill Switch " + (guard === true ? "✓" : guard === false ? "✗" : "?"));
+    if (status?.emergency_wan) details.push("Аварийный WAN");
+    checksFor(readableProfile(slot), profile.checks, details);
+    for (const [role, checks] of Object.entries(profile.channels)) {
+      const row = status?.channels?.[role], observed = [];
+      if (role === status?.active) observed.push("Выбран");
+      if (row?.ms != null) observed.push(row.ms + " " + "мс");
+      if (row?.loss_pct != null) observed.push("Потери проб " + row.loss_pct + "%");
+      checksFor(names[role], checks, observed);
+    }
+  }
+  el("support-json").textContent = JSON.stringify(data, null, 2);
+  el("support-preview").hidden = false;
+  supportData = data;
+  el("support-download").disabled = false;
+}
+el("support-panel").ontoggle = () => { if (!el("support-panel").open) clearSupport(); };
+el("support-run").onclick = async () => {
+  if (!token || !el("support-panel").open || el("dashboard").hasAttribute("data-limited")) return;
+  clearSupport();
+  const id = supportSequence;
+  el("support-run").disabled = true;
+  el("support-status").textContent = "Проверяем службы, маршруты и каналы…";
+  try {
+    const data = await api("support");
+    if (data && id === supportSequence && el("support-panel").open) displaySupport(data);
+  } catch (error) {
+    if (id === supportSequence) el("support-status").textContent = error.message;
+  } finally { if (id === supportSequence) el("support-run").disabled = false; }
+};
+el("support-download").onclick = () => saveDiagnostic("udr-vless-support.json", supportData);
+
 let revisions = [];
 let copiesView = null, copiesSerial = 0;
 function copiesButtons() {

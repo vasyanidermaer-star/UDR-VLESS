@@ -12,7 +12,7 @@ import time
 # install.sh also invokes this from a verified kit, before installing it.
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, core_release as release, selftest, upgrade
+from vless import config, core_release as release, selftest, storage, upgrade
 
 SELECTED = "xray-selected.json"
 PREVIOUS = "xray-previous.json"
@@ -212,7 +212,9 @@ def _install(base, runtime, stage, old, new):
     active = [n for n in upgrade.SERVICES if upgrade.service_state(n) == "active"]
     expected = _baseline(active, base, runtime)
     critical = upgrade.signature(base, upgrade.CRITICAL)
+    storage.backup(base, [(base / "xray", False)])
     _keep(base, stage, old)
+    storage.require(base, storage.MIB, storage.BACKUP)
     journal = dict(old=old, new=new, previous=previous, active=active)
     _set(base, PENDING, journal)
     try:
@@ -265,6 +267,7 @@ def run(action="status", *, version=None, archive=None, via="auto", base=config.
             raise ValueError("Версия Xray изменилась. Обновите страницу.")
         if action in ("version", "status"):
             return dict(current=old, previous=_previous(base), pending=False, pinned=release.PIN)
+        storage.prepare(base, metadata=action == "latest")
         with tempfile.TemporaryDirectory(dir=base, prefix=".xray-stage-") as tmp:
             stage = Path(tmp)
             if action == "latest":

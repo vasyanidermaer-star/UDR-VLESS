@@ -10,7 +10,7 @@ from . import config
 
 JOURNAL = "events.jsonl"
 MAX_BYTES = 192 * 1024
-ORIGINS = ("cli", "panel", "monitor", "api", "bot", "mqtt", "installer")
+ORIGINS = ("cli", "panel", "monitor", "api", "bot", "mqtt", "installer", "notify")
 OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
 WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup vps/manage
@@ -94,7 +94,7 @@ def web_action(path):
 def cli_action(args):
     command = args.cmd
     if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
-                   "domain", "trace", "bench", "bulk-check", "dashboard", "audit", "events", "router",
+                   "domain", "trace", "bench", "bulk-check", "dashboard", "audit", "support", "events", "router",
                    "ping", "probe", "ip", "stats", "diagnose", "translate"):
         return None
     if command == "security" and args.action in (None, "status", "preview", "bans"):

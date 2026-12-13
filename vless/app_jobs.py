@@ -7,7 +7,7 @@ import time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, core, events, package, updates
+from vless import config, core, events, package, storage, updates
 
 JOB = "app-release-job.json"
 UNIT = "udr-vless-app-maintenance"
@@ -62,6 +62,7 @@ def launch(fields, base=config.BASE):
             if (previous.get("operation") not in allowed or not previous.get("ok") or not previous.get("ready")
                     or any(fields[k] != previous.get(k) for k in ("channel", "expected", "version", "sha256"))):
                 raise ValueError("Сверьте выпуск и проверьте его перед установкой.")
+        storage.prepare(base, metadata=action in ("check", "channel"))
         key = secrets.token_hex(16)
         job = dict(fields, id=key, running=True, started=int(time.time()), message="Операция выполняется.")
         core._set(base, JOB, job)
@@ -107,8 +108,10 @@ def worker(key, action, channel, expected, version, checksum, base=config.BASE):
         else:
             message = "Установлена версия " + result["version"] + "."
         ok = True
-    except (OSError, ValueError, RuntimeError, TypeError, RecursionError, KeyError, KeyboardInterrupt):
-        if action in ("check", "verify"):
+    except (OSError, ValueError, RuntimeError, TypeError, RecursionError, KeyError, KeyboardInterrupt) as exc:
+        if storage.message(exc):
+            message = storage.message(exc)
+        elif action in ("check", "verify"):
             message = "Проверка не прошла. Проверьте доступность GitHub через VLESS и настройки профилей."
     finally:
         if (last(base) or {}).get("id") == key:
