@@ -651,6 +651,23 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
             request.assert_called_once_with("wan-fallback", data, timeout=20)
 
+    def test_router_reconnect_requires_preview_code_confirm_and_admin_password(self):
+        path = "/api/routing/router-reconnect"
+        self.assertEqual(self.call(path)[0], 401)
+        self.headers["X-CSRF"] = self.login()
+        fields = {"confirm": True, "code": "8" * 24}
+        with patch("vless.profile_control.request", return_value={"count": 2}) as action:
+            self.assertEqual(json.loads(self.call(path)[1]), {"count": 2})
+            action.assert_called_once_with("router-connections", {}, timeout=10)
+            action.reset_mock()
+            self.assertEqual(self.call(path, fields)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, confirm=1))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, address="192.0.2.1"))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, code="wrong"))[0], 400)
+            action.assert_not_called()
+            self.assertEqual(self.call(path, dict(fields, password=self.login_data["password"]))[0], 200)
+            action.assert_called_once_with("router-reconnect", fields, timeout=30)
+
     def test_security_unban_requires_admin_password_confirmation_and_one_private_token(self):
         path = "/api/security/unban"
         args = {"id": "a" * 32, "confirm": True}
@@ -716,6 +733,8 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
             self.assertEqual(self.call("/api/routing/router-preview")[0], 403)
+            self.assertEqual(self.call("/api/routing/router-reconnect")[0], 403)
+            self.assertEqual(self.call("/api/routing/router-reconnect", {})[0], 403)
             self.assertEqual(self.call("/api/chain")[0], 403)
             self.assertEqual(self.call("/api/chain", {})[0], 403)
             self.assertEqual(self.call("/api/ipv6")[0], 403)

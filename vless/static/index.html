@@ -562,6 +562,17 @@
           <label>Час на графике<input id="report-hour" type="range" min="0" max="23" value="23"></label>
           <p id="report-reading"></p>
           <p id="report-checks"></p>
+          <details id="reconnect-panel">
+            <summary>Старые исходящие соединения UDR</summary>
+            <p>Проверка ищет прямые соединения самого роутера, для которых уже действует явное правило PBR через VLESS. За один раз можно обработать до восьми соединений.</p>
+            <button type="button" class="quiet" id="reconnect-check">Проверить соединения</button>
+            <p id="reconnect-result" role="status"></p>
+            <form id="reconnect-form" method="post" autocomplete="off" hidden>
+              <p>Активные TCP-соединения из проверки будут закрыты. Службам потребуется подключиться заново. Для UDP следующий пакет получит новый маршрут.</p>
+              <label>Пароль администратора<input id="reconnect-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+              <button type="submit" class="quiet" id="reconnect-submit">Освободить старые соединения</button>
+            </form>
+          </details>
           <button type="button" id="reboot-report" class="quiet" hidden>Перезагрузить UDR</button>
           <details><summary>Память системных процессов</summary><pre id="report-processes"></pre></details>
           <details><summary>Последние тесты скорости</summary><pre id="report-speed"></pre></details>
@@ -624,6 +635,7 @@
           <p>Правило UniFi «Весь интернет» не применяется к самому роутеру. Если назначения пересекаются, первым выбирается основной профиль, затем дополнительные по номеру. Аварийный WAN не используется.</p>
           <div class="row actions">
             <button type="button" class="quiet" id="rt-router-preview">Проверить назначения UniFi</button>
+            <button type="button" class="quiet" id="rt-router-connections">Старые соединения UDR</button>
             <span id="rt-router-report" role="status"></span>
           </div>
           <label>Как учитывать назначения PBR UniFi<select id="rt-native_scope"><option value="auto">Автоматически — сохранять явные назначения UniFi</option><option value="full">Подтверждаю: выделенный PBR на весь интернет</option></select></label>

@@ -1,5 +1,7 @@
 """Mirror explicit UniFi IPv4 destinations for connections from the router."""
+import hashlib
 import ipaddress
+import shlex
 import json
 from pathlib import Path
 import time
@@ -135,6 +137,37 @@ def rules(matches, exclude):
                       ["-m conntrack --ctdir ORIGINAL -g UVS4F"], "UVS4F": guard})
 
 
+def receipt(applied):
+    """Fingerprint the kernel-normalized contents accepted by the most recent reconcile."""
+    if not isinstance(applied, dict) or OUTPUT not in applied or GUARD not in applied:
+        return None
+    data = [(applied[key][0], [line.split() for line in applied[key][1]]) for key in (OUTPUT, GUARD)]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+def installed(matches, exclude, proof):
+    if not proof:
+        return False
+    snapshot = pbr.rule_snapshot("iptables", "mangle")
+    seen = {}
+    for key, block in zip((OUTPUT, GUARD), rules(matches, exclude)):
+        _, table, parent, hook, chains = key
+        body, parents, hooks = routing._owned(snapshot, parent, chains, hook)
+        if len(hooks) != 1:
+            return False
+        index, row = hooks[0]
+        if parent == "OUTPUT" and index != len(parents) - 1:
+            return False
+        if parent == "POSTROUTING" and any("udr-vless-dns." not in line and "udr-vless." not in line
+                                           for line in parents[:index]):
+            return False
+        signature = hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()[:16]
+        if shlex.split(row) != ["-A", parent, "-m", "comment", "--comment", routing.TAG + "." + signature, "-j", hook]:
+            return False
+        seen[key] = (signature, body)
+    return proof == receipt(seen)
+
+
 class Manager:
     def __init__(self, base, runtime, chains):
         self.base, self.runtime, self.chains = Path(base), Path(runtime), chains
@@ -164,7 +197,8 @@ class Manager:
                 self.chains.sync(OUTPUT, mark)
             else:
                 self.cleanup()
-            self.view = dict(mode=mode, profiles=summary, destinations=len(matches))
+            self.view = dict(mode=mode, profiles=summary, destinations=len(matches),
+                             receipt=receipt(getattr(self.chains, "applied", {})) if matches else None)
         except (ValueError, KeyError, TypeError, RecursionError, RuntimeError, OSError) as exc:
             # Unknown or partially reprovisioned rules must not become an
             # unrestricted router policy. Keep the last complete generation.
