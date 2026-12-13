@@ -15,9 +15,9 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
+from vless import web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
 
-STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, certificates.FILE, "web.key",
+STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
          "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
          profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE,
          accounting.SETTINGS, clients.LABELS, controller.FILE, fleet.FILE, maintenance.FILE, wan.FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
@@ -100,6 +100,7 @@ def validate(base, stage):
     from vless import backup_remote, backup_schedule, ipv6, chain
 
     access.records(base)
+    web_sessions.policy(base)
     certificates.read(base)
     integrations.records(base)
     mqtt.settings(base)
@@ -330,7 +331,7 @@ def install_update(base, stage, units, *, health=False):
     except OSError:
         print("Прежние файлы программы оставлены в " + str(release), flush=True)
     print("Настройки, пароль admin, TLS и ключи SSH сохранены без изменений.", flush=True)
-    print("Обновление завершено. Сеансы веб-панели нужно открыть заново.", flush=True)
+    print("Обновление завершено. Обновите страницу панели.", flush=True)
     return backup
 
 

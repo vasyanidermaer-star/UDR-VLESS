@@ -599,6 +599,13 @@ def main():
     cert.add_argument("mode", choices=("status", "local", *certificates.SOURCES))
     cert.add_argument("--hostname", default="")
     cert.add_argument("--check", action="store_true", help="Проверить без изменения настроек")
+    sessions = sub.add_parser("sessions", help="Сроки сеансов панели и отзыв всех входов")
+    choices = sessions.add_subparsers(dest="action", required=True)
+    choices.add_parser("status")
+    choices.add_parser("revoke-all")
+    timeout = choices.add_parser("set")
+    timeout.add_argument("--idle-minutes", type=int, required=True)
+    timeout.add_argument("--lifetime-minutes", type=int, required=True)
     local_users = sub.add_parser("users", help="Доступ к панели и второй фактор")
     user_actions = local_users.add_subparsers(dest="action", required=True)
     user_actions.add_parser("list")
@@ -1073,6 +1080,8 @@ def dispatch(args):
         if args.cmd == "selftest" and not diagnostics["ok"]:
             raise SystemExit(1)
     elif args.cmd == "cleanup":
+        from vless import web_sessions
+        web_sessions.invalidate(BASE)
         traffic = accounting.settings()
         if traffic:
             accounting.cleanup(traffic["key"])
@@ -1101,6 +1110,16 @@ def dispatch(args):
             _, host = certificates.activate(BASE, panel["bind"], panel["port"], selected)
             service("try-restart", "udr-vless-web")
             print("Адрес панели https://" + host + "/")
+    elif args.cmd == "sessions":
+        from vless import web_sessions
+        if args.action == "status":
+            print(json.dumps(web_sessions.public(web_sessions.policy())))
+        else:
+            fields = None if args.action == "revoke-all" else dict(
+                idle_minutes=args.idle_minutes, lifetime_minutes=args.lifetime_minutes)
+            with access._lock(config.BASE):
+                limits = web_sessions.change(config.BASE, fields)
+            print(json.dumps(dict(limits, revoked=True)))
     elif args.cmd == "users":
         if args.action == "list":
             print(json.dumps(access.public(access.identities()), indent=2))
@@ -1139,7 +1158,9 @@ def dispatch(args):
         service("enable", "udr-vless-web")
         service("restart", "udr-vless-web")
     elif args.cmd == "web-off":
+        from vless import web_sessions
         service("disable", "--now", "udr-vless-web")
+        web_sessions.invalidate(BASE)
         (BASE / "web.json").unlink(missing_ok=True)
     elif args.cmd == "panel":
         web.serve(directory=BASE, status=config.status, configure=config.update,

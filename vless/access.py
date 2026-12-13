@@ -11,15 +11,13 @@ import struct
 import threading
 import time
 
-from . import config
+from . import config, web_sessions
 
 USERS = "web-users.json"
 STEPS = "web-totp-steps.json"
 USERNAME = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 SECRET = re.compile(r"[A-Z2-7]{32}")
 ROLES = ("viewer", "operator")
-LIFETIME = 1800
-IDLE = 900
 MAX_ACCOUNTS = 16
 
 
@@ -159,24 +157,42 @@ def permitted(role, post, path):
 
 
 class Auth:
-    def __init__(self, directory):
+    def __init__(self, directory, origin=""):
         self.directory = Path(directory)
+        self.store = web_sessions.Store(self.directory, origin)
         self.lock = threading.RLock()
         self.failures = {}
-        self.sessions = {}
-        self.users = {}
+        self.users = identities(self.directory)
+        self.settings = web_sessions.policy(self.directory)
         self.rates = {}
-        self.refresh()
+        self.sessions = self.store.load(self.users, self.settings, time.monotonic())
+        if self.store.file.exists():
+            self._save()  # Discard stale records even if a former certificate or account is later restored.
+
+    def _save(self):
+        self.store.save(self.sessions, self.users, self.settings)
+
+    def reset_origin(self, origin):
+        with self.lock:
+            self.sessions.clear()
+            self._save()
+            self.store = web_sessions.Store(self.directory, origin)
 
     def refresh(self):
         users = identities(self.directory)
+        settings = web_sessions.policy(self.directory)
         now = time.monotonic()
-        for token, session in list(self.sessions.items()):
+        old = len(self.sessions)
+        if settings != self.settings or self.users["admin"]["record"] != users["admin"]["record"]:
+            self.sessions.clear()
+        for digest, session in list(self.sessions.items()):
             name = session["user"]
-            if (self.users.get(name) != users.get(name) or session["expiry"] <= now
-                    or session["touched"] + IDLE <= now):
-                del self.sessions[token]
+            if self.users.get(name) != users.get(name) or web_sessions.expired(session, settings, now):
+                del self.sessions[digest]
         self.users = users
+        self.settings = settings
+        if old != len(self.sessions):
+            self._save()
 
     def rate(self, ip, post):
         with self.lock:
@@ -215,18 +231,20 @@ class Auth:
             if len(self.sessions) >= 32:
                 self.sessions.pop(next(iter(self.sessions)))
             token = secrets.token_hex(32)
-            self.sessions[token] = dict(ip=ip, csrf=secrets.token_hex(32), expiry=now + LIFETIME,
-                                        touched=now, started=int(time.time()), id=secrets.token_hex(12),
-                                        user=user, role=account["role"])
+            self.sessions[web_sessions.key(token)] = dict(
+                ip=ip, created=now, touched=now, started=int(time.time()), id=secrets.token_hex(12),
+                user=user, role=account["role"], factor_failures=0)
+            self._save()
             return 200, token
 
     def get(self, ip, token):
         with self.lock:
             self.refresh()
-            session = self.sessions.get(token)
+            digest = web_sessions.key(token)
+            session = self.sessions.get(digest)
             if not session or session["ip"] != ip:
                 return None
-            return {k: session[k] for k in ("user", "role", "csrf", "id")}
+            return dict(user=session["user"], role=session["role"], id=session["id"], csrf=web_sessions.csrf(token))
 
     def session(self, ip, token):
         return (self.get(ip, token) or {}).get("csrf", "")
@@ -234,31 +252,36 @@ class Auth:
     def access(self, token):
         with self.lock:
             self.refresh()
-            if token not in self.sessions:
+            digest = web_sessions.key(token)
+            if digest not in self.sessions:
                 raise ValueError("Сеанс завершён.")
-            current = self.sessions[token]
+            current = self.sessions[digest]
             user = current["user"]
             admin = current["role"] == "admin"
-            sessions = [{**{k: row[k] for k in ("ip", "id", "user", "started", "role")}, "current": key == token}
+            sessions = [{**{k: row[k] for k in ("ip", "id", "user", "started", "role")}, "current": key == digest}
                         for key, row in self.sessions.items() if admin or row["user"] == user]
             return {"user": user, "role": current["role"], "totp": "totp" in self.users[user],
-                    "users": public(self.users) if admin else [], "sessions": sessions}
+                    "users": public(self.users) if admin else [], "sessions": sessions,
+                    "policy": web_sessions.public(self.settings)}
 
     def change(self, token, action, data):
         with self.lock:
             self.refresh()
-            session = self.sessions.get(token)
+            digest = web_sessions.key(token)
+            session = self.sessions.get(digest)
             if not session:
                 raise ValueError("Сеанс завершён.")
             user = session["user"]
             session["touched"] = time.monotonic()
             if action == "session/touch":
+                self._save()
                 return {}
             if action == "session/revoke":
                 for other, row in list(self.sessions.items()):
-                    if (other != token and (session["role"] == "admin" or row["user"] == user)
+                    if (other != digest and (session["role"] == "admin" or row["user"] == user)
                             and row["id"] == data.get("id")):
                         self.sessions.pop(other)
+                        self._save()
                         return {}
                 raise ValueError("Другой сеанс не найден.")
             if action == "totp/finish":
@@ -270,7 +293,7 @@ class Auth:
                 self.refresh()
                 return {"reauth": True}
             code, _ = self.login(session["ip"], user, data.get("password"), check_only=True)
-            if code != 200 or token not in self.sessions:
+            if code != 200 or digest not in self.sessions:
                 raise ValueError("Не удалось подтвердить пароль.")
             if action == "totp/begin" and "totp" not in self.users[user]:
                 key = new_secret()
@@ -278,14 +301,24 @@ class Auth:
                 return {"secret": key}
             if action == "totp/disable":
                 if session.get("factor_failures", 0) >= 5:
-                    self.sessions.pop(token, None)
+                    self.sessions.pop(digest, None)
+                    self._save()
                     raise ValueError("Войдите заново.")
                 session["factor_failures"] = session.get("factor_failures", 0) + 1
+                self._save()
                 factor(user, None, data.get("code"), self.directory, expected=self.users[user])
                 self.refresh()
                 return {"reauth": True}
             if session["role"] != "admin":
                 raise ValueError("Требуется роль администратора.")
+            if action in ("session/policy", "session/revoke-all"):
+                fields = {k: v for k, v in data.items() if k != "password"}
+                if action == "session/revoke-all" and fields:
+                    raise ValueError("Для отзыва сеансов нужен только пароль.")
+                with _lock(self.directory):
+                    web_sessions.change(self.directory, fields if action == "session/policy" else None)
+                self.refresh()
+                return {"reauth": True}
             if action == "users/set":
                 set_user(data.get("name"), data.get("role"), data.get("new_password"), self.directory)
             elif action == "users/remove":
@@ -297,4 +330,5 @@ class Auth:
 
     def logout(self, token):
         with self.lock:
-            self.sessions.pop(token, None)
+            self.sessions.pop(web_sessions.key(token), None)
+            self._save()

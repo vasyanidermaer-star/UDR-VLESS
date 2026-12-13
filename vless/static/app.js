@@ -504,6 +504,10 @@ function resetEditors() {
 
 function signedOut() {
   token = "";
+  touchTime = 0;
+  el("reboot-dialog").close();
+  el("reboot-password").value = "";
+  el("reboot-overview").hidden = el("reboot-report").hidden = true;
   sequence++;
   clearTimeout(timer);
   running = false;
@@ -1071,6 +1075,7 @@ function display(data) {
   syncStandbys(data);
   const limited = Boolean(data.role && data.role !== "admin");
   el("dashboard").toggleAttribute("data-limited", limited);
+  el("reboot-overview").hidden = el("reboot-report").hidden = data.role !== "admin";
   el("limited-profiles").hidden = !limited;
   el("operator-controls").hidden = data.role !== "operator";
   const setup = limited ? !data.rail : !data.main.host || (!data.single && !data.backup.host);
@@ -1160,6 +1165,54 @@ async function refresh() {
   }
   if (n === sequence) timer = setTimeout(refresh, running || toolRunning ? 2000 : 5000);
 }
+
+let rebootBusy = false;
+for (const id of ["reboot-overview", "reboot-report"]) el(id).onclick = () => {
+  if (rebootBusy || !token || el(id).hidden) return;
+  el("reboot-result").textContent = "";
+  el("reboot-dialog").showModal();
+};
+el("reboot-cancel").onclick = () => el("reboot-dialog").close();
+el("reboot-dialog").onclose = () => { el("reboot-password").value = ""; };
+el("reboot-dialog").oncancel = event => { if (rebootBusy) event.preventDefault(); };
+async function waitForRouter() {
+  signedOut();
+  el("login").hidden = true;
+  message("");
+  const progress = el("reboot-progress"), start = Date.now();
+  progress.hidden = false;
+  progress.textContent = "UDR перезагружается. Ожидаю восстановления связи…";
+  while (Date.now() - start < 300000) {
+    await new Promise(resolve => setTimeout(resolve, 4000));
+    const signal = new AbortController();
+    const timeout = setTimeout(() => signal.abort(), 5000);
+    try {
+      const status = await fetch("/api/status", {cache:"no-store", mode:"same-origin", signal:signal.signal});
+      if (status.status === 401) { location.reload(); return; }
+      if (status.ok && Date.now() - start > 120000) break;
+    } catch (_) {
+      // The panel is unavailable while UniFi OS is starting.
+    } finally { clearTimeout(timeout); }
+  }
+  progress.hidden = true;
+  el("login").hidden = false;
+  message("Перезагрузка не подтверждена. Проверьте UDR и обновите страницу.");
+}
+el("reboot-form").onsubmit = async event => {
+  event.preventDefault();
+  if (rebootBusy || !token || !el("reboot-dialog").open) return;
+  rebootBusy = el("reboot-submit").disabled = el("reboot-cancel").disabled = true;
+  const password = el("reboot-password").value;
+  el("reboot-password").value = "";
+  el("reboot-result").textContent = "Проверяю состояние UDR…";
+  try {
+    const response = await api("router/reboot", {password, confirm:true});
+    if (response) await waitForRouter();
+  } catch (error) {
+    el("reboot-result").textContent = error.status ? error.message :
+      "Нет ответа. Проверьте состояние UDR перед повтором.";
+  } finally { rebootBusy = el("reboot-submit").disabled = el("reboot-cancel").disabled = false; }
+};
 
 let accessBusy = false, touchTime = 0, operatorEntries = {};
 let notificationState, notificationBusy = false;
@@ -1646,7 +1699,7 @@ async function updateAction(action, restoreChannel = false) {
       el("update-password").value = "";
       if (!body.password) { output.textContent = "Введите пароль администратора."; return; }
       if (target && !confirm("Установить UDR-VLESS " + target.version + "?\nSHA-256 " + target.sha256 +
-          "\nТуннели перезапустятся. После этого войдите в панель заново.")) return;
+          "\nТуннели перезапустятся. После обновления перезагрузите страницу.")) return;
     }
   }
   clearTimeout(updateTimer);
@@ -1720,7 +1773,7 @@ async function coreAction(action) {
       body.password = el("core-password").value;
       el("core-password").value = "";
       if (!body.password) { output.textContent = "Введите пароль администратора."; return; }
-      if (!confirm("Установить Xray " + version + "? Связь кратко прервётся. После перезапуска войдите заново.")) return;
+      if (!confirm("Установить Xray " + version + "? Связь кратко прервётся.")) return;
     }
   }
   clearTimeout(coreTimer);
@@ -1889,6 +1942,9 @@ function resetAccess() {
   clearAccessInputs();
   operatorEntries = {};
   el("access-panel").open = false;
+  el("session-settings").hidden = true;
+  el("session-limits").textContent = "";
+  el("session-idle").value = el("session-lifetime").value = "";
   el("factor-secret").hidden = el("factor-finish").hidden = el("factor-code-wrap").hidden = true;
   el("access-name").value = el("cert-host").value = el("api-token-name").value = "";
   el("api-token-list").replaceChildren();
@@ -1955,6 +2011,12 @@ function showAccounts(data) {
     accountLine([row.name,roleNames[row.role],row.totp ? "TOTP" : ""].filter(Boolean).join(" · "), "Удалить", () => {
       if (confirm("Удалить пользователя " + row.name + "?")) changeAccess("users/remove", {name:row.name});
     })));
+  const limits = data.policy || {idle_minutes:15, lifetime_minutes:30};
+  el("session-limits").textContent = "Без действий до " + limits.idle_minutes +
+    " мин, всего до " + limits.lifetime_minutes + " мин. Обновление статуса не продлевает сеанс.";
+  el("session-settings").hidden = data.role !== "admin" || !data.policy;
+  el("session-idle").value = limits.idle_minutes;
+  el("session-lifetime").value = limits.lifetime_minutes;
   el("session-list").replaceChildren(...data.sessions.map(row =>
     accountLine([row.user, row.ip, new Date(row.started*1000).toLocaleString("ru-RU"), row.current ? "этот сеанс" : ""].filter(Boolean).join(" · "),
       "Завершить", row.current ? null : () => changeAccess("session/revoke", {id:row.id}))));
@@ -1981,7 +2043,10 @@ async function changeAccess(action = "", data = {}) {
         signedOut(); message("Сертификат заменён. Войдите по адресу https://" + updated.host + "/"); return;
       }
       if (updated.reauth) {
-        signedOut(); message("Настройки TOTP изменены. Войдите заново со следующим кодом, если он включён."); return;
+        signedOut();
+        message(action.startsWith("session/") ? "Все сеансы завершены. Войдите заново." :
+          "Настройки TOTP изменены. Войдите заново со следующим кодом, если он включён.");
+        return;
       }
       if (updated.secret) {
         el("factor-secret").hidden = el("factor-code-wrap").hidden = el("factor-finish").hidden = false;
@@ -2011,6 +2076,18 @@ el("cert-apply").onclick = () => {
   if (confirm("Сменить сертификат и завершить все сеансы панели?")) changeAccess("certificate", {mode,hostname});
 };
 el("access-refresh").onclick = () => changeAccess();
+el("session-save").onclick = () => {
+  const idle = el("session-idle"), life = el("session-lifetime");
+  if (!idle.reportValidity() || !life.reportValidity()) return;
+  if (Number(idle.value) > Number(life.value)) {
+    el("access-result").textContent = "Простой не может превышать срок сеанса."; return;
+  }
+  if (confirm("Изменить сроки и завершить все сеансы?"))
+    changeAccess("session/policy", {idle_minutes:Number(idle.value), lifetime_minutes:Number(life.value)});
+};
+el("session-revoke-all").onclick = () => {
+  if (confirm("Завершить вход для всех пользователей на всех устройствах?")) changeAccess("session/revoke-all");
+};
 el("factor-begin").onclick = () => changeAccess("totp/begin");
 el("factor-finish").onclick = () => changeAccess("totp/finish", {code:el("factor-code").value});
 el("factor-disable").onclick = () => {
@@ -2021,7 +2098,7 @@ el("access-save").onclick = () => {
   changeAccess("users/set", {name:el("access-name").value, role:el("access-role").value, new_password:el("access-new").value});
 };
 for (const event of ["keydown", "pointerdown"]) document.addEventListener(event, e => {
-  if (!token || !e.isTrusted || Date.now() - touchTime < 60000) return;
+  if (!token || !e.isTrusted || Date.now() - touchTime < 15000) return;
   touchTime = Date.now();
   api("session/touch", {}).catch(() => {});
 });

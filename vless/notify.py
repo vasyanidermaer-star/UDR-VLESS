@@ -186,6 +186,11 @@ def on_event(item, base):
     elif item["origin"] == "monitor" and operation.startswith("restart."):
         text = "Перезапуск принят" if item["ok"] else "Перезапуск отменён"
         enqueue("info" if item["ok"] else "warning", operation, label + " · " + text, slot, base)
+    elif operation == "reboot.request" and item["ok"]:
+        channel = "панель" if item["origin"] == "panel" else "MQTT"
+        enqueue("warning", operation, "Запрошена перезагрузка UDR · " + channel, base=base)
+    elif operation == "reboot.failed":
+        enqueue("warning", operation, "Ошибка при перезагрузке UDR", base=base)
     elif item["ok"] and operation in ("swap", "channels.swap", "profiles.swap"):
         enqueue("info", operation, label + " · роли серверов поменялись", slot, base)
 

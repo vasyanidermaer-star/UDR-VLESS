@@ -94,6 +94,61 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn(b"vpn.test", body)
         return json.loads(body)["csrf"]
 
+    def test_session_restart_settings_revocation_and_cookie_lifetime(self):
+        self.headers["X-CSRF"] = self.login()
+        port = self.panel.server_port
+        self.panel.shutdown()
+        self.panel.server_close()
+        self.panel = web._Panel("127.0.0.1", port, self.dir, self.status, self.configure)
+        self.addCleanup(self.panel.server_close)
+        threading.Thread(target=self.panel.serve_forever, args=(.05,), daemon=True).start()
+        self.addCleanup(self.panel.shutdown)
+        self.assertEqual(self.call("/api/session/touch", {})[0], 200)
+        code, result = self.call("/api/access")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(result)["policy"], {"idle_minutes": 15, "lifetime_minutes": 30})
+        path = "/api/session/policy"
+        limits = dict(idle_minutes=2, lifetime_minutes=5, password=self.login_data["password"])
+        self.assertEqual(self.call(path, limits, **{"X-CSRF": ""})[0], 403)
+        self.assertEqual(self.call(path, dict(limits, password="wrong"))[0], 400)
+        self.assertEqual(self.call(path, dict(limits, revision="x"))[0], 400)
+        self.assertEqual(self.call(path, limits), (200, b'{"reauth": true}'))
+        self.assertIn("Max-Age=0", self.received.get("Set-Cookie"))
+        self.assertEqual(self.call("/api/status")[0], 401)
+        self.assertEqual(self.call("/api/login", self.login_data)[0], 200)
+        self.assertIn("Max-Age=300", self.received.get("Set-Cookie"))
+        self.cookie = self.received.get("Set-Cookie").split(";")[0]
+        self.headers["X-CSRF"] = json.loads(self.call("/api/status")[1])["csrf"]
+        self.assertEqual(self.call("/api/session/revoke-all", {"password": limits["password"]})[0], 200)
+        self.assertEqual(self.call("/api/status")[0], 401)
+
+    def test_router_reboot_requires_distinct_confirmed_admin_and_no_other_job(self):
+        from vless import access
+        path = "/api/router/reboot"
+        data = {"password": self.login_data["password"], "confirm": True}
+        with patch.object(web.profile_control, "request", return_value={"delay": 5}) as submit:
+            self.assertEqual(self.call(path, data)[0], 401)
+            self.headers["X-CSRF"] = self.login()
+            self.assertEqual(self.call(path, data, **{"X-CSRF": ""})[0], 403)
+            self.assertEqual(self.call(path, dict(data, password="wrong"))[0], 403)
+            self.assertEqual(self.call(path, dict(data, confirm=1))[0], 400)
+            self.assertEqual(self.call(path, dict(data, delay=1))[0], 400)
+            self.assertEqual(self.call("/api/profiles/router-reboot", {})[0], 400)
+            with self.panel.updating:
+                self.assertEqual(self.call(path, data)[0], 409)
+            submit.assert_not_called()
+            self.assertEqual(self.call(path, data), (202, b'{"delay": 5}'))
+            submit.assert_called_once_with("router-reboot", {}, timeout=8)
+            submit.side_effect = ValueError("busy")
+            self.assertEqual(self.call(path, data)[0], 409)
+            self.assertNotIn(data["password"].encode(), self.call("/api/events")[1])
+            access.set_user("op", "operator", data["password"], self.dir)
+            self.assertEqual(self.call("/api/login", dict(self.login_data, user="op"))[0], 200)
+            self.cookie = self.received.get("Set-Cookie").split(";")[0]
+            self.headers["X-CSRF"] = json.loads(self.call("/api/status")[1])["csrf"]
+            self.assertEqual(self.call(path, data)[0], 403)
+            self.assertEqual(submit.call_count, 2)
+
     def test_local_unifi_credentials_and_inventory(self):
         from vless import controller
         path = "/api/routing/controller"
@@ -662,7 +717,14 @@ class TestHTTPS(unittest.TestCase):
         self.panel.tune.assert_called_once_with(mtu_backup=1380)
         self.configure.assert_not_called()
         self.panel.tune.side_effect = ValueError("Конфигурация восстановлена.")
-        code, body = self.call("/api/tuning", {"mtu_backup": 1500})
+        observed = []
+        send = web._Handler.send_response
+        def start_response(handler, code):
+            observed.append(handler.server.updating.locked())
+            return send(handler, code)
+        with patch.object(web._Handler, "send_response", start_response):
+            code, body = self.call("/api/tuning", {"mtu_backup": 1500})
+        self.assertEqual(observed, [False])
         self.assertEqual(code, 400)
         self.assertIn("восстановлена", json.loads(body)["error"])
         self.assertFalse(self.panel.updating.locked())

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from vless import access, config, web
+from vless import access, config, web, web_sessions
 
 PWD = "a local test password"
 IP = "192.168.10.17"
@@ -83,6 +83,83 @@ class AccessTest(unittest.TestCase):
             self.assertTrue(self.auth.get(IP, token))
         with patch.object(access.time, "monotonic", return_value=901):
             self.assertIsNone(self.auth.get(IP, token))
+
+    def test_restart_without_credentials_or_unfinished_enrollment(self):
+        _, old = self.auth.login(IP, "admin", PWD)
+        csrf = self.auth.session(IP, old)
+        secret = self.auth.change(old, "totp/begin", {"password": PWD})["secret"]
+        self.auth.change(old, "session/touch", {})
+        snapshot = web_sessions.path(self.base)
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
+        for value in (old, csrf, secret, PWD, self.auth.users["admin"]["record"], "pending"):
+            self.assertNotIn(value, snapshot.read_text())
+        restored = access.Auth(self.base)
+        self.assertEqual(restored.session(IP, old), csrf)
+        self.assertIsNone(restored.get("10.0.0.2", old))
+        with self.assertRaises(ValueError):
+            restored.change(old, "totp/finish", {"code": "000000"})
+        self.assertFalse(access.Auth(self.base, ["other", "certificate"]).get(IP, old))
+        self.assertIsNone(access.Auth(self.base).get(IP, old))
+        restored.change(old, "session/touch", {})
+        with patch.object(web_sessions, "boot_id", return_value="changed"):
+            self.assertIsNone(access.Auth(self.base).get(IP, old))
+        restored.change(old, "session/touch", {})
+        restored.logout(old)
+        self.assertIsNone(access.Auth(self.base).get(IP, old))
+
+    def test_signed_sessions_reject_edits_and_untrusted_permissions(self):
+        _, token = self.auth.login(IP, "admin", PWD)
+        file = web_sessions.path(self.base)
+        saved = config.read(file)
+        for broken in (None, {}, [[None, {}, []]], [], ["x"*66000], saved*33):
+            config.save(file, broken)
+            self.assertFalse(access.Auth(self.base).sessions)
+        config.save(file, saved)
+        file.chmod(0o644)
+        self.assertFalse(access.Auth(self.base).sessions)
+        saved[0][1]["ip"] = "10.0.0.2"
+        config.save(file, saved)
+        self.assertIsNone(access.Auth(self.base).get("10.0.0.2", token))
+        file.write_text("invalid")
+        self.assertFalse(access.Auth(self.base).sessions)
+
+    def test_restart_checks_absolute_timeout_activity_and_policy_revision(self):
+        web_sessions.change(self.base, dict(idle_minutes=2, lifetime_minutes=3))
+        with patch.object(access.time, "monotonic", return_value=0):
+            _, token = self.auth.login(IP, "admin", PWD)
+        with patch.object(access.time, "monotonic", return_value=100):
+            self.auth.change(token, "session/touch", {})
+        with patch.object(access.time, "monotonic", return_value=179):
+            self.assertTrue(access.Auth(self.base).get(IP, token))
+        with patch.object(access.time, "monotonic", return_value=180):
+            self.assertIsNone(access.Auth(self.base).get(IP, token))
+        with patch.object(access.time, "monotonic", return_value=99):
+            self.assertIsNone(access.Auth(self.base).get(IP, token))
+        _, new = self.auth.login(IP, "admin", PWD)
+        self.assertTrue(access.Auth(self.base).get(IP, new))
+        web_sessions.change(self.base)
+        self.assertIsNone(access.Auth(self.base).get(IP, new))
+        self.assertIsNone(self.auth.get(IP, new))
+
+    def test_policy_limits_and_user_revocation(self):
+        for idle, lifetime in [(0, 60), (True, 120), (10, 9), (15, 1441), (2.1, 120), ("2", 30)]:
+            with self.assertRaises(ValueError):
+                web_sessions.change(self.base, dict(idle_minutes=idle, lifetime_minutes=lifetime))
+        access.set_user("guest", "viewer", PWD, self.base)
+        _, owner = self.auth.login(IP, "admin", PWD)
+        _, guest = self.auth.login(IP, "guest", PWD)
+        access.set_user("guest", "operator", PWD, self.base)
+        restored = access.Auth(self.base)
+        self.assertIsNone(restored.get(IP, guest))
+        self.assertTrue(restored.get(IP, owner))
+        _, guest = restored.login(IP, "guest", PWD)
+        with self.assertRaises(ValueError):
+            restored.change(guest, "session/revoke-all", {"password": PWD})
+        restored.change(owner, "session/revoke", {"id": restored.get(IP, guest)["id"]})
+        self.assertIsNone(access.Auth(self.base).get(IP, guest))
+        web.set_password(self.base, PWD)
+        self.assertIsNone(access.Auth(self.base).get(IP, owner))
 
     def test_invalid_user_files_fail_closed(self):
         config.save(self.base / access.USERS, {"other": {"role": "admin", "record": "a" * 96}})

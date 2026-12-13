@@ -102,7 +102,14 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.base/"operator-notes.txt").read_text(),"never delete unknown files")
 
     def test_successful_update_keeps_every_state_file_and_password(self):
+        from vless import web_sessions
+        auth = web._Auth(self.base)
+        _, cookie = auth.login("10.0.0.1", "admin", PASSWORD)
+        csrf = auth.session("10.0.0.1", cookie)
         backup=self.perform()
+        self.assertTrue(csrf)
+        self.assertEqual(web._Auth(self.base).session("10.0.0.1", cookie), csrf)
+        self.assertFalse(web_sessions.path(backup / "state").exists())
         self.assertEqual((self.base/"app"/"VERSION").read_text(),"1.5.2\n")
         self.assert_state()
         self.assertEqual(upgrade.signature(backup/"state"),self.before)

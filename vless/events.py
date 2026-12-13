@@ -16,8 +16,8 @@ WEB = frozenset("""
 login logout configure tuning channels/swap routing routing/refresh dns vps/setup vps/manage
 profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
 subscriptions/apply subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
-history/export history/restore tools/start routing/check traffic/settings routing/label routing/controller
-users/set users/remove totp/begin totp/finish totp/disable session/revoke certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
+history/export history/restore router/reboot tools/start routing/check traffic/settings routing/label routing/controller
+users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
 xray update wan-fallback ipv6 chain notify/set notify/off notify/test notify/mute notify/bot
 """.split())
 
@@ -52,7 +52,7 @@ def record(origin, operation, ok, profile=None, directory=config.BASE):
                 os.replace(path, directory / (JOURNAL + ".1"))
             with os.fdopen(_open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND), "ab") as out:
                 out.write(json.dumps(item, separators=(",", ":")).encode("ascii") + b"\n")
-        if origin == "monitor" or operation in ("swap", "channels.swap", "profiles.swap"):
+        if origin == "monitor" or operation in ("swap", "channels.swap", "profiles.swap", "reboot.request", "reboot.failed"):
             try:
                 from . import notify
                 if (directory / notify.FILE).is_file():
