@@ -1,0 +1,76 @@
+"""Verify whole transactions in a clean network namespace. No external traffic."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vless import dns, dnswire, netfilter, pbr, selftest
+
+
+def scenario(parent):
+    assert parent != os.readlink("/proc/self/ns/net")
+    assert not pbr._run("ip", "-o", "link", "show", "up")
+    assert not pbr._run("ip", "-4", "route") and not pbr._run("ip", "-6", "route")
+    cfg = dict(rail="wgclt1", table=178, mark="0x21640000/0x3ffe0000", wan="wanlab")
+    names = ("vlmain", "vlbackup", "vlex1")
+    key = ("iptables", "filter", "FORWARD")
+    prefix = ("iptables", "-w", "3", "-t", "filter")
+    pbr._run(*prefix, "-N", "TEST_UNIFI")
+    pbr._run(*prefix, "-A", "FORWARD", "-m", "comment", "--comment", "other", "-j", "TEST_UNIFI")
+    pbr._run(*prefix, "-A", "TEST_UNIFI", "-j", "RETURN")
+    untouched = pbr.rule_snapshot(*key)
+    pbr._firewall(cfg, names[0], tunnels=names)
+    original = pbr.rule_snapshot(*key)
+    # First insertion would succeed alone. An exact old rule disappeared.
+    try:
+        netfilter.commit("iptables", "filter", ["-I FORWARD 1 -m comment --comment new -j DROP",
+                                               "-D FORWARD -m comment --comment missing -j DROP"])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("an invalid transaction should fail")
+    assert pbr.rule_snapshot(*key) == original
+    for active, scope in ((names[0], ""), (names[1], "192.168.3.15"), (None, "10.1.0.0/16")):
+        d = dnswire.normalize(dict(router=True, intercept=True, block_dot=True, cloud=True,
+                                   encrypted_ips="1.1.1.1 9.9.9.9", clients=scope))
+        pbr._run("ipset", "create", dns._cloud_set(d), "hash:ip", "family", "inet", "-exist")
+        rules = dns._specs(cfg, d, ["br2"], active, [])
+        with netfilter.snapshots():
+            pbr._firewall(cfg, active, tunnels=names)
+            for item in dns.CHAINS:
+                dns._sync(item, rules[item])
+        assert all(selftest._firewall_checks(cfg, active, names, selftest._firewall_snapshot()).values())
+        with netfilter.snapshots(), patch.object(netfilter, "commit") as edits:
+            pbr._firewall(cfg, active, tunnels=names)
+            for item in dns.CHAINS:
+                dns._sync(item, rules[item])
+            for edit in edits.call_args_list:
+                print("Unexpected rewrite", edit.args, flush=True)
+            assert not edits.called
+        # Damage a DNS target, leave the generation label intact and verify repair.
+        item = ("iptables", "mangle", "FORWARD")
+        row = next(line for line in pbr.rule_snapshot(*item).splitlines()
+                   if line.startswith("-A ") and dns.TAG in line)
+        args = shlex.split(row)[2:]
+        assert args[-1] == "DROP"
+        pbr._run("iptables", "-w", "3", "-t", "mangle", "-R", "FORWARD", "1", *args[:-1], "ACCEPT")
+        dns._sync(item, rules[item])
+        after = [line for line in pbr.rule_snapshot(*item).splitlines() if dns.TAG in line]
+        assert len(after) == len(rules[item]) and all(line.endswith("-j DROP") for line in after)
+    for item in dns.CHAINS:
+        dns._sync(item, [])
+    pbr._firewall(cfg, None, remove=True, tunnels=names)
+    assert pbr.rule_snapshot(*key) == untouched
+    assert "-A TEST_UNIFI -j RETURN" in pbr.rule_snapshot("iptables", "filter")
+    print("Transaction rollback, DNS repair, zero rewrites, foreign rules and Xray guard verified.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        subprocess.run(["unshare", "--net", sys.executable, "-B", __file__,
+                        os.readlink("/proc/self/ns/net")], check=True, timeout=60)
+    else:
+        scenario(sys.argv[1])

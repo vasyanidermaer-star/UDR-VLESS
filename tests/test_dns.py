@@ -306,6 +306,17 @@ class Transport(unittest.TestCase):
             class HTTPS(http.server.BaseHTTPRequestHandler):
                 protocol_version = "HTTP/1.1"
 
+                def handle_one_request(self):
+                    # Closing an unused preconnected TLS socket may reset the
+                    # idle read. Any reset after a request began is still an error.
+                    self.raw_requestline = None
+                    try:
+                        super().handle_one_request()
+                    except ConnectionResetError:
+                        if self.raw_requestline is not None:
+                            raise
+                        self.close_connection = True
+
                 def log_message(self, *args):
                     pass
 

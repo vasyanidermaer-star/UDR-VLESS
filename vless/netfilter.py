@@ -1,0 +1,93 @@
+"""Short-lived, per-monitor-pass netfilter snapshots and scoped table transactions."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import os
+import re
+import shutil
+import subprocess
+import time
+
+TOOLS = ("iptables", "ip6tables")
+TABLES = ("filter", "mangle", "nat")
+_views = ContextVar("netfilter_views", default=None)
+
+
+@contextmanager
+def snapshots():
+    """Never share a read with the next probe, a controller request or another thread."""
+    token = _views.set({})
+    try:
+        yield
+    finally:
+        _views.reset(token)
+
+
+def _parse(data):
+    tables = {}
+    pending = None
+    for line in data.splitlines():
+        if line.startswith("*"):
+            if pending is not None:
+                raise RuntimeError("Неполный снимок сетевых правил.")
+            pending = line[1:]
+            rows = []
+        elif line == "COMMIT" and pending:
+            if pending in TABLES:
+                if pending in tables:
+                    raise RuntimeError("Повторная таблица в снимке сетевых правил.")
+                tables[pending] = tuple(rows)
+            pending = None
+        elif pending in TABLES:
+            if line.startswith(":"):
+                fields = line[1:].split()
+                if len(fields) >= 2 and fields[1] == "-":
+                    rows.append("-N " + fields[0])
+            elif line.startswith("-A "):
+                rows.append(line)
+    if pending is not None:
+        raise RuntimeError("Неполный снимок сетевых правил.")
+    return tables
+
+
+def read(run, tool, table, chain=None):
+    """Match the -N/-A subset of iptables -S. An unloaded table needs a direct read."""
+    views = _views.get()
+    if views is not None and tool in TOOLS and table in TABLES:
+        cached = views.get(tool)
+        if cached is None or time.monotonic() - cached[0] > 1.5:
+            command = tool + "-save"
+            tables = _parse(run(command)) if shutil.which(command) else {}
+            views[tool] = cached = time.monotonic(), tables
+        rows = cached[1].get(table)
+        if rows is not None:
+            prefix = "-A " + chain + " " if chain else ""
+            return "\n".join(row for row in rows if row.startswith(prefix))
+    return run(tool, "-w", "3", "-t", table, "-S", *((chain,) if chain else ()))
+
+
+def _safe_command(line):
+    if not isinstance(line, str) or any(c in line for c in "\x00\r\n"):
+        return False
+    if line.startswith(("-F ", "-X ", "-N ")):
+        # Only the named routing, router policy and accounting chains.
+        return bool(re.fullmatch(r"-(?:F|X|N) UV(?:R[46][A-Z]|S4[MDGF]|T[0-9a-f]{12})", line))
+    return line.startswith(("-A ", "-I ", "-D "))
+
+
+def commit(tool, table, lines):
+    """One COMMIT. Never recreate the surrounding UniFi table or retry piecemeal."""
+    if (tool not in TOOLS or table not in TABLES or not lines
+            or not all(_safe_command(row) for row in lines)):
+        raise RuntimeError("Недопустимый набор правил.")
+    views = _views.get()
+    if views is not None:
+        views.pop(tool, None)
+    executable = tool + "-restore"
+    payload = "*" + table + "\n" + "\n".join(lines) + "\nCOMMIT\n"
+    try:
+        proc = subprocess.run([executable, "-w", "5", "--noflush"], input=payload, text=True,
+                              capture_output=True, timeout=12, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Не удалось атомарно обновить " + tool + " " + table) from None
+    if proc.returncode:
+        raise RuntimeError(executable + ": " + proc.stderr.strip()[:200])

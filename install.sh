@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.41
-MANIFEST=e7d8a1bb09c3daa6847d4beb69b3ec896a4c194b82d5b82f92b2524ace7ea746
+VERSION=1.6.0-rc.42
+MANIFEST=06f5478f7617600dae22989dc1650bc872383337d1c115a6b31eb7bc96a8e2c5
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -182,7 +182,7 @@ case "${1:-}" in
             die "Настройки UDR-VLESS уже существуют. Для обновления используйте --update, для восстановления служб --restore. Настройка панели: udr-vless web LAN_IP --port PORT."
         fi ;;
 esac
-for cmd in curl openssl sha256sum tar ip iptables ip6tables sysctl systemctl install; do
+for cmd in curl openssl sha256sum tar ip iptables ip6tables iptables-restore ip6tables-restore sysctl systemctl install; do
     command -v "$cmd" >/dev/null || die "Нет $cmd."
 done
 /usr/bin/python3 -I -c 'import ssl, sys, zipfile; sys.exit(sys.version_info < (3,9))' || die "Нужен Python 3.9+."

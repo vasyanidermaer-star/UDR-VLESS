@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 
-from . import chain, config, dnswire, geourl, pbr, routeconfig as policy, routelists
+from . import chain, config, dnswire, geourl, netfilter, pbr, routeconfig as policy, routelists
 
 DIRECT = "UVR_DIRECT4"
 TUNNEL = "UVR_TUN4"
@@ -237,7 +237,7 @@ def read_keep_detail(cfg, sets):
         # Traffic PBR, NOT destination-specific policies.
         return [], "Оператор подтвердил PBR на весь интернет."
     try:
-        lines = pbr._run("iptables", "-w", "3", "-t", "mangle", "-S")
+        lines = pbr.rule_snapshot("iptables", "mangle")
     except RuntimeError as exc:
         return None, "Не удалось прочитать mangle: " + str(exc)[:140]
     return native_keep_detail(cfg["mark"], lines, sets)
@@ -463,15 +463,7 @@ def _owned(snapshot, parent, names, hook):
 
 
 def _restore(tool, table, lines):
-    executable = "iptables-restore" if tool == "iptables" else "ip6tables-restore"
-    payload = "*" + table + "\n" + "\n".join(lines) + "\nCOMMIT\n"
-    try:
-        proc = subprocess.run([executable, "-w", "5", "--noflush"], input=payload, text=True,
-                              capture_output=True, timeout=12)
-    except (OSError, subprocess.SubprocessError):
-        raise RuntimeError("Не удалось атомарно обновить " + tool + " " + table) from None
-    if proc.returncode:
-        raise RuntimeError(executable + ": " + proc.stderr.strip()[:200])
+    netfilter.commit(tool, table, lines)
 
 
 class Chains:
@@ -480,7 +472,7 @@ class Chains:
 
     def sync(self, tabledef, rules=None):
         tool, table, parent, hook, names = tabledef
-        snapshot = pbr._run(tool, "-w", "3", "-t", table, "-S")
+        snapshot = pbr.rule_snapshot(tool, table)
         own, parent_rows, hooks = _owned(snapshot, parent, names, hook)
         if rules is None:
             if not own and not hooks:
@@ -519,7 +511,7 @@ class Chains:
             pos = next((i for i,l in enumerate(remaining) if not earlier(l)), len(remaining))
             ops.append("-I %s %d %s" % (parent, pos+1, comment))
         _restore(tool, table, ops)
-        own_after, _, _ = _owned(pbr._run(tool, "-w", "3", "-t", table, "-S"), parent, names, hook)
+        own_after, _, _ = _owned(pbr.rule_snapshot(tool, table), parent, names, hook)
         self.applied[tabledef] = signature, own_after
 
 

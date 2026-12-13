@@ -71,6 +71,10 @@ class Router:
             entries.remove(args[7:])
         return ""
 
+    def commit(self, tool, table, operations):
+        for line in operations:
+            self.run(tool, "-w", "3", "-t", table, *shlex.split(line))
+
     def has_route(self, dev):
         return any(line.startswith("default dev %s " % dev) for line in self.routes)
 
@@ -84,6 +88,9 @@ class PBRTest(unittest.TestCase):
         patcher = patch.object(pbr, "_run", self.r.run)
         patcher.start()
         self.addCleanup(patcher.stop)
+        commit = patch.object(pbr.netfilter, "commit", self.r.commit)
+        commit.start()
+        self.addCleanup(commit.stop)
 
     def test_second_profile_fails_over_without_changing_primary(self):
         self.r.rules += MORE

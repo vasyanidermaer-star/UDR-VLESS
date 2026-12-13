@@ -79,7 +79,7 @@ def _paths(cfg, active, base, runtime, mode):
 
 
 def scan(entries, links):
-    snapshot = pbr._run("iptables", "-w", "3", "-t", "mangle", "-S")
+    snapshot = pbr.rule_snapshot("iptables", "mangle")
     sets = routing.set_names()
     matches, summary = [], {}
     for slot, active in links.items():
