@@ -568,6 +568,8 @@ function signedOut() {
   el("events-panel").open = false; el("events-list").textContent = "";
   resetReport();
   el("history-result").textContent = ""; el("history-panel").open = false;
+  el("transfer-panel").open = false; el("transfer-form").reset();
+  el("transfer-target").options.length = 2; resetTransfer();
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
@@ -616,7 +618,7 @@ function buttons() {
   el("apply").textContent = install ? "Установить и подключить" : "Применить";
   el("apply").disabled = occupied() || !ready ||
     (install ? !el("confirm").checked || !el("install-password").value : !edits.some(s => s.link.value.trim()));
-  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons();
+  tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); historyButtons(); transferControls();
 }
 
 const selectedProfile = () => profileView?.profiles[el("profile-id").value];
@@ -744,6 +746,13 @@ async function loadProfiles() {
     ...Object.entries(data.profiles).filter(([, row]) => row.enabled)
       .map(([id, row]) => new Option("Профиль " + id + " · " + row.rail, id)));
   if (Array.from(sub.options).some(option => option.value === subId)) sub.value = subId;
+  const destination = el("transfer-target"), current = destination.value;
+  destination.options.length = 2;
+  for (const [slot,row] of Object.entries(data.profiles)) {
+    destination.add(new Option(readableProfile(slot) + " · " + row.rail, slot));
+  }
+  if ([...destination.options].some(option => option.value === current)) destination.value = current;
+  else resetTransfer();
   subscriptionButtons();
   setToolTargets(data.profiles);
   showProfileSelection();
@@ -980,6 +989,133 @@ async function showEvents() {
 el("events-panel").ontoggle = () => { if (el("events-panel").open) showEvents(); };
 el("events-refresh").onclick = showEvents;
 let revisions = [];
+function transferControls() {
+  const operation = el("transfer-action");
+  const download = operation.value === "export";
+  const preview = operation.value === "preview";
+  el("transfer-source-label").hidden = el("transfer-source").disabled = download;
+  el("transfer-source").required = !download;
+  el("transfer-repeat-label").hidden = el("transfer-repeat").disabled = !download;
+  el("transfer-repeat").required = download;
+  el("transfer-admin-label").hidden = el("transfer-admin").disabled = preview;
+  el("transfer-admin").required = !preview;
+  el("transfer-fields").disabled = occupied();
+  el("transfer-submit").textContent = operation.selectedOptions[0].text;
+}
+
+function clearTransfer() {
+  for (const id of ["pass","repeat","admin"]) el("transfer-"+id).value = "";
+}
+
+function resetTransfer() {
+  clearTransfer();
+  el("transfer-source").value = "";
+  el("transfer-result").textContent = "";
+  transferControls();
+}
+
+function transferSummary(view) {
+  const flag = on => on ? "да" : "нет";
+  if (view.target === "policy") {
+    const n = view.counts;
+    return [
+      "DNS " + view.dns + " · " + "Перехват " + flag(view.intercept) + " · " + "Роутер " + flag(view.router),
+      "DoT " + (view.block_dot ? "блок" : "—") + " · UniFi Cloud " + flag(view.cloud),
+      "PBR " + view.mode + " · " + view.scope + " · " + (view.countries || "—"),
+      "PBR роутера " + view.router_pbr + " · " + "Списки " + view.list_path,
+      "Напрямую · домены / сети " + n.direct_domains + " / " + n.direct_subnets,
+      "VLESS · " + n.tunnel_domains + " / " + n.tunnel_subnets + " · MAC " + n.devices,
+      "VPN-подсети " + n.extra_subnets
+    ].join("\n");
+  }
+  const q = view.quality;
+  return [
+    view.rail + " · " + "Каналы " + view.previous + " → " + view.channels.length,
+    ...view.channels.map((s,i) => (i+1) + ". " + s.host + ":" + s.port + " · " + s.type + " · " + s.security + " · MTU " + s.mtu),
+    "Приоритет " + q.preferred + " · " + "Возврат " + q.recover + " с",
+    "HTTPS " + q.latency_limit_ms + " мс · " + q.loss_limit_pct + "% · RX " + q.check_rx_min,
+    "Интервал смены " + q.min_dwell + " с · " + "Срок пробы " + q.check_max_age + " с",
+    view.following ? "Автозамена из подписки отключится." : ""
+  ].filter(Boolean).join("\n");
+}
+
+el("transfer-action").onchange = el("transfer-target").onchange = resetTransfer;
+el("transfer-panel").ontoggle = () => {
+  if (!el("transfer-panel").open) resetTransfer();
+  else {
+    transferControls();
+    if (!profileView) refreshProfiles();
+  }
+};
+el("transfer-form").onsubmit = async event => {
+  event.preventDefault();
+  if (occupied() || !token) return;
+  const session = token, output = el("transfer-result");
+  const action = el("transfer-action").value, target = el("transfer-target").value;
+  const password = el("transfer-admin").value, file = el("transfer-source").files[0];
+  const pass = el("transfer-pass").value, repeat = el("transfer-repeat").value;
+  const current = () => session === token && el("transfer-panel").open;
+  clearTransfer();
+  output.dataset.ok = "false";
+  if (!globalThis.crypto?.subtle || typeof portableFile === "undefined") {
+    output.textContent = "Для переноса нужен браузер с Web Crypto и защищённое соединение.";
+    return;
+  }
+  if (pass.trim().length < 12 || (action === "export" && pass === password)) {
+    output.textContent = "Задайте отдельный пароль файла от 12 символов.";
+    return;
+  }
+  if (action === "export" && pass !== repeat) {output.textContent = "Пароли не совпадают."; return;}
+  sequence++; clearTimeout(timer);
+  busy = el("logout").disabled = true;
+  buttons();
+  output.dataset.ok = ""; output.textContent = "Проверяем…";
+  try {
+    if (action === "export") {
+      const data = await api("transfer/export", {target,password});
+      if (!data || !current()) return;
+      const bytes = await portableFile.seal(data, pass);
+      await portableFile.open(bytes, pass);
+      if (!current()) return;
+      const a = document.createElement("a");
+      a.download = "udr-vless-" + target + "-" + new Date().toISOString().slice(0,10) + ".udrvless";
+      a.href = URL.createObjectURL(new Blob([bytes], {type:"application/octet-stream"}));
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      output.textContent = "Зашифрованный файл подготовлен и проверен. Сохраните пароль отдельно.";
+    } else {
+      let bundle;
+      try {
+        if (!file || file.size > portableFile.maximum) throw new Error("size");
+        bundle = await portableFile.open(new Uint8Array(await file.arrayBuffer()), pass);
+      } catch {
+        throw new Error("Не удалось открыть файл. Проверьте пароль и целостность файла .udrvless.");
+      }
+      if (!current()) return;
+      const view = await api("transfer/preview", {target,bundle});
+      if (!view || !current()) return;
+      const summary = transferSummary(view);
+      output.textContent = "Файл проверен. Изменений нет." + "\n" + summary;
+      if (action === "apply") {
+        const warning = target === "policy"
+          ? "Заменить DNS и маршрутизацию? Явные исключения и GeoIP могут отправлять трафик напрямую. Правила применятся ко всем выбранным клиентам."
+          : "Заменить каналы этого профиля? Соединения могут прерваться. Проверьте количество резервов и адреса серверов.";
+        if (!confirm(summary + "\n\n" + warning)) return;
+        const result = await api("transfer/apply", {target,bundle,ticket:view.ticket,confirm:true,password});
+        if (!result || !current()) return;
+        output.textContent = result.changed ? "Настройки перенесены. Проверьте маршруты и каналы." : "Настройки уже совпадают.";
+        if (result.changed && target !== "policy") await loadProfiles();
+      }
+    }
+    if (current()) output.dataset.ok = "true";
+  } catch (e) {
+    if (current()) {output.dataset.ok = "false"; output.textContent = e.message;}
+  } finally {
+    busy = el("logout").disabled = false;
+    buttons();
+    if (token) refresh();
+  }
+};
+
 function historyButtons() {
   const row = revisions[el("history-list").selectedIndex];
   el("history-refresh").disabled = occupied();

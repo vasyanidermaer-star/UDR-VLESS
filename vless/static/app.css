@@ -177,9 +177,11 @@ details p {padding-left:16px}
 #fleet-result,#fleet-pin,#fleet-summary {white-space:pre-line;overflow-wrap:anywhere;line-height:1.55}
 #fleet-result {min-height:1.4em}
 #fleet-id,#fleet-channel {min-width:0;max-width:100%}
-#dashboard[data-limited] :is(#fleet-panel,#chain-panel,#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
+#dashboard[data-limited] :is(#fleet-panel,#chain-panel,#ipv6-panel,#wan-panel,#update-panel,#core-panel,#notify-panel,#report-panel,#mqtt-panel,#config,#profiles-panel,#history-panel,#transfer-panel,#subscriptions-panel,#traffic-panel,#events-panel,#tuning,#tools,#routing-config,#dns-config) {display:none!important}
 #notify-panel .row,#mqtt-panel .row,#subscriptions-panel .row {flex-wrap:wrap}
 .node-checks {margin-top:12px}
+#transfer-result {white-space:pre-wrap;overflow-wrap:anywhere}
+#transfer-source {padding:8px;max-width:100%}
 .node-checks p {margin:6px 0 0;font-variant-numeric:tabular-nums}
 .node-checks p:empty {display:none}
 #notify-list {white-space:pre-line;font-variant-numeric:tabular-nums;padding-bottom:14px}

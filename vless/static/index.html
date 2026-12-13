@@ -7,6 +7,7 @@
   <title>UDR · VLESS</title>
   <link rel="icon" href="/icon.svg">
   <link rel="stylesheet" href="/app.css">
+  <script src="/portable.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -415,6 +416,32 @@
           <div class="row actions tuning-actions"><button type="submit" id="history-export" class="quiet" disabled>Скачать JSON</button></div>
         </form>
         <p id="history-result" role="status"></p>
+      </details>
+      <details class="box tuning" id="transfer-panel">
+        <summary>Зашифрованный перенос настроек</summary>
+        <p>Один файл содержит каналы одного профиля или общие настройки DNS и маршрутизации. Привязка UniFi, режим IPv6, доступ к панели и ключи SSH остаются на роутере. Полные архивы CMS восстанавливаются по SSH.</p>
+        <form id="transfer-form" method="post" autocomplete="off">
+          <fieldset id="transfer-fields">
+            <div class="tuning-grid">
+              <label>Раздел на этом UDR<select id="transfer-target">
+                <option value="primary">Основной профиль</option>
+                <option value="policy">DNS и маршрутизация</option>
+              </select></label>
+              <label>Действие<select id="transfer-action">
+                <option value="export">Скачать зашифрованный файл</option>
+                <option value="preview">Проверить без применения</option>
+                <option value="apply">Проверить и импортировать</option>
+              </select></label>
+              <label id="transfer-source-label" hidden>Файл .udrvless<input type="file" id="transfer-source" accept=".udrvless"></label>
+              <label>Пароль файла<input id="transfer-pass" type="password" minlength="12" maxlength="256" required autocomplete="new-password"></label>
+              <label id="transfer-repeat-label">Повтор пароля файла<input id="transfer-repeat" type="password" minlength="12" maxlength="256" autocomplete="new-password"></label>
+              <label id="transfer-admin-label">Пароль администратора<input id="transfer-admin" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <p>Для файла задайте отдельный пароль от 12 символов. Браузер шифрует и расшифровывает файл локально. При проверке и импорте он передаёт расшифрованные настройки на этот UDR по HTTPS. Используйте только свои файлы.</p>
+            <button type="submit" id="transfer-submit">Скачать зашифрованный файл</button>
+          </fieldset>
+        </form>
+        <p id="transfer-result" role="status"></p>
       </details>
       <section id="metrics" class="box tuning" hidden>
         <h2>Трафик и ресурсы UDR</h2>

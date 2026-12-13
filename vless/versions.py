@@ -11,7 +11,7 @@ from . import config, profiles, routeconfig, chain
 FILE = "channel-history.json"
 LIMIT = 10
 FIELDS = ("main", "backup", "recover", "mtu", "mtu_main", "mtu_backup", "preferred",
-          "latency_limit_ms", "loss_limit_pct", "standbys", "single")
+          "latency_limit_ms", "loss_limit_pct", "standbys", "single", "min_dwell", "check_rx_min", "check_max_age")
 
 
 def current(directory, slot):
@@ -49,7 +49,7 @@ def remember(directory, slot, before, after):
     if _payload(before) == _payload(after):
         return
     versions = config.read(directory / FILE, {})
-    record = {"time": int(time.time()), "binding": _bound(before), "pair": _payload(before)}
+    record = {"time": int(time.time()), "binding": _bound(before), "pair": _payload(before), "adaptive": True}
     versions[slot] = [record] + [row for row in versions.get(slot, [])
                                 if row["pair"] != record["pair"] or row["binding"] != record["binding"]][:LIMIT - 1]
     config.save(directory / FILE, versions)
@@ -93,7 +93,15 @@ def selection(directory, slot, version):
     entry = current(directory, slot)
     for row in _records(directory, slot, entry):
         if _id(row["pair"]) == version:
-            return entry, _payload(row["pair"])
+            pair = _payload(row["pair"])
+            # Older history did not capture adaptive checks. Keep the local
+            # settings only for those entries. Missing values in new records
+            # mean the original defaults and must be restored as such.
+            if row["time"] is not None and not row.get("adaptive"):
+                for key in ("min_dwell", "check_rx_min", "check_max_age"):
+                    if key in entry and key not in pair:
+                        pair[key] = entry[key]
+            return entry, pair
     raise ValueError("Версия не найдена в этом профиле. Обновите список.")
 
 
@@ -110,7 +118,7 @@ def export(slot, version, path, directory=config.BASE):
         os.fsync(out.fileno())
 
 
-def replace(directory, slot, old, pair, follow=None, *, ips=None):
+def replace(directory, slot, old, pair, follow=None, *, ips=None, initial=False):
     """Validate first, then commit only if the profile is still the expected revision."""
     primary = slot == "primary"
     names = config.NAMES if primary else profiles.layout(slot)[0]
@@ -121,7 +129,7 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None):
     config.preference(updated)
     config.latency_limit(updated)
     config.loss_limit(updated)
-    config.integer(updated.get("recover", 60), 0, 86400, "Время возврата")
+    config.checks(updated)
     if ips is None:
         ips = [config.link_ip(role, updated[role], server["host"], old)
                for role, server in zip(config.ROLES, config.settings(updated))]
@@ -134,7 +142,11 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None):
         config.check(directory, config.render(updated, updated["ips"], names), names)
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if current(directory, slot) != old:
+        if initial and primary:
+            actual = config.read(directory / "config.json", {})
+        else:
+            actual = current(directory, slot)
+        if actual != old:
             raise ValueError("Настройки изменились параллельно. Обновите список версий.")
         if updated == old:
             return False
@@ -143,7 +155,7 @@ def replace(directory, slot, old, pair, follow=None, *, ips=None):
             profiles.check_primary_endpoints(updated["ips"])
         remember(directory, slot, old, updated)
         if primary:
-            if _payload(old) != _payload(updated):
+            if config.configured(old) and _payload(old) != _payload(updated):
                 config.save(directory / "previous.json", dict(old, restore_roles=True))
             config.save(directory / "config.json", updated)
         else:

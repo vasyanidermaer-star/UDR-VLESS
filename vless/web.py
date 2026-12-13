@@ -10,10 +10,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
+from . import transfer, chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
+           "/portable.js": ("portable.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _COOKIE = "__Host-udr-vless"
@@ -121,15 +122,21 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.dispatch()
 
-    def body(self):
-        length = int(self.headers.get("Content-Length", "0"))
+    def body(self, limit=None):
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
+            raise ValueError
+        length = int(lengths[0])
         if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
                 or length <= 0):
             raise ValueError
         # A full normalized routing form may exceed 32 KiB, including JSON escaping.
-        if length > (131072 if self.path == "/api/routing" else 32768):
+        if length > (limit or (131072 if self.path == "/api/routing" else 32768)):
             raise OverflowError
-        obj = json.loads(self.rfile.read(length).decode("utf-8"))
+        encoded = self.rfile.read(length)
+        if len(encoded) != length:
+            raise ValueError
+        obj = json.loads(encoded.decode("utf-8"))
         if not isinstance(obj, dict):
             raise ValueError
         return obj
@@ -145,7 +152,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.reply(429, {"error": "Слишком много запросов. Повторите через минуту."})
         try:
-            data = self.body() if post else {}
+            data = self.body() if post and self.path not in transfer.PATHS else {}
         except OverflowError:
             return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
         except (ValueError, RecursionError):
@@ -280,6 +287,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
                 self.event = events.web_action(self.path)
+                if self.path in transfer.PATHS:
+                    return self.transfer_action(csrf)
                 slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
                 if slot in bot.SLOTS:
                     self.event_profile = slot
@@ -672,6 +681,45 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(202, result)
         return self.reply(404, {"error": "Операция API не найдена."})
 
+    def transfer_action(self, csrf):
+        # Called only after checking Host, Origin, cookie, role and CSRF.
+        action = self.path.rsplit("/", 1)[1]
+        server, base = self.server, self.server.directory
+        if not server.updating.acquire(blocking=False):
+            return self.reply(409, {"error": "Дождитесь завершения операции."})
+        try:
+            try:
+                fields = self.body(limit=transfer.LIMIT)
+            except OverflowError:
+                return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
+            except (ValueError, RecursionError):
+                return self.reply(400, {"error": "Неверный запрос."})
+            expected = {"export": {"target", "password"}, "preview": {"target", "bundle"},
+                        "apply": {"target", "bundle", "password", "ticket", "confirm"}}
+            if set(fields) != expected[action] or not isinstance(fields.get("target"), str):
+                raise ValueError(transfer.INVALID)
+            target = fields["target"]
+            if target in chain.SLOTS:
+                self.event_profile = target
+            if action != "preview":
+                if not isinstance(fields.get("password"), str):
+                    raise ValueError(transfer.INVALID)
+                code, _ = server.auth.login(self.client_address[0], "admin", fields.pop("password"), check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+            if action == "export":
+                return self.reply(200, transfer.export(base, target))
+            if action == "preview":
+                return self.reply(200, server.reviews.preview(base, csrf, target, fields["bundle"]))
+            changed = server.reviews.apply(base, csrf, target, fields["bundle"], fields["ticket"], fields["confirm"])
+            return self.reply(200, {"changed": changed})
+        except (UnicodeError, RecursionError, TypeError, KeyError, AttributeError):
+            return self.reply(400, {"error": transfer.INVALID})
+        except ValueError as exc:
+            return self.reply(409 if str(exc) == transfer.STALE else 400, {"error": str(exc)})
+        finally:
+            server.updating.release()
+
     def history_action(self, data):
         export = self.path.endswith("/export")
         fields = {"profile", "version", "password" if export else "current"}
@@ -869,6 +917,7 @@ class _Panel(ThreadingHTTPServer):
         self.network = tool_control.request
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
+        self.reviews = transfer.Reviews()
         self.workers = threading.BoundedSemaphore(12)
         self.bind = bind
         try:
