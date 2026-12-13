@@ -11,15 +11,19 @@ import subprocess
 import threading
 import time
 
-from . import dnswire as wire, pbr
+from . import chain, dnswire as wire, pbr
 
 TAG = "udr-vless-dns."
-UISET = "UDRVLESS_UI4"
-TUN_SOURCE = "198.18.253.0/30"
+LEGACY_UISET = "UDRVLESS_UI4"
+NO_BRIDGE = "No eligible UniFi LAN bridge."
+OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
+EGRESS = ("iptables", "mangle", "POSTROUTING")
+TUN_SOURCE = "198.18.253.0/25"
 PORT = wire.PORT
 CHAINS = (
     ("iptables", "filter", "INPUT"),
-    ("iptables", "filter", "OUTPUT"),
+    OUTPUT_FILTER,
+    EGRESS,
     ("ip6tables", "filter", "OUTPUT"),
     ("ip6tables", "mangle", "PREROUTING"),
     ("iptables", "mangle", "FORWARD"),
@@ -34,11 +38,21 @@ def normalized(d):
     return wire.normalize(d)
 
 
-def _specs(cfg, d, bridges, active, protected):
+def _cloud_set(d):
+    # The kernel can outlive the controller. Reuse learned addresses only
+    # when the normalized set of domains is the same across restarts.
+    domains = "\n".join(sorted(d["cloud_domains"].split()))
+    return LEGACY_UISET + "_" + hashlib.sha256(domains.encode("ascii")).hexdigest()[:16]
+
+
+UISET = _cloud_set(wire.DEFAULT)
+
+
+def _specs(cfg, d, bridges, active, protected, *, retiring=()):
     """Return only our own rules; no modification to UniFi's dnsmasq or DHCP."""
     rules = {key: [] for key in CHAINS}
     inp = rules[("iptables", "filter", "INPUT")]
-    out = rules[("iptables", "filter", "OUTPUT")]
+    out = rules[OUTPUT_FILTER]
     fwd = rules[("iptables", "mangle", "FORWARD")]
     pre = rules[("iptables", "mangle", "PREROUTING")]
     marks = rules[("iptables", "mangle", "OUTPUT")]
@@ -81,17 +95,24 @@ def _specs(cfg, d, bridges, active, protected):
     # Route only explicitly selected encrypted resolvers, and the A records
     # learned from router DNS for UniFi domains. Exclude VLESS endpoints and
     # the resolver proxy's own TUN-bound sockets.
-    destinations = ["-d " + ip for ip in d["encrypted_ips"].split() if ip not in protected]
+    destinations = [("-d " + ip, True) for ip in d["encrypted_ips"].split() if ip not in protected]
     if d["cloud"]:
-        destinations.append("-m set --match-set %s dst" % UISET)
-    for dest in destinations:
+        destinations.append(("-m set --match-set %s dst" % _cloud_set(d), True))
+        destinations.extend(("-m set --match-set %s dst" % name, False) for name in sorted(retiring))
+    for dest, mark in destinations:
         # Only outbound connections (not replies to inbound management sessions).
         for proto in ("tcp", "udp"):
             ports = "443,853" if dest.startswith("-d ") else "443"
             prefix = ("%s ! -s %s -p %s -m multiport --dports %s "
                       "-m conntrack --ctdir ORIGINAL" % (dest, TUN_SOURCE, proto, ports))
-            marks.append(prefix + " -j MARK --set-xmark " + cfg["mark"])
-            out.append(prefix + (" ! -o " + active if active else "") + " -j DROP")
+            if mark:
+                marks.append(prefix + " -j MARK --set-xmark " + cfg["mark"])
+            # OUTPUT may still expose the initial WAN device even after a
+            # successful MARK. Check the mark here and the final device in
+            # POSTROUTING, restricted to local traffic before masquerading.
+            out.append(prefix + (" -m mark ! --mark " + cfg["mark"] if active else "") + " -j DROP")
+            rules[EGRESS].append("-m addrtype --src-type LOCAL " + prefix +
+                                 (" ! -o " + active if active else "") + " -j DROP")
     return rules
 
 
@@ -100,13 +121,16 @@ def _sync(key, specs):
     pbr._sync_chain(*key, TAG, [(hashlib.sha256(s.encode()).hexdigest()[:16], s) for s in unique])
 
 
-def _set_exists():
-    return shutil.which("ipset") and UISET in pbr._run("ipset", "list", "-n").splitlines()
+def _cloud_sets():
+    if not shutil.which("ipset"):
+        return set()
+    return {name for name in pbr._run("ipset", "list", "-n").splitlines()
+            if re.fullmatch(LEGACY_UISET + r"(?:_[0-9a-f]{16})?", name)}
 
 
 def _destroy_set():
-    if _set_exists():
-        pbr._run("ipset", "destroy", UISET)
+    for name in _cloud_sets():
+        pbr._run("ipset", "destroy", name)
 
 
 def cleanup():
@@ -208,8 +232,10 @@ class TCPHandler(socketserver.BaseRequestHandler):
 
 
 class Manager:
-    def __init__(self, learn=None):
+    def __init__(self, learn=None, use_ali=None):
         self.learn = learn
+        self.use_ali = use_ali
+        self.wan = None
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(32)
         self.settings = wire.normalize()
@@ -218,6 +244,8 @@ class Manager:
         self.bridges = []
         self.servers = {}
         self.requests = self.failed = 0
+        self.doh = wire.DoHPool()
+        self.doh_changed = threading.Event()
         self.error = None
         self.initialized = False
 
@@ -235,6 +263,18 @@ class Manager:
         except ValueError:
             return False
 
+    def warm_doh(self, stop):
+        while not stop.is_set():
+            with self.lock:
+                settings = self.settings
+                enabled = (settings["router"] or
+                           (settings["intercept"] and settings["intercept_target"] == "proxy"))
+                active, pool = self.active, self.doh
+            if enabled and settings["mode"] == "doh" and active in wire.TUN_IP:
+                pool.warm(active, settings["primary"], settings["primary_host"])
+            self.doh_changed.wait(2)
+            self.doh_changed.clear()
+
     def answer(self, msg, iface, source):
         if not self.allowed(iface, source):
             return None
@@ -244,26 +284,32 @@ class Manager:
             return None
         with self.lock:
             self.requests += 1
-            d, active = self.settings, self.active
+            d, active, wan, doh = self.settings, self.active, self.wan, self.doh
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
             endpoints.insert(0, (d["cloud_ip"], d["cloud_host"]))
+        target = active
+        if not special and wan and self.use_ali and self.use_ali(q):
+            target = ("wan", wan)
+            endpoints = [("223.5.5.5", "dns.alidns.com"), ("223.6.6.6", "dns.alidns.com")]
         if active:
             for ip, host in dict.fromkeys(endpoints):
                 try:
-                    answer = wire.query_upstream(active, ip, host, msg, d["mode"])
+                    answer = wire.query_upstream(target, ip, host, msg,
+                                                 "doh" if target != active else d["mode"], doh_pool=doh)
                     # If active or DNS settings changed during the request,
                     # don't publish stale cloud routing state.
                     with self.lock:
-                        if self.active != active or self.settings != d:
+                        if self.doh is not doh or self.active != active or self.settings != d or self.wan != wan:
                             break
                         if special:
                             skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
                             records = [(address, ttl) for address, ttl in wire.cloud_answers(answer)
                                        if address not in skip]
                             if records:
-                                commands = "".join("add %s %s timeout %d -exist\n" % (UISET, ip, ttl)
+                                target = _cloud_set(d)
+                                commands = "".join("add %s %s timeout %d -exist\n" % (target, ip, ttl)
                                                    for ip, ttl in records)
                                 result = subprocess.run(["ipset", "restore"], input=commands, text=True,
                                                         capture_output=True, timeout=3)
@@ -311,14 +357,19 @@ class Manager:
                 self.settings[x] for x in ("router", "intercept", "block_dot")) and not self.error:
             self.settings = d
             return
-        bridges = bridge_names(cfg["wan"]) if d["intercept"] or d["block_dot"] else []
-        protected = set(ips) | set(cfg.get("ips", []))
+        needs_lan = d["intercept"] or d["block_dot"]
+        bridges = bridge_names(cfg["wan"]) if needs_lan else []
+        protected = set(ips) | set(chain.addresses(cfg))
         with self.lock:
-            changed = (self.settings != d or self.active != active or self.bridges != bridges
-                       or self.protected != protected or self.error)
+            wan = cfg.get("wan")
+            changed = (self.settings != d or self.active != active or self.wan != wan or self.bridges != bridges
+                       or self.protected != protected or self.error not in (None, NO_BRIDGE))
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
                 self.active = None
+                self.doh.close()
+                self.doh = wire.DoHPool()
+            self.wan = wan
             self.settings = d
             self.bridges = bridges
             self.protected = protected
@@ -329,18 +380,29 @@ class Manager:
                 for key in CHAINS:
                     # Do not replace existing OUTPUT cloud safeguards before
                     # the replacement set is ready.
-                    if key not in (("iptables", "filter", "OUTPUT"), ("iptables", "mangle", "OUTPUT")):
+                    if key not in (OUTPUT_FILTER, EGRESS, ("iptables", "mangle", "OUTPUT")):
                         _sync(key, base_rules[key])
+            retiring = set()
             if d["cloud"]:
                 if not shutil.which("ipset"):
                     raise RuntimeError("ipset is required for UniFi cloud routing.")
-                pbr._run("ipset", "create", UISET, "hash:ip", "family", "inet",
+                target = _cloud_set(d)
+                retiring = _cloud_sets() - {target}
+                pbr._run("ipset", "create", target, "hash:ip", "family", "inet",
                          "timeout", "600", "maxelem", "4096", "-exist")
                 for ip in protected | {d["primary"], d["secondary"], d["cloud_ip"]}:
-                    pbr._run("ipset", "del", UISET, ip, "-exist")
-            rules = _specs(cfg, d, bridges, active, protected)
+                    pbr._run("ipset", "del", target, ip, "-exist")
+            # Keep both output guards until the new MARK rules are installed.
+            # A failed transition is retried using the remaining kernel sets.
+            rules = _specs(cfg, d, bridges, active, protected, retiring=retiring)
             for key in CHAINS:
                 _sync(key, rules[key])
+            if retiring:
+                final = _specs(cfg, d, bridges, active, protected)
+                for key in (OUTPUT_FILTER, EGRESS):
+                    _sync(key, final[key])
+                for name in retiring:
+                    pbr._run("ipset", "destroy", name)
             wanted = {(name, proto) for name in (bridges if d["intercept"] and d["intercept_target"] == "proxy" else [])
                       for proto in ("udp", "tcp")}
             if d["router"]:
@@ -350,7 +412,9 @@ class Manager:
                 _destroy_set()
             with self.lock:
                 self.active = active
-                self.error = ("No eligible UniFi LAN bridge." if d["intercept"] and not bridges else None)
+                self.error = NO_BRIDGE if needs_lan and not bridges else None
+                if changed:
+                    self.doh_changed.set()
             self.initialized = True
         except (OSError, RuntimeError, ValueError) as exc:
             with self.lock:
@@ -368,16 +432,20 @@ class Manager:
             if self.settings["cloud"] and added:
                 for ip in added:
                     try:
-                        pbr._run("ipset", "del", UISET, ip, "-exist")
+                        pbr._run("ipset", "del", _cloud_set(self.settings), ip, "-exist")
                     except RuntimeError:
                         self.error = "Failed to exclude VLESS endpoint from UniFi routing set."
 
     def close(self):
         with self.lock:
             self.active = None
+            self.doh.close()
+            self.doh_changed.set()
         self.listeners(set())
 
     def status(self):
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
-                    "requests": self.requests, "failed": self.failed, "error": self.error}
+                    "requests": self.requests, "failed": self.failed,
+                    "doh_reused": self.doh.reused, "doh_preconnected": self.doh.preconnected,
+                    "error": self.error}

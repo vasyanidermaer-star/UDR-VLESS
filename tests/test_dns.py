@@ -9,9 +9,10 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vless import dns, dnswire as wire
 
@@ -91,9 +92,12 @@ class Policy(unittest.TestCase):
         self.assertIn("-d 1.1.1.1", marks)
         self.assertNotIn("-d 8.8.8.8", marks)
         self.assertIn("UDRVLESS_UI4", marks)
-        self.assertIn("! -s 198.18.253.0/30", marks)
+        self.assertIn("! -s 198.18.253.0/25", marks)
         out = " ".join(rules["iptables", "filter", "OUTPUT"])
-        self.assertIn("! -o vlbackup -j DROP", out)
+        self.assertIn("! --mark 0x21660000/0x3ffe0000 -j DROP", out)
+        self.assertNotIn("! -o vlbackup", out)
+        self.assertTrue(all("--src-type LOCAL" in rule and "! -o vlbackup -j DROP" in rule
+                            for rule in rules[dns.EGRESS]))
         off = dns._specs(cfg, d, ["br7"], None, {"8.8.8.8"})
         self.assertNotIn("! -o vlbackup", " ".join(off["iptables", "filter", "OUTPUT"]))
         self.assertTrue(all(not v for v in dns._specs(cfg, wire.normalize(), [], None, set()).values()))
@@ -132,12 +136,137 @@ class Policy(unittest.TestCase):
             self.assertEqual(mgr.answer(msg, "br0", "192.168.84.50")[3] & 15, 2)
             upstream.assert_not_called()
 
+    def test_prewarm_only_active_doh_resolver(self):
+        manager = dns.Manager(use_ali=lambda _: True)
+        manager.doh = Mock()
+        manager.doh_changed = Mock()
+        manager.wan = "eth3"
+
+        def warm_once():
+            stop = Mock()
+            stop.is_set.side_effect = [False, True]
+            manager.warm_doh(stop)
+
+        manager.settings = wire.normalize({"router": True})
+        warm_once()
+        manager.active = "vlbackup"
+        manager.settings = wire.normalize({"router": True, "mode": "dot"})
+        warm_once()
+        manager.settings = wire.normalize({"intercept": True, "intercept_target": "router"})
+        warm_once()
+        manager.doh.warm.assert_not_called()
+        manager.settings = wire.normalize({"router": True})
+        warm_once()
+        manager.doh.warm.assert_called_once_with("vlbackup", "1.1.1.1", "cloudflare-dns.com")
+
     def test_rule_error_does_not_expose_upstream(self):
         mgr = dns.Manager()
         with patch("vless.dns._sync", side_effect=RuntimeError("test firewall error")):
             mgr.reconcile(dict(wan="eth3", mark="0x1", dns={"router": True}), "vlmain", [])
         self.assertIsNone(mgr.active)
         self.assertIn("firewall", mgr.status()["error"])
+
+    def test_dot_only_warns_until_bridge_is_available(self):
+        mgr = dns.Manager()
+        cfg = dict(wan="eth3", mark="0x1", dns={"block_dot": True})
+        with patch.object(dns, "bridge_names", side_effect=[[], ["br7"]]), \
+             patch.object(dns, "_sync") as sync, patch.object(dns, "_destroy_set"):
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIn("bridge", mgr.status()["error"])
+            self.assertFalse(any(c.args[1] for c in sync.call_args_list))
+            mgr.reconcile(cfg, "vlmain", [])
+            self.assertIsNone(mgr.status()["error"])
+            self.assertTrue(any("-i br7" in s and "--dport 853" in s
+                                for c in sync.call_args_list for s in c.args[1]))
+
+
+class CloudRouting(unittest.TestCase):
+    """Keep simulated ipsets and rules alive through controller restarts."""
+    mark = ("iptables", "mangle", "OUTPUT")
+    guard = ("iptables", "filter", "OUTPUT")
+
+    def setUp(self):
+        self.cfg = dict(wan="eth3", mark="0x1", dns=dict(router=True, cloud=True))
+        self.sets = {"UDRVLESS_UI4_custom": {"8.8.8.8"}}
+        self.rules = {}
+        self.fail_mark = False
+        for item in (patch.object(dns.shutil, "which", return_value="/sbin/ipset"),
+                     patch.object(dns.pbr, "_run", side_effect=self.ipset),
+                     patch.object(dns, "_sync", side_effect=self.sync),
+                     patch.object(dns.Manager, "listeners")):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def ipset(self, cmd, op, name, *args):
+        self.assertEqual(cmd, "ipset")
+        if op == "list":
+            return "\n".join(self.sets)
+        if op == "create":
+            self.sets.setdefault(name, set())
+        elif op == "del":
+            self.sets[name].discard(args[0])
+        elif op == "destroy":
+            self.assertFalse(any(name in names for names in self.rules.values()))
+            del self.sets[name]
+        else:
+            self.fail(op)
+
+    def sync(self, key, specs):
+        if self.fail_mark and key == self.mark:
+            raise RuntimeError("MARK failed")
+        self.rules[key] = {s.split("--match-set ")[1].split()[0]
+                           for s in specs if "--match-set " in s}
+        self.assertTrue(self.rules[key] <= self.sets.keys())
+
+    def test_legacy_migration_and_restart_use_only_matching_domains(self):
+        self.sets["UDRVLESS_UI4"] = {"8.8.4.4"}
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIsNone(mgr.error)
+        self.assertNotIn("UDRVLESS_UI4", self.sets)
+        self.assertEqual(self.sets[dns.UISET], set())
+        self.cfg["dns"]["cloud_domains"] = "ui.com ubnt.com"
+        mgr.reconcile(self.cfg, "vlmain", [])
+        target, = self.rules[self.mark]
+        self.assertNotIn(dns.UISET, self.sets)
+        msg = query("www.ui.com")
+        with patch.object(wire, "query_upstream", return_value=response(msg)), \
+             patch.object(dns.subprocess, "run") as restore:
+            restore.return_value.returncode = 0
+            self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), response(msg))
+            self.assertEqual(restore.call_args.kwargs["input"], "add %s 8.8.4.4 timeout 120 -exist\n" % target)
+        self.sets[target].add("8.8.4.4")
+        self.cfg["dns"]["cloud_domains"] = "UBNT.COM ui.com"
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlbackup", [])
+        self.assertEqual(self.sets[target], {"8.8.4.4"})
+        self.assertEqual(self.rules[self.guard], {target})
+        mgr.protect_endpoints(["8.8.4.4"])
+        self.assertEqual(self.sets[target], set())
+        self.cfg["dns"] = {}
+        mgr.reconcile(self.cfg, None, [])
+        self.assertEqual(self.sets, {"UDRVLESS_UI4_custom": {"8.8.8.8"}})
+
+    def test_failed_mark_retains_previous_guard_until_retry(self):
+        dns.Manager().reconcile(self.cfg, "vlmain", [])
+        self.sets[dns.UISET].add("8.8.4.4")
+        self.cfg["dns"]["cloud_domains"] = "example.com"
+        self.fail_mark = True
+        mgr = dns.Manager()
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIn("MARK failed", mgr.error)
+        self.assertIsNone(mgr.active)
+        self.assertEqual(self.rules[self.mark], {dns.UISET})
+        self.assertIn(dns.UISET, self.rules[self.guard])
+        self.assertIn(dns.UISET, self.rules[dns.EGRESS])
+        self.assertEqual(self.sets[dns.UISET], {"8.8.4.4"})
+        self.fail_mark = False
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertIsNone(mgr.error)
+        target, = self.rules[self.mark]
+        self.assertEqual(self.rules[self.guard], {target})
+        self.assertNotIn(dns.UISET, self.sets)
+        self.assertEqual(self.sets[target], set())
 
 
 class Transport(unittest.TestCase):
@@ -172,21 +301,39 @@ class Transport(unittest.TestCase):
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
             client = ssl.create_default_context(cafile=str(cert))
+            peer_ports = []
 
             class HTTPS(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def handle_one_request(self):
+                    # Closing an unused preconnected TLS socket may reset the
+                    # idle read. Any reset after a request began is still an error.
+                    self.raw_requestline = None
+                    try:
+                        super().handle_one_request()
+                    except ConnectionResetError:
+                        if self.raw_requestline is not None:
+                            raise
+                        self.close_connection = True
+
                 def log_message(self, *args):
                     pass
+
                 def do_POST(self):
                     if self.path != "/dns-query":
                         self.send_error(404)
                         return
                     raw = self.rfile.read(int(self.headers["Content-Length"]))
+                    peer_ports.append(self.client_address[1])
                     out = response(raw)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/dns-message")
                     self.send_header("Content-Length", str(len(out)))
                     self.end_headers()
                     self.wfile.write(out)
+                    if wire.question(raw)[0][0][0] == b"retire":
+                        self.close_connection = True
 
             class DOT(socketserver.BaseRequestHandler):
                 def handle(self):
@@ -194,7 +341,7 @@ class Transport(unittest.TestCase):
                     out = response(wire.exact(self.request, size))
                     self.request.sendall(struct.pack("!H", len(out)) + out)
 
-            for mode, server_type, handler in (("doh", http.server.HTTPServer, HTTPS),
+            for mode, server_type, handler in (("doh", http.server.ThreadingHTTPServer, HTTPS),
                                                 ("dot", socketserver.TCPServer, DOT)):
                 with self.subTest(mode=mode), server_type(("127.0.0.1", 0), handler) as srv:
                     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
@@ -205,13 +352,46 @@ class Transport(unittest.TestCase):
                         self.assertEqual(port, 443 if mode == "doh" else 853)
                         return socket.create_connection(srv.server_address, timeout=2)
                     try:
-                        with patch("vless.dnswire.bound_socket", side_effect=loopback), \
+                        with patch("vless.dnswire.bound_socket", side_effect=loopback) as sockets, \
                              patch("vless.dnswire.tls_context", return_value=client):
                             msg = query("example.com")
                             self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9", "dns.example", msg, mode),
                                              response(msg))
                             with self.assertRaises(ssl.SSLError):
                                 wire.query_upstream("vlbackup", "9.9.9.9", "wrong.example", msg, mode)
+                            if mode == "doh":
+                                pool = wire.DoHPool()
+                                try:
+                                    before = list(peer_ports)
+                                    calls = sockets.call_count
+                                    pool.warm("vlbackup", "9.9.9.9", "dns.example")
+                                    pool.warm("vlbackup", "9.9.9.9", "dns.example")
+                                    self.assertEqual(peer_ports, before)
+                                    self.assertEqual(sockets.call_count, calls + 1)
+                                    self.assertEqual(pool.preconnected, 1)
+                                    pool_key = ("vlbackup", "9.9.9.9", "dns.example")
+                                    _, older = pool.idle[pool_key]
+                                    pool.idle[pool_key] = (time.monotonic() + wire.DOH_IDLE - wire.DOH_REFRESH - 1, older)
+                                    pool.next_warm = 0
+                                    pool.warm(*pool_key)
+                                    self.assertEqual(peer_ports, before)
+                                    self.assertIsNot(older, pool.idle[pool_key][1])
+                                    self.assertEqual(older.fileno(), -1)
+                                    self.assertEqual(pool.preconnected, 2)
+                                    for name in ("first.example", "retire.example", "retry.example", "after.example"):
+                                        q = query(name)
+                                        self.assertEqual(wire.query_upstream("vlbackup", "9.9.9.9",
+                                                           "dns.example", q, mode, doh_pool=pool), response(q))
+                                    first, retired, retry, after = peer_ports[-4:]
+                                    self.assertEqual(first, retired)
+                                    self.assertNotEqual(retired, retry)
+                                    self.assertEqual(retry, after)
+                                    self.assertEqual(pool.reused, 3)
+                                finally:
+                                    pool.close()
+                                with self.assertRaises(OSError):
+                                    wire.query_upstream("vlbackup", "9.9.9.9", "dns.example",
+                                                        msg, mode, doh_pool=pool)
                     finally:
                         srv.shutdown()
                         thread.join(timeout=3)

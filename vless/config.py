@@ -1,5 +1,6 @@
 """Local configuration. Write both URLs atomically after testing both clients."""
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -9,14 +10,26 @@ import tempfile
 import time
 from pathlib import Path
 
-from .links import parse_pair, xray_conf
+from .links import parse_pair, parse_vless, xray_conf
 from . import dnswire, routeconfig
 
 BASE = Path("/data/udr-vless")
 RUN = Path("/run/udr-vless")
+BACKUP_SCHEDULE = "backup-schedule.json"
+BACKUP_REMOTE = "backup-remote.json"
+BACKUP_SFTP_KEY = "backup_ed25519"
 NAMES = ("vlmain", "vlbackup")
 ROLES = ("main", "backup")
 TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
+TUN_NETWORK = ipaddress.IPv4Network("198.18.253.0/25")
+ROLE_SETTINGS = ("mtu_main", "mtu_backup", "preferred", "standbys", "single")
+MAX_LATENCY_MS = 2000
+
+
+def request_current(created, now, lifetime):
+    """Use the same exclusive monotonic deadline at both ends of a local request."""
+    # Subtracting fractional uptime from its deadline can round below lifetime.
+    return type(created) in (float, int) and 0 <= created <= now < created + lifetime
 
 
 def read(path, default=None):
@@ -40,18 +53,78 @@ def save(path, data):
         Path(tmp).unlink(missing_ok=True)
 
 
-def resolve(host):
+class _DNSUnavailable(ValueError):
+    """Only a resolver outage permits reuse of a previously checked address."""
+
+
+def _validate_ip(value):
     try:
-        ip = ipaddress.IPv4Address(socket.gethostbyname(host))
-    except (OSError, ValueError, UnicodeError):
-        raise ValueError("Не удалось получить IPv4 одного из серверов. Проверьте адрес и DNS.") from None
-    if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
-            or ip.is_reserved or str(ip) in TUN_IP.values()):
+        ip = ipaddress.IPv4Address(value)
+    except ValueError:
+        raise ValueError("Недопустимый IPv4 сервера.") from None
+    if (str(ip) != value or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
+            or ip.is_reserved or ip in TUN_NETWORK):
         raise ValueError("Недопустимый IPv4 сервера.")
     return str(ip)
 
 
+def resolve(host):
+    if host.replace(".", "").isdigit():
+        return _validate_ip(host)
+    try:
+        value = socket.gethostbyname(host)
+    except OSError as exc:
+        # A negative DNS response (e.g. NXDOMAIN) is not a temporary outage.
+        if isinstance(exc, socket.gaierror) and exc.errno not in (socket.EAI_AGAIN, socket.EAI_SYSTEM):
+            raise ValueError("Не удалось получить IPv4 сервера. Проверьте адрес и DNS.") from None
+        raise _DNSUnavailable("DNS недоступен. Не удалось получить IPv4 сервера.") from None
+    except ValueError:
+        raise ValueError("Недопустимое имя сервера.") from None
+    return _validate_ip(value)
+
+
+def link_ip(role, link, host, snapshot):
+    """Resolve first. Only the matching URL and role may reuse a snapshot address."""
+    try:
+        return resolve(host)
+    except _DNSUnavailable:
+        ips = snapshot.get("ips")
+        if (snapshot.get(role) != link or role not in base_roles(snapshot) or not isinstance(ips, list)
+                or len(ips) != len(base_roles(snapshot))):
+            raise
+        return _validate_ip(ips[ROLES.index(role)])
+
+
+def base_roles(cfg):
+    """Single mode is explicit. Never infer it from a missing or malformed backup."""
+    single = cfg.get("single", False)
+    if type(single) is not bool or single and (cfg.get("backup") or cfg.get("standbys")):
+        raise ValueError("Одиночный профиль не должен содержать резервные каналы.")
+    return ROLES[:1] if single else ROLES
+
+
+def configured(cfg):
+    return bool(cfg and all(cfg.get(key) for key in base_roles(cfg)))
+
+
+def select_mode(cfg, single=False):
+    if type(single) is not bool:
+        raise ValueError("Укажите режим профиля.")
+    if single:
+        if cfg.get("backup") or cfg.get("standbys"):
+            raise ValueError("Для отключения имеющегося резерва используйте редактор каналов.")
+        if not cfg.get("main"):
+            raise ValueError("Укажите основной канал VLESS.")
+        cfg["single"] = True
+    elif cfg.get("backup"):
+        cfg.pop("single", None)
+    base_roles(cfg)
+    preference(cfg)
+
+
 def settings(cfg):
+    if len(base_roles(cfg)) == 1:
+        return (parse_vless(cfg.get("main", "")),)
     return parse_pair(cfg["main"], cfg["backup"])
 
 
@@ -69,23 +142,59 @@ def mtu_for(cfg, role):
 
 def preference(cfg):
     value = cfg.get("preferred", "auto")
-    if value not in ("auto", "main", "backup"):
+    if value not in ("auto", *base_roles(cfg)):
         raise ValueError("Режим: auto, main или backup.")
     return value
 
 
-def render(cfg, ips):
-    if len(ips) != 2 or ips[0] == ips[1]:
+CHECK_BOUNDS = {"recover": (0, 86400), "min_dwell": (0, 3600),
+                "check_rx_min": (0, 1073741824), "check_max_age": (10, 60)}
+CHECK_DEFAULTS = dict(recover=60, min_dwell=0, check_rx_min=0, check_max_age=60)
+
+
+def checks(cfg):
+    values = {key: integer(cfg.get(key, CHECK_DEFAULTS[key]), lo, hi, key)
+              for key, (lo, hi) in CHECK_BOUNDS.items()}
+    if 0 < values["check_rx_min"] < 16384:
+        raise ValueError("Для учёта трафика укажите от 16384 байт или 0 для отключения.")
+    return values
+
+
+def loss_limit(cfg):
+    return integer(cfg.get("loss_limit_pct", 0), 0, 100, "Порог неудачных проб HTTPS, %")
+
+
+def latency_limit(cfg):
+    return integer(cfg.get("latency_limit_ms", 0), 0, MAX_LATENCY_MS, "Порог задержки, мс")
+
+
+def render(cfg, ips, names=NAMES):
+    roles = base_roles(cfg)
+    if not isinstance(ips, (list, tuple)) or len(ips) != len(roles):
+        raise ValueError("Требуется по одному IPv4 на настроенный канал VLESS.")
+    if len(ips) == 2 and ips[0] == ips[1]:
         raise ValueError("У серверов совпадает IPv4. Укажите два разных сервера.")
-    return {n: xray_conf(n, srv, ip, mtu_for(cfg, role), cfg["wan"])
-            for role, n, srv, ip in zip(ROLES, NAMES, settings(cfg), ips)}
+    if cfg.get("standbys"):
+        from . import chain
+        chain.validate_endpoints(cfg, ips)
+    configs = {}
+    for role, name, server, ip in zip(roles, names, settings(cfg), ips):
+        # The link parser accepts only canonical IPv4 or a non-numeric DNS name.
+        if server["host"].replace(".", "").isdigit() and server["host"] != ip:
+            raise ValueError("IPv4 сервера не соответствует ссылке.")
+        address = _validate_ip(ip)
+        configs[name] = xray_conf(name, server, address, mtu_for(cfg, role), cfg["wan"])
+    return configs
 
 
-def check(directory, configs):
+def check(directory, configs, names=NAMES):
+    # A mixed VPS plan preflights only the manually supplied or retained channel.
+    if not configs or set(configs) - set(names):
+        raise ValueError("Некорректный набор конфигураций Xray.")
     # The files are never passed as strings on the command line. Suppress
     # Xray diagnostics, which can quote invalid tokens or parts of the URI.
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        for name in NAMES:
+        for name in configs:
             path = Path(tmp) / (name + ".json")
             save(path, configs[name])
             try:
@@ -94,26 +203,67 @@ def check(directory, configs):
             except (OSError, subprocess.TimeoutExpired):
                 raise ValueError("Не удалось запустить проверку Xray.") from None
             if result.returncode:
-                which = "основного" if name == "vlmain" else "резервного"
+                which = "основного" if name == names[0] else "резервного"
                 raise ValueError("Xray отклонил параметры %s сервера." % which)
 
 
+def reversed_roles(cfg):
+    ips = cfg.get("ips")
+    if not cfg.get("main") or not cfg.get("backup") or not isinstance(ips, list) or len(ips) != 2:
+        raise ValueError("Сначала настройте оба канала VLESS.")
+    swapped = dict(cfg, main=cfg["backup"], backup=cfg["main"], ips=ips[::-1], preferred="auto")
+    if cfg.get("follow"):
+        swapped["follow"] = {role: cfg["follow"][other] for role, other in zip(ROLES, reversed(ROLES))
+                             if other in cfg["follow"]}
+    for role, other in (("mtu_main", "mtu_backup"), ("mtu_backup", "mtu_main")):
+        if other in cfg:
+            swapped[role] = cfg[other]
+        else:
+            swapped.pop(role, None)
+    return swapped
+
+
+def swap_roles(directory=BASE):
+    from . import versions
+
+    target = directory / "config.json"
+    with (directory / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = read(target)
+        swapped = reversed_roles(old)
+        check(directory, render(swapped, swapped["ips"]))
+        versions.remember(directory, "primary", old, swapped)
+        save(directory / "previous.json", dict(old, restore_roles=True))
+        save(target, swapped)
+
+
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
-           mtu_backup=None, preferred=None, rollback=False, directory=BASE, expected=None):
+           mtu_backup=None, preferred=None, latency_limit_ms=None, loss_limit_pct=None, rollback=False,
+           directory=BASE, expected=None, planned_ips=None, follow=None, single=False,
+           min_dwell=None, check_rx_min=None, check_max_age=None):
+    from . import versions
+    from .profiles import check_primary_endpoints, read_registry, require_available
+
     target = directory / "config.json"
     previous = directory / "previous.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = read(target, {})
+        registry = read_registry(directory)
         if expected is not None and old != expected:
             raise ValueError("Конфигурация UDR изменилась во время установки. Проверьте её и повторите настройку VPS.")
         cfg = old.copy()
         if route is not None:
+            require_available(route, registry)
             cfg.update(route)
         if not cfg.get("rail"):
             raise ValueError("Сначала выберите отдельный профиль PBR в мастере установки.")
         cfg["recover"] = integer(recover if recover is not None else cfg.get("recover", 60),
                                  0, 86400, "Время возврата")
+        for key, value in (("min_dwell", min_dwell), ("check_rx_min", check_rx_min), ("check_max_age", check_max_age)):
+            if value is not None:
+                cfg[key] = value
+        checks(cfg)
         if mtu is not None and (mtu_main is not None or mtu_backup is not None):
             raise ValueError("Выберите общий или индивидуальный MTU.")
         cfg["mtu"] = integer(mtu if mtu is not None else cfg.get("mtu", 1400), 1280, 1500, "MTU")
@@ -127,46 +277,100 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
         if preferred is not None:
             cfg["preferred"] = preferred
         preference(cfg)
-        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred))
+        if latency_limit_ms is not None:
+            cfg["latency_limit_ms"] = latency_limit_ms
+        if loss_limit_pct is not None:
+            cfg["loss_limit_pct"] = loss_limit_pct
+        latency_limit(cfg)
+        loss_limit(cfg)
+        tuning = any(v is not None for v in (recover, mtu, mtu_main, mtu_backup, preferred,
+                                              latency_limit_ms, loss_limit_pct, min_dwell, check_rx_min, check_max_age))
+        snapshot = old
+        restore_roles = False
         if rollback:
-            before = read(previous, {})
-            if not before.get("main"):
+            if single:
+                raise ValueError("Для отката используется сохранённый режим каналов.")
+            snapshot = read(previous, {})
+            if not isinstance(snapshot, dict) or not all(
+                    isinstance(snapshot.get(k), str) and snapshot[k].strip() for k in base_roles(snapshot)):
                 raise ValueError("Нет предыдущей пары серверов.")
-            main, backup = before["main"], before["backup"]
+            main, backup = snapshot["main"], snapshot.get("backup", "")
+            cfg["backup"] = backup
+            single = snapshot.get("single", False)
+            restore_roles = snapshot.get("restore_roles") is True
+            if restore_roles:
+                for key in ROLE_SETTINGS:
+                    if key in snapshot:
+                        cfg[key] = snapshot[key]
+                    else:
+                        cfg.pop(key, None)
+                preference(cfg)
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
+        select_mode(cfg, single)
         if cfg["main"] or cfg["backup"] or (route is None and (not tuning or main or backup or rollback)):
             servers = settings(cfg)
-            if tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
-                ips = list(old["ips"])
+            if planned_ips is not None:
+                # Commit exactly the addresses preflighted before SSH, under the
+                # same optimistic lock. DNS may have changed during deployment.
+                if expected is None or rollback:
+                    raise ValueError("Не удалось подтвердить план установки VPS.")
+                ips = list(planned_ips)
+            elif tuning and route is None and not rollback and all(cfg[k] == old.get(k) for k in ROLES) and old.get("ips"):
+                ips = old["ips"]
             else:
-                ips = []
-                for i, (key, server) in enumerate(zip(ROLES, servers)):
-                    try:
-                        ip = resolve(server["host"])
-                    except ValueError:
-                        if cfg[key] != old.get(key) or not old.get("ips"):
-                            raise
-                        ip = old["ips"][i]
-                    ips.append(ip)
+                ips = [link_ip(key, cfg[key], server["host"], snapshot)
+                       for key, server in zip(ROLES, servers)]
+            if follow and not all(routeconfig.public4(ip) for ip in ips):
+                raise ValueError("Для автозамены нужны серверы с публичными адресами IPv4.")
             cfg["ips"] = ips
-            check(directory, render(cfg, ips))
+            if registry:
+                check_primary_endpoints(ips)
+            if cfg.get("standbys"):
+                from . import chain
+                chain.check(directory, "primary", cfg)
+            else:
+                check(directory, render(cfg, ips))
+        if rollback or main or backup:
+            cfg.pop("follow", None)
+        if follow:
+            cfg["follow"] = follow
         if cfg != old:
-            if old.get("main") and any(cfg[k] != old[k] for k in ROLES):
-                save(previous, old)
+            versions.remember(directory, "primary", old, cfg)
+            if old.get("main") and (restore_roles or any(cfg[k] != old.get(k) for k in ROLES)):
+                restore_roles = restore_roles or bool(old.get("single")) != bool(cfg.get("single"))
+                save(previous, dict(old, restore_roles=True) if restore_roles else old)
             save(target, cfg)
         return cfg
 
 
-def update_dns(value, directory=BASE):
+class PolicyChanged(ValueError):
+    """The settings underlying the submitted form have changed."""
+
+
+def policy_etag(cfg):
+    """Use only editable policy data, never credentials or changing telemetry."""
+    policy = [dnswire.normalize(cfg.get("dns")), routeconfig.normalize(cfg.get("routing"))]
+    raw = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+
+def _check_policy(cfg, expected):
+    # Must run after re-reading the file under the exclusive configuration lock.
+    if expected is not None and policy_etag(cfg) != expected:
+        raise PolicyChanged("Настройки изменились в другом окне или через CLI. Перечитайте их и повторите правку.")
+
+
+def update_dns(value, directory=BASE, *, expected=None):
     """Atomic independent DNS edit: no URL, route or endpoint re-resolution."""
     d = dnswire.normalize(value)
     target = directory / "config.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = read(target, {})
+        _check_policy(cfg, expected)
         if not cfg.get("rail"):
             raise ValueError("Сначала настройте профиль PBR.")
-        if (d["router"] or d["intercept"] or d["block_dot"]) and not (cfg.get("main") and cfg.get("backup")):
+        if (d["router"] or d["intercept"] or d["block_dot"]) and not configured(cfg):
             raise ValueError("Сначала подключите оба VLESS-сервера.")
         if d["cloud"]:
             import shutil
@@ -178,17 +382,18 @@ def update_dns(value, directory=BASE):
     return d
 
 
-def update_routing(value, directory=BASE):
+def update_routing(value, directory=BASE, *, expected=None):
     """Atomic independent policy edit. Do not resolve VPS or restart Xray."""
     d = routeconfig.normalize(value)
     target = directory / "config.json"
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = read(target, {})
+        _check_policy(cfg, expected)
         if not cfg.get("rail"):
             raise ValueError("Сначала настройте профиль PBR.")
         if routeconfig.enabled(d):
-            if not (cfg.get("main") and cfg.get("backup")):
+            if not configured(cfg):
                 raise ValueError("Сначала подключите оба VLESS-сервера.")
             import shutil
             if not shutil.which("ipset"):
@@ -208,6 +413,8 @@ def refresh_lists(directory=BASE):
 
 
 def status(directory=BASE, runtime=RUN):
+    from . import priority
+
     path = directory / "config.json"
     try:
         version = path.stat().st_mtime_ns
@@ -221,20 +428,29 @@ def status(directory=BASE, runtime=RUN):
         current = None
     fresh = (bool(cfg) and version == current == state.get("generation")
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
-    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), recover=cfg.get("recover", 60),
-               running=fresh, active=state.get("active") if fresh else None,
-               preferred=preference(cfg), telemetry=state.get("telemetry") if fresh else None,
+    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), **checks(cfg),
+               following=bool(cfg.get("follow")), running=fresh, active=state.get("active") if fresh else None,
+               preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
+               temporary_priority=priority.public(priority.current(runtime, current, time.monotonic(), cfg)) if fresh else None,
+               telemetry=state.get("telemetry") if fresh else None,
                history=state.get("history", []) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),
                dns_status=state.get("dns") if fresh else None,
                routing=routeconfig.normalize(cfg.get("routing")),
                routing_status=state.get("routing") if fresh else None)
-    servers = settings(cfg) if cfg.get("main") else ({}, {})
-    for role, name, server in zip(ROLES, NAMES, servers):
+    from . import wan, chain
+    out["emergency_wan"] = fresh and wan.leased(state)
+    out["kill_switch"] = wan.protection(state) if fresh else None
+    if cfg.get("single"):
+        out["single"] = True
+        out["backup"] = {"host": None, "mtu": mtu_for(cfg, "backup"), "ok": None}
+    servers = chain.servers(cfg) if cfg.get("main") else ({}, {})
+    for role, name, server in zip(chain.ROLES, chain.names("primary", cfg), servers):
         view = {k: server.get(k) for k in ("host", "port", "type", "security")}
         ms = state.get("latency", {}).get(name) if fresh else None
         view.update(ok=(ms is not None) if fresh and server else None, ms=ms,
-                    mtu=mtu_for(cfg, role),
+                    quality=state.get("quality", {}).get(name) if fresh and server else None,
+                    mtu=chain.mtu_for(cfg, role),
                     mtu_actual=state.get("mtu_actual", {}).get(name) if fresh and server else None)
         out[role] = view
     return out
@@ -250,7 +466,7 @@ def apply_tuning(*, directory=BASE, runtime=RUN, timeout=40, **changes):
     old = read(target, {})
     before = status(directory, runtime)
     new = update(directory=directory, expected=old, **changes)
-    changed = [role for role in ROLES if mtu_for(old, role) != mtu_for(new, role)]
+    changed = [role for role in base_roles(new) if mtu_for(old, role) != mtu_for(new, role)]
     verify = [role for role in changed if before["running"] and before[role]["ok"] is True]
     if not verify:
         return ("Настройки сохранены. Изменённые MTU не проверялись: нет ранее доступного канала."

@@ -1,17 +1,24 @@
 """Small bounded DNS wire transport: IPv4, TCP/UDP, DoT, RFC 8484 DoH."""
+from collections import Counter
 import functools
 import http.client
 import ipaddress
 import re
 import secrets
+import select
 import socket
 import ssl
 import struct
+import threading
 import time
 
 MAX_DNS = 65535
 PORT = 1053
-TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2"}
+DOH_IDLE = 60
+DOH_WARM_INTERVAL = 5
+DOH_REFRESH = 7
+TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2",
+          **{"vlex" + str(i + 1): "198.18.253." + str(32 + i) for i in range(6)}}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
     "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
@@ -31,7 +38,7 @@ def ipv4(value):
     except ValueError:
         raise ValueError("DNS: нужен корректный IPv4-адрес.") from None
     if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
-            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/30")):
+            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/25")):
         raise ValueError("DNS: недопустимый IPv4-адрес.")
     return str(ip)
 
@@ -254,12 +261,20 @@ def tls_context():
 
 
 def bound_socket(name, ip, port, kind, deadline):
-    if name not in TUN_IP:
+    # Direct DoH is restricted to the configured WAN and the two AliDNS endpoints.
+    if (isinstance(name, tuple) and len(name) == 2 and name[0] == "wan"
+            and ip in ("223.5.5.5", "223.6.6.6") and port == 443 and kind == socket.SOCK_STREAM):
+        name, source = name[1], "0.0.0.0"
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name) or name in TUN_IP:
+            raise ValueError("invalid WAN")
+    elif name in TUN_IP:
+        source = TUN_IP[name]
+    else:
         raise ValueError("no active TUN")
     sock = socket.socket(socket.AF_INET, kind)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
-        sock.bind((TUN_IP[name], 0))
+        sock.bind((source, 0))
         sock.settimeout(remaining(deadline))
         sock.connect((ip, port))
         return sock
@@ -277,25 +292,170 @@ def stream_query(name, ip, host, msg, mode, deadline):
         with tls_context().wrap_socket(sock, server_hostname=host) as conn:
             if mode == "dot":
                 return framed_query(conn, msg, deadline)
-            # Fixed path, host validated on save; no redirects, proxy or DNS.
-            headers = ("POST /dns-query HTTP/1.1\r\nHost: %s\r\n"
-                       "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n"
-                       "Content-Length: %d\r\nConnection: close\r\n\r\n" % (host, len(msg))).encode("ascii")
-            conn.settimeout(remaining(deadline))
-            conn.sendall(headers + msg)
-            conn.settimeout(remaining(deadline))
-            response = http.client.HTTPResponse(conn)
-            try:
-                response.begin()
-                if response.status != 200 or response.headers.get_content_type() != "application/dns-message":
-                    raise ValueError("DoH HTTP error")
-                conn.settimeout(remaining(deadline))
-                data = response.read(MAX_DNS + 1)
-                if len(data) > MAX_DNS:
-                    raise ValueError("DoH answer too large")
-                return data
-            finally:
-                response.close()
+            return _doh_exchange(conn, host, msg, deadline, keep_alive=False)[0]
+
+
+def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
+    # Fixed endpoint, host validated on save. No redirects, proxy or DNS.
+    headers = ("POST /dns-query HTTP/1.1\r\nHost: %s\r\n"
+               "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n"
+               "Content-Length: %d\r\nConnection: %s\r\n\r\n"
+               % (host, len(msg), "keep-alive" if keep_alive else "close")).encode("ascii")
+    conn.settimeout(remaining(deadline))
+    conn.sendall(headers + msg)
+    conn.settimeout(remaining(deadline))
+    response = http.client.HTTPResponse(conn)
+    try:
+        response.begin()
+        if response.status != 200 or response.headers.get_content_type() != "application/dns-message":
+            raise ValueError("DoH HTTP error")
+        length = response.length
+        if length is not None and length > MAX_DNS:
+            raise ValueError("DoH answer too large")
+        conn.settimeout(remaining(deadline))
+        data = response.read(MAX_DNS + 1)
+        if len(data) > MAX_DNS:
+            raise ValueError("DoH answer too large")
+        if length is not None and len(data) != length:
+            raise OSError("short DoH answer")
+        close = any(token.strip().lower() == "close"
+                    for header in response.headers.get_all("Connection", [])
+                    for token in header.split(","))
+        reusable = (keep_alive and response.version == 11 and not response.will_close and not close
+                    and length is not None and len(response.headers.get_all("Content-Length", [])) == 1
+                    and response.headers.get("Transfer-Encoding") is None)
+        if reusable:
+            validate_answer(msg, data)
+        return data, reusable
+    finally:
+        response.close()
+
+
+def _doh_connect(key, deadline):
+    name, ip, host = key
+    with bound_socket(name, ip, 443, socket.SOCK_STREAM, deadline) as sock:
+        sock.settimeout(remaining(deadline))
+        return tls_context().wrap_socket(sock, server_hostname=host)
+
+
+def _idle_open(conn):
+    """Consume pending TLS control records and discard EOF or unsolicited data."""
+    try:
+        if conn.pending():
+            return False
+        if not select.select([conn], [], [], 0)[0]:
+            return True
+        timeout = conn.gettimeout()
+        try:
+            conn.setblocking(False)
+            conn.recv(1)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return True
+        finally:
+            conn.settimeout(timeout)
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+class DoHPool:
+    """One idle TLS connection per bound route and resolver, up to eight total."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = {}
+        self.in_flight = Counter()
+        self.closed = False
+        self.reused = 0
+        self.preconnected = 0
+        self.next_warm = 0
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            for _, conn in self.idle.values():
+                conn.close()
+            self.idle.clear()
+
+    def _prune(self, key, now):
+        for old, (until, conn) in list(self.idle.items()):
+            if until <= now or (old == key and not _idle_open(conn)):
+                conn.close()
+                del self.idle[old]
+
+    def _keep(self, key, conn, *, warmed=False, expected=None):
+        with self.lock:
+            if self.closed or (warmed and (self.idle.get(key) != expected or self.in_flight[key])):
+                return False
+            previous = self.idle.pop(key, None)
+            if previous:
+                previous[1].close()
+            elif len(self.idle) >= 8:
+                _, oldest = self.idle.pop(next(iter(self.idle)))
+                oldest.close()
+            self.idle[key] = (time.monotonic() + DOH_IDLE, conn)
+            if warmed:
+                self.preconnected += 1
+            return True
+
+    def warm(self, name, ip, host):
+        """Prepare TLS only. No DNS question is sent on a background connection."""
+        key = (name, ip, host)
+        with self.lock:
+            if self.closed:
+                return
+            now = time.monotonic()
+            self._prune(key, now)
+            previous = self.idle.get(key)
+            if self.in_flight[key] or now < self.next_warm:
+                return
+            if previous and now < previous[0] - DOH_IDLE + DOH_REFRESH:
+                return
+            self.next_warm = now + DOH_WARM_INTERVAL
+        try:
+            conn = _doh_connect(key, time.monotonic() + 2.5)
+        except OSError:
+            return
+        if not self._keep(key, conn, warmed=True, expected=previous):
+            conn.close()
+
+    def _exchange(self, key, conn, msg, deadline):
+        retained = False
+        try:
+            data, reusable = _doh_exchange(conn, key[2], msg, deadline, keep_alive=True)
+            retained = reusable and self._keep(key, conn)
+            return data
+        finally:
+            if not retained:
+                conn.close()
+
+    def query(self, name, ip, host, msg, deadline):
+        key = (name, ip, host)
+        with self.lock:
+            if self.closed:
+                raise OSError("DNS route changed")
+            self._prune(key, time.monotonic())
+            cached = self.idle.pop(key, None)
+            self.in_flight[key] += 1
+        try:
+            if cached:
+                try:
+                    answer = self._exchange(key, cached[1], msg, min(deadline, time.monotonic() + 1))
+                except (OSError, http.client.HTTPException):
+                    # The resolver or network can silently retire an idle connection.
+                    with self.lock:
+                        if self.closed:
+                            raise
+                else:
+                    with self.lock:
+                        self.reused += 1
+                    return answer
+            return self._exchange(key, _doh_connect(key, deadline), msg, deadline)
+        finally:
+            with self.lock:
+                self.in_flight[key] -= 1
+                if not self.in_flight[key]:
+                    del self.in_flight[key]
 
 
 def framed_query(sock, msg, deadline):
@@ -305,7 +465,7 @@ def framed_query(sock, msg, deadline):
     return exact(sock, size, deadline)
 
 
-def query_upstream(name, ip, host, msg, mode, timeout=3.0):
+def query_upstream(name, ip, host, msg, mode, timeout=3.0, *, doh_pool=None):
     deadline = time.monotonic() + timeout
     wire = secrets.token_bytes(2) + msg[2:]
     if mode == "udp":
@@ -316,6 +476,8 @@ def query_upstream(name, ip, host, msg, mode, timeout=3.0):
         flags = validate_answer(wire, answer)
         if flags & 0x0200:
             answer = stream_query(name, ip, host, wire, "udp", deadline)
+    elif mode == "doh" and doh_pool is not None:
+        answer = doh_pool.query(name, ip, host, wire, deadline)
     else:
         answer = stream_query(name, ip, host, wire, mode, deadline)
     flags = validate_answer(wire, answer)
