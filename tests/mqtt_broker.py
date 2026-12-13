@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from vless import integrations, mqtt
+from vless import integrations, mqtt, mqttwire
 from test_mqtt import settings, snapshot
 
 
@@ -81,7 +81,42 @@ def run(root):
             client.join(timeout=8)
             assert not client.is_alive()
             assert get(topic + "/availability") == b"offline"
-            print("Mosquitto TLS discovery, retained replay rejection, control and offline state passed")
+
+            # New connection with one profile gone and control disabled.
+            # Assert both real, acknowledged publications AND what the broker retained.
+            assert (root / mqtt.INVENTORY).is_file()
+            cfg = dict(cfg, control=False)
+            mqtt.configure(cfg, root)
+            changed = snapshot()
+            del changed["profiles"]["1"]
+            changed["profiles"]["primary"]["channels"].pop("backup")
+            current = mqtt.message(cfg, changed)[0]
+            stop = threading.Event()
+            with patch.object(integrations, "snapshot", return_value=changed), \
+                    patch.object(mqttwire, "publish_config", wraps=mqttwire.publish_config) as send:
+                client = threading.Thread(target=mqtt.session, args=(stop, root, root, cfg), daemon=True)
+                client.start()
+                for _ in range(80):
+                    if mqtt.public(root, root)["state"] == "online" and send.call_count == 2:
+                        if get(topic + "/availability") == b"online":
+                            break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError("No second discovery")
+                removal = json.loads(send.call_args_list[0].args[2])["components"]
+                assert removal["p1_priority"] == {"platform": "select"}
+                assert removal["pprimary_backup_restart"] == {"platform": "button"}
+                assert removal["pprimary_backup_latency"] == {"platform": "sensor"}
+                assert json.loads(get(discovery)) == current
+                assert not any("command_topic" in row for row in current["components"].values())
+                mqtt.configure(None, root)
+                client.join(timeout=8)
+                assert not client.is_alive()
+                assert get(topic + "/availability") == b"offline"
+                assert not (root / mqtt.INVENTORY).exists()
+                assert send.call_count == 3 and send.call_args.args[2] == b""
+                op.assert_called_once()
+            print("Mosquitto TLS discovery, PUBACK, replay rejection, control, restart, removal and offline state passed")
     finally:
         stop.set()
         if client:

@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from vless import config, integrations, mqtt, mqttwire as wire
+from vless import chain, config, integrations, mqtt, mqttwire as wire, profiles
 
 
 def settings(**overrides):
@@ -33,6 +33,21 @@ class MqttTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_broker_status_is_bound_to_the_configuration_revision(self):
+        old = settings()
+        mqtt.configure(old, self.root)
+        mqtt._status(self.root, self.root, old, "online")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "online")
+        replacement = dict(old, address="127.0.0.2")
+        mqtt.configure(replacement, self.root)
+        mqtt._status(self.root, self.root, old, "online")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "pending")
+        mqtt._status(self.root, self.root, replacement, "tls")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "tls")
+        self.assertNotIn(replacement["password"], (self.root / mqtt.STATUS).read_text())
+        config.save(self.root / mqtt.STATUS, [])
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "pending")
+
     def test_explicit_control_and_private_telemetry(self):
         self.assertEqual(mqtt.public(self.root, self.root)["state"], "disabled")
         for invalid in [dict(tls=False), dict(username=""), dict(control=False, reboot=True),
@@ -49,6 +64,102 @@ class MqttTest(unittest.TestCase):
         self.assertEqual(mqtt.settings(self.root), cfg)
         mqtt.configure(None, self.root)
         self.assertIsNone(mqtt.settings(self.root))
+
+    def test_maximum_channel_count_fits_shared_topic_and_unchanged_packet_limit(self):
+        sample = snapshot()
+        profile = sample["profiles"]["primary"]
+        profile["channels"] = {role: profile["channels"]["main"] for role in chain.ROLES}
+        sample["profiles"] = {slot: dict(profile, rail="wgclt" + str(1000000000 + index))
+                              for index, slot in enumerate(["primary", *profiles.IDS])}
+        cfg = settings(node="a" * 23, reboot=True)
+        discovery, values, commands = mqtt.message(cfg, sample)
+        topic, config_topic = mqtt.topics(cfg["node"])
+        self.assertEqual(len(discovery["components"]), 465)
+        self.assertEqual(len(values), 392)
+        self.assertEqual(len(commands), 226)
+        self.assertEqual(discovery["state_topic"], topic + "/state")
+        self.assertTrue(all("state_topic" not in spec for spec in discovery["components"].values()))
+        data = wire.field(config_topic) + b"\x00\x02" + mqtt.encode(discovery)
+        self.assertLess(len(data), 128 * 1024)
+        self.assertEqual(wire.packet(0x33, data)[0], 0x33)
+
+    def test_discovery_reconnect_after_removal_and_lost_ack(self):
+        cfg = settings(reboot=True)
+        all_channels = mqtt.message(cfg, snapshot())[0]
+        limited = settings(control=False, password="changed-value")
+        sample = snapshot()
+        del sample["profiles"]["1"]
+        sample["profiles"]["primary"]["channels"].pop("backup")
+        current = mqtt.message(limited, sample)[0]
+        inventory = self.root / mqtt.INVENTORY
+        with patch.object(wire, "publish_config", return_value=False) as send:
+            mqtt.Discovery(self.root, cfg).update(None, all_channels)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(inventory.stat().st_mode & 0o777, 0o600)
+            initial = inventory.read_bytes()
+            for field in ("address", "username", "password"):
+                self.assertNotIn(cfg[field].encode(), initial)
+            self.assertNotIn(b"wgclt", initial)
+            self.assertFalse(mqtt.Discovery(self.root, dict(cfg, node="other")).known)
+            self.assertFalse(mqtt.Discovery(self.root, dict(cfg, port=1884)).known)
+            send.reset_mock()
+            send.side_effect = [True, ConnectionError("lost PUBACK")]
+            with self.assertRaises(ConnectionError):
+                mqtt.Discovery(self.root, limited).update(None, current)
+            self.assertEqual(inventory.read_bytes(), initial)
+            send.reset_mock()
+            send.side_effect = [True, False]
+            self.assertTrue(mqtt.Discovery(self.root, limited).update(None, current))
+            self.assertEqual(send.call_count, 2)
+            remove, clean = (json.loads(call.args[2]) for call in send.call_args_list)
+            for key, platform in (("p1_up", "binary_sensor"), ("reboot", "button"), ("pprimary_priority", "select"),
+                                  ("pprimary_backup_latency", "sensor"), ("pprimary_backup_restart", "button")):
+                self.assertEqual(remove["components"][key], {"platform": platform})
+                self.assertNotIn(key, clean["components"])
+            self.assertEqual(clean, current)
+            self.assertEqual(remove["components"]["pprimary_up"], current["components"]["pprimary_up"])
+            self.assertEqual(mqtt.Discovery(self.root, limited).known.keys(), current["components"].keys())
+            send.reset_mock()
+            send.side_effect = None
+            registry = mqtt.Discovery(self.root, limited)
+            registry.update(None, current)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(json.loads(send.call_args.args[2]), current)
+            send.side_effect = ConnectionError("missing PUBACK")
+            with self.assertRaises(ConnectionError):
+                registry.clear(None)
+            self.assertTrue(inventory.exists())
+            send.side_effect = None
+            registry.clear(None)
+            self.assertFalse(inventory.exists())
+
+    def test_discovery_first_ack_lost_and_invalid_catalog(self):
+        inventory = self.root / mqtt.INVENTORY
+        cfg = settings()
+        for bad in (b"{", b"[]", b'{"binding":null}'):
+            inventory.write_bytes(bad)
+            self.assertFalse(mqtt.Discovery(self.root, cfg).known)
+        config.save(inventory, {"binding": mqtt._binding(cfg), "components": {"foreign/name": "sensor"}})
+        self.assertFalse(mqtt.Discovery(self.root, cfg).known)
+        discovery = mqtt.message(cfg, snapshot())[0]
+        with patch.object(wire, "publish_config", side_effect=ConnectionError("missing PUBACK")):
+            with self.assertRaises(ConnectionError):
+                mqtt.Discovery(self.root, cfg).update(None, discovery)
+        self.assertEqual(mqtt.Discovery(self.root, cfg).known.keys(), discovery["components"].keys())
+
+    def test_discovery_ack_is_bound_to_packet_and_discards_old_commands(self):
+        left, right = socket.socketpair()
+        with left, right:
+            right.sendall(wire.packet(0x30, wire.field("stale") + b"restart") +
+                          wire.packet(0x31, wire.field("stale") + b"backup") + wire.packet(0xD0) +
+                          wire.packet(0x40, b"\x01\x05"))
+            self.assertTrue(wire.publish_config(left, "topic", b"payload", 261))
+            self.assertEqual(wire.receive(right), (0x33, wire.field("topic") + b"\x01\x05payload"))
+            for code, tag in ((0x40, b"\x01\x06"), (0x40, b"\x01"), (0x90, b"\x01\x05")):
+                right.sendall(wire.packet(code, tag))
+                with self.assertRaises(ConnectionError):
+                    wire.publish_config(left, "topic", b"data", 261)
+                wire.receive(right)
 
     def test_discovery_no_keys_or_unknown_actions(self):
         discovery, values, commands = mqtt.message(settings(), snapshot())
@@ -142,8 +253,9 @@ class MqttTest(unittest.TestCase):
                                                  (0x82, b"\x00\x01" + wire.field(prefix + "/cmd/#") + b"\x00"))
                                 tls.sendall(wire.packet(0x90, b"\x00\x01\x00"))
                                 kind, body = wire.receive(tls, limit=wire.MAX_OUTPUT)
-                                self.assertEqual(kind, 0x31)
-                                self.assertTrue(body.startswith(wire.field(discovery)))
+                                self.assertEqual(kind, 0x33)
+                                self.assertTrue(body.startswith(wire.field(discovery) + b"\x00\x02"))
+                                tls.sendall(wire.packet(0x40, b"\x00\x02"))
                                 self.assertNotIn(cfg["password"].encode(), body)
                                 self.assertEqual(wire.receive(tls)[0], 0x30)
                                 self.assertEqual(wire.receive(tls), (0x31, wire.field(prefix + "/availability") + b"online"))
@@ -154,7 +266,8 @@ class MqttTest(unittest.TestCase):
                                 self.assertEqual(wire.receive(tls), (0x30, wire.field(prefix + "/result") + b"accepted"))
                                 mqtt.configure(None, self.root)
                                 self.assertEqual(wire.receive(tls), (0x31, wire.field(prefix + "/availability") + b"offline"))
-                                self.assertEqual(wire.receive(tls), (0x31, wire.field(discovery)))
+                                self.assertEqual(wire.receive(tls), (0x33, wire.field(discovery) + b"\x00\x03"))
+                                tls.sendall(wire.packet(0x40, b"\x00\x03"))
                                 self.assertEqual(wire.receive(tls), (0xe0, b""))
                 except Exception as exc:
                     errors.append(exc)

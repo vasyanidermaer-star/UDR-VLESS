@@ -4,10 +4,52 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import tempfile
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import dns, dnswire, netfilter, pbr, selftest
+from vless import config, dns, dnswire, netfilter, notify, pbr, reports, routing, selftest
+
+
+def vpn_routes(cfg, base):
+    """Exercise the same route status, checks and alert queue as the service. No delivery."""
+    cfg = dict(cfg, main="local-fixture", single=True, ips=["192.0.2.5"],
+               routing={"extra_subnets": "10.88.0.0/24\n10.89.0.0/24"})
+    manager = routing.Manager(base, base)
+    path = base / "config.json"
+    config.save(path, cfg)
+    notify.configure("ntfy", dict(url="https://notify.example/fixture", token="", wan=False,
+                                  daily=False, weekly=False), base)
+    version = path.stat().st_mtime_ns
+
+    def observe(expected):
+        manager.reconcile(cfg, "vlmain", [])
+        status = manager.status()
+        assert status["ready"] and not status["error"], status
+        config.save(base / "state.json", dict(generation=version, stamp=time.monotonic(), routing=status))
+        now = int(time.time())
+        checks = reports.vpn_check(base, base)
+        assert checks == {"vpn_subnets": expected}, checks
+        config.save(base / reports.FILE, dict(day=now // reports.DAY, time=now, checks=checks, hours={}))
+        notify.health(base, base, now)
+
+    try:
+        for index, name in enumerate(("tlprt0", "wgsrv0")):
+            pbr._run("ip", "tuntap", "add", "dev", name, "mode", "tun")
+            pbr._run("ip", "link", "set", name, "up")
+            pbr._run("ip", "addr", "add", f"10.{88+index}.0.1/24", "dev", name)
+        observe(True)
+        for action in ("del", "add"):
+            pbr._run("ip", "addr", action, "10.89.0.1/24", "dev", "wgsrv0")
+            observe(action == "add")
+            observe(action == "add")
+        jobs = config.read(base / notify.QUEUE)["jobs"]
+        assert [j["event"]["level"] for j in jobs] == ["warning", "ok"], jobs
+        assert "10.89." not in str(jobs) and "wgsrv0" not in str(jobs)
+        print("Selected VPN subnet loss and recovery verified without delivery or private addresses.")
+    finally:
+        manager.cleanup()
 
 
 def scenario(parent):
@@ -66,6 +108,9 @@ def scenario(parent):
     assert pbr.rule_snapshot(*key) == untouched
     assert "-A TEST_UNIFI -j RETURN" in pbr.rule_snapshot("iptables", "filter")
     print("Transaction rollback, DNS repair, zero rewrites, foreign rules and Xray guard verified.")
+    with tempfile.TemporaryDirectory() as work:
+        vpn_routes(cfg, Path(work))
+    assert pbr.rule_snapshot(*key) == untouched
 
 
 if __name__ == "__main__":

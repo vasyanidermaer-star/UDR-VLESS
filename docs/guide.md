@@ -98,7 +98,7 @@ bash install.sh
 
 ```bash
 PROXY=socks5h://192.168.1.1:1078
-bash install.sh --proxy "$PROXY" --web 192.168.84.1 --port 4444
+bash install.sh --proxy "$PROXY" --web 192.168.10.1 --port 4443
 ```
 
 Адрес прокси и LAN_IP — примеры. Для обновления вместо параметров `--web` и `--port` передайте `--update`. При локальном запуске можно просто выполнить `bash install.sh --socks5 192.168.1.1:1078 --update`. Дополнительно поддерживается переменная `UDR_VLESS_PROXY` и стандартные переменные curl (`https_proxy`, `ALL_PROXY`, `NO_PROXY`); явный аргумент имеет приоритет над `UDR_VLESS_PROXY` и правилами обхода NO_PROXY. Если требуется аутентификация, curl поддерживает SOCKS5 URL с учётными данными; не вводите секреты в историю команд. Прокси установки UDR не передаётся в удалённый мастер VPS.
@@ -234,7 +234,7 @@ cd /data/udr-vless
 Пример `/tmp/dns.json` для одного устройства:
 
 ```json
-{"intercept":true,"clients":"192.168.84.50","mode":"doh","router":false}
+{"intercept":true,"clients":"192.168.10.50","mode":"doh","router":false}
 ```
 
 При недоступности DNS/панели выполните `dns --off` в локальном SSH и проверьте статус. Если монитор остановлен, команда удаляет собственные DNS-правила; если запущен, они снимаются следующим проходом. Остановка сервиса без отключения настроек намеренно оставляет защитные правила. Удаление UDR-VLESS снимает его DNS-правила, не меняя файлы DNS/DHCP UniFi. После обновления следует проверить DNS на своей версии UniFi OS. Для интеграционной проверки на изолированном тестовом Linux: `sudo python3 tests/dns_netns.py` (нужны iproute2, iptables/ip6tables, ipset, привилегии netns).
@@ -260,7 +260,7 @@ cd /data/udr-vless
 ./udr-vless routing --refresh
 ./udr-vless routing --off
 ./udr-vless routing --config /tmp/routing.json
-./udr-vless domain youtube.com --source 192.168.84.50
+./udr-vless domain youtube.com --source 192.168.10.50
 ```
 
 Пример /tmp/routing.json: режим CN напрямую, остальное через VLESS, с явными исключениями:

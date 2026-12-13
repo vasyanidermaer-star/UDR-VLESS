@@ -26,6 +26,54 @@ class ReportsTest(unittest.TestCase):
         self.runtime = self.root / "run"
         self.runtime.mkdir()
 
+    def test_selected_vpn_routes_require_a_fresh_matching_worker_without_addresses(self):
+        path = self.root / "config.json"
+        config.save(path, {"main": "private-link"})
+        self.assertEqual(reports.vpn_check(self.root, self.runtime), {})
+        config.save(path, {"main": "private-link", "routing": {"extra_subnets": "10.9.0.0/24"}})
+        version = path.stat().st_mtime_ns
+        for offset, age, status, expected in (
+                (0, 0, {"ready": True, "missing": []}, True),
+                (0, 0, {"ready": True, "missing": ["10.9.0.0/24"]}, False),
+                (0, 0, {"ready": False, "missing": []}, False),
+                (0, 0, {"error": "private failure"}, False),
+                (0, 0, None, None),
+                (0, 30, {"ready": True, "missing": []}, None),
+                (1, 0, {"ready": True, "missing": []}, None)):
+            state = {"generation": version + offset, "stamp": time.monotonic() - age, "routing": status}
+            config.save(self.runtime / "state.json", state)
+            checks = reports.vpn_check(self.root, self.runtime)
+            self.assertEqual(checks, {"vpn_subnets": expected})
+            self.assertEqual(reports.warnings({}, checks), ["vpn_subnets"] if expected is False else [])
+        # The route check must refresh every minute, independently of slow host checks.
+        with patch.object(reports, "observe", return_value=({}, {}, None)), \
+                patch.object(reports, "checks", return_value={}) as host, \
+                patch.object(reports, "vpn_check", side_effect=[{"vpn_subnets": False}, {"vpn_subnets": True}]), \
+                patch.object(time, "time") as wall:
+            instance = reports.Collector(self.root, self.runtime)
+            for delta, expected in ((0, ["vpn_subnets"]), (60, [])):
+                wall.return_value = ORIGIN + delta
+                instance.tick()
+                view = reports.report(1, self.root, self.runtime)
+                self.assertEqual(view["warnings"], expected)
+                self.assertNotIn("10.9.0", json.dumps(view))
+            host.assert_called_once()
+
+    def test_missing_worker_needs_three_consecutive_observations_of_same_slot(self):
+        collector = reports.Collector(self.root, self.runtime)
+        missing = dict(active="unknown", channels={})
+        for stamp, slot, expected in ((0, "1", None), (60, "1", None), (120, "2", None),
+                                      (180, "2", None), (390, "2", None), (450, "2", None),
+                                      (510, "2", False), (570, None, True)):
+            records = sample("blocked")
+            if slot:
+                records[slot] = missing
+            checks = collector._workers(records, stamp)
+            collector.last = stamp
+            self.assertEqual(checks, {"workers": expected})
+            self.assertEqual(reports.warnings({}, checks), ["workers"] if expected is False else [])
+        self.assertEqual(collector._workers({}, 630), {})
+
     def test_outage_and_missing_data_are_different(self):
         bucket, previous = {}, {}
         for active in ["main", "backup", "unknown", "main", "blocked"]:

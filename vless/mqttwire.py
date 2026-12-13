@@ -1,4 +1,4 @@
-"""Small MQTT 3.1.1 clean-session client. QoS 0 publishing and subscriptions only."""
+"""Small MQTT 3.1.1 clean-session client. QoS 1 discovery, QoS 0 telemetry and commands."""
 import hashlib
 import hmac
 import select
@@ -30,8 +30,9 @@ def packet(header, data=b""):
             return bytes(frame) + data
 
 
-def receive(sock, *, limit=MAX_INPUT):
-    deadline = time.monotonic() + 5
+def receive(sock, *, limit=MAX_INPUT, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 5
 
     def read(count):
         data = bytearray()
@@ -107,6 +108,24 @@ def connect(cfg, topic):
 
 def publish(sock, topic, payload, retain=False):
     sock.sendall(packet(0x31 if retain else 0x30, field(topic) + payload))
+
+
+def publish_config(sock, topic, payload, identifier):
+    """One retained QoS 1 discovery update at a time, on a clean session."""
+    tag = struct.pack("!H", identifier)
+    sock.sendall(packet(0x33, field(topic) + tag + payload))
+    pong = False
+    deadline = time.monotonic() + 5
+    while True:
+        kind, data = receive(sock, deadline=deadline)
+        if kind == 0x40 and data == tag:
+            return pong
+        if kind == 0xD0 and not data:
+            pong = True
+        elif kind not in (0x30, 0x31):
+            raise ConnectionError("MQTT PUBACK")
+        # A command received while the advertised controls are changing
+        # could refer to a removed channel. Never replay it after the update.
 
 
 def poll(sock, timeout):
