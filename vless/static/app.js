@@ -711,6 +711,7 @@ function showDNS(data) {
   }
   const enabled = d.intercept || d.router || d.cloud || d.block_dot;
   const status = el("dns-status");
+  const dohActive = d.mode === "doh" && (d.router || d.intercept && d.intercept_target === "proxy");
   status.dataset.ok = state?.error ? "false" : "";
   status.textContent = state?.error ? state.error :
     !enabled ? "Управление DNS отключено." :
@@ -722,6 +723,7 @@ function showDNS(data) {
     const causes = state.failures;
     const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
       ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
+      ["ответов DoH через новый канал", dohActive ? state.doh_handoffs : null],
       ["до готовности DNS при запуске, мс", state.startup_ms], ["максимальное ожидание, мс", state.wait_max_ms],
       ["не дождались канала", causes.activation],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
@@ -733,8 +735,7 @@ function showDNS(data) {
       if (Number.isInteger(value) && value > 0) status.textContent += " · " + label + " " + value;
     }
   }
-  if (!state?.error && data.running && d.mode === "doh" && (d.router || d.intercept && d.intercept_target === "proxy") &&
-      Number.isInteger(state?.doh_parallel_reused)) {
+  if (!state?.error && data.running && dohActive && Number.isInteger(state?.doh_parallel_reused)) {
     status.textContent += " · DoH · запросов по готовому TLS " + state.doh_reused +
       " · из них параллельно " + state.doh_parallel_reused + " · свободных соединений " + state.doh_idle;
   }
@@ -1315,7 +1316,7 @@ function showOtherProfiles(targets) {
       const up = qualityView?.profiles?.[slot]?.channels?.[role]?.total.up_pct;
       const endpoint = !limited && latest.channel_catalog?.[slot]?.channels?.[role];
       button.textContent = channelName(slot,role) + (endpoint ? " · " + endpoint.host + ":" + endpoint.port : "") +
-        " · " + (Number.isFinite(ms) ? ms + " мс" : "—") +
+        " · " + (Number.isFinite(ms) ? ms + " мс" : startupLabel(row.quality?.[role]) || "—") +
         (up == null ? "" : " · " + percentDay(up) + " · " + qualityPeriod());
       button.classList.toggle("selected", role === row.active && row.active_ok);
       button.disabled = limited || occupied();
@@ -2359,6 +2360,10 @@ function probeStages(data) {
   return Object.entries(data || {}).map(([k,n]) => (stageNames[k] || "прочее") + " × " + n);
 }
 
+function startupLabel(sample) {
+  return sample?.source === "queued" ? "В очереди" : sample?.source === "starting" ? "Запускается" : "";
+}
+
 function probeSummary(sample) {
   if (!sample) return "";
   const n = sample.network, d = sample.doh;
@@ -2488,8 +2493,10 @@ function showProfileSelection() {
 function showProfileState(row) {
   el("profile-switches").hidden = !row?.history?.length;
   el("profile-switch-history").textContent = row?.history?.length ? switchText(row.history) : "";
-  el("profile-samples").textContent = Object.keys(names).filter(role => probeSummary(row?.quality?.[role]))
-    .map(role => channelName(el("profile-id").value, role) + " · " + probeSummary(row.quality[role])).join(" / ");
+  el("profile-samples").textContent = Object.keys(names).map(role => {
+    const sample = row?.quality?.[role], text = startupLabel(sample) || probeSummary(sample);
+    return text ? channelName(el("profile-id").value, role) + " · " + text : "";
+  }).filter(Boolean).join(" / ");
   el("profile-status").textContent = row
     ? (row.enabled ? "Включён · " + (row.emergency_wan ? "WAN без VLESS" : row.active ? "Канал: " + channelName(el("profile-id").value,row.active) : "Ожидает туннель") :
       "Отключён. Для удаления сначала снимите связанное правило PBR в UniFi.")
@@ -4958,8 +4965,9 @@ function display(data) {
     const ok = data.running ? item.ok : null;
     card.classList.toggle("active", current === key);
     const state = card.querySelector(".state");
-    state.dataset.ok = ok;
-    state.textContent = ok == null ? "Нет данных" : ok ? "Доступен" : "Недоступен";
+    const starting = data.running && !ok && startupLabel(item.quality);
+    state.dataset.ok = starting ? "" : ok;
+    state.textContent = starting || (ok == null ? "Нет данных" : ok ? "Доступен" : "Недоступен");
     card.querySelector(".address").textContent = limited ? "Адрес скрыт" : item.host ? item.host + ":" + item.port : "Не настроен";
     card.querySelector(".transport").textContent = [item.type, item.security].filter(Boolean).join(" · ").toUpperCase();
     const timing = card.querySelector(".ms");

@@ -117,6 +117,31 @@ class SelfTest(unittest.TestCase):
         for secret in ("secret-token", "private.example", "hidden-build-host", CFG["mark"], CFG["wan"]):
             self.assertNotIn(secret, rendered)
 
+    def test_standby_start_does_not_appear_as_an_outage_or_success(self):
+        state = {"generation": 10, "stamp": 20, "active": "vlmain", "pbr_ok": True,
+                 "latency": {"vlmain": 42, "vlbackup": None}}
+        with patch.object(selftest.time, "monotonic", return_value=25), \
+                patch.object(pbr, "detect", return_value=CFG), \
+                patch.object(pbr, "inspect_defaults", return_value=(True, ["vlmain"])), \
+                patch.object(selftest, "_lookup", return_value=True):
+            def check(**changes):
+                return selftest._profile(CFG, config.NAMES, dict(state, **changes), True, 10, firewall())
+
+            for source in ("queued", "starting"):
+                state["quality"] = {"vlbackup": {"source": source}}
+                view = check()
+                diagnosis = view["diagnosis"]
+                self.assertNotIn("standby_failed", diagnosis["causes"])
+                self.assertEqual(diagnosis["channels"]["backup"],
+                                 dict(status="unknown", startup=source, latency_ms=None, failed_stages=[]))
+                stale = check(stamp=-1000)
+                self.assertNotIn("startup", stale["diagnosis"]["channels"]["backup"])
+                failed = check(probe_failures={"vlbackup": ["tunnel_setup"]})
+                self.assertIn("standby_failed", failed["diagnosis"]["causes"])
+            state["quality"] = {"vlmain": {"source": "starting"}}
+            active = check(latency={"vlmain": None, "vlbackup": 10})
+            self.assertIn("active_probe_failed", active["diagnosis"]["causes"])
+
     def test_current_monitor_distinguishes_channel_failures_from_pbr_failure(self):
         state = {"generation": 10, "stamp": 20, "active": None, "pbr_ok": False,
                  "latency": {"vlmain": None, "vlbackup": None},

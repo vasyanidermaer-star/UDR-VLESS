@@ -411,6 +411,10 @@ def _idle_open(conn):
     return False
 
 
+class UnsentDoH(OSError):
+    """The pool retired before the first attempt to write this DNS question."""
+
+
 class DoHPool:
     """Exclusive HTTP/1.1 connections per route and resolver, newest first on checkout."""
 
@@ -516,7 +520,7 @@ class DoHPool:
         key = (name, ip, host)
         with self.lock:
             if self.closed:
-                raise OSError("DNS route changed")
+                raise UnsentDoH("DNS route changed")
             self._prune(key, time.monotonic())
             cached = self._take(key)
             parallel = bool(self.in_flight[key])
@@ -536,7 +540,26 @@ class DoHPool:
                         if parallel:
                             self.parallel_reused += 1
                     return answer
-            return self._exchange(key, _doh_connect(key, deadline), msg, deadline)
+            try:
+                fresh = _doh_connect(key, deadline)
+            except ssl.SSLCertVerificationError:
+                raise
+            except OSError as exc:
+                with self.lock:
+                    if self.closed and cached is None:
+                        raise UnsentDoH("DNS route changed") from exc
+                raise
+            # A handshake may finish after a switch. Check before writing,
+            # without holding the pool lock over network I/O. A reused
+            # connection may already have sent some or all of the question.
+            with self.lock:
+                retired = self.closed
+            if retired:
+                fresh.close()
+                if cached is None:
+                    raise UnsentDoH("DNS route changed")
+                raise OSError("DNS route changed")
+            return self._exchange(key, fresh, msg, deadline)
         finally:
             with self.lock:
                 self.in_flight[key] -= 1

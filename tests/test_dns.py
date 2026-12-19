@@ -389,6 +389,235 @@ class Activation(unittest.TestCase):
         self.upstream.assert_not_called()
 
 
+class FirstDoHWrite(unittest.TestCase):
+    def setUp(self):
+        for owner, name in ((socket, "if_nametoindex"), (dns, "_sync"), (dns, "_destroy_set"),
+                            (dns.cloud_dns, "sync"), (dns.Manager, "listeners")):
+            item = patch.object(owner, name)
+            fake = item.start()
+            if owner is socket:
+                fake.side_effect = {"vlmain": 17, "vlbackup": 18, "vlex1": 19}.get
+            self.addCleanup(item.stop)
+        self.cfg = dict(wan="eth3", mark="0x1", dns={"router": True})
+
+    def manager(self):
+        mgr = dns.Manager(learn=Mock())
+        mgr.reconcile(self.cfg, "vlmain", [])
+        self.addCleanup(mgr.close)
+        return mgr
+
+    @staticmethod
+    def answer(mgr, msg):
+        return mgr.answer(msg, "lo", "127.0.0.1")
+
+    def test_only_new_tunnel_receives_the_question_after_verified_failover(self):
+        for qtype in (1, 28, 65):
+            for interrupted in (False, True):
+                mgr = self.manager()
+                old, new = Mock(), Mock()
+                msg = query("example.net", qtype=qtype)
+
+                def dial(key, deadline):
+                    if key[0] == "vlmain":
+                        mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                        if interrupted:
+                            raise TimeoutError
+                        return old
+                    self.assertEqual(key[0], "vlbackup")
+                    return new
+
+                def send(conn, host, packet, *_args, **_kw):
+                    self.assertIs(conn, new)
+                    self.assertEqual(packet[2:], msg[2:])
+                    return response(packet), False
+
+                with patch.object(wire, "_doh_connect", side_effect=dial) as connections, \
+                        patch.object(wire, "_doh_exchange", side_effect=send) as post:
+                    self.assertEqual(self.answer(mgr, msg), response(msg))
+                self.assertEqual(connections.call_count, 2)
+                post.assert_called_once()
+                if not interrupted:
+                    old.close.assert_called_once()
+                mgr.learn.assert_called_once_with(msg, response(msg))
+                self.assertFalse(mgr.inflight)
+                self.assertEqual((mgr.requests, mgr.failed, mgr.doh_handoffs, mgr.recovered), (1, 0, 1, 0))
+                self.assertNotIn("example", str(mgr.status()))
+
+    def test_manual_switch_new_policy_direct_dns_and_followup_switch_cancel(self):
+        for case in ("manual", "down", "wan", "resolver", "access", "direct", "endpoints", "replacement",
+                     "second", "stop", "expired", "firewall", "txt", "cert"):
+            with self.subTest(case=case):
+                mgr = self.manager()
+                msg = query("example.net", qtype=16 if case == "txt" else 1)
+
+                def dial(key, deadline):
+                    cfg, dev = self.cfg, "vlbackup"
+                    if case == "wan":
+                        cfg = dict(cfg, wan="eth4")
+                    if case == "resolver":
+                        cfg = dict(cfg, dns=dict(router=True, primary="8.8.8.8"))
+                    if case == "down":
+                        dev = None
+                    if case == "replacement":
+                        dev = "vlmain"
+                        mgr.tun_index = 28
+                    if case == "firewall":
+                        with patch.object(dns, "_sync", side_effect=RuntimeError):
+                            mgr.reconcile(cfg, dev, [], failover=True)
+                    else:
+                        mgr.reconcile(cfg, dev, [], failover=case != "manual")
+                    if case == "access":
+                        mgr.allowed = Mock(return_value=False)
+                    if case == "direct":
+                        mgr.use_ali = lambda q: True
+                    if case == "endpoints":
+                        mgr.protect_endpoints(["192.0.2.7"])
+                    if case == "second":
+                        mgr.reconcile(cfg, "vlex1", [], failover=True)
+                    if case == "stop":
+                        mgr.close()
+                    if case == "expired":
+                        mgr.handoff[1].start -= 5
+                    if case == "cert":
+                        raise ssl.SSLCertVerificationError
+                    return Mock()
+
+                with patch.object(wire, "_doh_connect", side_effect=dial) as connections, \
+                        patch.object(wire, "_doh_exchange", side_effect=AssertionError):
+                    self.assertEqual(self.answer(mgr, msg), wire.error_reply(msg))
+                connections.assert_called_once()
+                self.assertEqual((mgr.failures["changed"], mgr.doh_handoffs), (1, 0))
+                mgr.learn.assert_not_called()
+
+    def test_never_repeat_an_attempted_post_even_after_idle_retry(self):
+        for case in ("written", "cached", "secondary"):
+            with self.subTest(case=case):
+                mgr, msg = self.manager(), query("example.net")
+                if case == "cached":
+                    mgr.doh._keep(("vlmain", "1.1.1.1", "cloudflare-dns.com"), Mock())
+
+                def dial(key, deadline):
+                    self.assertEqual(key[0], "vlmain")
+                    if case == "cached" or key[1] == "9.9.9.9":
+                        mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                    return Mock()
+
+                def send(conn, host, packet, *_args, **_kw):
+                    if case == "written":
+                        mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                        return response(packet), False
+                    raise OSError("no response after a write")
+
+                with patch.object(wire, "_doh_connect", side_effect=dial), \
+                        patch.object(wire, "_idle_open", return_value=True), \
+                        patch.object(wire, "_doh_exchange", side_effect=send) as post:
+                    self.assertEqual(self.answer(mgr, msg), wire.error_reply(msg))
+                post.assert_called_once()
+                self.assertEqual((mgr.failures["changed"], mgr.doh_handoffs), (1, 0))
+                mgr.learn.assert_not_called()
+
+    def test_wait_for_new_firewall_and_coalesce_on_each_tunnel(self):
+        mgr = self.manager()
+        started, rules, posted = threading.Event(), threading.Event(), threading.Event()
+        end_dial, commit, respond = threading.Event(), threading.Event(), threading.Event()
+        messages = [query("example.net", ident=struct.pack("!H", i)) for i in range(3)]
+
+        def dial(key, deadline):
+            if key[0] == "vlmain":
+                started.set()
+                self.assertTrue(end_dial.wait(4))
+            else:
+                self.assertTrue(commit.is_set())
+                self.assertEqual(key[0], "vlbackup")
+            return Mock()
+
+        def apply(*_):
+            rules.set()
+            self.assertTrue(commit.wait(4))
+
+        def send(conn, host, packet, *_args, **_kw):
+            posted.set()
+            self.assertTrue(respond.wait(4))
+            return response(packet), False
+
+        def joined(count):
+            deadline = time.monotonic() + 1
+            while mgr.status()["coalesced"] < count and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertEqual(mgr.coalesced, count)
+
+        with patch.object(wire, "_doh_connect", side_effect=dial) as connections, \
+                patch.object(dns, "_sync", side_effect=apply), \
+                patch.object(wire, "_doh_exchange", side_effect=send) as post, \
+                ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [pool.submit(self.answer, mgr, msg) for msg in messages]
+            try:
+                self.assertTrue(started.wait(2))
+                joined(2)
+                change = pool.submit(mgr.reconcile, self.cfg, "vlbackup", [], failover=True)
+                self.assertTrue(rules.wait(2))
+                end_dial.set()
+                self.assertFalse(posted.wait(.05))
+                commit.set()
+                change.result(2)
+                self.assertTrue(posted.wait(2))
+                joined(4)
+            finally:
+                end_dial.set()
+                commit.set()
+                respond.set()
+            self.assertEqual([job.result(2) for job in jobs], list(map(response, messages)))
+        post.assert_called_once()
+        self.assertEqual(connections.call_count, 2)
+        self.assertEqual((mgr.requests, mgr.doh_handoffs, mgr.failed), (3, 3, 0))
+        self.assertFalse(mgr.inflight)
+
+    def test_initially_deferred_question_cannot_wait_on_another_transition(self):
+        mgr = self.manager()
+        mgr.reconcile(self.cfg, None, [], preparing=True)
+        msg = query("example.net")
+
+        def dial(key, deadline):
+            mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+            return Mock()
+
+        with patch.object(wire, "_doh_connect", side_effect=dial) as connections, \
+                patch.object(wire, "_doh_exchange", side_effect=AssertionError), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.answer, mgr, msg)
+            deadline = time.monotonic() + 1
+            while not mgr.waited and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertEqual(mgr.waited, 1)
+            mgr.reconcile(self.cfg, "vlmain", [])
+            self.assertEqual(job.result(2), wire.error_reply(msg))
+        connections.assert_called_once()
+        self.assertEqual((mgr.failures["changed"], mgr.doh_handoffs, mgr.resumed), (1, 0, 0))
+
+    def test_second_connection_cannot_start_another_attempt_or_use_secondary(self):
+        for case in ("timeout", "switch", "routing"):
+            mgr, msg = self.manager(), query("example.net")
+
+            def dial(key, deadline):
+                if key[0] == "vlmain":
+                    mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                elif case == "switch":
+                    mgr.reconcile(self.cfg, "vlex1", [], failover=True)
+                elif case == "timeout":
+                    raise TimeoutError
+                else:
+                    mgr.learn.side_effect = RuntimeError
+                return Mock()
+
+            with patch.object(wire, "_doh_connect", side_effect=dial) as connections, \
+                    patch.object(wire, "_doh_exchange", side_effect=lambda *a, **_: (response(a[2]), False)) as post:
+                self.assertEqual(self.answer(mgr, msg), wire.error_reply(msg))
+            self.assertEqual(connections.call_count, 2)
+            self.assertEqual(post.call_count, int(case == "routing"))
+            self.assertEqual(mgr.failures["changed" if case == "switch" else case], 1)
+            self.assertEqual((mgr.failed, mgr.doh_handoffs), (1, 0))
+
+
 class ParallelQueries(unittest.TestCase):
     def setUp(self):
         self.manager = dns.Manager()
@@ -621,6 +850,21 @@ class DoHConnections(unittest.TestCase):
         self.pool = wire.DoHPool()
         self.addCleanup(self.pool.close)
         self.key = ("vlmain", "9.9.9.9", "dns.example")
+
+    def test_retired_tls_dial_cannot_send_a_new_question(self):
+        stale = Mock()
+
+        def dial(*_):
+            self.pool.close()
+            return stale
+
+        with patch.object(wire, "_doh_connect", side_effect=dial), \
+                patch.object(wire, "_doh_exchange", return_value=(b"sent", False)) as post:
+            with self.assertRaises(OSError):
+                self.pool.query(*self.key, b"example", time.monotonic() + 2)
+        post.assert_not_called()
+        stale.close.assert_called_once()
+        self.assertFalse(self.pool.in_flight)
 
     def test_idle_limit_three_per_route_and_eight_overall(self):
         # Exercise eviction order with three resolvers and two routes.
@@ -895,6 +1139,22 @@ class Transport(unittest.TestCase):
                                 with self.assertRaises(OSError):
                                     wire.query_upstream("vlbackup", "9.9.9.9", "dns.example",
                                                         msg, mode, doh_pool=pool)
+                                # A complete TLS connection can return after its
+                                # route has already retired. No HTTP body may follow.
+                                prior_posts = list(peer_ports)
+                                retired = wire.DoHPool()
+                                original = wire._doh_connect
+
+                                def retire(key, deadline):
+                                    connection = original(key, deadline)
+                                    retired.close()
+                                    return connection
+
+                                with patch.object(wire, "_doh_connect", side_effect=retire):
+                                    with self.assertRaises(OSError):
+                                        wire.query_upstream("vlbackup", "9.9.9.9", "dns.example",
+                                                            msg, mode, doh_pool=retired)
+                                self.assertEqual(peer_ports, prior_posts)
                     finally:
                         srv.shutdown()
                         thread.join(timeout=3)

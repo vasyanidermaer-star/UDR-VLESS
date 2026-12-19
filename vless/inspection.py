@@ -68,7 +68,8 @@ def checks(report):
     from . import profiles
     registry = profiles.read_registry(config.BASE)
     targets = [(slot, role) for slot, data in report["profiles"].items() if data["enabled"]
-               for role in data["diagnosis"]["channels"] if "shared" not in registry.get(slot, {})]
+               for role, channel in data["diagnosis"]["channels"].items()
+               if "shared" not in registry.get(slot, {}) and not channel.get("startup")]
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = dict(zip(targets, pool.map(_live, targets)))
     host = system(config.BASE)
@@ -109,6 +110,7 @@ EXPLANATIONS = {
     "lan_tso": ("на проводном порту снова включён TSO IPv4", "ethtool -k switch0.1"),
     "vpn_subnets": ("маршрут выбранной VPN-подсети не подтверждён", "udr-vless routing --discover-vpn"),
     "duplicates": ("повторяются правила UDR-VLESS", "udr-vless dedup"),
+    "channel_starting": ("дождитесь запуска канала и первой проверки HTTPS", "udr-vless selftest --full --explain"),
     "channel_state": ("нет стабильного снимка процесса Xray", "udr-vless dashboard --once"),
     "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),
     "udp_dns": ("нет ответа UDP DNS через канал", "udr-vless probe"),
@@ -166,6 +168,9 @@ def issues(report):
             else:
                 yield _issue(cause, slot)
         for role, channel in data["diagnosis"]["channels"].items():
+            if channel.get("startup"):
+                yield _issue("channel_starting", slot, role)
+                continue
             live = channel.get("live")
             if not live:
                 continue

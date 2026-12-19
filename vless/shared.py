@@ -91,6 +91,9 @@ def owner_snapshot(base, runtime, now, names, *, routing=False):
             continue
         pid = state.get("pids", {}).get(dev)
         if type(pid) is not int or pid < 1:
+            sample = state.get("quality", {}).get(dev)
+            if isinstance(sample, dict) and sample.get("source") in ("queued", "starting"):
+                quality[dev] = {"source": sample["source"]}
             continue
         pids[dev] = pid
         ms = state.get("latency", {}).get(dev)

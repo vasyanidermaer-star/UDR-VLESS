@@ -262,6 +262,10 @@ def _profile(cfg, names, state, enabled, generation, snapshot, directory=config.
     for role, name in zip(chain.ROLES, names):
         stats = state.get("quality")
         observed = stats.get(name) if isinstance(stats, dict) else None
+        if (enabled and role != view["active"] and isinstance(observed, dict)
+                and observed.get("source") in ("queued", "starting")
+                and channels[role]["latency_ms"] is None and not channels[role]["failed_stages"]):
+            channels[role].update(status="unknown", startup=observed["source"])
         if isinstance(observed, dict) and observed.get("source") == "rx":
             age = observed.get("age_seconds")
             if type(age) is int and 0 <= age <= 120:
@@ -291,6 +295,7 @@ def _profile(cfg, names, state, enabled, generation, snapshot, directory=config.
 def explain(result):
     status_text = {"emergency": "аварийный WAN без VLESS", "healthy": "проверки пройдены", "degraded": "есть замечания",
                    "unavailable": "не пройдена самопроверка", "disabled": "отключён",
+                   "queued": "в очереди запуска", "starting": "Xray запускается",
                    "up": "доступен", "failed": "проверка не прошла", "unknown": "нет свежих данных"}
     roles = {"main": "Основной канал", "backup": "Резервный канал"}
     lines = ["UDR-VLESS" + ((" " + result["version"]) if result["version"] else "")]
@@ -324,7 +329,8 @@ def explain(result):
                 status = "быстрый отказ включён" if reject else "быстрый отказ не подтверждён"
                 lines.append(f"  Vision · UDP/443 из LAN · IP{family[2:]} · {status}")
         for role, channel in diagnosis["channels"].items():
-            parts = [roles.get(role, "Дополнительный резерв " + role[5:]), status_text[channel["status"]]]
+            label = status_text[channel.get("startup", channel["status"])]
+            parts = [roles.get(role, "Дополнительный резерв " + role[5:]), label]
             if view["active"] == role:
                 parts.append("выбран")
             if channel["latency_ms"] is not None:

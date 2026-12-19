@@ -318,6 +318,23 @@ class ToolScope(unittest.TestCase):
             snap.side_effect = [((1, 2, self.generation), 0), ((1, 3, self.generation), 0)]
             self.assertEqual(inspection._live(("1", "extra1")), {"error": "channel_state"})
 
+    def test_starting_channels_are_not_probed_or_reported_as_ready(self):
+        profile = dict(enabled=True, active="main", diagnosis={
+            "causes": [], "channels": {"main": {"status": "up"},
+                                       "backup": {"status": "unknown", "startup": "starting"},
+                                       "extra1": {"status": "unknown", "startup": "queued"}}})
+        report = dict(ok=True, system_issues=[], profiles={"1": profile})
+        good = dict(https_ms=10, udp_dns=True, doh=True, external_ip=True, mtu_ok=True)
+        with patch.object(inspection.selftest, "report", return_value=report), \
+                patch.object(inspection, "system", return_value={}), \
+                patch.object(inspection, "_live", return_value=good) as live:
+            result = inspection.inspect(True)
+        live.assert_called_once_with(("1", "main"))
+        self.assertFalse(result["ok"])
+        self.assertEqual([(row["role"], row["code"]) for row in result["findings"]],
+                         [("backup", "channel_starting"), ("extra1", "channel_starting")])
+        self.assertEqual(result["first"]["command"], "udr-vless selftest --full --explain")
+
     def test_full_checks_only_enabled_channels_and_reports_action(self):
         sample = dict(https_ms=10, udp_dns=False, doh=False, external_ip=True, mtu_ok=False)
         profile = dict(enabled=True, active="main", diagnosis={"causes": [], "channels": {"extra1": {}}})

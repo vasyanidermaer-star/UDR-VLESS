@@ -216,6 +216,49 @@ class QualityWindowTest(unittest.TestCase):
             self.assertEqual(check(135, shared_groups=[(MAIN, BACKUP)])[2], {MAIN})
             self.assertEqual(check(140, shared_groups=[(BACKUP,)])[2], {MAIN, BACKUP})
 
+    def test_unfinished_launch_has_a_distinct_source(self):
+        w = monitor.ProbeWindow()
+        self.assertEqual(w.source(False, None, opening=False, queued=False), "idle")
+        self.assertEqual(w.source(False, None, opening=False, queued=True), "queued")
+        self.assertEqual(w.source(False, None, opening=True, queued=True), "starting")
+        self.assertEqual(w.source(False, None, opening=True, queued=False), "starting")
+        self.assertEqual(w.source(True, None, opening=False, queued=True), "https")
+        self.assertEqual(w.source(False, 37, opening=False, queued=True), "rx")
+        w.observe(10, None, ["tunnel_setup"])
+        self.assertEqual(w.source(False, None, opening=False, queued=True), "backoff")
+
+    def test_unfinished_start_counts_as_neither_success_nor_loss(self):
+        windows = {name: monitor.ProbeWindow() for name in (MAIN, BACKUP)}
+        current, pending = Mock(), Mock()
+        current.measure.return_value = (64, [], 75)
+        pending.measure.return_value = None
+        tunnels = {MAIN: current, BACKUP: pending}
+        with monitor.ThreadPoolExecutor(max_workers=2) as pool:
+            latency, failures, measured = monitor.measure_pair(
+                pool, tunnels, dict.fromkeys(tunnels), windows, MAIN, 60, shared_groups=[(BACKUP,)])
+            self.assertEqual(latency, {MAIN: 64, BACKUP: None})
+            self.assertEqual(failures[BACKUP], [])
+            self.assertEqual(measured, {MAIN})
+            self.assertEqual(windows[MAIN].check_count, 1)
+            self.assertEqual(windows[BACKUP].counters()[1:], [0, 0, 0, 0])
+            self.assertFalse(windows[BACKUP].offline(60))
+            self.assertEqual(pending.measure.call_count, 1)
+            # Even a probe brought forward by active failure must finish
+            # before its result can be counted or routed.
+            current.measure.return_value = (None, ["tcp_connect"], 1000)
+            windows[BACKUP].retry_at = 110
+            latency, _, measured = monitor.measure_pair(
+                pool, tunnels, dict.fromkeys(tunnels), windows, MAIN, 65)
+            self.assertEqual(measured, {MAIN})
+            self.assertEqual(pending.measure.call_count, 2)
+            self.assertEqual(windows[BACKUP].check_count, 0)
+            pending.measure.return_value = (100, [], 105)
+            latency, _, measured = monitor.measure_pair(
+                pool, tunnels, dict.fromkeys(tunnels), windows, MAIN, 70)
+            self.assertEqual(measured, set(tunnels))
+            self.assertEqual(latency[BACKUP], 100)
+            self.assertEqual(windows[BACKUP].counters()[1:], [1, 0, 100, 0])
+
     def test_partial_failures_require_evidence_and_an_improvement(self):
         policy = Failover()
         def choose(now, errors, standby=0, size=10, trial=False):
@@ -398,6 +441,91 @@ class ProbeTest(unittest.TestCase):
         probe.assert_not_called()
 
 
+class InitialQueueTest(unittest.TestCase):
+    def setUp(self):
+        # The physical interface names may no longer follow the role order.
+        self.order = (BACKUP, "vlex4", MAIN, "vlex2", "vlex1", "vlex3", "vlex5", "vlex6")
+        self.configs = {name: {"mtu": 1400} for name in self.order}
+        self.startup = monitor.ColdStart(self.configs)
+        self.windows = {n: monitor.ProbeWindow() for n in self.order}
+        self.tunnels = {n: Mock(config=None, opening=False) for n in reversed(self.order)}
+        for tunnel in self.tunnels.values():
+            tunnel.measure.return_value = (64, [], 74)
+        self.pool = monitor.ThreadPoolExecutor(max_workers=8)
+        self.addCleanup(self.pool.shutdown)
+
+    def cycle(self, active=None, preferred=None, **options):
+        return monitor.measure_pair(self.pool, self.tunnels, self.configs, self.windows, active, 50,
+                                    startup=self.startup, preferred=preferred, **options)
+
+    def test_short_profile_keeps_parallel_checks(self):
+        for size in (1, 2, 3):
+            self.assertFalse(monitor.ColdStart({n: {} for n in self.order[:size]}).pending)
+
+    @patch.object(monitor, "wait")
+    def test_new_channels_precede_repeated_failed_launches(self, wait):
+        wait.return_value.not_done = True  # Simulate CPU contention without a real timeout.
+        for tunnel in self.tunnels.values():
+            tunnel.measure.return_value = (None, ["tunnel_setup"], None)
+        first = self.order[-1]
+        # All eight channels receive a turn, even if the preferred pair stalls.
+        for index, expected in enumerate(((first, self.order[0]), self.order[1:3],
+                                          self.order[3:5], self.order[5:7])):
+            latency, _, measured = self.cycle(preferred=first, shared_groups=[self.order])
+            self.assertEqual(measured, set(expected))
+            self.assertEqual(latency, dict.fromkeys(self.order))
+            self.assertEqual(sum(w.error_count for w in self.windows.values()), 2 * (index + 1))
+        self.assertTrue(all(w.check_count == 1 for w in self.windows.values()))
+        self.assertTrue(all(not w.offline(50) for w in self.windows.values()))
+
+    def test_fast_chain_can_finish_in_one_pass(self):
+        with patch.object(monitor.time, "monotonic", return_value=1):
+            self.assertEqual(self.cycle()[2], set(self.order))
+        for name, tunnel in self.tunnels.items():
+            tunnel.measure.assert_called_once_with(self.configs[name], initial=True)
+            tunnel.config = self.configs[name]
+            tunnel.measure.reset_mock()
+        self.assertEqual(self.cycle(active=self.order[0])[2], set(self.order))
+        self.assertFalse(self.startup.pending)
+        for name, tunnel in self.tunnels.items():
+            tunnel.measure.assert_called_once_with(self.configs[name])
+
+    @patch.object(monitor, "wait")
+    def test_running_links_and_changed_configs_are_never_queued(self, wait):
+        wait.return_value.not_done = True
+        live, changed, removed, backoff = self.order[:4]
+        self.tunnels[live].config = self.configs[live]
+        self.tunnels[live].measure.return_value = (None, ["tcp_connect"], 1000)
+        self.configs[changed] = {"mtu": 1350}
+        self.tunnels[backoff].config = self.configs[backoff]
+        self.windows[backoff].retry_at = 120
+        for mapping in (self.configs, self.tunnels, self.windows):
+            del mapping[removed]
+        _, _, measured = self.cycle(active=live)
+        # A failed active check must wake a previously started standby,
+        # without also submitting all unstarted channels.
+        self.assertEqual(measured, {live, changed, backoff, *self.order[4:6]})
+        for name in (live, changed, backoff):
+            self.tunnels[name].measure.assert_called_once_with(self.configs[name])
+        self.assertEqual(set(self.startup.pending), set(self.order[4:]))
+
+    @patch.object(monitor, "wait")
+    def test_opening_pid_receives_next_poll_before_untried_channels(self, wait):
+        wait.return_value.not_done = False
+        active, pending = self.order[-2:]
+        self.tunnels[active].config = self.configs[active]
+        self.tunnels[pending].opening = True
+        self.tunnels[pending].measure.return_value = None
+        self.windows[pending].check_count = 1
+        latency, _, measured = self.cycle(active=active, preferred=self.order[1])
+        self.assertEqual(measured, {active, self.order[1]})
+        self.assertEqual(latency[active], 64)
+        self.assertIsNone(latency[pending])
+        self.tunnels[pending].measure.assert_called_once()
+        self.assertEqual(self.windows[pending].check_count, 1)
+        self.assertEqual(sum(w.error_count for w in self.windows.values()), 0)
+
+
 class TunnelStartupTest(unittest.TestCase):
     def setUp(self):
         self.done = threading.Event()
@@ -453,6 +581,100 @@ class TunnelStartupTest(unittest.TestCase):
         self.child.terminate.assert_called_once()
         self.assertIsNone(self.tunnel.child)
         self.setup.assert_not_called()
+
+    def _overlap(self):
+        # The other worker in this profile has configured its TUN. Release
+        # this pass promptly, but let the initial child finish opening.
+        tick = self.sleep.side_effect
+
+        def step(dt):
+            tick(dt)
+            if self.now >= 5.2:
+                self.done.set()
+
+        self.sleep.side_effect = step
+        with patch.object(monitor, "timed_probe") as probe:
+            self.assertIsNone(self.tunnel.measure(self.cfg))
+        probe.assert_not_called()
+        self.assertEqual(self.now, 5.2)
+        self.child.terminate.assert_not_called()
+        self.setup.assert_not_called()
+        self.assertIsNone(self.tunnel.child)
+        self.assertIsNone(self.tunnel.actual_mtu())
+        self.assertIsNone(self.tunnel.received(self.cfg))
+
+    def test_slow_sibling_finishes_with_same_pid_and_fresh_https(self):
+        self._overlap()
+        self.visible = 12.5
+        with patch.object(monitor, "timed_probe", return_value=(66, [], 74)) as probe:
+            self.now = 10
+            self.assertIsNone(self.tunnel.measure(self.cfg))
+            self.assertEqual(self.now, 10)
+            probe.assert_not_called()
+            self.now = 15
+            self.assertEqual(self.tunnel.measure(dict(self.cfg), 2), (66, [], 74))
+        probe.assert_called_once_with(MAIN, 2)
+        self.assertIs(self.tunnel.child, self.child)
+        self.assertEqual(self.tunnel.config, self.cfg)
+        self.assertEqual(self.setup.call_count, 3)
+        monitor.subprocess.Popen.assert_called_once()
+        self.child.terminate.assert_not_called()
+
+    def test_slow_sibling_does_not_extend_original_deadline(self):
+        self._overlap()
+        with patch.object(monitor, "timed_probe") as probe, patch("builtins.print"):
+            self.now = 15.9
+            self.assertIsNone(self.tunnel.measure(self.cfg))
+            self.now = 16
+            self.assertEqual(self.tunnel.measure(self.cfg), (None, ["tunnel_setup"], None))
+        probe.assert_not_called()
+        self.child.terminate.assert_called_once()
+        self.assertIsNone(self.tunnel.child)
+        monitor.subprocess.Popen.assert_called_once()
+
+    def test_slow_sibling_is_reaped_on_shutdown_or_removal(self):
+        self._overlap()
+        self.tunnel.close()
+        self.tunnel.close()
+        self.child.terminate.assert_called_once()
+        self.child.wait.assert_called_once()
+        (self.tunnel.runtime / (MAIN + ".json")).unlink.assert_called_once()
+        self.assertIsNone(self.tunnel.child)
+
+    def test_slow_sibling_failed_before_next_pass(self):
+        self._overlap()
+        self.child.poll.return_value = 1
+        with patch.object(monitor, "timed_probe") as probe, patch("builtins.print"):
+            self.assertEqual(self.tunnel.measure(self.cfg), (None, ["tunnel_setup"], None))
+        probe.assert_not_called()
+        self.setup.assert_not_called()
+        self.assertIsNone(self.tunnel.child)
+        self.child.terminate.assert_not_called()
+        monitor.subprocess.Popen.assert_called_once()
+
+    def test_slow_sibling_cannot_be_reused_after_config_change(self):
+        self._overlap()
+        proc = monitor.subprocess.Popen.return_value = Mock(pid=902)
+        proc.poll.return_value = None
+        new = {"inbounds": [{"settings": {"mtu": 1350}}]}
+        self.visible = 6.4
+        with patch.object(monitor, "timed_probe", return_value=(None, ["http_status"], 30)) as probe:
+            self.assertEqual(self.tunnel.measure(new), (None, ["http_status"], 30))
+        self.child.terminate.assert_called_once()
+        self.child.wait.assert_called_once()
+        self.assertEqual(monitor.subprocess.Popen.call_count, 2)
+        self.assertIs(self.tunnel.child, proc)
+        self.assertEqual(self.tunnel.config, new)
+        self.assertIn("1350", self.setup.call_args_list[1].args[0])
+        probe.assert_called_once_with(MAIN)
+
+    def test_new_standby_after_startup_is_not_deferred(self):
+        self.done.set()
+        with patch.object(monitor, "timed_probe") as probe, patch("builtins.print"):
+            self.assertEqual(self.tunnel.measure(self.cfg), (None, ["tunnel_setup"], None))
+        self.assertEqual(self.now, 4)
+        self.child.terminate.assert_called_once()
+        probe.assert_not_called()
 
     def test_regular_deadline_when_profile_has_started(self):
         self.done.set()

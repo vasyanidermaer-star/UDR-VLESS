@@ -77,6 +77,16 @@ class SharedChannels(unittest.TestCase):
         self.assertFalse(wan.records(self.base))
         self.assertFalse(wan.listing(self.base, self.runtime)["1"]["allowed"])
 
+    def test_borrower_can_see_pending_start_without_a_pid_or_wan_permission(self):
+        for source in ("starting", "queued"):
+            self.evidence(pids={"vlmain": 42}, quality={"vlmain": {"source": "https"},
+                          "vlbackup": {"source": source, "ignored": "private"}})
+            result = shared.owner_snapshot(self.base, self.runtime, self.now, self.names)
+            self.assertFalse(result["confirmed_outage"])
+            self.assertEqual(result["quality"]["vlbackup"], {"source": source})
+            self.assertNotIn("vlbackup", result["pids"])
+            self.assertIsNone(result["latency"]["vlbackup"])
+
     def test_shared_direct_needs_fresh_explicit_per_device_evidence(self):
         self.evidence()
         def proof(names=self.names):

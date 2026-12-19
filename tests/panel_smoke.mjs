@@ -96,7 +96,7 @@ function api(path) {
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
       failures:{inactive:0, activation:1, changed:1, timeout:3, servfail:11, refused:12, truncated:2,
-        doh_limited:6,doh_http:7}, recovered:8, coalesced:12, waited:7, resumed:6,
+        doh_limited:6,doh_http:7}, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4,
       startup_ms:3467, wait_max_ms:3150,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
@@ -1112,6 +1112,20 @@ async function verify({call, ev, errors}) {
     await viewport(320);
     assert.ok(await ev("el('path-flow').scrollWidth<=el('path-flow').clientWidth && document.documentElement.scrollWidth<=320"));
     assert.ok(await ev("document.querySelector('#other-routes [data-activate=backup]').disabled"));
+    for (const [source, label] of lang === "ru" ?
+      [["starting","Запускается"],["queued","В очереди"]] : [["starting","Starting"],["queued","Queued"]]) {
+      assert.ok(await ev(`(() => {
+        const original = toolTargets, row = original["1"];
+        showOtherProfiles({"1":{...row,kill_switch:true,latency_ms:{main:312,backup:null},
+          quality:{backup:{source:${JSON.stringify(source)}}}}});
+        const card = document.querySelector('#other-routes [data-role="backup"]');
+        const ready = card.textContent.includes(${JSON.stringify(label)}) &&
+          document.querySelector('#other-routes [data-activate=backup]').disabled &&
+          document.documentElement.scrollWidth <= 320;
+        showOtherProfiles(original);
+        return ready;
+      })()`));
+    }
     await checkQuickSwitch("primary", lang);
     profiles["1"].kill_switch = true;
     await ev("refresh()");
@@ -1137,6 +1151,13 @@ async function verify({call, ev, errors}) {
                             {emergency_wan:true}, {backup:{...current.backup,ok:false}}]) {
         display({...current,...change});
         if (!backup.disabled) return false;
+      }
+      for (const [source,label] of ${JSON.stringify(lang === "ru" ?
+        [["starting","Запускается"],["queued","В очереди"]] : [["starting","Starting"],["queued","Queued"]])}) {
+        display({...current, backup:{...current.backup,ok:false,ms:null,quality:{source}}});
+        const state = channels.backup.querySelector(".state");
+        if (state.textContent !== label || state.dataset.ok !== "" || !backup.disabled) return false;
+        if (document.documentElement.scrollWidth > 320) return false;
       }
       display({...current, single:true});
       tuningButtons();
@@ -1754,6 +1775,7 @@ async function verify({call, ev, errors}) {
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
     assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ответов DoH через новый канал 4" : "DoH responses via the new tunnel 4"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ожидали готовности канала 7" : "waited for the tunnel 7"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "получили ответ после ожидания 6" : "answered after waiting 6"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "до готовности DNS при запуске, мс 3467" : "DNS ready at startup, ms 3467"));

@@ -13,7 +13,7 @@ import threading
 import time
 from . import quality as health, guard_policy
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -83,6 +83,17 @@ class ProbeWindow:
                 "loss_pct": round(errors * 100 / count, 1) if count else None,
                 "retry_in": max(0, round(self.retry_at - now))}
 
+    def source(self, checked, ms, *, opening, queued):
+        if checked:
+            return "https"
+        if ms is not None:
+            return "rx"
+        if opening:
+            return "starting"
+        if self.failed:
+            return "backoff"
+        return "queued" if queued else "idle"
+
     def details(self, now, source):
         data = self.stats(now)
         data["source"] = source
@@ -118,8 +129,43 @@ class ProbeWindow:
         return packets > 0 and delta >= minimum and delta >= packets * 512
 
 
+class ColdStart:
+    """Bound CPU competition between first launches in long chains."""
+    def __init__(self, configs):
+        self.pending = dict(configs) if len(configs) > 3 else {}
+
+    def submit(self, pool, tunnels, configs, windows, due, extra, preferred):
+        # A changed configuration is a normal replacement. Never carry the
+        # first-launch allowance across it, a removal or an earlier success.
+        for name in tuple(self.pending):
+            if (name not in tunnels or configs[name] != self.pending[name]
+                    or tunnels[name].config is not None):
+                del self.pending[name]
+        # Check running links immediately, even while the next pair starts.
+        jobs = {n: pool.submit(t.measure, configs[n], *extra) for n, t in tunnels.items()
+                if n in due and n not in self.pending}
+        # Finish outstanding launches first. Give untried links a turn
+        # before retrying the same stalled pair, respecting channel order.
+        queue = [n for n in configs if n in self.pending and n in due]
+        queue.sort(key=lambda n: (not tunnels[n].opening, windows[n].check_count, n != preferred))
+        deadline = time.monotonic() + 1
+        while queue:
+            pair, queue = queue[:2], queue[2:]
+            batch = {n: pool.submit(tunnels[n].measure, configs[n], *extra, initial=True) for n in pair}
+            jobs.update(batch)
+            if queue:
+                # Fast pairs can complete in one pass. Under load leave the
+                # rest for later, without adding serial waits for probes.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or wait(batch.values(), timeout=remaining).not_done:
+                    break
+                if any(job.result() is None for job in batch.values()):
+                    break
+        return jobs
+
+
 def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60,
-                 options=None, shared_groups=()):
+                 options=None, shared_groups=(), startup=None, preferred=None):
     latency = dict.fromkeys(tunnels)
     elapsed = {}
     failures = {name: window.failures for name, window in windows.items()}
@@ -131,29 +177,37 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, r
             windows[active].skipped += 1
             latency[active] = windows[active].observed_ms
     extra = (options["check_target"],) if options and options["check_target"] else ()
-    jobs = {name: pool.submit(tunnel.measure, configs[name], *extra) for name, tunnel in tunnels.items()
-            if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
-    for name in tunnels:
-        if name in jobs:
-            latency[name], failures[name], elapsed[name] = jobs[name].result()
+    measured = set()
+
+    def collect(jobs):
+        for name, job in jobs.items():
+            sample = job.result()
+            if sample is not None:
+                latency[name], failures[name], elapsed[name] = sample
+                measured.add(name)
+
+    due = {name for name in tunnels
+           if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
+    if startup is not None and startup.pending:
+        jobs = startup.submit(pool, tunnels, configs, windows, due, extra, preferred)
+    else:
+        jobs = {n: pool.submit(t.measure, configs[n], *extra) for n, t in tunnels.items() if n in due}
+    collect(jobs)
     # Do not let a backoff postpone a hard failover, even for one cycle.
     needed = set(tunnels) if active and latency[active] is None else set()
     for group in shared_groups:
         if all(latency.get(name) is None for name in group):
             needed.update(tunnels.keys() & set(group))
     if needed:
-        early = {name: pool.submit(tunnels[name].measure, configs[name], *extra)
-                 for name in needed - jobs.keys()}
-        jobs.update(early)
-        for name, result in early.items():
-            latency[name], failures[name], elapsed[name] = result.result()
-    for name in jobs:
+        collect({name: pool.submit(tunnels[name].measure, configs[name], *extra)
+                 for name in needed - due})
+    for name in measured:
         windows[name].observe(now, latency[name], failures[name], elapsed[name], options)
     if rx_min and active:
         # Sample after the request so its bytes do not count as real traffic.
         value = tunnels[active].received(configs[active])
         windows[active].received = (now, value) if value else None
-    return latency, failures, set(jobs)
+    return latency, failures, measured
 
 
 class Failover:
@@ -436,49 +490,65 @@ class Tunnel:
         self.child = self.config = None
         self.dev = Path("/sys/class/net") / name
         self.startup_done = startup_done
+        # An unfinished cold launch belongs to this tunnel, but its process
+        # must not appear in reports, telemetry or shared routes yet.
+        self._opening = None
+
+    @property
+    def opening(self):
+        return self._opening is not None
 
     def close(self):
-        if self.child and self.child.poll() is None:
-            self.child.terminate()
+        child = self._opening[0] if self._opening is not None else self.child
+        if child and child.poll() is None:
+            child.terminate()
             try:
-                self.child.wait(timeout=3)
+                child.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.child.kill()
-                self.child.wait()
-        if self.child:
+                child.kill()
+                child.wait()
+        if child:
             (self.runtime / (self.name + ".json")).unlink(missing_ok=True)
-        self.child = self.config = None
+        self.child = self.config = self._opening = None
 
-    def _wait_for_tun(self):
-        # On cold start many Xray processes share the CPU. Give the first
-        # interface in this profile extra time, but never hold a configured
-        # sibling back for a stalled standby. HTTPS still decides availability.
-        begin = time.monotonic()
+    def _wait_for_tun(self, begin, defer):
         while True:
             if self.child.poll() is not None:
                 raise RuntimeError(self.name + " не запустился. Проверьте Xray и /dev/net/tun.")
             if self.dev.exists():
-                return
-            cold = self.startup_done is not None and not self.startup_done.is_set()
-            if time.monotonic() - begin >= (INITIAL_TUN_TIMEOUT if cold else TUN_TIMEOUT):
+                return True
+            elapsed = time.monotonic() - begin
+            if elapsed >= INITIAL_TUN_TIMEOUT:
+                raise RuntimeError("Нет интерфейса " + self.name)
+            if elapsed >= TUN_TIMEOUT and (self.startup_done is None or self.startup_done.is_set()):
+                if defer:
+                    return False
                 raise RuntimeError("Нет интерфейса " + self.name)
             time.sleep(.1)
 
-    def ensure(self, config):
+    def ensure(self, config, *, defer=False):
         if (self.child and self.child.poll() is None and config == self.config
                 and self.dev.exists() and (self.dev / "flags").exists()
                 and int((self.dev / "flags").read_text().strip(), 16) & 1):
-            return
-        self.close()
-        if self.dev.exists():
-            raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
-        path = self.runtime / (self.name + ".json")
-        save(path, config)
-        self.child = subprocess.Popen(xray_worker.command(BASE / "xray", path),
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                      stdin=subprocess.DEVNULL)
+            return True
+        if self._opening is not None and config == self._opening[1]:
+            self.child, _, begin = self._opening
+            self._opening = None
+        else:
+            self.close()
+            if self.dev.exists():
+                raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
+            path = self.runtime / (self.name + ".json")
+            save(path, config)
+            self.child = subprocess.Popen(xray_worker.command(BASE / "xray", path),
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          stdin=subprocess.DEVNULL)
+            begin = time.monotonic()
         try:
-            self._wait_for_tun()
+            if not self._wait_for_tun(begin, defer):
+                self._opening = (self.child, config, begin)
+                self.child = None
+                return False
             mtu = config["inbounds"][0]["settings"]["mtu"]
             for args in (["ip", "-4", "addr", "replace", self.address + "/32", "dev", self.name],
                          ["ip", "link", "set", "dev", self.name, "mtu", str(mtu), "up"],
@@ -487,6 +557,7 @@ class Tunnel:
             self.config = config
             if self.startup_done is not None:
                 self.startup_done.set()
+            return True
         except Exception:
             self.close()
             raise
@@ -511,9 +582,14 @@ class Tunnel:
         except (OSError, ValueError):
             return None
 
-    def measure(self, config, target=0):
+    def measure(self, config, target=0, *, initial=False):
+        # A cold launch can yield to a faster peer. A later replacement
+        # keeps the ordinary synchronous timeout, even on a long chain.
+        cold = initial or (self.startup_done is not None and not self.startup_done.is_set())
+        resume = self._opening is not None and self._opening[1] == config
         try:
-            self.ensure(config)
+            if not self.ensure(config, defer=cold or resume):
+                return None  # In progress. No HTTPS sample or failure yet.
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
             return None, ["tunnel_setup"], None
@@ -679,6 +755,7 @@ def run(profile=None):
     path = BASE / ("config.json" if primary else profiles.REGISTRY)
     tunnels = {name: Tunnel(name, runtime, addresses[name], startup_done=startup_done) for name in names}
     generation = cfg = last_active = last_error = None
+    startup = None
     dns = pending = None
     policy = Failover(names)
     previous_priority = None
@@ -842,12 +919,17 @@ def run(profile=None):
                         windows = {name: ProbeWindow() for name in names}
                         policy.reset_quality()
                         last_trial = test_token
+                    if startup is None:
+                        startup = ColdStart(configs)
+                    first = requested["role"] if requested else preference(cfg)
+                    first_name = names[chain.ROLES.index(first)] if first in chain.roles(names) else names[0]
                     latency, probe_failures, measured = measure_pair(
                         pool, tunnels, configs, windows, last_active if last_active in names else None, start,
                         force=bool(test_token or trial_job or proposal or requested != previous_priority or restart_role
                                    or repair != last_repair or last_error),
                         rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
-                        max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups)
+                        max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups,
+                        startup=startup, preferred=first_name)
                     for n in measured:
                         if windows[n].failed and windows[n].failed % 12 == 0:
                             tunnels[n].close()
@@ -859,9 +941,11 @@ def run(profile=None):
                                  roles.pending(runtime, version, now) != proposal):
                     # An interrupted or expired trial cannot publish a late probe.
                     continue
-                quality = {name: window.details(now, "https" if name in measured else
-                                                "rx" if latency[name] is not None else "backoff" if window.failed else "idle")
-                           for name, window in windows.items()}
+                quality = {}
+                for name, window in windows.items():
+                    source = window.source(name in measured, latency[name], opening=tunnels[name].opening,
+                                           queued=startup and name in startup.pending and cfg.get("enabled", True))
+                    quality[name] = window.details(now, source)
                 live = {n: (windows[n].started, t.child.pid) for n, t in tunnels.items()
                         if latency[n] is not None and t.child and t.child.poll() is None
                         and not (test_token or trial_job or proposal)}
@@ -996,7 +1080,13 @@ def run(profile=None):
                                                          if available.get(n) is not None and t.child is not None
                                                          and t.child.poll() is None and not test_token)),
                                                 active, ips, pbr_ok=pbr_ok)
-                        dns_manager.reconcile(cfg, active, ips)
+                        # Only a verified hard failover may carry a DNS question
+                        # that was still establishing TLS on the retired TUN.
+                        failover = (registry_ok and pbr_ok and guard is True and active in live
+                                    and policy.reason == "unavailable" and last_active in measured
+                                    and windows[last_active].offline(now)
+                                    and not (order or installing or drill.receipt or was_wan))
+                        dns_manager.reconcile(cfg, active, ips, failover=failover)
                 if cleanup_wan and not wan_until:
                     try:
                         if pbr_ok:

@@ -94,6 +94,20 @@ def _public(data):
     return result
 
 
+def _target(row):
+    """Expose just enough state for the overview and its channel buttons."""
+    result = {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
+                                  "emergency_wan", "kill_switch", "native_mode", "latency_ms",
+                                  "temporary_priority", "shared") if k in row}
+    quality = row.get("quality")
+    if isinstance(quality, dict):
+        pending = {key: {"source": sample["source"]} for key, sample in quality.items()
+                   if key in chain.ROLES and isinstance(sample, dict) and sample.get("source") in ("queued", "starting")}
+        if pending:
+            result["quality"] = pending
+    return result
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "UDR-VLESS"
     sys_version = ""
@@ -384,10 +398,8 @@ class _Handler(BaseHTTPRequestHandler):
                 used = {row["rail"] for row in current.values()} | {primary_rail}
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
-                targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
-                                                          "emergency_wan", "kill_switch", "native_mode", "latency_ms",
-                                                          "temporary_priority", "shared") if k in row}
-                           for slot, row in profiles.status(server.directory).items() if row["enabled"]}
+                targets = {slot: _target(row) for slot, row in profiles.status(server.directory).items()
+                           if row["enabled"]}
                 job = dict(server.tool_job, targets=targets)
                 ready = server.switch_ready
                 if (job.get("kind") == "switch-check" and job.get("ok") and ready

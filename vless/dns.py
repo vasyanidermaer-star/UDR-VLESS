@@ -20,6 +20,7 @@ LEGACY_UISET = "UDRVLESS_UI4"
 NO_BRIDGE = "No eligible UniFi LAN bridge."
 STARTUP_WAIT = 8.0
 ACTIVATION_WAIT = 2.5
+LOOKUP_WAIT = 3.25
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
 EGRESS = ("iptables", "mangle", "POSTROUTING")
 TUN_SOURCE = "198.18.253.0/25"
@@ -276,7 +277,8 @@ class Manager:
                              network=0, response=0, routing=0, servfail=0, refused=0,
                              truncated=0, doh_limited=0, doh_http=0)
         self.inflight = {}
-        self.opening = None
+        self.opening = self.handoff = None
+        self.doh_handoffs = 0
         self.waited = self.resumed = self.wait_max_ms = 0
         self.startup_ms = None
         self.doh = wire.DoHPool()
@@ -323,7 +325,7 @@ class Manager:
                     self.coalesced += 1
             if pending is not None:
                 try:
-                    answer, cause = pending.result(timeout=3.25)
+                    answer, cause = pending.result(timeout=LOOKUP_WAIT)
                     if answer is None:
                         return None, cause
                     reply = msg[:2] + answer[2:]
@@ -337,6 +339,8 @@ class Manager:
         try:
             answer = wire.query_upstream(target, ip, host, msg, mode, doh_pool=pool)
             cause = None
+        except wire.UnsentDoH:
+            cause = "unsent"
         except TimeoutError:
             cause = "timeout"
         except ssl.SSLError:
@@ -370,6 +374,29 @@ class Manager:
                 self.startup_ms = round((time.monotonic() - self.opening.start) * 1000)
             self.opening.ready.set_result(pool)
             self.opening = None
+
+    def _next_tunnel(self, previous, requester, q, d, wan, started):
+        """One confirmed failover can take a simple, still unsent DoH question."""
+        with self.lock:
+            move = self.handoff
+            if move is None or move[0] is not previous:
+                return None
+            activation = move[1]
+            # Share the switch deadline. The new connection replaces the
+            # second resolver attempt and cannot add a third time budget.
+            deadline = min(activation.begin(), started + LOOKUP_WAIT)
+        try:
+            pool = activation.ready.result(timeout=max(0, deadline - time.monotonic()))
+        except WaitTimeout:
+            return None
+        if pool is None or (wan and self.use_ali and self.use_ali(q)):
+            return None
+        with self.lock:
+            if (self.handoff is move and self.doh is pool and self.active in wire.TUN_IP
+                    and self.settings == d and self.wan == wan and self.allowed(*requester)
+                    and time.monotonic() < deadline):
+                return self.active, pool
+        return None
 
     def answer(self, msg, iface, source):
         try:
@@ -429,19 +456,38 @@ class Manager:
             return self.doh is doh and self.active == active and self.settings == d and self.wan == wan
 
         cause = "activation" if expired else "inactive"
+        moved = False
         if active:
+            lookup_started = time.monotonic()
             for index, (ip, host) in enumerate(dict.fromkeys(endpoints)):
                 with self.lock:
                     if not current():
                         cause = "changed"
                         break
                 answer, cause = self._exchange(target, ip, host, msg, mode, doh, requester)
+                if cause == "unsent":
+                    # Never replay a previous HTTP write, a secondary DNS
+                    # attempt, a special request or an earlier deferred lookup.
+                    next_tunnel = None
+                    if index == 0 and requester and mode == "doh" and not delayed:
+                        next_tunnel = self._next_tunnel(doh, requester, q, d, wan, lookup_started)
+                    if next_tunnel is None:
+                        cause = "changed"
+                        break
+                    active, doh = next_tunnel
+                    moved = True
+                    answer, cause = self._exchange(active, ip, host, msg, mode, doh, requester)
+                    if cause == "unsent":
+                        cause = "changed"
+                        break
                 try:
                     with self.lock:
                         if not current():
                             cause = "changed"
                             break
                         if answer is None:
+                            if moved:
+                                break
                             continue
                         if special:
                             self._update_cloud(d, answer)
@@ -451,6 +497,8 @@ class Manager:
                         if not current():
                             cause = "changed"
                             break
+                        if moved:
+                            self.doh_handoffs += 1
                         if index:
                             self.recovered += 1
                         if delayed:
@@ -458,6 +506,8 @@ class Manager:
                     return answer
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     cause = "routing"
+                    if moved:
+                        break
         with self.lock:
             self.failed += 1
             self.failures[cause or "response"] += 1
@@ -477,7 +527,7 @@ class Manager:
             thread.start()
             self.servers[(iface, proto)] = server, thread
 
-    def reconcile(self, cfg, active, ips, *, preparing=False):
+    def reconcile(self, cfg, active, ips, *, preparing=False, failover=False):
         d = wire.normalize(cfg.get("dns"))
         enabled = d["router"] or d["cloud"] or d["intercept"] or d["block_dot"]
         if not enabled and not self.initialized:
@@ -512,13 +562,18 @@ class Manager:
                        or self.protected != protected or self.error not in (None, NO_BRIDGE))
             # Start waiting only while a specific route is being prepared. A
             # confirmed outage, new DNS policy or new LAN scope cancels all waiters.
-            if (self.settings != d or self.wan != wan or self.bridges != bridges
-                    or self.protected != protected or not (preparing or active)):
+            same_scope = (self.settings == d and self.wan == wan and self.bridges == bridges
+                          and self.protected == protected)
+            if not same_scope or not (preparing or active):
                 self._publish()
             if self.opening is None and (preparing or (active and changed)):
                 self.opening = _Activation(startup=preparing and not self.initialized)
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
+                eligible = (failover and not preparing and same_scope and not self.error
+                            and d["mode"] == "doh" and self.active in wire.TUN_IP and active in wire.TUN_IP
+                            and active != self.active and self.tun_index and tun_index and self.tun_index != tun_index)
+                self.handoff = (self.doh, self.opening) if eligible else None
                 self.active = None
                 self.doh.close()
                 self.doh = wire.DoHPool()
@@ -596,6 +651,7 @@ class Manager:
         with self.lock:
             added = set(ips) - self.protected
             if added:
+                self.handoff = None
                 self._publish()
             self.protected.update(ips)
             if self.settings["cloud"] and added:
@@ -607,7 +663,7 @@ class Manager:
 
     def close(self):
         with self.lock:
-            self.active = None
+            self.active = self.handoff = None
             self._publish()
             self.doh.close()
             self.doh_changed.set()
@@ -617,7 +673,7 @@ class Manager:
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
                     "requests": self.requests, "failed": self.failed, "failures": self.failures.copy(),
-                    "recovered": self.recovered, "coalesced": self.coalesced,
+                    "recovered": self.recovered, "coalesced": self.coalesced, "doh_handoffs": self.doh_handoffs,
                     "waited": self.waited, "resumed": self.resumed,
                     "startup_ms": self.startup_ms, "wait_max_ms": self.wait_max_ms,
                     "error": self.error or self.cloud_wait, **self.doh.status()}

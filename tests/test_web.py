@@ -2109,7 +2109,10 @@ class TestHTTPS(unittest.TestCase):
         expected = {"enabled": True, "rail": "wgclt2", "active": "main", "active_ok": True,
                     "temporary_priority": {"role": "extra1", "until_failure": True, "remaining_seconds": None},
                     "roles": ["main", "backup", "extra1"], "latency_ms": {"main": 42, "backup": None, "extra1": 80}}
-        rows = {"1": dict(expected, table=99, quality={"private": True}, main="vless://private"),
+        expected["quality"] = {"backup": {"source": "starting"}}
+        samples = {"private": {"source": "queued"}, "main": {"source": "https"},
+                   "backup": {"source": "starting", "private": True}, "extra1": "private"}
+        rows = {"1": dict(expected, table=99, quality=samples, main="vless://private"),
                 "2": {"enabled": False, "rail": "wgclt3"},
                 "3": {"enabled": True, "active_ok": False, "emergency_wan": True}}
         with patch("vless.web.profiles.status", return_value=rows):

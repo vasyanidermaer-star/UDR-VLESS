@@ -85,6 +85,47 @@ def delayed_start(root):
     print("Delayed cold TUN, bounded standby wait and clean retry verified.")
 
 
+def overlapping_start(root):
+    """The slow first process may continue without blocking its faster sibling."""
+    import threading
+    from unittest.mock import patch
+    from vless import monitor
+
+    configured, launching = threading.Event(), threading.Event()
+    main, backup = [monitor.Tunnel(n, root, startup_done=configured) for n in (monitor.MAIN, monitor.BACKUP)]
+    cfg = config(backup.name)
+
+    def launch(_, path):
+        if path.stem == backup.name:
+            launching.set()
+            return [*client_command(path), "delay"]
+        return client_command(path)
+
+    try:
+        # The unit has no network. Stand in only for the HTTPS request,
+        # retaining the real worker, delegated cgroup, TUN and link setup.
+        with patch.object(worker, "command", side_effect=launch) as command, \
+                patch.object(monitor, "timed_probe", return_value=(None, ["tcp_connect"], 15)) as probe:
+            with monitor.ThreadPoolExecutor(max_workers=1) as pool:
+                slow = pool.submit(backup.measure, cfg)
+                assert launching.wait(3)
+                main.ensure(config(main.name))
+                assert configured.is_set() and slow.result(timeout=10) is None
+            probe.assert_not_called()
+            assert backup.child is None and backup.actual_mtu() is None
+            process = backup._opening[0]
+            verify_clients({main.name: main.child, backup.name: process})
+            assert backup.measure(cfg) == (None, ["tcp_connect"], 15)
+            assert backup.child is process and backup.actual_mtu() == 1400
+            probe.assert_called_once_with(backup.name)
+            assert command.call_count == 2
+    finally:
+        backup.close()
+        main.close()
+    assert not main.dev.exists() and not backup.dev.exists()
+    print("Delayed concurrent cold launch resumed with the original Xray PID.")
+
+
 def verify():
     assert not Path("/proc/self/ns/net").samefile("/proc/1/ns/net"), "use PrivateNetwork=yes"
     # UniFi kernels create several inactive VTI/tunnel devices in every new netns.
@@ -109,6 +150,7 @@ def verify():
                 if proc.poll() is None:
                     stop(proc)
         delayed_start(Path(work))
+        overlapping_start(Path(work))
     print("Four parallel Xray TUNs with VLESS, independent 192 MiB limits and standby restart verified.")
 
 
