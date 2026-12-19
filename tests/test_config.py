@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import socket
 import tempfile
 import time
 import unittest
@@ -16,6 +17,18 @@ MAIN = f"vless://{UUID}@192.0.2.10:443?type=tcp&security=tls&sni=server.example#
 BACKUP = f"vless://{UUID}@192.0.2.20:443?type=ws&security=tls&path=%2Fsecret#backup"
 CFG = dict(rail="wgclt2", table=179, mark="0x21660000/0x3ffe0000", wan="eth3")
 XRAY = os.getenv("XRAY_BIN") or shutil.which("xray")
+
+
+def with_ipset(test):
+    """Provide the router's ipset prerequisite for policy tests without running ipset."""
+    which = shutil.which
+
+    def lookup(cmd, *args, **kwargs):
+        if cmd == "ipset":
+            return "/usr/sbin/ipset"
+        return which(cmd, *args, **kwargs)
+
+    return patch("shutil.which", new=lookup)(test)
 
 
 class Configuration(unittest.TestCase):
@@ -52,6 +65,50 @@ class Configuration(unittest.TestCase):
         self.update(rollback=True)
         self.assertEqual(config.read(self.path)["backup"], BACKUP)
 
+    def test_quality_limit_defaults_to_off_and_survives_role_swap(self):
+        self.update(MAIN, BACKUP)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+        self.assertEqual(config.status(self.base, self.base)["loss_limit_pct"], 0)
+        self.update(latency_limit_ms=1000, loss_limit_pct=30)
+        for bad in (-1, 101, False, "25", 0.1):
+            with self.assertRaises(ValueError):
+                self.update(loss_limit_pct=bad)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.update(latency_limit_ms=-1)
+        self.assertEqual(before, self.path.read_bytes())
+        with patch("vless.roles._healthy", return_value=True):
+            config.swap_roles(self.base, runtime=self.base)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 1000)
+        self.assertEqual(config.status(self.base, self.base)["loss_limit_pct"], 30)
+        self.update(latency_limit_ms=0, loss_limit_pct=0)
+        self.assertEqual(config.status(self.base, self.base)["latency_limit_ms"], 0)
+
+    def test_role_swap_follows_server_mtu_and_rollback_restores_role_settings(self):
+        self.update(MAIN, BACKUP, mtu_main=1330, preferred="backup")
+        before = config.read(self.path)
+        with patch("vless.roles._healthy", return_value=True):
+            config.swap_roles(self.base, runtime=self.base)
+        after = config.read(self.path)
+        self.assertEqual((after["main"], after["backup"]), (BACKUP, MAIN))
+        self.assertEqual(after["ips"], before["ips"][::-1])
+        self.assertNotIn("mtu_main", after)
+        self.assertEqual(after["mtu_backup"], 1330)
+        self.assertEqual(after["preferred"], "auto")
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), before)
+        self.update(rollback=True)
+        self.assertEqual(config.read(self.path), after)
+
+    def test_rejected_role_swap_leaves_old_pair_and_rollback_snapshot(self):
+        self.update(MAIN, BACKUP)
+        before = self.path.read_bytes()
+        with patch("vless.config.check", side_effect=ValueError("Xray")):
+            with self.assertRaises(ValueError):
+                config.swap_roles(self.base, runtime=self.base)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.base / "previous.json").exists())
+
     def test_bad_or_colliding_resolved_pair_preserves_known_good(self):
         self.update(MAIN, BACKUP)
         before = self.path.read_bytes()
@@ -65,10 +122,55 @@ class Configuration(unittest.TestCase):
         self.assertFalse((self.base / "previous.json").exists())
 
     def test_unavailable_dns_on_unchanged_server(self):
-        self.update(MAIN, BACKUP)
-        with patch("vless.config.resolve", side_effect=[ValueError(), "192.0.2.25"]):
+        domain = MAIN.replace("192.0.2.10", "one.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
             self.update("", BACKUP.replace(".20:", ".25:"))
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                self.update(domain.replace("one.example.test", "other.example.test"))
         self.assertEqual(config.read(self.path)["ips"], ["192.0.2.10", "192.0.2.25"])
+
+    def test_rollback_uses_only_valid_addresses_from_previous_snapshot(self):
+        domain = BACKUP.replace("192.0.2.20", "backup.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.20"):
+            self.update(MAIN, domain)
+        self.update("", BACKUP.replace(".20:", ".25:"))
+        original = self.path.read_bytes()
+        previous = self.base / "previous.json"
+        snapshot = config.read(previous)
+        with patch("vless.config.socket.gethostbyname", side_effect=socket.gaierror(socket.EAI_AGAIN, "")):
+            for ips in (None, [], ["192.0.2.10"], ["192.0.2.10", "127.0.0.1"],
+                        ["192.0.2.10", "198.18.253.2"], ["192.0.2.10", "192.0.2.10"],
+                        ["192.0.2.10", 123], ["192.0.2.10", "bad"]):
+                with self.subTest(ips=ips):
+                    config.save(previous, dict(snapshot, ips=ips))
+                    with self.assertRaises(ValueError):
+                        self.update(rollback=True)
+                    self.assertEqual(self.path.read_bytes(), original)
+            config.save(previous, snapshot)
+            with patch("vless.config.check", side_effect=ValueError("Xray")):
+                with self.assertRaisesRegex(ValueError, "Xray"):
+                    self.update(rollback=True)
+            self.assertEqual(self.path.read_bytes(), original)
+            self.update(rollback=True)
+        restored = config.read(self.path)
+        self.assertEqual((restored["backup"], restored["ips"]), (domain, snapshot["ips"]))
+
+    def test_rollback_does_not_mask_invalid_or_negative_dns_responses(self):
+        domain = MAIN.replace("192.0.2.10", "old.example.test")
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.10"):
+            self.update(domain, BACKUP)
+        self.update(MAIN, BACKUP)
+        original = self.path.read_bytes()
+        for answer in ("invalid", "127.0.0.1", "192.0.2.20", socket.gaierror(socket.EAI_NONAME, "")):
+            with self.subTest(answer=answer), patch("vless.config.socket.gethostbyname", side_effect=[answer]):
+                with self.assertRaises(ValueError):
+                    self.update(rollback=True)
+                self.assertEqual(self.path.read_bytes(), original)
+        with patch("vless.config.socket.gethostbyname", return_value="192.0.2.30"):
+            self.update(rollback=True)
+        self.assertEqual(config.read(self.path)["ips"], ["192.0.2.30", "192.0.2.20"])
 
     def test_sanitized_status_and_stale_state(self):
         self.update(MAIN, BACKUP)
@@ -244,6 +346,30 @@ class Configuration(unittest.TestCase):
             self.assertEqual(len(base64.b64decode(value, validate=True)), 32)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+
+    def test_three_targets_require_new_worker_but_existing_modes_still_downgrade(self):
+        from vless import app_restore
+        self.update(MAIN, BACKUP)
+        for selection in (4, 5):
+            config.update(check_target=selection, directory=self.base)
+            with self.assertRaisesRegex(ValueError, "Quad9"):
+                app_restore.compatible(self.base, "1.6.0-rc.73")
+        config.update(check_target=3, directory=self.base)
+        app_restore.compatible(self.base, "1.6.0-rc.73")
+
+    def test_dns_preserves_downgrade_until_a_new_mode_is_enabled(self):
+        from vless import app_restore
+        self.update(MAIN, BACKUP)
+        old = "1.6.0-rc.72"
+        with patch("shutil.which", return_value="/test/ipset"):
+            for policy in ({"router": True, "mac_exempt": True}, {"cloud": True, "router": False}):
+                config.update_dns(policy, self.base)
+                with self.assertRaisesRegex(ValueError, "DNS"):
+                    app_restore.compatible(self.base, old)
+                config.update_dns({"router": True, "cloud": True, "mac_exempt": False}, self.base)
+                self.assertNotIn("mac_exempt", config.read(self.path)["dns"])
+                self.assertFalse(config.status(self.base, self.base)["dns"]["mac_exempt"])
+                app_restore.compatible(self.base, old)
 
     def test_dns_update_is_independent_and_default_off(self):
         self.assertFalse(config.status(self.base, self.base)["dns"]["router"])
