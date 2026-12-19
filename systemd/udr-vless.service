@@ -6,7 +6,9 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+ExecStartPre=-/usr/bin/python3 -IB /data/udr-vless/app/vless/lanoffload.py apply
 ExecStart=/usr/bin/python3 -IB /data/udr-vless/app/ctl.py run
+ExecStopPost=-/usr/bin/python3 -IB /data/udr-vless/app/vless/lanoffload.py restore
 WorkingDirectory=/data/udr-vless
 RuntimeDirectory=udr-vless
 RuntimeDirectoryMode=0700
@@ -19,6 +21,11 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 LimitCORE=0
 Environment=GOMEMLIMIT=128MiB
+# When the unified memory controller is available, isolate each client Xray.
+Delegate=memory
+DelegateSubgroup=supervisor
+OOMPolicy=continue
+Environment=UDR_XRAY_MEMORY_MIB=192
 
 [Install]
 WantedBy=multi-user.target

@@ -6,12 +6,26 @@
   <meta name="color-scheme" content="light dark">
   <title>UDR · VLESS</title>
   <link rel="icon" href="/icon.svg">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
+  <script src="/portable.js" defer></script>
+  <script src="/totp.js" defer></script>
+  <script src="/link_editor.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header><div class="wrap row">
     <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">UDR <span>VLESS</span></div>
+    <a id="language" href="/en" lang="en" hreflang="en">English</a>
+    <label class="theme-picker" title="Оформление">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="12" cy="12" r="9"></circle>
+        <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none"></path>
+      </svg>
+      <select id="theme" aria-label="Оформление">
+        <option value="system">Системная</option><option value="light">Светлая</option><option value="dark">Тёмная</option>
+      </select>
+    </label>
     <button id="logout" class="quiet" hidden>Выйти</button>
   </div></header>
   <main class="wrap">
@@ -19,184 +33,1534 @@
     <p id="notice" role="alert" hidden></p>
     <form id="login" class="box" method="post" hidden>
       <h1>Вход в панель</h1>
-      <label>Имя пользователя<input id="user" value="admin" autocomplete="username" readonly></label>
+      <label>Имя пользователя<input id="user" value="admin" autocomplete="username" required maxlength="31" autocapitalize="none" spellcheck="false"></label>
       <label>Пароль<input id="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+      <label>Код TOTP, если включён<input id="login-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code"></label>
       <button type="submit">Войти</button>
     </form>
-    <section id="dashboard" hidden>
-      <div class="row heading">
-        <h1>Туннели VLESS</h1>
-        <span id="timestamp"></span>
-      </div>
-      <div class="box overview">
-        <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
-        <div><span>Профиль PBR</span><strong id="rail"></strong></div>
-        <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
-        <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
-      </div>
-      <div id="channels" class="grid"></div>
-      <section id="metrics" class="box tuning" hidden>
-        <h2>Трафик и ресурсы UDR</h2>
-        <p id="resource-summary">Нет данных.</p>
-        <div class="grid">
-          <div class="metric">
-            <h3>Основной · vlmain</h3><div id="vlmain-rates"></div>
-            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость основного туннеля, до 120 последних отсчётов">
-              <path class="axis" d="M0 0 V95 H320"/><path id="vlmain-rx" class="rx-line"/><path id="vlmain-tx" class="tx-line"/>
-            </svg><div id="vlmain-scale" class="small"></div>
-          </div>
-          <div class="metric">
-            <h3>Резервный · vlbackup</h3><div id="vlbackup-rates"></div>
-            <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость резервного туннеля, до 120 последних отсчётов">
-              <path class="axis" d="M0 0 V95 H320"/><path id="vlbackup-rx" class="rx-line"/><path id="vlbackup-tx" class="tx-line"/>
-            </svg><div id="vlbackup-scale" class="small"></div>
+    <dialog class="box" id="link-dialog" aria-labelledby="link-title">
+      <form method="post" id="link-form" autocomplete="off" novalidate>
+        <div class="row">
+          <h2 id="link-title">Редактор ссылки VLESS</h2>
+          <button type="button" class="quiet" id="link-cancel" autofocus>Отмена</button>
+        </div>
+        <strong id="link-target"></strong>
+        <p>Вставьте одну ссылку, перетащите текстовый файл или заполните поля. Сохранённые ключи остаются на роутере.</p>
+        <div id="link-drop">
+          <label>Ссылка VLESS<input id="draft-raw" type="password" spellcheck="false" autocomplete="new-password" placeholder="vless://" autocapitalize="off"></label>
+          <label id="link-visibility"><input type="checkbox" id="link-show"> Показать ссылку черновика</label>
+          <input type="file" id="link-file" accept=".txt,.vless,.conf,text/plain" hidden>
+          <div class="row">
+            <button type="button" id="link-browse" class="quiet">Выбрать файл</button>
+            <span>UTF-8 · до 32 КиБ</span>
           </div>
         </div>
-        <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
-        <details><summary>Последние переключения (до 50, за текущий запуск)</summary><pre id="switch-history"></pre></details>
-      </section>
-      <form id="tuning" class="box tuning" method="post" hidden>
-        <h2>Параметры туннелей</h2>
-        <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch. Для ранее доступного изменённого канала проверим фактический MTU и HTTPS; если подтверждения нет, вернём прежние параметры.</p>
-        <fieldset id="tuning-fields" class="tuning-grid">
-          <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
-          <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
-          <label>Возврат на приоритетный, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
-          <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-        </fieldset>
-        <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
-      </form>
-      <form id="routing-config" class="box tuning" method="post" hidden>
-        <h2>Маршрутизация · списки, GeoIP и исключения</h2>
-        <p>Работает поверх выделенного PBR UniFi. Для режимов по странам/спискам задайте в UniFi правило на весь интернет для нужных клиентов. Пока выбранный набор не загружен или правила UniFi не распознаны, весь выбранный PBR идёт через VLESS.</p>
-        <fieldset id="routing-fields">
+        <details id="link-options">
+          <summary>Параметры подключения</summary>
+          <div class="pair">
+            <label>Сервер<input id="draft-address" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="vpn.example.org"></label>
+            <label>Порт<input id="draft-port" type="text" spellcheck="false" autocomplete="off" inputmode="numeric"></label>
+          </div>
+          <label>UUID<input id="draft-uuid" type="password" spellcheck="false" autocomplete="new-password"></label>
           <div class="tuning-grid">
-            <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
-            <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+            <label>Транспорт<select id="draft-type"><option value="tcp">TCP</option><option value="ws">WebSocket</option><option value="grpc">gRPC</option><option value="xhttp">XHTTP</option><option value="httpupgrade">HTTPUpgrade</option></select></label>
+            <label>Защита<select id="draft-security"><option value="tls">TLS</option><option value="reality">REALITY</option><option value="none">Без TLS</option></select></label>
+            <label>SNI<input id="draft-sni" type="text" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+            <label>Flow<select id="draft-flow"><option value="">—</option><option value="xtls-rprx-vision">Vision</option><option value="xtls-rprx-vision-udp443">Vision · UDP 443</option></select></label>
           </div>
-          <label>Как учитывать назначения PBR UniFi<select id="rt-native_scope"><option value="auto">Автоматически — сохранять явные назначения UniFi</option><option value="full">Подтверждаю: выделенный PBR на весь интернет</option></select></label>
-          <p class="dns-note">Ручное подтверждение используйте только если назначение выделенного маршрута в UniFi — Internet / All Traffic, а не отдельные сайты или IP. Тогда GeoIP и списки определяют назначения самостоятельно, даже при неизвестном формате цепочек UniFi. Другие профили, failover и защита VPN-трафика сохраняются.</p>
-          <div id="rt-countries-wrap" hidden>
-            <label>Поиск страны<input id="rt-country-search" type="search" placeholder="Китай, Hong Kong, CN"></label>
-            <div id="rt-countries" class="country-picker" role="group" aria-label="Страны"></div>
-            <p id="rt-country-summary" class="dns-note"></p>
+          <div class="tuning-grid" id="draft-reality">
+            <label>REALITY · pbk<input id="draft-pbk" type="password" spellcheck="false" autocomplete="new-password"></label>
+            <label>REALITY · shortId<input id="draft-sid" type="password" spellcheck="false" autocomplete="new-password"></label>
           </div>
-          <label id="rt-urls-wrap" hidden>HTTPS URL списков (IPv4/CIDR по строке)<textarea id="rt-list_urls" rows="3" maxlength="8192"></textarea></label>
-          <div class="routing-pair">
-            <label>Белый список · домены напрямую<textarea id="rt-direct_domains" rows="5" maxlength="8192" placeholder="baidu.com&#10;qq.com&#10;taobao.com"></textarea></label>
-            <label>Чёрный список · домены через VLESS<textarea id="rt-tunnel_domains" rows="5" maxlength="8192" placeholder="google.com&#10;youtube.com&#10;github.com"></textarea></label>
-            <label>IP / CIDR напрямую<textarea id="rt-direct_subnets" rows="4" maxlength="8192"></textarea></label>
-            <label>IP / CIDR через VLESS<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
-          </div>
-          <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет; IPv6 через VLESS не поддерживается.</p>
-          <label>IPv4 / CIDR для принудительного VLESS по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
-          <details>
-            <summary>Маршруты устройств (MAC)</summary>
-            <p class="dns-note">Ручные правила выше списков и GeoIP, но не перезаписывают метки других VPN-профилей UniFi. LAN остаётся доступной.</p>
+          <details id="link-more">
+            <summary>Расширенные параметры</summary>
             <div class="tuning-grid">
-              <label>Обнаруженное устройство<select id="rt-device"><option value="">Загрузить соседей LAN</option></select></label>
-              <label>Режим<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option></select></label>
-              <div class="row"><button id="rt-discover" type="button" class="quiet">Найти устройства</button><button id="rt-add-device" type="button" class="quiet">Добавить</button></div>
+              <label>Fingerprint · fp<input id="draft-fp" type="text" spellcheck="false" autocomplete="off" placeholder="chrome"></label>
+              <label>ALPN<input id="draft-alpn" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>Host<input id="draft-host" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>Path<input id="draft-path" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>gRPC · serviceName<input id="draft-serviceName" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>gRPC · authority<input id="draft-authority" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>gRPC / XHTTP · mode<input id="draft-mode" type="text" spellcheck="false" autocomplete="off"></label>
+              <label>VLESS Encryption<input id="draft-encryption" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>REALITY · spx<input id="draft-spx" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>REALITY · pqv<input id="draft-pqv" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>TLS · pcs<input id="draft-pcs" type="password" spellcheck="false" autocomplete="new-password"></label>
+              <label>TLS · vcn<input id="draft-vcn" type="password" spellcheck="false" autocomplete="new-password"></label>
             </div>
-            <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
           </details>
-          <details>
-            <summary>Клиенты VPN-сервера UDR</summary>
-            <div class="routing-pair">
-              <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="192.168.3.0/24"></textarea></label>
-              <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через VLESS</option><option value="policy">По спискам и исключениям</option></select></label>
-            </div>
-            <p class="dns-note">Интерфейс ищется по существующему маршруту в main. Не создаёт VPN-сервер и не изменяет его настройки. Нераспознанные подсети показываются в статусе.</p>
-          </details>
-        </fieldset>
-        <div class="row actions tuning-actions"><span id="rt-result" role="status"></span><button id="rt-refresh" class="quiet" type="button">Обновить списки</button><button id="rt-apply" type="submit" disabled>Сохранить</button></div>
-        <div id="rt-status" class="dns-note" role="status"></div>
-        <details>
-          <summary>Проверить маршрут домена</summary>
-          <div class="tuning-grid">
-            <label>Домен<input id="rt-check-domain" placeholder="youtube.com"></label>
-            <label>MAC (необязательно)<input id="rt-check-mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
-            <label>IPv4 клиента (необязательно)<input id="rt-check-source"></label>
-          </div>
-          <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
-          <pre id="rt-check-result" role="status"></pre>
         </details>
-        <p class="dns-note">Прямые исключения могут работать при отказе обоих туннелей. Остальной трафик остаётся заблокированным; автоматического выхода через WAN нет. DNS через VLESS при отказе обоих серверов недоступен. Отключение модуля: <code>udr-vless routing --off</code>.</p>
-      </form>
-      <form id="dns-config" class="box tuning" method="post" hidden>
-        <h2>DNS · маршрутизация</h2>
-        <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе обоих каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
-        <fieldset id="dns-fields">
-          <div class="tuning-grid">
-            <label>Протокол<select id="dns-mode"><option value="doh">DNS-over-HTTPS (443)</option><option value="dot">DNS-over-TLS (853)</option><option value="udp">DNS UDP / TCP (53)</option></select></label>
-            <label>Основной IPv4<input id="dns-primary" required maxlength="15"></label>
-            <label>TLS-имя основного<input id="dns-primary_host" required maxlength="253"></label>
-            <label>Резервный IPv4<input id="dns-secondary" required maxlength="15"></label>
-            <label>TLS-имя резервного<input id="dns-secondary_host" required maxlength="253"></label>
-          </div>
-          <div class="dns-switches">
-            <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53)</span></label>
-            <label>Цель перехвата<select id="dns-intercept_target"><option value="proxy">DNS-прокси UDR-VLESS</option><option value="router">DNS роутера (dnsmasq, как в оригинале)</option></select></label>
-            <label>IPv4 / CIDR клиентов, по одному на строку<textarea id="dns-clients" rows="3" maxlength="4096" placeholder="192.168.84.50&#10;192.168.85.0/24"></textarea></label>
-            <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Режим DNS-прокси обходит фильтр DNS UniFi. Режим dnsmasq сохраняет его и использует DNS роутера: для VLESS включите следующий переключатель.</p>
-            <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через VLESS (TCP/UDP 53)</span></label>
-            <p class="dns-note">Влияет и на внешние запросы dnsmasq всех клиентов. IPv6 DNS к внешним серверам блокируется. Для DNS Shield отключите его в UniFi или укажите известные IPv4 его серверов ниже. Нельзя автоматически распознать весь DoH.</p>
-            <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>
-            <label class="dns-toggle"><input type="checkbox" id="dns-block_dot"><span>Блокировать сторонние DoT/DoQ устройств (TCP/UDP 853)</span></label>
-            <p class="dns-note">DoH на порту 443 этим не блокируется. При пустом списке клиентов дополнительно блокируется внешний IPv6 DNS/DoT на LAN; для заданных IPv4-сетей IPv6 проверьте отдельно.</p>
-            <label class="dns-toggle"><input type="checkbox" id="dns-cloud"><span>Отдельный DNS и маршрутизация HTTPS облака UniFi</span></label>
-            <div class="tuning-grid">
-              <label>Домены облака<textarea id="dns-cloud_domains" rows="2" maxlength="4096"></textarea></label>
-              <label>IPv4 DNS облака<input id="dns-cloud_ip" required maxlength="15"></label>
-              <label>TLS-имя DNS облака<input id="dns-cloud_host" required maxlength="253"></label>
-            </div>
-            <p class="dns-note">Требует DNS роутера и ipset. Маршрутизируются только IPv4 HTTPS/QUIC назначения, полученные из ответов DNS облака, до истечения TTL; общий IP CDN может обслуживать другие сайты. Кэшированные до включения адреса, IPv6 и другие порты не охватываются.</p>
-          </div>
-        </fieldset>
-        <div class="row actions tuning-actions">
-          <span id="dns-result" role="status"></span>
-          <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
-        </div>
-        <div id="dns-status" class="dns-note" role="status"></div>
-        <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа двух каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
-      </form>
-      <form id="tools" class="box tuning" method="post" hidden>
-        <h2>Диагностика и тестирование</h2>
-        <p>Все сетевые тесты идут через указанный TUN, без прямого выхода в WAN. Тест скорости использует Cloudflare и расходует трафик.</p>
-        <fieldset id="tools-fields" class="tuning-grid">
-          <label>Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
-          <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / внешний IPv4</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
-          <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
-          <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
-          <label class="speed-field" hidden>Алгоритм (проверен вами на VPS)<select id="tool-mode"><option value="">Не сравнивать</option><option value="bbr">BBR</option><option value="cubic">Cubic</option></select></label>
-        </fieldset>
-        <p id="tool-hint"></p>
-        <button id="tool-start" type="submit" disabled>Запустить</button>
-        <pre id="tool-result" role="status"></pre>
-      </form>
-      <form id="config" class="box" method="post" autocomplete="off">
-        <h2 id="form-title">Изменить серверы</h2>
-        <p id="hint"></p>
-        <fieldset id="editors">
-          <div id="sources" class="grid"></div>
-          <div id="install-info" hidden>
-            <strong>Установка Xray · VLESS с REALITY</strong>
-            <p>Для установки нужен root или пользователь с sudo без запроса пароля. Проверьте, открыт ли входящий TCP-порт VLESS в панели хостинга.</p>
-            <p>При изменении настроек Xray ненадолго перезапустится. Если выбрать BBR на VPS без поддержки этого алгоритма, установка завершится ошибкой.</p>
-            <p>При ошибке роутер сохранит прежние настройки. Уже установленный Xray останется на VPS.</p>
-            <details>
-              <summary>Как проверить ключ SSH и войти без пароля</summary>
-              <p>Сверьте отпечаток с данными хостинга или получите его через консоль VPS. Для ключа Ed25519 выполните <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>.</p>
-              <p>Для входа по ключу оставьте пароль SSH пустым. Закрытый ключ должен лежать на UDR в <code>/data/udr-vless/ssh/id_ed25519</code>, открытый — в <code>authorized_keys</code> пользователя VPS.</p>
-            </details>
-            <label id="confirm-label"><input type="checkbox" id="confirm"><span>Я сверил отпечатки ключей SSH и разрешаю установку на выбранные VPS.</span></label>
-          </div>
-        </fieldset>
+        <p>Проверка сравнит черновик с каналом на UDR без подключения к серверу. Изменения вступят в силу после сохранения в основной форме.</p>
+        <div id="link-review"></div>
+        <p id="link-status" role="status"></p>
         <div class="row actions">
-          <span id="result" role="status"></span>
-          <button id="apply" type="submit" disabled>Применить</button>
+          <button type="submit" id="link-check">Проверить</button>
+          <button type="button" id="link-use" disabled>Вставить в форму</button>
         </div>
       </form>
+    </dialog>
+    <dialog class="box" id="restart-dialog" aria-labelledby="restart-title">
+      <form method="post" id="restart-form">
+        <h2 id="restart-title">Разрешить перерыв связи?</h2>
+        <p id="restart-channel"></p>
+        <p>Если другого исправного канала нет, трафик профиля будет заблокирован до восстановления VLESS. Открытые соединения могут прерваться.</p>
+        <label>Текущий пароль администратора<input type="password" id="restart-password" autocomplete="current-password" maxlength="256" required></label>
+        <div class="row actions"><button id="restart-cancel" class="quiet" type="button" autofocus>Отмена</button>
+          <button type="submit">Разрешить перерыв и перезапустить</button></div>
+      </form>
+    </dialog>
+    <dialog class="box" id="direct-dialog" aria-labelledby="direct-title" aria-describedby="direct-info">
+      <form method="post" id="direct-form">
+        <h2 id="direct-title">Перевести все профили на WAN?</h2>
+        <p id="direct-info">Все каналы VLESS остановятся. Устройства этих профилей выйдут через провайдера без VLESS, Kill Switch и защиты DNS от UDR-VLESS. Текущие соединения могут прерваться.</p>
+        <div class="direct-scope">
+          <div><span>Профили UniFi</span><strong id="direct-rails"></strong></div>
+          <div><span>Выход</span><strong id="direct-wan"></strong></div>
+        </div>
+        <p id="direct-disabled" hidden>Клиенты выключенных профилей тоже выйдут напрямую. Проверьте назначение в UniFi для <strong id="direct-disabled-rails"></strong>.</p>
+        <p>Панель останется доступной. Нажмите «Включить VPN» для возврата. Перезапуск контроллера или роутера тоже вернёт режим VPN.</p>
+        <label>Текущий пароль администратора<input type="password" id="direct-password" autocomplete="current-password" maxlength="256" required></label>
+        <p id="direct-result" role="alert"></p>
+        <div class="row actions">
+          <button type="button" class="quiet" id="direct-cancel">Отмена</button>
+          <button type="submit" id="direct-submit">Перейти на WAN</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog class="box" id="reboot-dialog" aria-labelledby="reboot-title">
+      <form method="post" id="reboot-form">
+        <h2 id="reboot-title">Перезагрузить UDR?</h2>
+        <p>Все устройства временно потеряют доступ к сети. Перезагрузка начнётся через 5 секунд после подтверждения.</p>
+        <label>Текущий пароль администратора<input type="password" id="reboot-password" autocomplete="current-password" maxlength="256" required></label>
+        <p id="reboot-result" role="alert"></p>
+        <div class="row"><button id="reboot-cancel" class="quiet" type="button" autofocus>Отмена</button>
+          <button type="submit" id="reboot-submit">Перезагрузить UDR</button></div>
+      </form>
+    </dialog>
+    <p id="reboot-progress" role="status" hidden></p>
+    <section id="dashboard" hidden>
+      <nav id="panel-nav" aria-label="Разделы панели">
+        <label id="page-picker">Раздел<select id="page-select"></select></label>
+        <div id="page-links">
+          <a href="#/overview" data-page="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Обзор</span></a>
+          <a href="#/tunnels" data-page="tunnels"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 8V6a3 3 0 0 1 6 0v5a3 3 0 0 1-3 3 M15 16v2a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3"/></svg><span>Туннели</span></a>
+          <a href="#/clients" data-page="clients"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h14v11H3z M9 16v3 M6 19h6 M16 9h6v11h-6z"/></svg><span>Клиенты</span></a>
+          <a href="#/routing" data-page="routing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M7 6h9a3 3 0 1 1 0 6H8a3 3 0 1 0 0 6h12 M17 15l3 3-3 3"/></svg><span>Маршрутизация</span></a>
+          <a href="#/dns" data-page="dns"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0 M3 12h18 M12 3c-5 5-5 13 0 18 5-5 5-13 0-18z"/></svg><span>DNS</span></a>
+          <a href="#/tools" data-page="tools"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><span>Инструменты</span></a>
+          <a href="#/router" data-page="router"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h18v7H3z M7 16.5h.2 M11 16.5h.2 M6 13V4 M18 13V4 M10 7a3 3 0 0 1 4 0 M12 10h.1"/></svg><span>Роутер</span></a>
+          <a href="#/logs" data-page="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4"/></svg><span>Журналы</span></a>
+          <a href="#/settings" data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m4 0h11 M3 17h11m4 0h3 M6 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M14 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/></svg><span>Настройки</span></a>
+        </div>
+      </nav>
+      <div id="page-body">
+        <div class="row heading">
+          <h1 id="page-heading" tabindex="-1">Обзор</h1>
+          <div class="row overview-tools">
+            <span id="timestamp"></span>
+            <button type="button" id="direct-open" class="quiet" aria-haspopup="dialog" aria-controls="direct-dialog" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg>
+              Весь трафик напрямую
+            </button>
+            <button type="button" id="reboot-overview" class="quiet" hidden>Перезагрузить UDR</button>
+          </div>
+        </div>
+        <section class="box" id="traffic-banner" aria-labelledby="traffic-title" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-6 5-6 13 0 18M12 3c6 5 6 13 0 18"/></svg>
+          <div aria-live="polite">
+            <h2 id="traffic-title"></h2>
+            <p id="traffic-note"></p>
+            <p id="traffic-pending" hidden>Для доменов UniFi ожидается обновление dnsmasq.</p>
+          </div>
+          <button type="button" id="vpn-resume" hidden>Включить VPN</button>
+        </section>
+        <p id="traffic-error" role="alert" hidden></p>
+        <section id="page-overview" class="page" hidden>
+          <div class="box overview">
+            <div><span>Активный канал</span><strong id="active" aria-live="polite"></strong></div>
+            <div><span>Профиль PBR</span><strong id="rail"></strong><small id="primary-guard" class="guard"></small></div>
+            <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
+            <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
+          </div>
+          <div id="channels" class="grid"></div>
+          <div id="primary-choice" class="channel-choice" hidden></div>
+          <p id="reserved-channels" class="note" hidden></p>
+          <section id="limited-profiles" class="box tuning" hidden>
+            <h2>Профили UniFi</h2>
+            <p id="limited-state"></p>
+            <div id="operator-controls" hidden>
+              <div class="tuning-grid">
+                <label>Профиль<select id="operator-profile"></select></label>
+                <label>Приоритет<select id="operator-role"><option value="main">Основной</option><option value="backup">Резервный</option><option value="auto">Отменить приоритет</option></select></label>
+                <label>Срок<select id="operator-seconds"><option value="300">5 мин</option><option value="hold">До отказа или отмены</option></select></label>
+              </div>
+              <div class="row actions"><button type="button" id="operator-submit">Применить приоритет</button><span id="operator-result" role="status"></span></div>
+            </div>
+          </section>
+          <section id="other-profiles" class="box tuning" hidden>
+            <h2>Дополнительные профили</h2>
+            <div id="other-routes"></div>
+          </section>
+          <section id="path-card" class="box tuning" hidden>
+            <div class="row">
+              <h2>Путь трафика</h2>
+              <select id="path-profile" aria-label="Профиль на схеме"></select>
+            </div>
+            <ol id="path-flow" aria-describedby="path-state">
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                <div><strong>Клиенты</strong><small>С меткой PBR</small></div>
+              </li>
+              <li>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="12" width="20" height="8" rx="2"/><path d="M5 12V4M19 12V4M6 16h1M10 16h1M16 16h2"/></svg>
+                <div><strong>UniFi PBR</strong><small id="path-rail"></small></div>
+              </li>
+              <li id="path-exit">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path id="path-shield" d="M12 2 3 6v5c0 6 6 10 9 11 3-1 9-5 9-11V6Z M8 12l3 3 5-6"/>
+                  <path id="path-alert" d="M12 3 2 21h20Z M12 9v5M12 17v.2"/>
+                  <path id="path-stop" d="M8 3h8l5 5v8l-5 5H8l-5-5V8Z M8 12h8"/>
+                </svg>
+                <div><strong id="path-channel"></strong><small id="path-mode"></small></div>
+              </li>
+              <li id="path-end">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20Z"/></svg>
+                <div><strong>Интернет</strong><small id="path-latency"></small></div>
+              </li>
+            </ol>
+            <div class="row">
+              <span class="state" id="path-state"></span>
+              <button id="path-test" type="button" class="quiet" hidden>Диагностика канала</button>
+            </div>
+          </section>
+          <details id="quality-panel" class="box tuning" hidden open>
+            <summary>Качество каналов</summary>
+            <div class="quality-select">
+              <label>Период<select id="quality-days">
+                <option value="1">Последние 24 часа</option><option value="7">7 дней</option><option value="30">30 дней</option>
+              </select></label>
+              <label>Профиль<select id="quality-profile"></select></label>
+              <label>Канал<select id="quality-role"></select></label>
+              <label>Показатель<select id="quality-metric">
+                <option value="ms">Задержка HTTPS</option>
+                <option value="up_pct">Доступность</option>
+                <option value="loss_pct">Неудачные пробы</option>
+                <option value="traffic">Трафик TUN</option>
+              </select></label>
+            </div>
+            <div class="row actions">
+              <button id="client-activity" type="button" class="quiet">Клиенты в туннелях</button>
+              <p id="quality-notice" class="small" role="status"></p>
+              <button id="quality-csv" type="button" class="quiet" disabled>Скачать CSV</button>
+              <button id="quality-reload" type="button" class="quiet">Обновить график</button>
+            </div>
+            <div id="quality-content" hidden>
+              <div id="quality-stats"></div>
+              <p id="quality-usage"></p>
+              <div id="quality-scale" class="small"></div>
+              <svg id="quality-chart" viewBox="0 0 720 148" preserveAspectRatio="none" role="img" aria-label="Значения по часам" aria-describedby="quality-reading">
+                <g id="quality-bars"></g>
+                <rect id="quality-marker" x="690" y="1" width="30" height="146" rx="4"></rect>
+              </svg>
+              <div id="quality-axis" class="small"></div>
+              <label>Интервал на графике<input id="quality-hour" type="range" min="0" max="23" value="23"></label>
+              <p id="quality-reading" aria-live="polite"></p>
+              <details class="small">
+                <summary>Как читать график</summary>
+                <p>За сутки показаны 24 часа, за 7 и 30 дней — группы по 24 часа. Последняя группа включает текущий неполный час. Время на графике местное, в CSV — UTC. Пробел означает отсутствие замеров.</p>
+                <p>Доступность рассчитана по минутным наблюдениям. Задержка усреднена по успешным проверкам HTTPS. Отложенные проверки не влияют на долю ошибок. После замены сервера учитываются данные только текущего подключения.</p>
+                <p>RX и TX включают служебный трафик TUN. Пропуски, перезапуск процесса и сброс счётчиков могут уменьшить итоговый объём.</p>
+              </details>
+            </div>
+          </details>
+          <section id="metrics" class="box tuning" hidden>
+            <h2>Трафик и ресурсы UDR</h2>
+            <p id="resource-summary">Нет данных.</p>
+            <p id="storage-summary" class="small"></p>
+            <div class="grid">
+              <div class="metric">
+                <h3>Основной · vlmain</h3><div id="vlmain-rates"></div>
+                <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость основного туннеля, до 120 последних отсчётов">
+                  <path class="axis" d="M0 0 V95 H320"/><path id="vlmain-rx" class="rx-line"/><path id="vlmain-tx" class="tx-line"/>
+                </svg><div id="vlmain-scale" class="small"></div>
+              </div>
+              <div class="metric">
+                <h3>Резервный · vlbackup</h3><div id="vlbackup-rates"></div>
+                <svg viewBox="0 0 320 96" class="traffic-chart" role="img" aria-label="Скорость резервного туннеля, до 120 последних отсчётов">
+                  <path class="axis" d="M0 0 V95 H320"/><path id="vlbackup-rx" class="rx-line"/><path id="vlbackup-tx" class="tx-line"/>
+                </svg><div id="vlbackup-scale" class="small"></div>
+              </div>
+            </div>
+            <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
+          </section>
+        </section>
+        <section id="page-tunnels" class="page" hidden>
+          <form id="config" class="box" method="post" autocomplete="off">
+            <h2 id="form-title">Изменить серверы</h2>
+            <p id="hint"></p>
+            <fieldset id="editors">
+              <label id="single-mode-label"><input type="checkbox" id="single-mode"> Один основной сервер без резерва</label>
+              <label id="same-ip-label"><input type="checkbox" id="same-ip"> Два порта одного IPv4. При отказе сервера оба канала станут недоступны.</label>
+              <div id="sources" class="grid"></div>
+              <div id="install-info" hidden>
+                <strong>Установка Xray · VLESS с REALITY</strong>
+                <p>Для установки нужен root или пользователь с sudo без запроса пароля. Проверьте, открыт ли входящий TCP-порт VLESS в панели хостинга.</p>
+                <p>При изменении настроек Xray ненадолго перезапустится. Если выбрать BBR на VPS без поддержки этого алгоритма, установка завершится ошибкой.</p>
+                <p>При ошибке роутер сохранит прежние настройки. Уже установленный Xray останется на VPS.</p>
+                <details>
+                  <summary>Как проверить ключ SSH и войти без пароля</summary>
+                  <p>Сверьте отпечаток с данными хостинга или получите его через консоль VPS. Для ключа Ed25519 выполните <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>.</p>
+                  <p>Для входа по ключу оставьте пароль SSH пустым. Закрытый ключ должен лежать на UDR в <code>/data/udr-vless/ssh/id_ed25519</code>, открытый — в <code>authorized_keys</code> пользователя VPS.</p>
+                </details>
+                <label>Пароль администратора панели<input id="install-password" type="password" maxlength="256" autocomplete="current-password"></label>
+                <label id="confirm-label"><input type="checkbox" id="confirm"><span>Я сверил отпечатки ключей SSH и разрешаю установку на выбранные VPS.</span></label>
+              </div>
+            </fieldset>
+            <div class="row actions">
+              <span id="result" role="status"></span>
+              <button id="apply" type="submit" disabled>Применить</button>
+            </div>
+          </form>
+          <details class="box tuning" id="display-panel" hidden>
+            <summary>Названия маршрутов и каналов</summary>
+            <p>Подписи видны всем пользователям панели. Не указывайте пароли и ссылки. При замене сервера имя остаётся у роли канала.</p>
+            <form id="display-form" autocomplete="off">
+              <fieldset id="display-fields" disabled>
+                <div class="tuning-grid">
+                  <label>Профиль<select id="display-slot"></select></label>
+                  <label>Текстовый ID<input id="display-alias" maxlength="40" autocapitalize="off" spellcheck="false" placeholder="home"></label>
+                  <label>Подпись маршрута<input id="display-label" maxlength="40"></label>
+                </div>
+                <p class="small">До 40 символов. ID начинается с латинской буквы. Затем можно использовать латинские буквы, цифры, точку, дефис и подчёркивание. Пустое поле возвращает стандартное имя.</p>
+                <div id="display-channels" class="tuning-grid"></div>
+              </fieldset>
+              <div class="row actions">
+                <button id="display-refresh" type="button" class="quiet">Обновить список</button>
+                <button id="display-save" type="submit" disabled>Сохранить подписи</button>
+              </div>
+              <p id="display-result" role="status"></p>
+            </form>
+          </details>
+          <details class="box tuning" id="chain-panel">
+            <summary>Резервные каналы VLESS</summary>
+            <p>Если у вас один сервер, здесь можно добавить первый резерв. После основной пары можно добавить ещё до шести каналов. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
+            <div class="tuning-grid">
+              <label>Профиль<select id="chain-profile"></select></label>
+              <label>Канал<select id="chain-role"></select></label>
+            </div>
+            <ol id="chain-list"></ol>
+            <p id="chain-note"></p>
+            <div class="tuning-grid">
+              <label>Новая ссылка VLESS<input id="chain-link" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" placeholder="vless://"></label>
+              <label>MTU<input id="chain-mtu" type="number" min="1280" max="1500" value="1400"></label>
+              <label>Пароль администратора<input id="chain-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <div class="row actions">
+              <button type="button" class="quiet" id="chain-refresh">Обновить</button>
+              <button type="button" class="quiet" id="chain-up" disabled>Выше</button>
+              <button type="button" class="quiet" id="chain-down" disabled>Ниже</button>
+              <button type="button" class="quiet" id="chain-remove" disabled>Удалить</button>
+              <button type="button" id="chain-replace" disabled>Заменить</button>
+              <button type="button" id="chain-append" disabled>Добавить</button>
+            </div>
+            <p id="chain-result" role="status"></p>
+          </details>
+          <details class="box tuning" id="subscriptions-panel">
+            <summary>Подписки VLESS</summary>
+            <details id="sub-add">
+              <summary>Добавить или заменить подписку</summary>
+              <form id="sub-create" method="post">
+              <div class="tuning-grid">
+                <label>Имя подписки<input id="sub-name" required pattern="[a-z0-9][a-z0-9_\-]{0,23}" maxlength="24"></label>
+                <label>HTTPS URL<input id="sub-url" type="password" autocomplete="off" required maxlength="1024"></label>
+                <label>Загрузка<select id="sub-path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option><option value="direct-first">Напрямую, при ошибке через VLESS</option></select></label>
+              </div>
+              <label><input id="sub-compat" type="checkbox" aria-describedby="sub-compat-note"> Совместимость с подписками v2rayN</label>
+              <p id="sub-compat-note">Разрешить публичные HTTPS-порты и до трёх перенаправлений, отправлять User-Agent v2rayN и брать первые 500 узлов. Без этой опции нужен ответ 200 на порту 443 и не более 512 узлов.</p>
+              <label><input id="sub-recovery" type="checkbox" aria-describedby="sub-recovery-note"> Проверять подписку при отказе канала</label>
+              <p id="sub-recovery-note">Только для каналов с автозаменой и исправным резервом, не чаще раза в час. Если узел исчез, UDR проверит замену на свободном туннеле до сохранения. Активные и общие каналы исключены.</p>
+              <div class="row"><button id="sub-save" type="submit">Загрузить и сохранить</button></div>
+              </form>
+            </details>
+            <label>Сохранённая подписка<select id="sub-source"><option value="">Выберите подписку</option></select></label>
+            <p id="sub-inventory" hidden></p>
+            <div class="row"><button id="sub-list" type="button" class="quiet">Показать списки</button><button id="sub-refresh" type="button" class="quiet" disabled>Обновить подписку</button><button id="sub-remove" type="button" class="quiet" disabled>Удалить подписку</button></div>
+            <div class="tuning-grid">
+              <label>Профиль для применения<select id="sub-profile"><option value="primary">Основной профиль</option></select></label>
+              <label>Страна<select id="sub-country"><option value="">Все страны</option></select></label>
+            </div>
+            <label id="sub-target-label" hidden>Что изменить<select id="sub-target"><option value="pair">Основная пара</option></select></label>
+            <section id="sub-comparison" aria-labelledby="sub-compare-title">
+              <h3 id="sub-compare-title">Сравнение узлов</h3>
+              <p>UDR измерит TCP по WAN выбранного профиля для узлов выбранной подписки и страны. У трёх самых быстрых узлов с шифрованием проверит HTTPS через VLESS. Маршруты не изменятся.</p>
+              <div class="row"><button id="sub-compare" type="button" class="quiet" disabled>Сравнить узлы</button>
+                <button id="sub-more" type="button" class="quiet" hidden>Проверить ещё</button>
+                <button id="sub-cancel" type="button" class="quiet" hidden>Остановить</button>
+                <span id="sub-progress" role="status"></span>
+              </div>
+              <ol id="sub-ranking" hidden></ol>
+            </section>
+            <div class="tuning-grid" id="sub-selection">
+              <label><span id="sub-main-label">Основной сервер</span><select id="sub-main"><option value="">Выберите узел</option></select></label>
+              <label id="sub-backup-label">Резервный сервер<select id="sub-backup"><option value="">Выберите узел</option></select></label>
+            </div>
+            <div class="tuning-grid node-checks">
+              <div><button id="sub-check-main" type="button" class="quiet" disabled>Проверить основной узел</button>
+                <p id="sub-read-main" role="status"></p></div>
+              <div><button id="sub-check-backup" type="button" class="quiet" disabled>Проверить резервный узел</button>
+                <p id="sub-read-backup" role="status"></p></div>
+            </div>
+            <p>Отдельная проверка измеряет TCP по WAN и HTTPS через временный клиент VLESS. Для узла без шифрования доступна только проверка TCP.</p>
+            <label id="sub-single-label"><input type="checkbox" id="sub-single"> Выбрать один сервер без резерва</label>
+            <label><input type="checkbox" id="sub-follow"> Заменять исчезнувшие узлы после проверки HTTPS через VLESS</label>
+            <p>Автозамена действует только для TLS и REALITY. Страна, подписка и тип подключения должны совпадать.</p>
+            <p id="sub-mode"></p>
+            <label id="sub-verify-label"><input type="checkbox" id="sub-verify" checked> Проверить HTTPS через VLESS перед сохранением</label>
+            <div id="sub-assign" hidden>
+              <div id="sub-change" hidden></div>
+              <p id="sub-verify-note">UDR проверит HTTPS через каждый выбранный узел с шифрованием. Если любой из них не пройдёт проверку, профиль останется прежним. При замене активного канала соединения могут прерваться. Изменение серверов отменит ручной выбор и разрешение аварийного WAN.</p>
+              <label>Пароль администратора<input id="sub-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <div id="sub-best-row" hidden>
+              <p id="sub-best-note">Для одного канала можно сразу назначить лучший узел. UDR сравнит TCP, проверит три лучших кандидата через VLESS и повторит проверку победителя перед записью.</p>
+              <button id="sub-best" type="button" class="quiet" aria-describedby="sub-best-note" disabled>Сравнить и назначить лучший по HTTPS</button>
+            </div>
+            <div class="row"><button id="sub-apply" type="button" disabled>Применить к профилю</button><button type="button" class="quiet" id="sub-unfollow" disabled>Отключить автозамену профиля</button><span id="sub-result" role="status"></span></div>
+          </details>
+          <details class="box tuning" id="fleet-panel">
+            <summary>Управляемые VPS</summary>
+            <p>Здесь собраны серверы, настроенные по SSH через мастер UDR-VLESS. Серверы из подписок и ручных ссылок не добавляются автоматически.</p>
+            <fieldset id="fleet-fields" disabled>
+              <div class="tuning-grid">
+                <label>Действие<select id="fleet-action">
+                  <option value="audit">Проверить сервер</option>
+                  <option value="versions">Проверить версии Xray на VPS</option>
+                  <option value="protect-check">Проверить защиту VPS</option>
+                  <option value="rotate">Сменить ключи VLESS и REALITY</option>
+                  <option value="update">Обновить Xray на VPS</option>
+                  <option value="recover">Завершить восстановление</option>
+                  <option value="register">Подключить ранее установленный VPS</option>
+                  <option value="key">Показать или создать открытый ключ SSH</option>
+                  <option value="key-preview">Подготовить установку ключа UDR на VPS</option>
+                  <option value="key-only-check">Проверить режим входа SSH</option>
+                  <option value="route">Изменить маршрут SSH</option>
+                  <option value="rename">Изменить подпись</option>
+                  <option value="forget">Убрать из реестра</option>
+                </select></label>
+                <label id="fleet-id-box">Сервер<select id="fleet-id"></select></label>
+              </div>
+              <p id="fleet-summary" class="small"></p>
+              <label id="fleet-path-box" hidden>Подключение SSH<select id="fleet-path"></select></label>
+              <label id="fleet-version-box" hidden>Версия Xray, пустое поле для последней стабильной<input id="fleet-version" maxlength="12" placeholder="26.11.9" autocomplete="off"></label>
+              <label id="fleet-verify-box" class="check" hidden><input type="checkbox" id="fleet-verify">Проверить также архив и архитектуру без установки. Загрузка до 64 МиБ через VLESS.</label>
+              <p id="fleet-pending" class="small" role="status" hidden></p>
+              <div id="fleet-maintenance" hidden>
+                <p class="dns-note" id="fleet-warning"></p>
+                <label id="fleet-console-box" hidden><input id="fleet-console" type="checkbox"> Я проверил доступ к консоли провайдера без SSH. У всех пользователей VPS есть ключи.</label>
+                <label><input id="fleet-confirm" type="checkbox"> Это мой VPS. Подтверждаю обслуживание и возможный перерыв VLESS.</label>
+              </div>
+              <div id="fleet-register" hidden>
+                <label>Канал с вашего VPS<select id="fleet-channel"></select></label>
+                <details id="fleet-built">
+                  <summary>На VPS уже установлен Xray новее версии комплекта</summary>
+                  <p class="small">Только для повторной регистрации обновлённого сервера. Для обычной установки оставьте поля пустыми. UDR сверит архив выпуска через VLESS и проверит файл на VPS.</p>
+                  <div class="tuning-grid">
+                    <label>Версия на VPS<input id="fleet-built-version" maxlength="12" autocomplete="off"></label>
+                    <label>Архитектура VPS<select id="fleet-built-arch"><option value="">—</option><option>amd64</option><option>arm64</option></select></label>
+                  </div>
+                  <label>SHA-256 архива Xray<input id="fleet-built-sha" maxlength="64" spellcheck="false" autocomplete="off"></label>
+                </details>
+                <div class="tuning-grid">
+                  <label>Пользователь SSH<input id="fleet-user" value="root" autocomplete="off" spellcheck="false" maxlength="32"></label>
+                  <label>Порт SSH<input id="fleet-port" value="22" inputmode="numeric" maxlength="5"></label>
+                </div>
+                <button type="button" class="quiet" id="fleet-scan">Получить отпечаток SSH</button>
+                <p class="small" id="fleet-pin"></p>
+                <label><input id="fleet-trust" type="checkbox" disabled> Я сверил отпечаток с консолью своего VPS</label>
+              </div>
+              <label id="fleet-name-box" hidden>Подпись<input id="fleet-name" maxlength="60" autocomplete="off"></label>
+              <div class="tuning-grid">
+                <label id="fleet-login-box">Пароль SSH, если вход без ключа<input type="password" id="fleet-login" maxlength="1024" autocomplete="new-password"></label>
+                <label>Пароль администратора панели<input type="password" id="fleet-password" autocomplete="current-password"></label>
+              </div>
+              <div class="row actions">
+                <button id="fleet-execute" type="button" disabled>Проверить сервер</button>
+                <button id="fleet-protect" type="button" hidden disabled>Настроить защиту VPS</button>
+                <button id="fleet-reload" type="button" class="quiet">Обновить список</button>
+              </div>
+            </fieldset>
+            <p id="fleet-result" role="status"></p>
+            <p id="fleet-job" role="status"></p>
+          </details>
+          <details class="box tuning" id="history-panel">
+            <summary>Версии настроек VLESS</summary>
+            <p>Хранятся до 15 прошлых версий профиля и отдельно до 15 версий каждого канала. Откат канала вернёт его ссылку и MTU. Автоматическая замена отключится для восстановленных каналов. Правила UniFi, DNS и маршрутизация останутся прежними.</p>
+            <label>Показать историю<select id="history-scope"><option value="">Весь профиль</option></select></label>
+            <label>Профиль и версия<select id="history-list"><option value="">Загрузите список версий</option></select></label>
+            <label id="history-role-label">Что восстановить<select id="history-role"><option value="">Весь профиль</option></select></label>
+            <div class="row actions tuning-actions">
+              <button type="button" class="quiet" id="history-refresh">Обновить список</button>
+              <button type="button" id="history-restore" disabled>Восстановить версию</button>
+            </div>
+            <form id="history-form" method="post">
+              <p>Экспорт содержит секретные ссылки VLESS. Храните файл в защищённом месте.</p>
+              <label>Пароль администратора для экспорта<input id="history-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+              <div class="row actions tuning-actions"><button type="submit" id="history-export" class="quiet" disabled>Скачать JSON</button></div>
+            </form>
+            <p id="history-result" role="status"></p>
+          </details>
+          <form id="tuning" class="box tuning" method="post" hidden>
+            <h2>Параметры туннелей</h2>
+            <p>Изменение MTU перезапускает только соответствующий клиент Xray. Начинайте с неактивного канала. Ручной приоритет сохраняет автоматический резерв и Kill Switch. Для ранее доступного изменённого канала проверим фактический MTU и HTTPS; если подтверждения нет, вернём прежние параметры.</p>
+            <p>Порог ошибок учитывает до 20 последних проб HTTPS за две минуты. Переключение возможно с шестой пробы, когда другой канал устойчиво лучше. Три отказа подряд всегда запускают аварийное переключение.</p>
+            <fieldset id="tuning-fields" class="tuning-grid">
+              <label>MTU основного<input id="mtu_main" type="number" min="1280" max="1500" step="1" required></label>
+              <label>MTU резервного<input id="mtu_backup" type="number" min="1280" max="1500" step="1" required></label>
+              <label>Возврат на приоритетный, с<input id="recover-input" type="number" min="0" max="86400" step="1" required></label>
+              <label>Приоритет канала<select id="preferred-input"><option value="auto">Авто (основной)</option><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+              <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="loss-limit" type="number" min="0" max="100" step="1" required></label>
+              <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="latency-limit" type="number" min="0" max="2000" step="1" required></label>
+              <label>Интервал между сменами по качеству, с<input id="min-dwell" type="number" min="0" max="3600" step="1" value="0" required></label>
+              <label>Порог приёма за цикл, байт<input id="check-rx" type="number" min="0" max="1073741824" step="1" value="0" required></label>
+              <label>Срок пробы HTTPS, с<input id="check-age" type="number" min="10" max="3600" step="1" value="60" required></label>
+              <details class="probe-settings">
+                <summary>Серии TLS и фоновые проверки</summary>
+                <p class="small">В режиме совместимости каждые 30 с проверяются три адреса. Если в трёх сериях подряд не ответили хотя бы два адреса, возможен переход на исправный канал. Удержание по качеству длится 120 с, возврат требует 600 с стабильности. Сбой DoH не меняет маршрут.</p>
+                <div class="row"><button id="checks-compat" class="quiet" type="button">Заполнить для совместимости</button>
+                <button id="checks-classic" class="quiet" type="button">Вернуть исходные пороги</button></div>
+                <div id="network-fields" class="tuning-grid"></div>
+                <p class="small">Нулевой период отключает серии. Значение 0 для первой ступени включает прежнюю проверку по числу отказов. Изменения вступят в силу после сохранения.</p>
+              </details>
+            </fieldset>
+            <p class="small">Приём от 16384 байт позволяет отложить проверку активного канала до указанного срока. Нулевой порог приёма или включённые пороги HTTPS требуют проверки каждый цикл.</p>
+            <div class="row actions tuning-actions"><span id="tuning-result" role="status"></span><button type="button" class="quiet" id="tuning-swap" disabled>Поменять роли</button><button type="submit" id="tuning-apply" disabled>Сохранить параметры</button></div>
+            <div class="tuning-grid">
+              <label>Временный приоритет<select id="primary-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+              <label>Срок<select id="primary-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option><option value="hold">До отказа или отмены</option></select></label>
+            </div>
+            <div class="row actions tuning-actions">
+              <span id="primary-priority-status" role="status"></span>
+              <button type="button" class="quiet" id="primary-priority-clear" disabled>Отменить временный приоритет</button>
+              <button type="button" class="quiet" id="primary-priority-set" disabled>Задать временный приоритет</button>
+              <button type="button" class="quiet" id="primary-priority-restart" disabled>Перезапустить выбранный канал</button>
+              <button type="button" class="quiet" id="primary-priority-pause" disabled>Перезапустить с возможным перерывом…</button>
+            </div>
+          </form>
+        </section>
+        <section id="page-clients" class="page" hidden>
+          <div class="box tuning page-jump">
+            <h2>Устройства LAN</h2>
+            <button id="client-routes" type="button" class="quiet">Имена и правила по MAC</button>
+          </div>
+          <details class="box tuning" id="active-clients-panel">
+            <summary>Клиенты в туннелях</summary>
+            <p>Разовый снимок по таблице соединений UDR. Показаны установленные соединения TCP и двусторонние потоки UDP по IPv4. Сохранение статистики по MAC включать не нужно.</p>
+            <div class="row actions">
+              <p id="active-clients-status" role="status"></p>
+              <button id="active-clients-refresh" type="button" class="quiet">Обновить список</button>
+            </div>
+            <div id="active-clients-list"></div>
+            <p class="small">Соединение может оставаться открытым без передачи данных. Клиенты без записи в таблице соседей, IPv6 и прямой трафик сюда не входят.</p>
+          </details>
+          <details class="box tuning" id="traffic-panel">
+              <summary>Трафик устройств через VLESS</summary>
+              <p>Учёт выключен по умолчанию. При включении сохраняются объёмы IPv4 по MAC-адресам за 30 дней. Границы суток по UTC. Адреса посещённых сайтов в отчёт не попадают.</p>
+              <div class="row actions">
+                <label>Период<select id="traffic-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
+                <button type="button" class="quiet" id="traffic-refresh">Обновить</button>
+                <button type="button" id="traffic-toggle" disabled>Включить учёт</button>
+              </div>
+              <p id="traffic-status" role="status"></p>
+              <div class="traffic-wrap"><table id="traffic-table"><thead><tr><th>Устройство</th><th>Принято</th><th>Передано</th></tr></thead><tbody id="traffic-rows"></tbody></table></div>
+            </details>
+        </section>
+        <section id="page-routing" class="page" hidden>
+          <div class="box tuning page-jump" id="vpn-jump" hidden>
+            <strong>VPN · Site-to-Site</strong>
+            <button type="button" class="quiet" id="open-vpn-exits">Выбрать выход для VPN</button>
+          </div>
+          <details class="box tuning" id="profiles-panel" hidden>
+            <summary>Дополнительные профили UniFi PBR</summary>
+            <p>Для нового профиля сначала создайте отдельный VPN Client и правило PBR в UniFi. Для существующего профиля пустые поля ссылок сохраняют текущие серверы.</p>
+            <form id="profiles-form" method="post" autocomplete="off">
+              <fieldset id="profile-fields" class="tuning-grid" disabled>
+                <label>Профиль<select id="profile-id" required></select></label>
+                <label>UniFi VPN Client<select id="profile-rail" required></select></label>
+                <label id="profile-share-label"><input id="profile-share" type="checkbox"> Использовать каналы основного профиля</label>
+                <div id="profile-shared" hidden>
+                  <p class="small">Выберите каналы по порядку. Ссылки и процессы Xray общие. Переключение и возврат у каждого профиля независимы.</p>
+                  <div id="profile-shared-order"></div>
+                  <button type="button" class="quiet" id="profile-shared-add">Добавить канал</button>
+                  <label><input id="profile-only" type="checkbox"> Выделить выбранные резервы только дополнительным маршрутам</label>
+                  <p>Основной канал всегда остаётся у владельца. Ограничение действует и при остановке этого профиля. При изменении списка выделенных резервов сбрасываются ручной приоритет и разрешение аварийного WAN основного профиля.</p>
+                </div>
+                <label id="profile-single-label"><input id="profile-single" type="checkbox"> Один канал без резерва</label>
+                <label id="profile-same-ip-label"><input id="profile-same-ip" type="checkbox"> Два порта одного IPv4. При отказе сервера оба канала станут недоступны.</label>
+                <label>Основная ссылка VLESS<input id="profile-main" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
+                <label>Резервная ссылка VLESS<input id="profile-backup" type="password" maxlength="8192" autocomplete="off" spellcheck="false"></label>
+                <label>Порог задержки HTTPS, мс (0 — выкл.)<input id="profile-latency" type="number" min="0" max="2000" step="1" value="0" required></label>
+                <label>Неудачные пробы HTTPS, % (0 — выкл.)<input id="profile-loss" type="number" min="0" max="100" step="1" value="0" required></label>
+                <label>Возврат на приоритетный, с<input id="profile-recover" type="number" min="0" max="86400" step="1" value="60" required></label>
+                <label>Интервал между сменами по качеству, с<input id="profile-min-dwell" type="number" min="0" max="3600" step="1" value="0" required></label>
+                <label>Порог приёма за цикл, байт<input id="profile-check-rx" type="number" min="0" max="1073741824" step="1" value="0" required></label>
+                <label>Срок пробы HTTPS, с<input id="profile-check-age" type="number" min="10" max="3600" step="1" value="60" required></label>
+              <details class="probe-settings">
+                <summary>Серии TLS и фоновые проверки</summary>
+                <p class="small">В режиме совместимости каждые 30 с проверяются три адреса. Если в трёх сериях подряд не ответили хотя бы два адреса, возможен переход на исправный канал. Удержание по качеству длится 120 с, возврат требует 600 с стабильности. Сбой DoH не меняет маршрут.</p>
+                <div class="row"><button id="profile-checks-compat" class="quiet" type="button">Заполнить для совместимости</button>
+                <button id="profile-checks-classic" class="quiet" type="button">Вернуть исходные пороги</button></div>
+                <div id="profile-network-fields" class="tuning-grid"></div>
+                <p class="small">Нулевой период отключает серии. Значение 0 для первой ступени включает прежнюю проверку по числу отказов. Изменения вступят в силу после сохранения.</p>
+              </details>
+              </fieldset>
+              <p class="small">Приём от 16384 байт позволяет отложить проверку активного канала до указанного срока. Нулевой порог приёма или включённые пороги HTTPS требуют проверки каждый цикл.</p>
+              <p id="profile-status"></p>
+              <p id="profile-samples"></p>
+              <details id="profile-switches" class="tuning" hidden>
+                <summary>Последние переключения (до 50, за текущий запуск)</summary>
+                <pre id="profile-switch-history"></pre>
+              </details>
+              <div class="row actions tuning-actions">
+                <button type="button" class="quiet" id="profile-refresh">Обновить список</button>
+                <button type="button" class="quiet" id="profile-quality" disabled>Сохранить пороги</button>
+                <button type="button" class="quiet" id="profile-swap" disabled>Поменять роли</button>
+                <button type="button" class="quiet" id="profile-disable" disabled>Отключить</button>
+                <button type="button" class="quiet" id="profile-remove" disabled>Удалить</button>
+                <button type="submit" id="profile-save" disabled>Сохранить профиль</button>
+              </div>
+              <div class="tuning-grid">
+                <label>Временный приоритет<select id="profile-priority-role" disabled><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+                <label>Срок<select id="profile-priority-seconds" disabled><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="900">15 мин</option><option value="3600">60 мин</option><option value="hold">До отказа или отмены</option></select></label>
+              </div>
+              <div class="row actions tuning-actions">
+                <span id="profile-priority-status" role="status"></span>
+                <button type="button" class="quiet" id="profile-priority-clear" disabled>Отменить временный приоритет</button>
+                <button type="button" class="quiet" id="profile-priority-set" disabled>Задать временный приоритет</button>
+                <button type="button" class="quiet" id="profile-priority-restart" disabled>Перезапустить выбранный канал</button>
+                <button type="button" class="quiet" id="profile-priority-pause" disabled>Перезапустить с возможным перерывом…</button>
+              </div>
+              <p id="profile-result" role="status"></p>
+            </form>
+          </details>
+          <details class="box tuning" id="ipv6-panel">
+            <summary>IPv6 через VLESS и проверка маршрутов</summary>
+            <p>По умолчанию профиль блокирует IPv6 с меткой UniFi. Режим VLESS откроет его только после проверки HTTPS через активный туннель. Для адресов без метки продолжает действовать политика UniFi.</p>
+            <div class="tuning-grid">
+              <label>Профиль<select id="ipv6-profile"></select></label>
+              <label>Пароль администратора<input id="ipv6-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <p id="ipv6-state"></p>
+            <p id="ipv6-path"></p>
+            <p id="ipv6-warning" role="status"></p>
+            <div class="row actions">
+              <button type="button" class="quiet" id="ipv6-refresh">Сверить маршруты</button>
+              <button type="button" id="ipv6-route" disabled>Через VLESS</button>
+              <button type="button" class="quiet" id="ipv6-block" disabled>Блокировать</button>
+            </div>
+            <p id="ipv6-result" role="status"></p>
+          </details>
+          <details class="box tuning" id="wan-panel">
+            <summary>Защита трафика и аварийный WAN</summary>
+            <p>По умолчанию профиль блокирует трафик при отказе всех каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>
+            <div class="tuning-grid">
+              <label>Профиль<select id="wan-profile"></select></label>
+              <label>Пароль администратора<input id="wan-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <p id="wan-view"></p>
+            <label id="wan-warning"><input type="checkbox" id="wan-ack">Разрешаю прямой выход без VLESS при отказе всех каналов этого профиля</label>
+            <div class="row actions">
+              <button type="button" class="quiet" id="wan-refresh">Обновить состояние</button>
+              <button type="button" class="quiet" id="wan-enable" disabled>Разрешить аварийный WAN</button>
+              <button type="button" id="wan-disable" disabled>Запретить аварийный WAN</button>
+            </div>
+            <div id="guard-settings" hidden>
+              <h3>Прямой выход при работающем VLESS</h3>
+              <p>Если правило UniFi уже направляет трафик профиля в WAN, сайты могут увидеть ваш адрес провайдера. Дополнительный маршрут не создаётся. При остановке контроллера исключение закроется за 30 секунд.</p>
+              <p id="guard-status" role="status"></p>
+              <p id="guard-suggestion" hidden></p>
+              <button type="button" class="quiet" id="guard-draft" hidden>Подставить вариант защиты из файла</button>
+              <label>Защита профиля<select id="guard-mode">
+                <option value="strict">Блокировать прямой выход</option>
+                <option value="ipv4">Передать UniFi только IPv4</option>
+                <option value="ipv6">Передать UniFi только IPv6</option>
+                <option value="both">Передать UniFi IPv4 и IPv6</option>
+              </select></label>
+              <p id="guard-conflict" hidden>IPv6 идёт через VLESS. Чтобы передать его правилам UniFi, сначала выключите этот маршрут.</p>
+              <label id="guard-warning" hidden><input type="checkbox" id="guard-ack">Разрешаю прямой выход через WAN для выбранных версий IP</label>
+              <div class="row actions"><button type="button" id="guard-apply" disabled>Изменить защиту профиля</button></div>
+            </div>
+            <p id="wan-result" role="status"></p>
+          </details>
+          <form id="routing-config" class="box tuning" method="post" hidden>
+            <h2>Маршрутизация · списки, GeoIP и исключения</h2>
+            <p>Работает поверх выделенного PBR UniFi. Для режимов по странам/спискам задайте в UniFi правило на весь интернет для нужных клиентов. Пока выбранный набор не загружен или правила UniFi не распознаны, весь выбранный PBR идёт через VLESS.</p>
+            <fieldset id="routing-fields">
+              <div class="tuning-grid">
+                <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
+                <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+              </div>
+              <label>Исходящие соединения самого роутера<select id="rt-router_pbr"><option value="off">Только действующие правила DNS и облака</option><option value="primary">Явные назначения основного профиля</option><option value="all">Явные назначения всех активных профилей</option></select></label>
+              <p>Правило UniFi «Весь интернет» не применяется к самому роутеру. Если назначения пересекаются, первым выбирается основной профиль, затем дополнительные по номеру. Аварийный WAN не используется.</p>
+              <div class="row actions">
+                <button type="button" class="quiet" id="rt-router-preview">Проверить назначения UniFi</button>
+                <button type="button" class="quiet" id="rt-router-connections">Старые соединения UDR</button>
+                <span id="rt-router-report" role="status"></span>
+              </div>
+              <label>Как учитывать назначения PBR UniFi<select id="rt-native_scope"><option value="auto">Автоматически — сохранять явные назначения UniFi</option><option value="full">Подтверждаю: выделенный PBR на весь интернет</option></select></label>
+              <p class="dns-note">Ручное подтверждение используйте только если назначение выделенного маршрута в UniFi — Internet / All Traffic, а не отдельные сайты или IP. Тогда GeoIP и списки определяют назначения самостоятельно, даже при неизвестном формате цепочек UniFi. Другие профили, failover и защита VPN-трафика сохраняются.</p>
+              <section id="exit-editor" aria-labelledby="exit-heading">
+                <h3 id="exit-heading">Выход для доменов, стран, списков и VPN</h3>
+                <p class="dns-note" id="exit-intro">Выберите одно или несколько назначений. Их выход имеет приоритет над общим режимом.</p>
+                <div class="exit-tabs" role="group" aria-label="Вид назначения">
+                  <button type="button" class="quiet" data-kind="domain" aria-pressed="true">Домены</button>
+                  <button type="button" class="quiet" data-kind="country" aria-pressed="false">Страны</button>
+                  <button type="button" class="quiet" data-kind="list" aria-pressed="false">Списки IP</button>
+                  <button type="button" class="quiet" data-kind="vpn" aria-pressed="false">VPN · Site-to-Site</button>
+                </div>
+                <div id="exit-vpn" hidden>
+                  <div class="exit-picker-bar">
+                    <label>Входящий VPN<select id="exit-ingress"><option value="">Все туннели</option></select></label>
+                    <button id="exit-scan" type="button" class="quiet">Найти VPN-подсети</button>
+                  </div>
+                  <div class="exit-picker-bar">
+                    <span class="dns-note" id="exit-scan-status" role="status"></span>
+                    <button id="exit-manual" type="button" class="quiet" aria-controls="exit-add" hidden>Ввести IPv4 вручную</button>
+                  </div>
+                  <p class="dns-note">Выберите подсети и выход в интернет. Трафик между площадками остаётся в VPN.</p>
+                  <details id="exit-vpn-help">
+                    <summary>Как подключить удалённую сеть</summary>
+                    <p class="dns-note">Удалённый шлюз должен направлять интернет клиентов к этому UDR. Нужен маршрут к подсети через VPN в таблице main. Для одного клиента укажите IPv4 или /32.</p>
+                    <p class="dns-note">При ручном вводе выберите входящий VPN или добавьте его имя после @. Без привязки UDR определяет интерфейс по маршруту.</p>
+                    <p class="dns-note">Правила действуют для IPv4. На выбранном VPN-интерфейсе внешний IPv6 блокируется для всех клиентов.</p>
+                  </details>
+                </div>
+                <div id="exit-add">
+                  <label><span id="exit-add-label">Добавить домены</span>
+                    <textarea id="exit-values" rows="2" maxlength="8192" placeholder="example.org&#10;example.net"></textarea>
+                  </label>
+                  <button type="button" id="exit-add-button" class="quiet">Добавить к выбору</button>
+                </div>
+                <div class="exit-picker-bar">
+                  <input id="exit-search" type="search" aria-label="Поиск назначения" placeholder="Поиск назначения">
+                  <button type="button" class="quiet" id="exit-select">Выбрать все</button>
+                  <button type="button" class="quiet" id="exit-clear">Снять выбор</button>
+                </div>
+                <div id="exit-items" class="country-picker" role="group" aria-label="Назначения"></div>
+                <div class="exit-picker-bar">
+                  <span id="exit-count" class="dns-note" role="status"></span>
+                  <button type="button" class="quiet" id="exit-import-country" hidden>Из общего выбора стран</button>
+                  <button type="button" class="quiet" id="exit-import-direct">Из белого списка</button>
+                  <button type="button" class="quiet" id="exit-import-tunnel">Из чёрного списка</button>
+                </div>
+                <label>Выход<select id="exit-target"></select></label>
+                <p id="exit-hint" class="dns-note"></p>
+                <div class="exit-buttons">
+                  <button type="button" id="exit-assign">Назначить профиль</button>
+                  <button type="button" id="exit-wan" class="quiet">Без профиля · WAN</button>
+                  <button type="button" id="exit-unset" class="quiet">По общим правилам</button>
+                </div>
+                <p id="exit-result" role="status"></p>
+                <div class="exit-save" hidden id="exit-save-row">
+                  <span>Изменения вступят в силу после сохранения маршрутизации.
+                    <span id="exit-vpn-warning" hidden>Правила действуют для IPv4. На выбранном VPN-интерфейсе внешний IPv6 блокируется для всех клиентов.</span>
+                  </span>
+                  <button type="button" id="exit-save">Сохранить маршрутизацию</button>
+                </div>
+                <h4 id="exit-vpn-rules" hidden>Все назначения VPN</h4>
+                <div id="exit-routes"></div>
+              </section>
+              <div id="rt-countries-wrap" hidden>
+                <label>Поиск страны<input id="rt-country-search" type="search" placeholder="Китай, Hong Kong, CN"></label>
+                <div id="rt-countries" class="country-picker" role="group" aria-label="Страны"></div>
+                <p id="rt-country-summary" class="dns-note"></p>
+                <button type="button" class="quiet exit-shortcut" id="rt-country-exit" hidden>Назначить выход выбранным странам</button>
+                <div id="cn-bases" hidden>
+                  <strong>Китай · базы маршрутизации</strong>
+                  <div class="routing-pair">
+                    <label><input id="rt-geoip_cn" type="checkbox" checked> GeoIP CN · сети IPv4
+                      <small id="cn-ip-info"></small></label>
+                    <label><input id="rt-geourl_cn" type="checkbox"> Geo URL CN · домены
+                      <small id="cn-url-info"></small></label>
+                  </div>
+                  <p class="dns-note" id="cn-help"></p>
+                  <p class="dns-note">После сохранения выбранные базы загружаются и обновляются раз в сутки. Для ручной загрузки нажмите «Обновить списки».</p>
+                </div>
+              </div>
+              <div id="rt-urls-wrap" hidden>
+                <label>HTTPS URL списков (IPv4/CIDR по строке)<textarea id="rt-list_urls" rows="3" maxlength="8192"></textarea></label>
+                <button type="button" class="quiet exit-shortcut" id="rt-list-exit" hidden>Назначить выход спискам</button>
+              </div>
+              <div class="routing-pair">
+                <div>
+                  <label>Белый список · домены напрямую<textarea id="rt-direct_domains" rows="5" maxlength="8192" placeholder="baidu.com&#10;qq.com&#10;taobao.com"></textarea></label>
+                  <button type="button" class="quiet exit-shortcut" id="rt-direct-exit" hidden>Назначить выход доменам белого списка</button>
+                </div>
+                <div>
+                  <label>Чёрный список · домены через VLESS<textarea id="rt-tunnel_domains" rows="5" maxlength="8192" placeholder="google.com&#10;youtube.com&#10;github.com"></textarea></label>
+                  <button type="button" class="quiet exit-shortcut" id="rt-tunnel-exit" hidden>Назначить выход доменам чёрного списка</button>
+                </div>
+                <label>IP / CIDR напрямую<textarea id="rt-direct_subnets" rows="4" maxlength="8192"></textarea></label>
+                <label>IP / CIDR через VLESS<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
+              </div>
+              <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет. Политика по IPv4 не распространяется на IPv6. Выберите режим IPv6 отдельно в профиле.</p>
+              <label>IPv4 / CIDR для принудительного VLESS по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
+              <details id="client-policy">
+                <summary>Маршруты устройств (MAC)</summary>
+                <p class="dns-note">Ручные правила выше списков и GeoIP, но не перезаписывают метки других VPN-профилей UniFi. LAN остаётся доступной.</p>
+                <div id="lan-picker">
+                  <div class="tuning-grid">
+                    <label>Поиск по имени, IP и MAC<input type="search" id="rt-device-search" autocomplete="off"></label>
+                    <label>Маршрут для выбранных<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option><option value="auto">Общая политика</option></select></label>
+                  </div>
+                  <div class="row actions">
+                    <button id="rt-discover" type="button" class="quiet">Найти устройства</button>
+                    <button id="rt-select-devices" type="button" class="quiet" disabled>Выбрать найденные</button>
+                    <button id="rt-add-device" type="button" class="quiet" disabled>Добавить в правила</button>
+                  </div>
+                  <p class="small" id="rt-device-count" role="status"></p>
+                  <div id="rt-device" class="country-picker" role="group" aria-label="Устройства LAN" hidden></div>
+                  <p class="small">Правила вступят в силу после сохранения политики. Локальная подпись сохраняется сразу и влияет только на отображение имени.</p>
+                  <div id="device-editor" hidden>
+                    <label>Подпись выбранного устройства <span id="label-mac"></span><input id="label-value" maxlength="80" autocomplete="off"></label>
+                    <div class="row actions">
+                      <button type="button" class="quiet" id="label-save">Сохранить подпись</button>
+                      <button type="button" class="quiet" id="label-clear">Снять подпись</button>
+                    </div>
+                  </div>
+                  <p class="small" role="status" id="label-result"></p>
+                  <details id="controller-panel">
+                    <summary>Имена из UniFi Network</summary>
+                    <p class="small">По умолчанию используются имена DHCP и DNS. Для подписей контроллера нужен ключ с доступом на чтение списка клиентов. Ключ хранится на этом UDR. Запросы отправляются только на локальный API.</p>
+                    <p class="small" role="status" id="controller-status"></p>
+                    <div class="tuning-grid">
+                      <label>Ключ API UniFi<input type="password" maxlength="512" id="controller-key" autocomplete="new-password"></label>
+                      <label>UUID площадки, если их несколько<input maxlength="36" id="controller-site" spellcheck="false" autocomplete="off"></label>
+                      <label>Пароль панели<input type="password" id="controller-password" autocomplete="current-password"></label>
+                    </div>
+                    <div class="row actions">
+                      <button type="button" class="quiet" id="controller-enable">Проверить и сохранить</button>
+                      <button type="button" class="quiet" id="controller-refresh" disabled>Обновить имена</button>
+                      <button type="button" class="quiet" id="controller-off" disabled>Отключить и забыть ключ</button>
+                    </div>
+                  </details>
+                </div>
+                <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
+              </details>
+              <details>
+                <summary>Общий режим для VPN-подсетей</summary>
+                <p class="dns-note">Здесь настраивается общий режим. Для отдельного выхода выберите подсеть в разделе «VPN · Site-to-Site».</p>
+                <button type="button" class="quiet" id="rt-vpn-exit">Выбрать выход для VPN</button>
+                <div class="routing-pair">
+                  <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="10.8.0.0/24@wgsrv0"></textarea></label>
+                  <label>Найденная подсеть<select id="rt-vpn-subnet"><option value="">Выберите подсеть</option></select></label>
+                  <div class="row"><button id="rt-find-vpn" type="button" class="quiet">Найти VPN-подсети</button><button id="rt-add-vpn" type="button" class="quiet" disabled>Добавить</button></div>
+                  <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через VLESS</option><option value="policy">По спискам и исключениям</option></select></label>
+                </div>
+                <p class="dns-note">Поиск добавляет подсеть с привязкой к интерфейсу, например 10.8.0.0/24@wgsrv0. Без @ интерфейс выбирается по таблице main. Пока маршрут не подтверждён, выход через выбранный VPN закрыт.</p>
+              </details>
+            </fieldset>
+            <div class="row actions tuning-actions">
+              <span id="rt-result" role="status"></span>
+              <button id="rt-reload" class="quiet" type="button" hidden>Перечитать</button>
+              <button id="rt-refresh" class="quiet" type="button">Обновить списки</button>
+              <button id="rt-apply" type="submit" disabled>Сохранить</button>
+            </div>
+            <div id="rt-status" class="dns-note" role="status"></div>
+            <details id="domain-policy">
+              <summary>Проверить маршрут домена</summary>
+              <div class="tuning-grid">
+                <label>Домен<input id="rt-check-domain" placeholder="youtube.com"></label>
+                <label>MAC (необязательно)<input id="rt-check-mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
+                <label>IPv4 клиента (необязательно)<input id="rt-check-source"></label>
+              </div>
+              <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
+              <button id="rt-compare" type="button" class="quiet" disabled>Сравнить HTTPS через VLESS и WAN</button>
+              <p class="dns-note">Сравнение открывает главную страницу с роутера по двум путям. Сайт увидит адрес прямого выхода. MAC и IPv4 клиента нужны только для прогноза маршрута.</p>
+              <pre id="rt-check-result" role="status"></pre>
+            </details>
+            <p class="dns-note">Прямые исключения могут работать при отказе всех туннелей. Если аварийный WAN не разрешён явно, остальной трафик останется заблокированным. DNS через VLESS при отказе всех серверов недоступен. Для отключения модуля выполните <code>udr-vless routing --off</code>.</p>
+          </form>
+        </section>
+        <section id="page-dns" class="page" hidden>
+          <form id="dns-config" class="box tuning" method="post" hidden>
+            <h2>DNS · маршрутизация</h2>
+            <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе всех каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
+            <fieldset id="dns-fields">
+              <div class="tuning-grid">
+                <label>Протокол<select id="dns-mode"><option value="doh">DNS-over-HTTPS (443)</option><option value="dot">DNS-over-TLS (853)</option><option value="udp">DNS UDP / TCP (53)</option></select></label>
+                <label>Основной IPv4<input id="dns-primary" required maxlength="15"></label>
+                <label>TLS-имя основного<input id="dns-primary_host" required maxlength="253"></label>
+                <label>Резервный IPv4<input id="dns-secondary" required maxlength="15"></label>
+                <label>TLS-имя резервного<input id="dns-secondary_host" required maxlength="253"></label>
+              </div>
+              <div class="dns-switches">
+                <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53)</span></label>
+                <label>Цель перехвата<select id="dns-intercept_target"><option value="proxy">DNS-прокси UDR-VLESS</option><option value="router">DNS роутера (dnsmasq, как в оригинале)</option></select></label>
+                <label>IPv4 / CIDR клиентов, по одному на строку<textarea id="dns-clients" rows="3" maxlength="4096" placeholder="192.168.84.50&#10;192.168.85.0/24"></textarea></label>
+                <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Режим DNS-прокси обходит фильтр DNS UniFi. Режим dnsmasq сохраняет его и использует DNS роутера: для VLESS включите следующий переключатель.</p>
+                <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через VLESS (TCP/UDP 53)</span></label>
+                <p class="dns-note">Влияет и на внешние запросы dnsmasq всех клиентов. IPv6 DNS к внешним серверам блокируется. Для DNS Shield отключите его в UniFi или укажите известные IPv4 его серверов ниже. Нельзя автоматически распознать весь DoH.</p>
+                <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>
+                <label class="dns-toggle"><input type="checkbox" id="dns-block_dot"><span>Блокировать сторонние DoT/DoQ устройств (TCP/UDP 853)</span></label>
+                <p class="dns-note">DoH на порту 443 этим не блокируется. При пустом списке клиентов дополнительно блокируется внешний IPv6 DNS/DoT на LAN; для заданных IPv4-сетей IPv6 проверьте отдельно.</p>
+                <label class="dns-toggle"><input type="checkbox" id="dns-mac_exempt"><span>Не перехватывать DNS на порту 53 для устройств с правилом MAC</span></label>
+                <p class="dns-note">Действует для VPN и прямого выхода. Блокировка DoT и маршрут самого устройства сохраняются.</p>
+                <label class="dns-toggle"><input type="checkbox" id="dns-cloud"><span>Отдельный DNS и маршрутизация HTTPS облака UniFi</span></label>
+                <div class="tuning-grid">
+                  <label>Домены облака<textarea id="dns-cloud_domains" rows="2" maxlength="4096"></textarea></label>
+                  <label>IPv4 DNS облака<input id="dns-cloud_ip" required maxlength="15"></label>
+                  <label>TLS-имя DNS облака<input id="dns-cloud_host" required maxlength="253"></label>
+                </div>
+                <p class="dns-note">Нужен ipset. Если общий DNS роутера выключен, отдельное правило dnsmasq направит в VLESS только выбранные домены после перезапуска dnsmasq. Маршрутизируются только IPv4 HTTPS/QUIC назначения, полученные из ответов DNS облака, до истечения TTL; общий IP CDN может обслуживать другие сайты. Кэшированные до включения адреса, IPv6 и другие порты не охватываются.</p>
+              </div>
+            </fieldset>
+            <div class="row actions tuning-actions">
+              <span id="dns-result" role="status"></span>
+              <button id="dns-reload" class="quiet" type="button" hidden>Перечитать</button>
+              <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
+            </div>
+            <div id="dns-status" class="dns-note" role="status"></div>
+            <div id="doh-test" hidden>
+              <div class="row">
+                <button id="doh-run" class="quiet" type="button" disabled>Проверить DoH</button>
+                <span id="doh-message" role="status"></span>
+              </div>
+              <p class="dns-note">UDR отправит три серии параллельных DNS-запросов к translate.google.com через активный VLESS и основной DoH-сервер. A, AAAA и HTTPS — типы DNS-записей. Время серии равно самому долгому запросу. Замер использует отдельные соединения.</p>
+              <div id="doh-rounds"></div>
+            </div>
+            <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
+          </form>
+        </section>
+        <section id="page-tools" class="page" hidden>
+          <form id="tools" class="box tuning" method="post" hidden>
+            <h2>Диагностика и тестирование</h2>
+            <fieldset id="tools-fields" class="tuning-grid">
+              <label id="tool-role-label">Канал<select id="tool-role"><option value="main">Основной</option><option value="backup">Резервный</option></select></label>
+              <label>Инструмент<select id="tool-kind"><option value="diagnose">HTTPS / UDP DNS / DoH / IPv4 / MTU</option><option value="quick">Быстрая диагностика</option><option value="selftest">Полная самопроверка</option><option value="audit">Аудит установки</option><option value="guard-check">Проверить Kill Switch</option><option value="self-check">Проверить трафик роутера</option><option value="subnets-check">Проверить VPN-подсети</option><option value="switch-check">Тест переключения</option><option value="ping">Задержка HTTPS</option><option value="path-ping">Проверить узел</option><option value="path-trace">Трассировка до узла</option><option value="path-ip">Сравнить внешние IPv4</option><option value="path-speed">Сравнить скорость выходов</option><option value="translate">Google Переводчик</option><option value="bulk">Полная загрузка по всем профилям</option><option value="trace">TCP-трассировка до VPS</option><option value="speed">Speedtest: загрузка и отдача</option><option value="mtu">Экспериментальный подбор MTU</option></select></label>
+              <label id="tool-profile-label">Профиль<select id="tool-profile"><option value="primary">Основной профиль</option></select></label>
+              <label id="tool-target-row" hidden>Домен или публичный IPv4<input id="tool-target" type="text" maxlength="254" value="1.1.1.1" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+              <label id="tool-method-row" hidden>Метод<select id="tool-method"><option value="auto">Авто</option><option value="tcp">TCP 443</option><option value="icmp">ICMP</option></select></label>
+              <label id="tool-tries-row" hidden>Число проб<input id="tool-tries" type="number" min="1" max="10" value="3"></label>
+              <label id="tool-hops-row" hidden>Число переходов<input id="tool-hops" type="number" min="1" max="30" value="16"></label>
+              <label id="tool-wan-row" class="check" hidden><input type="checkbox" id="tool-wan">Добавить прямой выход WAN</label>
+              <label class="speed-field" hidden>Соединений<select id="tool-streams"><option>2</option><option selected>4</option><option>8</option></select></label>
+              <label class="speed-field" hidden>Объём каждого download, МиБ<select id="tool-mib"><option>4</option><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
+              <label class="speed-field" hidden>Алгоритм (проверен вами на VPS)<select id="tool-mode"><option value="">Не сравнивать</option><option value="bbr">BBR</option><option value="cubic">Cubic</option></select></label>
+            </fieldset>
+            <p id="tool-hint"></p>
+            <button id="tool-start" type="submit" disabled>Запустить</button>
+            <pre id="tool-result" role="status"></pre>
+          </form>
+          <section class="box tuning" id="switch-preview" hidden>
+            <h2>Проверка с переключением</h2>
+            <p id="switch-route"></p>
+            <p>Трафик перейдёт на резерв. Открытые соединения могут прерваться. Возврат зависит от состояния каналов и настроек профиля. Подтверждение действует две минуты.</p>
+            <label>Пароль администратора<input type="password" id="switch-password" autocomplete="current-password"></label>
+            <button type="button" class="danger" id="switch-apply" disabled>Перевести трафик на резерв</button>
+          </section>
+          <details class="box tuning" id="support-panel">
+            <summary>Диагностика для поддержки</summary>
+            <p>Проверка служб, маршрутов и каналов. В отчёте нет адресов, имён устройств, ключей и текстов журналов. Файл остаётся у вас.</p>
+            <div class="row actions">
+              <button type="button" id="support-run">Собрать отчёт</button>
+              <button type="button" class="quiet" id="support-download" disabled>Скачать отчёт JSON</button>
+            </div>
+            <p id="support-status" role="status"></p>
+            <div id="support-results"></div>
+            <details id="support-preview" hidden>
+              <summary>Просмотреть JSON перед отправкой</summary>
+              <pre id="support-json"></pre>
+            </details>
+          </details>
+          <div class="box tuning page-jump" id="domain-jump">
+            <h2>Проверка домена</h2>
+            <button id="domain-routes" type="button" class="quiet">Открыть проверку маршрута</button>
+          </div>
+        </section>
+        <section id="page-router" class="page" hidden>
+          <details class="box tuning" id="report-panel">
+              <summary>Состояние роутера и отчёты</summary>
+              <div class="row actions">
+                <label>Период отчёта<select id="report-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
+                <button type="button" class="quiet" id="report-refresh">Обновить</button>
+                <button type="button" class="quiet" id="drift-check">Сверить службы и UniFi</button>
+              </div>
+              <p id="drift-status" role="status"></p>
+              <section id="boot-advice" aria-labelledby="boot-title" hidden>
+                <h3 id="boot-title">Восстановление после обновления UniFi</h3>
+                <p id="boot-readiness"></p>
+                <p>Если службы исчезли, выполните по SSH от root, когда сеть загрузится.</p>
+                <div class="row">
+                  <code id="boot-command" tabindex="0">/data/udr-vless/udr-vless boot recover</code>
+                  <button type="button" class="quiet" id="boot-copy">Копировать команду</button>
+                  <span id="boot-copy-status" role="status"></span>
+                </div>
+              </section>
+              <section id="services-view" hidden>
+                <h3>Службы UDR-VLESS</h3>
+                <ul id="service-list"></ul>
+                <p id="service-result" role="status"></p>
+                <div id="service-actions" hidden>
+                  <div class="tuning-grid">
+                    <label>Действие<select id="service-action"></select></label>
+                    <label>Пароль администратора<input id="service-password" type="password" autocomplete="current-password" disabled></label>
+                  </div>
+                  <p id="service-note"></p>
+                  <button type="button" class="quiet" id="service-apply" disabled>Подтвердить действие</button>
+                </div>
+              </section>
+              <p id="report-status" role="status"></p>
+              <div id="report-warning" role="status"></div>
+              <div class="traffic-wrap">
+                <table id="report-table">
+                  <thead><tr><th>Профиль</th><th>Доступность</th><th>Основной</th><th>Резерв</th><th>Доп. резервы</th><th>WAN</th><th>Блок</th><th>Нет данных</th><th>Смен</th><th>RX</th><th>TX</th></tr></thead>
+                  <tbody id="report-rows"></tbody>
+                </table>
+              </div>
+              <p class="small">Один отсчёт в минуту. Доступность VLESS рассчитана по отсчётам с известным маршрутом. Время через WAN считается простоем VLESS. Короткие переключения видны в журнале. Сутки по UTC.</p>
+              <h3>Последние 24 часа</h3>
+              <p class="small">Выберите показатель, чтобы открыть его график. Кольца показывают последний замер.</p>
+              <div id="host-meters"></div>
+              <div class="row actions">
+                <div id="host-legend" class="chart-key"></div>
+                <button id="host-reset" type="button" class="quiet">CPU и память вместе</button>
+              </div>
+              <svg id="host-chart" viewBox="0 0 640 120" preserveAspectRatio="none" class="traffic-chart" role="img" aria-label="Загрузка процессора и памяти по часам" aria-describedby="report-reading">
+                <path class="axis" d="M1 0 V118 H639 M1 60 H639"/>
+                <path class="rx-line" id="report-cpu"/><path class="tx-line" id="report-memory"/>
+                <path class="axis" id="report-marker"/>
+              </svg>
+              <div id="host-axis" class="small"></div>
+              <label>Час на графике<input id="report-hour" type="range" min="0" max="23" value="23"></label>
+              <p id="report-reading" aria-live="polite"></p>
+              <p id="report-checks"></p>
+              <details id="reconnect-panel">
+                <summary>Старые исходящие соединения UDR</summary>
+                <p>Проверка ищет прямые соединения самого роутера, для которых уже действует явное правило PBR через VLESS. За один раз можно обработать до восьми соединений.</p>
+                <button type="button" class="quiet" id="reconnect-check">Проверить соединения</button>
+                <p id="reconnect-result" role="status"></p>
+                <form id="reconnect-form" method="post" autocomplete="off" hidden>
+                  <p>Активные TCP-соединения из проверки будут закрыты. Службам потребуется подключиться заново. Для UDP следующий пакет получит новый маршрут.</p>
+                  <label>Пароль администратора<input id="reconnect-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+                  <button type="submit" class="quiet" id="reconnect-submit">Освободить старые соединения</button>
+                </form>
+              </details>
+              <button type="button" id="reboot-report" class="quiet" hidden>Перезагрузить UDR</button>
+              <details><summary>Память системных процессов</summary><pre id="report-processes"></pre></details>
+              <details><summary>Последние тесты скорости</summary><pre id="report-speed"></pre></details>
+            </details>
+          <details class="box tuning" id="security-panel">
+              <summary>Безопасность входящих соединений</summary>
+              <p>Проверка локальных правил UniFi и журналов без изменения настроек. Она не определяет доступность портов из интернета.</p>
+              <div class="row actions">
+                <button type="button" class="quiet" id="security-refresh">Обновить</button>
+                <span class="small" id="security-status" role="status"></span>
+              </div>
+              <div id="security-results" hidden>
+                <p id="security-index"></p>
+                <ul id="security-findings"></ul>
+                <h3>Дополнительная защита WAN</h3>
+                <p id="protection-state"></p>
+                <details id="ingress-editor">
+                  <summary>Настроить защиту WAN</summary>
+                  <p class="small">Только входящий IPv4. Сверьте закрытые порты с реальными службами и пробросами. При ошибке можно потерять доступ снаружи.</p>
+                  <form id="ingress-form" autocomplete="off" method="post">
+                    <fieldset id="ingress-fields" disabled>
+                      <div class="tuning-grid">
+                        <label>Закрытые порты TCP<input id="ingress-closed" maxlength="104" placeholder="23, 135"></label>
+                        <label>Блокировка за закрытые порты, ч<input id="ingress-closed_hours" type="number" min="1" max="720" required></label>
+                      </div>
+                      <p id="ingress-suggested" class="small"></p>
+                      <button class="quiet" type="button" id="ingress-suggest">Подставить проверенные порты</button>
+                      <div class="tuning-grid">
+                        <label>Порог TCP SYN к DNAT за минуту, 0 или 2–20<input id="ingress-rate" type="number" min="0" max="20" required></label>
+                        <label>Блокировка за частоту, ч<input id="ingress-rate_hours" type="number" min="1" max="168" required></label>
+                        <label>Исключить из подсчёта частоты<input id="ingress-skip" maxlength="104" placeholder="25, 80"></label>
+                        <label>Доверенные IPv4 и сети<input id="ingress-allow" maxlength="1400" placeholder="192.0.2.0/28"></label>
+                        <label>Порты GeoIP, TCP и UDP<input id="ingress-ports" maxlength="104" placeholder="8443"></label>
+                        <label>Разрешённые страны, до 8 кодов<input id="ingress-countries" maxlength="40" placeholder="de, fr"></label>
+                      </div>
+                      <label class="check"><input type="checkbox" id="ingress-geo_tunnels"> Добавлять страны серверов VLESS</label>
+                      <p class="small">Страна разрешается целиком для выбранных портов и меняется вслед за адресами VLESS. При просмотре списки загружаются через VLESS. Сопоставление адресов выполняется на UDR.</p>
+                      <div class="row actions">
+                        <button type="button" class="quiet" id="ingress-draft" hidden>Подставить черновик из переноса</button>
+                        <button type="submit" class="quiet" id="ingress-preview">Проверить изменения</button>
+                        <button type="button" class="quiet" id="ingress-geo">Проверить обновление GeoIP</button>
+                        <button type="button" class="quiet" id="ingress-off">Проверить отключение</button>
+                      </div>
+                    </fieldset>
+                  </form>
+                  <p id="ingress-result" role="status"></p>
+                  <div id="ingress-confirm" hidden>
+                    <label>Пароль администратора<input type="password" id="ingress-password" autocomplete="current-password" maxlength="256"></label>
+                    <button class="quiet" type="button" id="ingress-apply" disabled>Подтвердить изменение защиты WAN</button>
+                  </div>
+                </details>
+                <form id="protection-form" method="post" autocomplete="off" hidden>
+                  <p class="small">Сверьте код записи с выводом udr-vless security bans по SSH. Показаны до 16 блокировок. Снятие действует только на выбранную запись UDR-VLESS.</p>
+                  <label>Временная блокировка<select id="protection-id" required></select></label>
+                  <label>Пароль администратора<input id="protection-password" type="password" autocomplete="current-password" maxlength="256" required></label>
+                  <div class="row actions">
+                    <button type="submit" class="quiet" id="protection-submit">Снять блокировку</button>
+                  </div>
+                </form>
+                <p id="protection-result" role="status"></p>
+                <h3>Правила WAN</h3>
+                <div id="security-totals"></div>
+                <div class="traffic-wrap" id="security-table" tabindex="0">
+                  <table>
+                    <thead><tr><th>Правило</th><th>Протокол</th><th>Порт назначения</th><th>Адрес в LAN</th><th>Служба по порту</th><th>Источник</th><th>Порт источника</th><th>Пакеты</th></tr></thead>
+                    <tbody id="security-rows"></tbody>
+                  </table>
+                </div>
+                <p class="small">Названия служб предположительные. Адрес или набор в правиле не гарантирует, что доступ ограничен. Счётчики относятся к текущим правилам ядра.</p>
+                <h3>Службы, журналы и соединения</h3>
+                <div id="security-events"></div>
+                <p class="small">Для журналов берётся последний 1 МиБ текущего файла за 24 часа. Отсутствие процесса в списке или событий в журнале не доказывает, что служба выключена.</p>
+              </div>
+            </details>
+        </section>
+        <section id="page-logs" class="page" hidden>
+          <details class="box tuning" id="events-panel">
+              <summary>Журнал действий</summary>
+              <p>Последние 200 действий и до 120 записей служб за сутки. Вместо текста системного журнала показаны коды событий.</p>
+              <form id="events-filters" class="tuning-grid">
+                <label>Журнал<select id="events-kind">
+                  <option value="">Все журналы</option><option value="service">Службы</option>
+                  <option value="install">Установка</option><option value="update">Обновления</option>
+                  <option value="audit">Аудит действий</option><option value="event">События каналов и уведомления</option>
+                </select></label>
+                <label>Источник<select id="events-source"><option value="">Все источники</option></select></label>
+                <label>Уровень<select id="events-level"><option value="">Все уровни</option></select></label>
+                <label>Профиль<select id="events-profile"><option value="">Все профили</option></select></label>
+                <label>Период<select id="events-hours">
+                  <option value="">За всё время</option><option value="1">За час</option>
+                  <option value="24">За сутки</option><option value="168">За неделю</option>
+                </select></label>
+                <label>Операция<input id="events-find" type="search" maxlength="56" autocomplete="off" placeholder="switch, update, systemd"></label>
+                <button id="events-reset" type="reset" class="quiet">Сбросить фильтры</button>
+              </form>
+              <p id="events-info" role="status"></p>
+              <div class="row actions">
+                <button id="events-refresh" type="button" class="quiet">Обновить журнал</button>
+                <button id="events-download" type="button" class="quiet" disabled>Скачать выборку JSON</button>
+                <button id="events-text" type="button" class="quiet" disabled>Скачать выборку TXT</button>
+              </div>
+              <ul id="events-list"></ul>
+            </details>
+            <details id="switch-panel" class="box tuning"><summary>Последние переключения (до 50, за текущий запуск)</summary><pre id="switch-history"></pre></details>
+        </section>
+        <section id="page-settings" class="page" hidden>
+          <details class="box tuning" id="access-panel">
+            <summary>Пользователи, TOTP, сеансы и HTTPS</summary>
+            <p id="account-status"></p>
+            <label>Ваш текущий пароль для изменения доступа<input type="password" id="access-password" autocomplete="current-password" maxlength="256"></label>
+            <details id="password-panel">
+              <summary>Сменить свой пароль</summary>
+              <p>Введите текущий пароль выше. Новый пароль должен содержать от 12 до 256 символов. Настройки TOTP сохранятся.</p>
+              <div class="tuning-grid">
+                <label>Новый пароль<input id="own-password" type="password" minlength="12" maxlength="256" autocomplete="new-password"></label>
+                <label>Повтор пароля<input id="own-repeat" type="password" minlength="12" maxlength="256" autocomplete="new-password"></label>
+              </div>
+              <button id="own-save" type="button" class="quiet">Сменить пароль и выйти</button>
+            </details>
+            <div class="row actions">
+              <button type="button" id="factor-begin" class="quiet">Подключить TOTP</button>
+              <button type="button" id="factor-disable" class="quiet" hidden>Отключить TOTP</button>
+            </div>
+            <div id="factor-secret" hidden>
+              <p>Отсканируйте QR-код в приложении-аутентификаторе или введите ключ вручную. Не передавайте их другим людям. Подтвердите код в течение пяти минут.</p>
+              <canvas id="factor-qr" width="245" height="245" role="img" aria-label="QR-код для подключения TOTP" hidden></canvas>
+              <code id="factor-key"></code>
+              <button type="button" class="quiet" id="factor-hide">Скрыть QR-код и ключ</button>
+            </div>
+            <label id="factor-code-wrap" hidden>Одноразовый код<input id="factor-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></label>
+            <button type="button" id="factor-finish" hidden>Подтвердить код</button>
+            <section id="user-controls" hidden>
+              <h3>Дополнительные пользователи</h3>
+              <div id="user-list"></div>
+              <div class="tuning-grid">
+                <label>Имя<input id="access-name" maxlength="31" autocomplete="off" autocapitalize="none"></label>
+                <label>Роль<select id="access-role"><option value="viewer">Просмотр</option><option value="operator">Оператор</option><option value="admin" disabled>Администратор</option></select></label>
+                <label>Новый пароль<input type="password" id="access-new" maxlength="256" autocomplete="new-password"></label>
+                <label>Повтор пароля<input type="password" id="access-repeat" maxlength="256" autocomplete="new-password"></label>
+              </div>
+              <p>Оператор может временно переключать каналы. Сохранение существующего имени заменяет его пароль и роль. Дополнительными администраторами управляет основной admin.</p>
+              <button type="button" id="access-save" class="quiet">Сохранить пользователя</button>
+              <h3>Токены REST API</h3>
+              <div id="api-token-list"></div>
+              <div class="tuning-grid">
+                <label>Имя токена<input id="api-token-name" maxlength="31" autocomplete="off" placeholder="homeassistant"></label>
+                <label>Права<select id="api-token-scope"><option value="read">Чтение</option><option value="control">Чтение и управление</option></select></label>
+                <label>Срок в днях<input id="api-token-days" type="number" min="1" max="3650" value="90"></label>
+              </div>
+              <label class="check"><input type="checkbox" id="api-token-compat">Включить совместимые адреса REST для мониторинга и переключения</label>
+              <label class="check" id="api-token-extended-wrap" hidden><input type="checkbox" id="api-token-extended">Расширенный REST. Доступны версии, службы, журнал событий, сведения о копиях и настройках. С управлением можно проверять каналы, менять подписи и перезапускать фоновые модули.</label>
+              <label class="check"><input type="checkbox" id="api-token-forever">Без срока действия</label>
+              <label id="api-token-ack-wrap" hidden>Токен будет действовать до отзыва. Для подтверждения введите PERMANENT<input id="api-token-ack" autocomplete="off" maxlength="9"></label>
+              <p>Управление разрешает выбор канала до отказа или на время и перезапуск канала. Для выпуска и отзыва введите текущий пароль выше.</p>
+              <button type="button" class="quiet" id="api-token-issue">Выпустить токен</button>
+              <div id="api-token-output" hidden>
+                <p>Скопируйте токен сейчас. После закрытия он будет недоступен.</p>
+                <code id="api-token-secret"></code>
+                <button type="button" id="api-token-hide" class="quiet">Скрыть</button>
+              </div>
+              <details id="panel-network" hidden>
+                <summary>Разрешённые сети и имена панели</summary>
+                <p id="panel-source"></p>
+                <p>Укажите частные IPv4 или подсети в формате CIDR, по одной на строку. Диапазон 100.64.0.0/10 доступен по явному выбору. Уточните, какие устройства входят в вашу сеть.</p>
+                <label>Разрешённые адреса клиентов<textarea id="panel-allow" rows="4" spellcheck="false" maxlength="800"></textarea></label>
+                <label>Дополнительные имена или частные IP панели<textarea id="panel-hosts" rows="2" spellcheck="false" maxlength="4096" placeholder="router.home"></textarea></label>
+                <p>По одному имени без схемы и порта на строку. Основной адрес всегда разрешён. Дополнительные имена должны вести на этот роутер и соответствовать его сертификату. Адрес привязки и сертификат останутся прежними.</p>
+                <button type="button" id="panel-network-save" class="quiet">Применить доступ и завершить сеансы</button>
+              </details>
+              <h3>Порт панели</h3>
+              <p>Проверка откроет временную страницу на том же адресе LAN. Старый порт работает до подтверждения. После смены порта войдите заново.</p>
+              <label>Порт HTTPS<input id="panel-port" type="number" min="1024" max="65535" step="1" required></label>
+              <button type="button" class="quiet" id="port-check">Проверить порт</button>
+              <div id="port-trial" hidden>
+                <p>Откройте ссылку с этого устройства и в течение двух минут введите код с проверочной страницы.</p>
+                <a id="port-link" target="_blank" rel="noopener noreferrer"></a>
+                <label>Код проверки порта<input id="port-pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required></label>
+                <button type="button" id="port-confirm">Сменить порт и завершить сеансы</button>
+                <button type="button" id="port-cancel" class="quiet">Отменить проверку</button>
+              </div>
+              <h3>Сертификат HTTPS</h3>
+              <p id="cert-status" role="status"></p>
+              <p>Для UniFi укажите имя в сертификате, которое в вашей сети ведёт на этот роутер. Проверьте доверие к сертификату на клиенте. После смены адреса потребуется войти заново.</p>
+              <div class="tuning-grid">
+                <label>Сертификат<select id="cert-mode"><option value="local">Локальный по IP</option><option value="unifi">UniFi Core</option><option value="unifi-direct">UniFi Direct</option></select></label>
+                <label id="cert-host-wrap" hidden>Имя панели<input id="cert-host" placeholder="unifi.local" autocomplete="off" maxlength="253"></label>
+              </div>
+              <button type="button" id="cert-apply" class="quiet">Проверить и применить</button>
+            </section>
+            <h3>Активные сеансы</h3>
+            <p id="session-limits"></p>
+            <section id="session-settings" hidden>
+              <div class="tuning-grid">
+                <label>Без действий, мин<input id="session-idle" type="number" min="1" max="43200" step="1" required></label>
+                <label>Всего после входа, мин<input id="session-lifetime" type="number" min="1" max="43200" step="1" required></label>
+                <label>Все запросы с IP в минуту<input id="session-total" type="number" min="60" max="6000" step="1" required></label>
+                <label>Из них POST в минуту<input id="session-posts" type="number" min="10" max="1200" step="1" required></label>
+              </div>
+              <label id="session-long-box" class="check" hidden><input type="checkbox" id="session-long">Разрешаю сеансы дольше суток. Открытая панель может оставаться доступной на этом устройстве до 30 дней.</label>
+              <p>Для изменения лимитов или выхода на всех устройствах введите текущий пароль выше. Оба действия завершают и ваш сеанс. После пяти ошибок вход блокируется на 15 минут.</p>
+              <div class="row actions">
+                <button type="button" class="quiet" id="session-save">Применить лимиты</button>
+                <button type="button" class="quiet" id="session-revoke-all">Завершить все сеансы</button>
+              </div>
+            </section>
+            <div id="session-list"></div>
+            <div class="row actions"><button type="button" id="access-refresh" class="quiet">Обновить</button><span id="access-result" role="status"></span></div>
+          </details>
+          <details class="box tuning" id="update-panel">
+            <summary>Обновление UDR-VLESS</summary>
+            <h3>Версии компонентов</h3>
+            <dl id="version-items"></dl>
+            <div class="row actions">
+              <button type="button" class="quiet" id="update-log">Скачать журнал обновлений TXT</button>
+              <span id="version-note" role="status"></span>
+            </div>
+            <p id="update-view"></p>
+            <p>Проверка выбранного канала выполняется через VLESS и не меняет службы. Перед установкой сверьте контрольную сумму установщика. Прежняя версия сохраняется на UDR.</p>
+            <div class="tuning-grid">
+              <label>Канал обновлений<select id="update-select"><option value="stable">Стабильный</option><option value="candidate">Включая релиз-кандидаты</option><option value="beta">Бета · main</option><option value="branch">Ветка проекта</option></select></label>
+              <label id="update-branch-box" hidden>Имя ветки<input id="update-branch" autocomplete="off" spellcheck="false" maxlength="96" placeholder="feature/example"></label>
+              <label>Пароль для сохранения канала или замены приложения<input id="update-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            </div>
+            <div class="row actions">
+              <button type="button" class="quiet" id="update-refresh">Обновить состояние</button>
+              <button type="button" class="quiet" id="update-channel" disabled>Сохранить канал</button>
+              <button type="button" class="quiet" id="update-check" disabled>Сверить версию</button>
+              <button type="button" class="quiet" id="update-verify" disabled>Проверить комплект</button>
+            </div>
+            <p class="dns-note" id="update-branch-note" hidden>Рабочая ветка может содержать экспериментальные изменения. Сверьте коммит и SHA-256. Установка доступна после успешной проверки GitHub Actions.</p>
+            <code id="update-kit"></code>
+            <details id="update-notes" hidden>
+              <summary>Изменения в выпуске</summary>
+              <pre id="update-notes-text"></pre>
+            </details>
+            <p id="update-result" role="status"></p>
+            <div class="row actions">
+              <button type="button" id="update-apply" disabled>Установить выпуск</button>
+              <button type="button" class="quiet" id="update-rollback" disabled>Вернуть предыдущий выпуск</button>
+            </div>
+          </details>
+          <details class="box tuning" id="core-panel">
+            <summary>Версия и обновление Xray</summary>
+            <p id="core-view"></p>
+            <p>Панель загружает официальную сборку через VLESS. Сверка версии и проверка конфигураций оставляют туннели включёнными.</p>
+            <div class="row actions">
+              <button type="button" class="quiet" id="core-refresh">Обновить состояние</button>
+              <button type="button" class="quiet" id="core-latest" disabled>Сверить с GitHub</button>
+              <button type="button" class="quiet" id="core-check" disabled>Проверить сборку</button>
+            </div>
+            <label>Пароль администратора для замены Xray<input id="core-password" type="password" maxlength="256" autocomplete="current-password"></label>
+            <div class="row actions">
+              <button type="button" id="core-update" disabled>Обновить Xray</button>
+              <button type="button" class="quiet" id="core-rollback" disabled>Откатить</button>
+              <button type="button" class="quiet" id="core-pinned" disabled>Вернуть версию из комплекта</button>
+            </div>
+            <p id="core-result" role="status"></p>
+          </details>
+          <details class="box tuning" id="copies-panel">
+            <summary>Резервные копии и расписание</summary>
+            <p>Для расписания выберите сертификат CMS или отдельный пароль для файлов .udrbak. UDR проверяет копии после записи. Сохраните пароль или ключ CMS отдельно от роутера. Восстановление выполняется по SSH.</p>
+            <p id="copies-crypto" hidden>Для расписания с паролем нужен python3-cryptography с поддержкой X25519.</p>
+            <p id="copies-info" class="mtu-details"></p>
+            <div class="row actions tuning-actions">
+              <button type="button" class="quiet" id="copies-refresh">Обновить сведения</button>
+              <button type="button" class="quiet" id="copies-check" disabled>Сверить SHA-256 последней копии</button>
+            </div>
+            <form id="copies-form" method="post" autocomplete="off">
+              <fieldset id="copies-fields" disabled>
+                <div class="tuning-grid">
+                  <label>Действие<select id="copies-action">
+                    <option value="set">Расписание с сертификатом CMS</option>
+                    <option value="set-password" disabled>Расписание с новым паролем</option>
+                    <option value="retime" disabled>Изменить интервал и число копий</option>
+                    <option value="run" disabled>Создать копию сейчас</option>
+                    <option value="telegram-on" disabled>Разрешить копии в Telegram</option>
+                    <option value="telegram-off" disabled>Остановить копии в Telegram</option>
+                    <option value="off" disabled>Отключить расписание</option>
+                  </select></label>
+                  <label>Пароль администратора<input id="copies-password" type="password" maxlength="256" autocomplete="current-password" required></label>
+                </div>
+                <div id="copies-telegram" hidden>
+                  <p>По умолчанию новые архивы до 50 МБ получает только владелец. Для передачи через VLESS другим администраторам укажите весь список личных ID из режима управления ботом. Telegram хранит зашифрованный файл, его размер и время отправки.</p>
+                  <label>ID личного чата владельца<input id="copies-chat" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,17}" maxlength="18" autocomplete="off" required disabled></label>
+                  <label>ID дополнительных администраторов через запятую, необязательно<input id="copies-admins" type="text" maxlength="256" pattern="[0-9, ]+" autocomplete="off" disabled></label>
+                </div>
+                <div id="copies-setup">
+                  <div class="tuning-grid">
+                    <label>Интервал в часах<input id="copies-hours" type="number" min="1" max="720" value="24" required></label>
+                    <label>Хранить копий<input id="copies-keep" type="number" min="1" max="90" value="7" required></label>
+                  </div>
+                  <p>24 часа — раз в сутки, 168 часов — раз в неделю. Лимит копий действует отдельно для каждого ключа.</p>
+                  <div id="copies-cms">
+                  <label>Открытый сертификат получателя в PEM<input id="copies-recipient" type="file" accept=".pem,.crt,.cer" required></label>
+                  <p>Загрузите один сертификат без закрытого ключа. Перед сохранением сверьте отпечаток SHA-256. Первую копию UDR создаст в течение минуты.</p>
+                  </div>
+                  <div id="copies-key-box" hidden>
+                    <p>UDR хранит открытый ключ и закрытый ключ, зашифрованный паролем. Сам пароль не сохраняется. Без него восстановление невозможно.</p>
+                    <div class="tuning-grid">
+                      <label>Пароль для копий, от 12 символов<input id="copies-key" type="password" minlength="12" maxlength="256" autocomplete="new-password" required disabled></label>
+                      <label>Повторите пароль для копий<input id="copies-repeat" type="password" minlength="12" maxlength="256" autocomplete="new-password" required disabled></label>
+                    </div>
+                  </div>
+                </div>
+                <div class="row actions tuning-actions"><button type="submit" id="copies-submit">Сохранить расписание</button></div>
+              </fieldset>
+            </form>
+            <p id="copies-result" role="status" class="mtu-details"></p>
+            <details id="archives-panel" class="probe-settings">
+              <summary>Полные архивы и доставка по SFTP</summary>
+              <form id="archives-form" autocomplete="off" method="post">
+                <p id="archives-count" role="status"></p>
+                <div class="row">
+                  <button type="button" class="quiet" id="archives-prev" disabled>Назад</button>
+                  <button type="button" class="quiet" id="archives-next" disabled>Далее</button>
+                  <button type="button" class="quiet" id="archives-refresh">Обновить список</button>
+                </div>
+                <fieldset id="archives-fields" disabled>
+                  <label>Локальный архив<select id="archives-file"></select></label>
+                  <p id="archives-info" class="mtu-details"></p>
+                  <details id="archives-owner">
+                    <summary>Проверка выбранной копии по SSH</summary>
+                    <p>Для CMS укажите пути к сертификату и ключу. Для копии с паролем введите его в терминале по запросу. Затем обновите список. Панель не принимает закрытый ключ.</p>
+                    <pre id="archives-command"></pre>
+                  </details>
+                  <div class="tuning-grid">
+                    <label>Действие<select id="archives-action">
+                      <option value="verify-file">Сверить SHA-256 архива</option>
+                      <option value="download">Скачать зашифрованный архив</option>
+                      <option value="delete-file">Удалить выбранную копию</option>
+                      <option value="once">Создать разовую копию CMS</option>
+                      <option value="once-password">Создать копию с паролем</option>
+                      <option value="inspect-password">Расшифровать и проверить копию с паролем</option>
+                      <option value="sftp-key">Получить открытый ключ SFTP</option>
+                      <option value="sftp-set">Настроить доставку SFTP</option>
+                      <option value="sftp-test">Проверить SFTP и показать файлы</option>
+                      <option value="sftp-sync">Обработать очередь SFTP</option>
+                      <option value="sftp-rotation">Настроить ротацию на VPS</option>
+                      <option value="sftp-off">Отключить SFTP</option>
+                    </select></label>
+                    <label id="archives-password-label">Пароль администратора<input type="password" id="archives-password" maxlength="256" autocomplete="current-password"></label>
+                  </div>
+                  <label id="archives-pem">Публичный сертификат получателя PEM<input type="file" id="archives-recipient" accept=".crt,.pem,.cer"></label>
+                  <p id="archives-crypto" hidden>Для создания и проверки копий с паролем нужен python3-cryptography на роутере. По-прежнему доступны копии CMS.</p>
+                  <div id="archives-secret" hidden>
+                    <p>Пароль архива передаётся по HTTPS на роутер только для этой операции. Не используйте пароль панели. Разовые копии не отправляются автоматически.</p>
+                    <div class="tuning-grid">
+                      <label>Пароль архива, от 12 символов<input type="password" id="archive-key" minlength="12" maxlength="256" autocomplete="new-password" disabled></label>
+                      <label id="archive-repeat-label">Повторите пароль архива<input type="password" id="archive-repeat" minlength="12" maxlength="256" autocomplete="new-password" disabled></label>
+                    </div>
+                  </div>
+                  <div id="archives-remote" class="tuning-grid">
+                    <label>IPv4 хранилища<input id="sftp-ip" maxlength="15"></label>
+                    <label>Порт SFTP<input id="sftp-port" type="number" min="1" max="65535" value="22"></label>
+                    <label>Пользователь SFTP<input id="sftp-user" maxlength="32"></label>
+                    <label>Каталог на VPS<input id="sftp-directory" maxlength="256" placeholder="/incoming"></label>
+                    <label>Отпечаток ключа VPS<input id="sftp-fingerprint" maxlength="50" placeholder="SHA256:…"></label>
+                    <p class="small">Сначала добавьте открытый ключ SFTP на VPS. Сверьте отпечаток сервера по независимому каналу. После сохранения в очередь попадут и существующие копии по расписанию.</p>
+                  </div>
+                  <label id="archives-retention">Копий на VPS (0 отключает ротацию)<input id="sftp-keep" type="number" min="0" max="90" value="0"></label>
+                  <p id="archives-destination" class="small"></p>
+                  <div class="row actions tuning-actions"><button type="submit" id="archives-submit">Выполнить</button></div>
+                </fieldset>
+                <pre id="archives-result" role="status"></pre>
+              </form>
+            </details>
+          </details>
+          <details class="box tuning" id="transfer-panel">
+            <summary>Перенос настроек и подписей</summary>
+            <p>Один файл содержит каналы одного профиля или общие настройки DNS и маршрутизации. Привязка UniFi, режим IPv6, доступ к панели и ключи SSH остаются на роутере. Полные архивы CMS и .udrbak восстанавливаются по SSH.</p>
+            <p class="small">Общие параметры включают DNS, маршрутизацию, проверки, подписи и черновики защиты. Ключи и разрешения прямого выхода остаются на роутере. Экспорт общих параметров исключает адреса списков.</p>
+            <form id="transfer-form" method="post" autocomplete="off">
+              <fieldset id="transfer-fields">
+                <div class="tuning-grid">
+                  <label>Раздел на этом UDR<select id="transfer-target">
+                    <option value="primary">Основной профиль</option>
+                    <option value="policy">DNS и маршрутизация</option>
+                    <option value="settings">Общие параметры и подписи</option>
+                  </select></label>
+                  <label id="transfer-format-label" hidden>Формат файла<select id="transfer-format">
+                    <option value="sealed">.udrvless</option>
+                    <option value="json">JSON · без шифрования</option>
+                  </select></label>
+                  <label>Действие<select id="transfer-action">
+                    <option value="export">Скачать зашифрованный файл</option>
+                    <option value="preview">Проверить без применения</option>
+                    <option value="apply">Проверить и импортировать</option>
+                  </select></label>
+                  <label id="transfer-source-label" hidden>Файл настроек<input type="file" id="transfer-source" accept=".udrvless"></label>
+                  <label id="transfer-pass-label">Пароль файла<input id="transfer-pass" type="password" minlength="12" maxlength="256" required autocomplete="new-password"></label>
+                  <label id="transfer-repeat-label">Повтор пароля файла<input id="transfer-repeat" type="password" minlength="12" maxlength="256" autocomplete="new-password"></label>
+                  <label id="transfer-admin-label">Пароль администратора<input id="transfer-admin" type="password" maxlength="256" autocomplete="current-password"></label>
+                </div>
+                <p id="transfer-sealed">Для файла задайте отдельный пароль от 12 символов. Браузер шифрует и расшифровывает файл локально. При проверке и импорте он передаёт расшифрованные настройки на этот UDR по HTTPS. Используйте только свои файлы.</p>
+                <p id="transfer-json" hidden>JSON содержит открытые данные сети, включая домены, IP и MAC. Храните его в закрытом месте. Для импорта подходят ваши файлы общих настроек UDR-VLESS и UDR-Amnezia. Проверьте прямые маршруты и подписи до применения.</p>
+                <label id="transfer-sources-label" hidden><input type="checkbox" id="transfer-sources">Перенести адреса списков из UDR-Amnezia. В ссылках могут быть токены. Сначала проверьте источники в файле.</label>
+                <button type="submit" id="transfer-submit">Скачать зашифрованный файл</button>
+              </fieldset>
+            </form>
+            <p id="transfer-result" role="status"></p>
+          </details>
+          <details class="box tuning" id="notify-panel">
+            <summary>Уведомления и отчёты</summary>
+            <p>Публичные получатели используют VLESS и отдельное разрешение на резервный WAN. Для ntfy и вебхука можно указать свой порт HTTPS или закрепить локальный IPv4. Локальная доставка идёт только по LAN.</p>
+            <div id="notify-list"></div>
+            <div class="tuning-grid">
+              <label>Получатель<select id="notify-kind"><option value="telegram">Telegram</option><option value="ntfy">ntfy</option><option value="webhook">Вебхук</option></select></label>
+              <label id="notify-chat-label">Числовой ID чата<input type="password" id="notify-chat" maxlength="19" autocomplete="off"></label>
+              <label id="notify-recipients-label">Ещё до 9 ID чатов через пробел<input type="password" id="notify-recipients" maxlength="200" autocomplete="off"></label>
+              <label id="notify-url-label" hidden>Полный адрес получателя<input type="password" id="notify-url" maxlength="1024" autocomplete="off" placeholder="https://notify.example/topic"></label>
+              <label id="notify-lan-label" hidden>IPv4 для отправки только по LAN, если нужен<input type="password" id="notify-lan" maxlength="15" autocomplete="off" placeholder="192.168.10.8"></label>
+              <label id="notify-spki-label" hidden>Свой HTTPS в LAN, SHA-256 ключа SPKI в Base64<input id="notify-spki" autocomplete="off" maxlength="44" spellcheck="false"></label>
+              <label id="notify-http-label" hidden><input type="checkbox" id="notify-http"> Разрешаю HTTP без шифрования только в LAN. Адрес и сообщения будут видны в сети. Не указывайте секреты.</label>
+              <label id="notify-token-label">Токен<input type="password" id="notify-token" maxlength="512" autocomplete="off"></label>
+              <label id="notify-header-label" hidden>Заголовок, если нужен<input id="notify-header" placeholder="Authorization" autocomplete="off" maxlength="48"></label>
+              <label id="notify-value-label" hidden>Значение заголовка<input type="password" id="notify-value" autocomplete="off" maxlength="512"></label>
+            </div>
+            <div class="notify-options">
+              <label><input id="notify-daily" type="checkbox"> Суточная сводка</label>
+              <label><input id="notify-weekly" type="checkbox"> Недельная сводка по понедельникам</label>
+              <label><input id="notify-wan" type="checkbox"> Разрешить отправку через WAN при отказе VLESS</label>
+            </div>
+            <div class="tuning-grid">
+              <label>Время отчётов<input type="time" id="notify-at" value="09:00" required></label>
+              <label>Часовой пояс<select id="notify-clock"><option value="router">Часы роутера</option><option value="utc">UTC</option></select></label>
+              <label>Пауза уведомлений<select id="notify-scope"><option value="">Все получатели</option></select></label>
+            </div>
+            <p>Расписание сохраняется без замены секретов. При полной замене заново укажите все чаты и секреты. Прежняя очередь и права команд Telegram для заменённого получателя сбросятся. Проверка отправит сообщение каждому выбранному чату.</p>
+            <label>Пароль администратора панели<input id="notify-confirm" type="password" autocomplete="current-password" maxlength="256"></label>
+            <div class="row actions">
+              <button type="button" class="quiet" id="notify-refresh">Обновить</button>
+              <button type="button" class="quiet" id="notify-schedule" disabled>Сохранить только расписание</button>
+              <button type="button" class="quiet" id="notify-mute">Пауза на час</button>
+              <button type="button" class="quiet" id="notify-test" disabled>Отправить проверку</button>
+              <button type="button" class="quiet" id="notify-off" disabled>Отключить</button>
+              <button type="button" id="notify-set">Сохранить</button>
+            </div>
+            <details id="bot-panel">
+              <summary>Команды личного бота Telegram</summary>
+              <p>Нужен отдельный бот без вебхука и других клиентов. При включении он пропускает старые сообщения. Владельцем станет личный чат из настроек Telegram. Контроль позволяет менять приоритет, перезапускать канал и постоянно менять роли серверов после подтверждения.</p>
+              <p id="bot-status"></p>
+              <div class="tuning-grid">
+                <label>Доступ владельца<select id="bot-mode"><option value="off">Выключен</option><option value="read">Чтение</option><option value="control">Чтение и управление</option></select></label>
+                <label>ID читателей через пробел<input type="password" id="bot-viewers" maxlength="512" autocomplete="off"></label>
+                <label>ID дополнительных администраторов<input type="password" id="bot-admins" maxlength="200" autocomplete="off"></label>
+              </div>
+              <div class="notify-options">
+                <label><input id="bot-group-read" type="checkbox"> Общие сводки в указанных группах для разрешённых участников</label>
+                <label><input id="bot-extended" type="checkbox"> Расширенные команды в личных чатах</label>
+              </div>
+              <p>Вводите личные ID. Дополнительные администраторы должны быть получателями Telegram. Оба списка заменяются целиком. Расширенные команды разрешают действия со службами, диагностику и передачу отчёта после подтверждения.</p>
+              <button type="button" class="quiet" id="notify-bot">Применить права бота</button>
+            </details>
+            <p id="notify-result" role="status"></p>
+          </details>
+          <details class="box tuning" id="exporter-panel">
+            <summary>Метрики Prometheus</summary>
+            <p id="exporter-state" role="status"></p>
+            <p>Файл metrics.prom обновляется раз в 15 секунд. Доступ через HTTPS панели с токеном настраивается отдельно.</p>
+            <div id="exporter-draft" hidden>
+              <p id="exporter-suggestion"></p>
+              <button type="button" class="quiet" id="exporter-copy">Подставить режим и порт из переноса</button>
+            </div>
+            <form id="exporter-form" method="post">
+              <label>Отдельный HTTP-порт<select id="exporter-mode">
+                <option value="file">Выключен</option>
+                <option value="http">Включить в доверенной сети</option>
+              </select></label>
+              <label class="check"><input type="checkbox" id="exporter-compat">Добавить имена метрик awg_* для совместимости</label>
+              <div id="exporter-http" hidden>
+                <div class="tuning-grid">
+                  <label>Частный IPv4 роутера<input id="exporter-bind" maxlength="15" placeholder="192.168.10.1" autocomplete="off"></label>
+                  <label>Порт<input type="number" id="exporter-port" min="1024" max="65535" value="9105"></label>
+                </div>
+                <label>Кому разрешён GET /metrics<textarea id="exporter-allow" rows="3" maxlength="800" placeholder="192.168.10.4/32" spellcheck="false"></textarea></label>
+                <p>Укажите частные IPv4 или сети CIDR по одной на строку. Лучше указать только адрес сборщика.</p>
+                <label class="check"><input type="checkbox" id="exporter-confirm">Разрешаю этим адресам читать метрики по HTTP без пароля и шифрования</label>
+              </div>
+              <label>Пароль администратора<input type="password" id="exporter-password" autocomplete="current-password" maxlength="256" required></label>
+              <div class="row actions tuning-actions">
+                <button type="button" class="quiet" id="exporter-refresh">Обновить</button>
+                <button type="submit" id="exporter-save" disabled>Сохранить настройки метрик</button>
+              </div>
+            </form>
+          </details>
+          <details class="box tuning" id="mqtt-panel">
+            <summary>Home Assistant и MQTT</summary>
+            <p id="mqtt-state" role="status"></p>
+            <p>Публикация датчиков роутера и каналов через MQTT discovery. Для управления укажите брокер с TLS и отдельного пользователя. Ограничьте доступ к топикам управления на брокере.</p>
+            <div class="tuning-grid">
+              <label>IPv4 или имя брокера<input id="mqtt-address" maxlength="253" placeholder="192.168.10.5"></label>
+              <label>Порт<input id="mqtt-port" type="number" min="1" max="65535" value="8883"></label>
+              <label>ID устройства<input id="mqtt-node" maxlength="23" value="udrvless" autocomplete="off"></label>
+              <label>Префикс Discovery<input id="mqtt-prefix" maxlength="64" value="homeassistant" autocomplete="off"></label>
+              <label>Интервал публикации, с<input id="mqtt-interval" type="number" min="10" max="600" value="15"></label>
+              <label>Имя в сертификате<input id="mqtt-hostname" maxlength="253" placeholder="mqtt.example.org"></label>
+              <label>SHA-256 для своего сертификата<input id="mqtt-fingerprint" maxlength="95" autocomplete="off"></label>
+              <label>Пользователь MQTT<input id="mqtt-username" maxlength="256" autocomplete="off"></label>
+              <label>Пароль MQTT<input id="mqtt-password" type="password" maxlength="256" autocomplete="new-password"></label>
+            </div>
+            <p>Оставьте пароль пустым, чтобы использовать сохранённый пароль для того же брокера, пользователя и параметров TLS. Без TLS доступна только анонимная телеметрия в локальной сети.</p>
+            <label><input type="checkbox" id="mqtt-tls" checked> TLS с проверкой сертификата</label>
+            <label><input type="checkbox" id="mqtt-control"> Разрешить временный приоритет и перезапуск каналов</label>
+            <label><input type="checkbox" id="mqtt-reboot" disabled> Разрешить перезагрузку UDR из Home Assistant</label>
+            <label id="mqtt-reboot-label" hidden>Для разрешения перезагрузки через MQTT введите REBOOT<input id="mqtt-reboot-code" maxlength="6" autocomplete="off" spellcheck="false"></label>
+            <p>Заново введите пароль брокера. Для управления нужны TLS и учётная запись. Проверка выполняет вход без публикации и не сохраняет настройки.</p>
+            <label>Пароль администратора панели<input id="mqtt-confirm" type="password" maxlength="256" autocomplete="current-password"></label>
+            <div class="row actions">
+              <button type="button" class="quiet" id="mqtt-refresh">Обновить</button>
+              <button type="button" class="quiet" id="mqtt-test">Проверить подключение</button>
+              <button type="button" id="mqtt-save">Сохранить</button>
+              <button type="button" class="quiet" id="mqtt-off">Выключить</button>
+            </div>
+          </details>
+        </section>
+      </div>
     </section>
   </main>
   <template id="source">
@@ -256,8 +1620,11 @@
     <article class="box">
       <div class="row"><h2></h2><span class="state"></span></div>
       <div class="address"></div>
-      <div class="row details"><span class="transport"></span><span class="ms"></span></div>
+      <div class="row details"><span class="transport"></span><button type="button" class="ms quiet" disabled></button></div>
       <div class="mtu-details"></div>
+      <div class="probe-details"></div>
+      <button class="day-detail quiet" type="button" hidden></button>
+      <button class="activate" type="button" disabled hidden></button>
     </article>
   </template>
 </body>
