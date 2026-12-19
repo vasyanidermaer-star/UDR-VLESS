@@ -373,6 +373,53 @@ class FirmwareTest(unittest.TestCase):
         self.assertEqual(self.health.call_count, 2)
         self.assertEqual(self.journal(), [("firmware.restored", True)])
 
+    def test_wait_for_queued_or_starting_profiles_only_until_an_actual_probe(self):
+        self.check()
+        self.lose(MAIN)
+        config.save(self.base / "config.json", {})
+        config.save(self.runtime / "state.json", {"active": "vlmain"})
+        config.save(self.base / "profiles.json", {str(i): {"enabled": True} for i in range(1, 4)})
+        for i in range(1, 4):
+            path = self.runtime / ("profile-%d" % i)
+            path.mkdir()
+            config.save(path / "state.json", {"active": "vlr%dm" % i})
+        late = path / "state.json"
+        quality = {"vlr3m": {"source": "starting"}, "vlr3b": {"source": "queued"}}
+        config.save(late, {"active": None, "quality": quality})
+        waited = []
+
+        def advance(seconds):
+            if seconds != 1:
+                return
+            with core._lock(self.base / "install.lock"):
+                self.assertEqual(self.health.call_count, 1)
+                waited.append(seconds)
+                if len(waited) == 2 * firmware.SETTLE + 1:
+                    quality["vlr3m"]["source"] = "https"
+                    config.save(late, {"active": None, "quality": quality})
+
+        self.sleep.side_effect = advance
+        self.report["ok"] = False
+        with patch.object(firmware, "versions", return_value=NEW):
+            result = firmware.recover(*self.args)
+        self.assertEqual(len(waited), 2 * firmware.SETTLE + 1)
+        self.assertEqual((result["phase"], result["confirmed"], result["problem"]), ("retry", OS, "selftest"))
+
+    def test_startup_budget_counts_independent_enabled_profiles_only_and_is_bounded(self):
+        self.check()
+        config.save(self.base / "config.json", {})
+        self.check(NEW, defer=True)
+        for count, intervals in ((0, 2), (2, 2), (3, 3), (6, 4), (8, 5)):
+            with self.subTest(independent=count):
+                registry = {str(i): ({"enabled": True} if i <= count else
+                                     {"enabled": True, "shared": ["main"]} if i % 2 else {"enabled": False})
+                            for i in range(1, 9)}
+                config.save(self.base / "profiles.json", registry)
+                self.sleep.reset_mock()
+                firmware._await_reports(self.base, self.runtime)
+                self.assertEqual(self.sleep.call_count, intervals * firmware.SETTLE)
+        self.assertEqual(self.health.call_count, 1)
+
     def test_late_reports_do_not_bypass_selftest_or_wait_forever(self):
         self.check()
         config.save(self.base / "config.json", {})

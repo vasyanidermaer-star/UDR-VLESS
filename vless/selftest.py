@@ -3,11 +3,10 @@
 import platform
 import re
 import secrets
-import shlex
 import subprocess
 import time
 
-from . import chain, config, guard_policy, pbr, profiles, wan, ipv6
+from . import chain, config, guard_policy, pbr, profiles, wan, ipv6, netfilter
 
 
 def blocked_direct(view):
@@ -79,7 +78,7 @@ def _firewall_snapshot():
         key = (tool, table, chain_name)
         try:
             output = pbr._run(tool, "-w", "3", "-t", table, "-S", chain_name)
-            snapshot[key] = [shlex.split(line)[2:] for line in output.splitlines() if line.startswith("-A ")]
+            snapshot[key] = [netfilter.split_rule(line)[2:] for line in output.splitlines() if line.startswith("-A ")]
         except (RuntimeError, ValueError):
             snapshot[key] = []
     return snapshot

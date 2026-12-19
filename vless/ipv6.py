@@ -3,12 +3,11 @@ import fcntl
 import hashlib
 import ipaddress
 import json
-import shlex
 import shutil
 import subprocess
 import time
 
-from . import config, pbr, profiles, chain
+from . import config, pbr, profiles, chain, netfilter
 
 PROTO = "198"
 METRIC, STOP = 5, 6
@@ -279,7 +278,7 @@ def verified_guard(cfg, raw, active):
     for line in raw.splitlines():
         if not line.startswith("-A "):
             continue
-        label, rule = pbr.split_comment(shlex.split(line)[2:])
+        label, rule = pbr.split_comment(netfilter.split_rule(line)[2:])
         if not pbr.FIREWALL_LABEL.fullmatch(label):
             head = False
         if label.startswith(tag):

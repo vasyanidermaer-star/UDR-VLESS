@@ -1,3 +1,4 @@
+import shlex
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
@@ -38,6 +39,29 @@ class Netfilter(unittest.TestCase):
                 self.assertIn("--reject-with " + nf.UNREACHABLE[tool], call.kwargs["input"])
         with self.assertRaises(KeyError):
             nf.can_reject("other")
+
+    def test_parse_reuse_requires_the_entire_rule_and_cannot_mask_live_changes(self):
+        nf._tokens.cache_clear()
+        self.addCleanup(nf._tokens.cache_clear)
+        drop = '-A FORWARD -m comment --comment "udr-vless.178.0x200000.0.v4" -j DROP'
+        accept = drop.replace("DROP", "ACCEPT")
+        run = Mock(side_effect=["*filter\n" + row + "\nCOMMIT\n" for row in (drop, drop, accept, "")])
+        for expected in (drop, drop, accept, ""):
+            with nf.snapshots():
+                lines = nf.read(run, "iptables", "filter", "FORWARD").splitlines()
+                self.assertEqual(lines, [expected] if expected else [])
+                if lines:
+                    parsed = nf.split_rule(lines[0])
+                    self.assertEqual(parsed, shlex.split(expected))
+                    parsed.clear()
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(nf._tokens.cache_info().hits, 1)
+        self.assertEqual(nf._tokens.cache_info().currsize, 2)
+        for row in (drop.replace("udr-vless", "foreign"), drop + "x" * 512):
+            self.assertEqual(nf.split_rule(row), shlex.split(row))
+        with self.assertRaises(ValueError):
+            nf.split_rule(drop + ' "')
+        self.assertEqual(nf._tokens.cache_info().currsize, 2)
 
     def test_scoped_snapshot_preserves_user_chain_and_order(self):
         run = Mock(return_value=SAVED)

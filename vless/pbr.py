@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 
@@ -211,7 +210,7 @@ def _chain_changes(cmd, table, chain, tag, rules):
         if tag not in line and not (tag.startswith("udr-vless.") and pos == head and "udr-vless" in line):
             continue
         try:
-            args = shlex.split(line)
+            args = netfilter.split_rule(line)
         except ValueError:
             raise RuntimeError("Не удалось разобрать комментарий сетевого правила.") from None
         if "--comment" not in args or args[-1] == "--comment":

@@ -3,6 +3,8 @@ import math
 import os
 import socket
 import ssl
+import tempfile
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
@@ -458,9 +460,126 @@ class InitialQueueTest(unittest.TestCase):
         return monitor.measure_pair(self.pool, self.tunnels, self.configs, self.windows, active, 50,
                                     startup=self.startup, preferred=preferred, **options)
 
-    def test_short_profile_keeps_parallel_checks(self):
+    def test_two_secondary_slots_and_unrestricted_primary_and_running_paths(self):
+        startup = monitor.ColdStart({MAIN: {}})
+        tunnel = Mock(config=None, child=None, opening=False)
+        with tempfile.TemporaryDirectory() as root:
+            def slot(active=None, directory=Path(root)):
+                return startup.turn(directory, active, {MAIN: tunnel}, {MAIN: {}}, {MAIN: self.windows[MAIN]})
+
+            with slot() as first, slot() as second:
+                self.assertTrue(first and second)
+                with slot() as waiting, slot(directory=None) as primary, slot(MAIN) as active:
+                    self.assertFalse(waiting)
+                    self.assertTrue(primary and active)
+                for field, value in (("child", Mock()), ("opening", True)):
+                    with patch.object(tunnel, field, value), slot() as resuming:
+                        self.assertTrue(resuming)
+                self.assertFalse(self.windows[MAIN].check_count)
+            # Even a probe raising the same exception as a busy lock
+            # propagates, and the next launch can take the released slot.
+            with self.assertRaisesRegex(BlockingIOError, "probe"):
+                with slot() as admitted:
+                    self.assertTrue(admitted)
+                    raise BlockingIOError("probe")
+            with slot() as first, slot() as second:
+                self.assertTrue(first and second)
+
+    def test_only_whole_profile_restart_restores_cold_allowance(self):
+        self.configs = {n: {} for n in self.order[:2]}
+        self.tunnels = {n: Mock(config=None, opening=False, child=None) for n in self.configs}
+        self.windows = {n: monitor.ProbeWindow() for n in self.configs}
+        self.startup = monitor.ColdStart(self.configs)
+        for tunnel in self.tunnels.values():
+            tunnel.config = {}
+            tunnel.measure.return_value = (64, [], 74)
+        self.cycle()
+        for tunnel in self.tunnels.values():
+            tunnel.config = None
+            tunnel.measure.reset_mock()
+        first, second = self.configs
+        self.windows[first].failed = monitor.RESTART_AFTER
+
+        def turn():
+            return self.startup.turn(None, None, self.tunnels, self.configs, self.windows)
+
+        with turn():
+            self.assertFalse(self.startup.pending)
+        self.windows[second].failed = monitor.RESTART_AFTER
+        with patch.object(self.tunnels[second], "child", Mock()), turn():
+            self.assertFalse(self.startup.pending)
+        self.tunnels[first].measure.return_value = None
+        self.tunnels[second].measure.return_value = (64, [], 74)
+        with turn() as admitted:
+            self.assertTrue(admitted)
+            latency, _, measured = self.cycle()
+        self.assertEqual(measured, {second})
+        self.assertEqual(latency, {first: None, second: 64})
+        self.assertEqual(self.windows[first].failed, monitor.RESTART_AFTER)
+        self.assertEqual(self.windows[second].failed, 0)
+        for tunnel in self.tunnels.values():
+            tunnel.measure.assert_called_once_with({}, initial=True)
+
+    @patch.object(monitor, "wait")
+    def test_short_profile_keeps_parallel_checks(self, wait):
         for size in (1, 2, 3):
-            self.assertFalse(monitor.ColdStart({n: {} for n in self.order[:size]}).pending)
+            order = self.order[:size]
+            self.configs = {n: {} for n in order}
+            self.tunnels = {n: Mock(config=None, opening=False) for n in order}
+            for tunnel in self.tunnels.values():
+                tunnel.measure.return_value = None
+            self.startup = monitor.ColdStart(self.configs)
+            self.assertFalse(self.cycle()[2])
+            for tunnel in self.tunnels.values():
+                tunnel.measure.assert_called_once_with({}, initial=True)
+        wait.assert_not_called()
+
+    def test_unstarted_sibling_keeps_allowance_only_until_tun_was_configured(self):
+        left, right = self.order[:2]
+        self.configs = {left: {}, right: {}}
+        self.tunnels = {n: self.tunnels[n] for n in self.configs}
+        self.startup = monitor.ColdStart(self.configs)
+        a, b = self.tunnels.values()
+        a.config = {}
+        b.measure.return_value = (None, ["tunnel_setup"], None)
+        self.assertEqual(self.cycle()[2], {left, right})
+        self.assertEqual(set(self.startup.pending), {right})
+        b.measure.reset_mock()
+        b.measure.return_value = None
+        self.assertEqual(self.cycle(active=left)[2], {left})
+        b.measure.assert_called_once_with({}, initial=True)
+        self.assertEqual(self.windows[right].failed, 1)
+
+        def configured(*args, **kwargs):
+            b.config = {}
+            return None, ["tcp_connect"], 1000
+
+        b.measure.side_effect = configured
+        self.cycle(active=left)
+        self.assertFalse(self.startup.pending)
+        b.config = None
+        b.measure.reset_mock()
+        self.cycle(active=left)
+        b.measure.assert_called_once_with({})
+
+    @patch.object(monitor, "wait")
+    def test_only_failed_tun_retries_can_be_serialized_under_load(self, wait):
+        left, right = self.order[:2]
+        self.configs = {left: {}, right: {}}
+        self.tunnels = {n: self.tunnels[n] for n in self.configs}
+        self.startup = monitor.ColdStart(self.configs)
+        for tunnel in self.tunnels.values():
+            tunnel.measure.return_value = (None, ["tunnel_setup"], None)
+        wait.return_value.not_done = True
+        self.assertEqual(self.cycle()[2], {left, right})
+        self.assertEqual(self.cycle(preferred=right)[2], {right})
+        self.assertEqual(self.cycle(preferred=right)[2], {left})
+        self.assertEqual([self.windows[n].failed for n in self.configs], [2, 2])
+        self.tunnels[left].opening = True
+        self.assertEqual(self.cycle()[2], {left, right})
+        self.windows[left].failures = ["tls_handshake"]
+        self.tunnels[left].opening = False
+        self.assertEqual(self.cycle()[2], {left, right})
 
     @patch.object(monitor, "wait")
     def test_new_channels_precede_repeated_failed_launches(self, wait):

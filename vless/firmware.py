@@ -169,6 +169,19 @@ def check(base, runtime, units, link, *, defer=False, explicit=False, observed=N
     return state
 
 
+def _reported(path):
+    # A worker can already be protecting its table while all its VLESS
+    # channels are waiting for launch. An active or failed check is final
+    # for scheduling purposes. Only _healthy can actually confirm a version.
+    state = config.read_settings(path, limit=1024 * 1024, default=None, error="Invalid monitor report.")
+    if state is None:
+        return False
+    quality = state.get("quality")
+    return bool(state.get("active") or not isinstance(quality, dict) or not quality
+                or not all(isinstance(item, dict) and item.get("source") in ("queued", "starting")
+                           for item in quality.values()))
+
+
 def _await_reports(base, runtime, stop=None):
     """Allow late workers to publish their first report, outside install.lock.
 
@@ -180,11 +193,18 @@ def _await_reports(base, runtime, stop=None):
         if status(base)["phase"] != "checking" or not (base / "config.json").is_file():
             return
         reports = [runtime / "state.json"]
+        workers = 0
         for slot, profile in profiles.read_registry(base).items():
             if profile.get("enabled"):
                 reports.append(runtime / ("profile-" + slot) / "state.json")
-        for _ in range(2 * SETTLE):
-            if all(p.is_file() for p in reports) or status(base)["phase"] != "checking":
+                if "shared" not in profile:
+                    workers += 1
+        # The first two independent secondary profiles can start immediately.
+        # Budget one settling interval per additional pair, at most three.
+        batches = min(3, max(0, (workers - 1) // profiles.COLD_START_SLOTS))
+        for _ in range((2 + batches) * SETTLE):
+            reports = [path for path in reports if not _reported(path)]
+            if not reports or status(base)["phase"] != "checking":
                 return
             if stop is None:
                 time.sleep(1)

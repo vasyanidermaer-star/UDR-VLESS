@@ -5,6 +5,7 @@ from functools import lru_cache
 import fcntl
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -63,6 +64,22 @@ def _parse(data):
     if pending is not None:
         raise RuntimeError("Неполный снимок сетевых правил.")
     return tables
+
+
+@lru_cache(maxsize=256)
+def _tokens(line):
+    return tuple(shlex.split(line))
+
+
+def split_rule(line):
+    """Reuse only parsing of identical short controller rules.
+
+    Each reader still obtains its own table snapshot and verifies ordering,
+    generation and targets. Never cache a rule's existence or guard result.
+    """
+    if len(line) <= 512 and "udr-vless" in line:
+        return list(_tokens(line))
+    return shlex.split(line)
 
 
 def read(run, tool, table, chain=None):

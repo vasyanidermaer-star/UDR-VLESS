@@ -13,6 +13,7 @@ import time
 from . import config, pbr
 
 REGISTRY = "profiles.json"
+COLD_START_SLOTS = 2  # Parallel initial batches of independent secondary profiles.
 IDS = tuple(str(i) for i in range(1, 9))
 RESERVED = "Этот резерв выделен дополнительным маршрутам. Сначала снимите ограничение в общих профилях."
 INVALID_ONLY = "Выберите хотя бы один резерв для дополнительных маршрутов. Основной канал остаётся доступен владельцу."

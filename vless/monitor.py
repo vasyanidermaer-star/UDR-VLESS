@@ -1,4 +1,5 @@
 """One supervisor per ordered chain. Availability always requires end-to-end HTTPS."""
+import fcntl
 import functools
 import ipaddress
 import os
@@ -11,18 +12,20 @@ import subprocess
 import sys
 import threading
 import time
-from . import quality as health, guard_policy
 from collections import Counter, deque
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import quality as health, guard_policy
 from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, priority, profiles
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
 FAILS = 3
+RESTART_AFTER = 12
 TUN_TIMEOUT = 4
 INITIAL_TUN_TIMEOUT = 16
 TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
@@ -54,7 +57,7 @@ class ProbeWindow:
         self.errors.append((now, tuple(failures), ms is None))
         self.failed = self.failed + 1 if ms is None else 0
         # Only failed standbys back off. The optional RX shortcut is independent.
-        delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
+        delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= RESTART_AFTER else 0
         if self.failed <= 1:
             self.failed_since = now if self.failed else None
         if options and options["retry_after"]:
@@ -130,9 +133,44 @@ class ProbeWindow:
 
 
 class ColdStart:
-    """Bound CPU competition between first launches in long chains."""
+    """Track original channels until each has successfully configured its TUN."""
     def __init__(self, configs):
-        self.pending = dict(configs) if len(configs) > 3 else {}
+        # A first attempt can time out before a faster sibling starts.
+        # Its retry still belongs to the initial launch, even for a pair.
+        self.pending = dict(configs)
+
+    @contextmanager
+    def turn(self, directory, active, tunnels, configs, windows):
+        """Limit simultaneous empty secondary profiles, never an existing path."""
+        if active or any(t.child is not None or t.opening for t in tunnels.values()):
+            yield True
+            return
+        # A forced restart after repeated failures can leave a whole
+        # profile without TUNs. Reuse the bounded initial launch policy
+        # only in that case, never when restarting an ordinary standby.
+        if (all(windows[n].failed >= FAILS for n in configs)
+                and any(windows[n].failed >= RESTART_AFTER for n in configs)):
+            self.pending = dict(configs)
+        if directory is None:
+            # The primary also runs the router DNS proxy.
+            yield True
+            return
+        # Workers have already reconciled their blocking PBR routes.
+        # Let two secondary profiles start their first batch together.
+        # A waiting worker keeps publishing state and servicing controls.
+        for index in range(profiles.COLD_START_SLOTS):
+            path = directory / (".xray-launch-%d.lock" % index)
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield True
+                return
+            finally:
+                os.close(fd)
+        yield False
 
     def submit(self, pool, tunnels, configs, windows, due, extra, preferred):
         # A changed configuration is a normal replacement. Never carry the
@@ -148,13 +186,19 @@ class ColdStart:
         # before retrying the same stalled pair, respecting channel order.
         queue = [n for n in configs if n in self.pending and n in due]
         queue.sort(key=lambda n: (not tunnels[n].opening, windows[n].check_count, n != preferred))
+        width = 3 if len(configs) <= 3 else 2
+        # After every remaining TUN failed to start, let one retry get
+        # CPU time first. Never delay a running link or an unfinished PID.
+        if len(queue) > 1 and all(not tunnels[n].opening and windows[n].failures == ["tunnel_setup"]
+                                  for n in queue):
+            width = 1
         deadline = time.monotonic() + 1
         while queue:
-            pair, queue = queue[:2], queue[2:]
-            batch = {n: pool.submit(tunnels[n].measure, configs[n], *extra, initial=True) for n in pair}
+            group, queue = queue[:width], queue[width:]
+            batch = {n: pool.submit(tunnels[n].measure, configs[n], *extra, initial=True) for n in group}
             jobs.update(batch)
             if queue:
-                # Fast pairs can complete in one pass. Under load leave the
+                # Fast groups can complete in one pass. Under load leave the
                 # rest for later, without adding serial waits for probes.
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or wait(batch.values(), timeout=remaining).not_done:
@@ -185,6 +229,10 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, r
             if sample is not None:
                 latency[name], failures[name], elapsed[name] = sample
                 measured.add(name)
+                if startup is not None and name in startup.pending and tunnels[name].config is not None:
+                    # An HTTPS failure can follow a successful TUN setup.
+                    # Later manual restarts use the ordinary standby limit.
+                    startup.pending.pop(name)
 
     due = {name for name in tunnels
            if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
@@ -885,6 +933,7 @@ def run(profile=None):
                                                   preparing=bool(cfg.get("main") and not last_active))
                 latency = dict.fromkeys(names)
                 probe_failures = {}
+                admitted = True
                 test_token = None
                 measured = set()
                 requested = None if proposal else priority.current(runtime, generation, start, cfg)
@@ -923,15 +972,17 @@ def run(profile=None):
                         startup = ColdStart(configs)
                     first = requested["role"] if requested else preference(cfg)
                     first_name = names[chain.ROLES.index(first)] if first in chain.roles(names) else names[0]
-                    latency, probe_failures, measured = measure_pair(
-                        pool, tunnels, configs, windows, last_active if last_active in names else None, start,
-                        force=bool(test_token or trial_job or proposal or requested != previous_priority or restart_role
-                                   or repair != last_repair or last_error),
-                        rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
-                        max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups,
-                        startup=startup, preferred=first_name)
+                    with startup.turn(None if primary else RUN, last_active, tunnels, configs, windows) as admitted:
+                        if admitted:
+                            latency, probe_failures, measured = measure_pair(
+                                pool, tunnels, configs, windows, last_active if last_active in names else None, start,
+                                force=bool(test_token or trial_job or proposal or requested != previous_priority or restart_role
+                                           or repair != last_repair or last_error),
+                                rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
+                                max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups,
+                                startup=startup, preferred=first_name)
                     for n in measured:
-                        if windows[n].failed and windows[n].failed % 12 == 0:
+                        if windows[n].failed and windows[n].failed % RESTART_AFTER == 0:
                             tunnels[n].close()
                             dns = 0
                 if stop.is_set():
@@ -945,7 +996,7 @@ def run(profile=None):
                 for name, window in windows.items():
                     source = window.source(name in measured, latency[name], opening=tunnels[name].opening,
                                            queued=startup and name in startup.pending and cfg.get("enabled", True))
-                    quality[name] = window.details(now, source)
+                    quality[name] = window.details(now, source if admitted else "queued")
                 live = {n: (windows[n].started, t.child.pid) for n, t in tunnels.items()
                         if latency[n] is not None and t.child and t.child.poll() is None
                         and not (test_token or trial_job or proposal)}
@@ -1020,6 +1071,7 @@ def run(profile=None):
                                              or set(names) != measured))
                     wan_until = wan_error = None
                     if (registry_ok and policy.active is None and not restart_role and not proposal and
+                            measured == set(names) and
                             wan.eligible(cfg, windows, latency, FAILS, trial=bool(test_token or trial_job or installing))):
                         try:
                             wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)

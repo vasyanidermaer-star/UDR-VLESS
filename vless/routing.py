@@ -3,7 +3,6 @@ import hashlib
 import ipaddress
 import json
 import re
-import shlex
 import shutil
 import socket
 import subprocess
@@ -138,7 +137,7 @@ def native_keep_detail(mark, lines, sets, *, exact=False):
     chains = {}
     try:
         for line in lines.splitlines():
-            args = shlex.split(line)
+            args = netfilter.split_rule(line)
             if len(args) >= 3 and args[0] == "-A":
                 chains.setdefault(args[1], []).append(args[2:])
     except ValueError:
@@ -681,7 +680,7 @@ def _owned(snapshot, parent, names, hook):
                 or any(line.startswith("-A " + n + " ") for n in names)]
     hooks = []
     for i, line in enumerate(parent_rows):
-        parts = shlex.split(line)
+        parts = netfilter.split_rule(line)
         if "--comment" in parts and parts[parts.index("--comment")+1].startswith(TAG + ".") and parts[-2:] == ["-j", hook]:
             hooks.append((i, line))
     return own_rows, parent_rows, hooks

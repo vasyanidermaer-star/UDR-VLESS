@@ -1,5 +1,7 @@
 """Exercise an additional profile with real Xray TUNs in a disposable netns."""
 
+from contextlib import ExitStack
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -94,7 +96,6 @@ def scenario():
         record = config.read(registry)["1"]
         record["recover"] = 2
         config.save(registry, {"1": record})
-        process = subprocess.Popen([sys.executable, "-B", __file__, "worker", str(root)])
         state = root / "run/profile-1/state.json"
         names, _ = profiles.layout("1")
 
@@ -139,7 +140,22 @@ def scenario():
             observed = {key: status.get(key) for key in ("active", "failure_streak", "quality", "pbr_ok")}
             raise RuntimeError(f"No observable route to {expected!r} ({reason}) {observed}")
 
+        process = None
         try:
+            with ExitStack() as slots:
+                for index in range(profiles.COLD_START_SLOTS):
+                    lock = slots.enter_context((run / (".xray-launch-%d.lock" % index)).open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                process = subprocess.Popen([sys.executable, "-B", __file__, "worker", str(root)])
+                wait_active(None)
+                queued = config.read(state)
+                assert queued["kill_switch"] and queued["pbr_ok"] and not wan.leased(queued)
+                assert not queued["pids"] and not queued["confirmed_down"]
+                assert all(queued["quality"][name]["source"] == "queued" and
+                           queued["probe_totals"][name][1:] == [0, 0, 0, 0] for name in names)
+                assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+                rules = selftest._firewall_checks(ROUTE, None, names, selftest._firewall_snapshot())
+                assert all(rules.values()), rules
             wait_active(names[0])
             assert all((Path("/sys/class/net") / name).exists() for name in names)
             previous = config.read(state)["pids"]
@@ -480,7 +496,7 @@ def scenario():
             assert all(not (Path("/sys/class/net") / name).exists() for name in names)
             assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
         finally:
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 process.terminate()
                 try:
                     process.wait(timeout=12)

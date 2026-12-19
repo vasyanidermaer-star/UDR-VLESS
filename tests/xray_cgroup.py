@@ -126,6 +126,59 @@ def overlapping_start(root):
     print("Delayed concurrent cold launch resumed with the original Xray PID.")
 
 
+def failed_first_attempt(root):
+    """Retry a never-configured standby after its peer is already in service."""
+    import threading
+    from unittest.mock import patch
+    from vless import monitor
+
+    configured = threading.Event()
+    main, backup = [monitor.Tunnel(n, root, startup_done=configured) for n in (monitor.MAIN, monitor.BACKUP)]
+    tunnels = {t.name: t for t in (main, backup)}
+    configs = {n: config(n) for n in tunnels}
+    windows = {n: monitor.ProbeWindow() for n in tunnels}
+    startup = monitor.ColdStart(configs)
+    attempts = 0
+
+    def launch(_, path):
+        nonlocal attempts
+        if path.stem == backup.name:
+            attempts += 1
+            if attempts == 1:
+                return [sys.executable, "-ISB", "-c", "raise SystemExit(1)"]
+            return [*client_command(path), "delay"]
+        return client_command(path)
+
+    try:
+        # Simulate the HTTPS result and one failed launch. The replacement
+        # uses the real worker, delegated cgroup and Xray binary.
+        with patch.object(worker, "command", side_effect=launch), \
+                patch.object(monitor, "timed_probe", return_value=(42, [], 48)), \
+                monitor.ThreadPoolExecutor(max_workers=2) as pool:
+            def cycle(active=None):
+                return monitor.measure_pair(pool, tunnels, configs, windows, active, time.monotonic(),
+                                            startup=startup)
+
+            latency, failures, measured = cycle()
+            assert measured == set(tunnels) and latency[main.name] == 42
+            assert failures[backup.name] == ["tunnel_setup"] and set(startup.pending) == {backup.name}
+            active = main.child
+            assert active and configured.is_set()
+            latency, _, measured = cycle(main.name)
+            assert measured == {main.name} and latency[main.name] == 42
+            assert backup.opening and not backup.child and windows[backup.name].failed == 1
+            starting = backup._opening[0]
+            verify_clients({main.name: active, backup.name: starting})
+            assert cycle(main.name)[2] == set(tunnels) and not startup.pending
+            assert not windows[backup.name].failed and not backup.opening and attempts == 2
+            assert main.child is active and backup.child is starting
+    finally:
+        backup.close()
+        main.close()
+    assert not main.dev.exists() and not backup.dev.exists()
+    print("Failed initial standby retried once. Slow replacement kept both Xray PIDs.")
+
+
 def verify():
     assert not Path("/proc/self/ns/net").samefile("/proc/1/ns/net"), "use PrivateNetwork=yes"
     # UniFi kernels create several inactive VTI/tunnel devices in every new netns.
@@ -151,6 +204,7 @@ def verify():
                     stop(proc)
         delayed_start(Path(work))
         overlapping_start(Path(work))
+        failed_first_attempt(Path(work))
     print("Four parallel Xray TUNs with VLESS, independent 192 MiB limits and standby restart verified.")
 
 
