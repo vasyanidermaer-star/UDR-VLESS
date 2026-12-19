@@ -1,24 +1,44 @@
 name: UDR-VLESS checks
 on:
   push:
-    branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, dev-1.3.3, dev-1.4.0, dev-1.5.0, dev-1.5.1, dev-1.5.2, dev-1.5.3, main, 'release-*']
+    branches: [development-1.3.0, dev-1.3.1, dev-1.3.2, dev-1.3.3, dev-1.4.0, dev-1.5.0, dev-1.5.1, dev-1.5.2, dev-1.5.3, main, 'release-*', 'fix/1.5.3-audit']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify manifest and syntax
         run: |
+          sha256sum --strict -c install.sh.sha256
           bash install.sh --verify
           bash -n install.sh
-          python3 -m compileall -q ctl.py vless tests
+          bash -n tools/checksums.sh
+          shellcheck install.sh tools/checksums.sh
+          python3 -IB tools/check_release.py --shellcheck
+          python3 -IB tools/sync_guide.py --check
+          bash tools/checksums.sh
+          git diff --exit-code -- install.sh.sha256 SHA256SUMS install.sh README.md
+          python3 -m compileall -q ctl.py vless tests audit
           node --check vless/static/app.js
+          node --check vless/static/theme.js
+          node --experimental-websocket tests/offline_guide.mjs
+          node --check vless/static/portable.js
+          node tests/portable.mjs
+          node --check vless/static/totp.js
+          node tests/totp.mjs
+          node --check vless/static/link_editor.js
+          node tests/link_editor.mjs
+          node --experimental-websocket tests/panel_smoke.mjs
+          node --experimental-websocket tests/translate_chrome.mjs
+          python3 -c 'from vless.localization import english; print(english("app.js").decode())' | node --check
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Validate configurations with pinned Xray release
@@ -28,22 +48,65 @@ jobs:
           unzip -p "$RUNNER_TEMP/xray.zip" xray > "$RUNNER_TEMP/xray"
           chmod 700 "$RUNNER_TEMP/xray"
           XRAY_BIN="$RUNNER_TEMP/xray" XRAY_ZIP="$RUNNER_TEMP/xray.zip" python3 -m unittest discover -s tests -v
+          PYTHONPATH=.:tests XRAY_BIN="$RUNNER_TEMP/xray" python3 -m unittest discover -s audit -v
 
       - name: DNS packet path in isolated network namespaces
         run: |
-          if ! command -v ipset >/dev/null; then
+          if ! command -v ping >/dev/null || ! command -v dnsmasq >/dev/null || ! command -v conntrack >/dev/null || ! command -v ipset >/dev/null || ! command -v traceroute >/dev/null || ! command -v mosquitto >/dev/null || ! command -v mosquitto_sub >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ipset
+            sudo apt-get install -y --no-install-recommends conntrack ipset traceroute mosquitto mosquitto-clients dnsmasq-base iputils-ping
           fi
           sudo -n python3 tests/dns_netns.py
+          sudo -n python3 tests/sitecheck_netns.py
+          sudo -n python3 tests/subscriptions_netns.py
+          sudo -n python3 tests/notify_netns.py
+
+      - name: Home Assistant MQTT with local Mosquitto over TLS
+        run: |
+          # Keep the loopback fixture in the packaged broker's configuration root.
+          broker_root=$(sudo -n mktemp -d /etc/mosquitto/conf.d/udr-test.XXXXXXXX)
+          trap 'sudo -n rmdir -- "$broker_root"' EXIT
+          sudo -n chown "$(id -u):$(id -g)" "$broker_root"
+          MQTT_TEST_ROOT="$broker_root" python3 -B tests/mqtt_broker.py
+
+      - name: Check both VPS jail backends with an unprivileged Fail2ban fixture
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/udr-f2b.XXXXXXXX")
+          (
+            cd "$fixture"
+            apt-get download fail2ban python3-systemd
+            for pkg in ./*.deb; do dpkg-deb -x "$pkg" package; done
+          )
+          /usr/bin/python3 -B tests/fail2ban_integration.py "$fixture/package"
+
+      - name: Parallel Xray TUN launch with per-client memory limits
+        run: |
+          sudo -n systemd-run --quiet --pipe --collect --wait --unit=udr-vless-cgroup-test-$$.service \
+            -p Delegate=memory -p DelegateSubgroup=supervisor -p OOMPolicy=continue -p NoNewPrivileges=yes \
+            -p PrivateTmp=yes -p PrivateNetwork=yes -p RuntimeMaxSec=55 -p Environment=UDR_XRAY_MEMORY_MIB=192 \
+            -p Environment=GOMEMLIMIT=128MiB /usr/bin/python3 -IB "$PWD/tests/xray_cgroup.py" "$RUNNER_TEMP/xray"
+      - name: Managed Xray REALITY trial, key rotation and rollback
+        run: sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/vps_trial.py
 
       - name: Routing and failover packet path
-        run: sudo -n python3 tests/routing_netns.py
-
-      - name: Full upgrade from 1.5.2 with preserved admin credentials
         run: |
-          git fetch --depth=1 origin 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5
-          mkdir "$RUNNER_TEMP/old-kit"
-          git archive FETCH_HEAD | tar -xf - -C "$RUNNER_TEMP/old-kit"
-          bash "$RUNNER_TEMP/old-kit/install.sh" --verify
-          OLD_KIT="$RUNNER_TEMP/old-kit" XRAY_BIN="$RUNNER_TEMP/xray" XRAY_ZIP="$RUNNER_TEMP/xray.zip" python3 tests/upgrade_integration.py
+          sudo -n python3 tests/netfilter_netns.py
+          sudo -n python3 tests/wan_filter_netns.py
+          sudo -n python3 tests/router_reconnect_netns.py
+          sudo -n python3 tests/routing_netns.py
+          sudo -n python3 tests/multi_pbr_netns.py
+          sudo -n python3 tests/direct_netns.py
+          sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/profiles_netns.py
+          sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/ipv6_netns.py
+          sudo -n env XRAY_BIN="$RUNNER_TEMP/xray" python3 tests/shared_vless_netns.py
+
+      - name: Upgrade and rollback with preserved credentials and browser sessions
+        run: |
+          for old in 99db09a43b0b7c2700e9a2c89b4e8b6aeda785f5 2b9ddba02fa123e2081d6ed08fe85dc523d53a92 89aa63902f146783a9fa77bd0a7c667f58d6ff2d 3b2b265ec9d8923c7426f84edd64a0b0d216b09f 051299907875a199798e5239f92285745e193b5a a57375c4071bfa6861592843eed1b53976253cb0 0a6e7a3e2f1757c7296ddc03a19af044c50e9aea 3f7c7e8dcb8c8d92d7038b6b3401e8fcb2cd62d4 edda315e347bba1a65fa4dafc386450c65bdef3c eeb01cb420760e7072f3db150e89637875f68a9d f7c88554d3cda56550fed7b19c7d9d1c49713b4e dcbd22ba193d27519dbf43fc75570c0068d20a83 11595fc4b4650850093ea5faf71d9c05d926e62e 070c74c7168baee40a415fb7031b20dce38865da c6105d326c32bd289d05ce0e561602eb0785384d e94d488eee96ca639fac9bd709bf0800c14b0d9c 90b7570333d4584f60af98eb7b09cbc7a8685f6f; do
+            git fetch --depth=1 origin "$old"
+            export OLD_KIT="$RUNNER_TEMP/old-$old"
+            mkdir "$OLD_KIT"
+            git archive "$old" | tar -xf - -C "$OLD_KIT"
+            bash "$OLD_KIT/install.sh" --verify
+            XRAY_BIN="$RUNNER_TEMP/xray" XRAY_ZIP="$RUNNER_TEMP/xray.zip" python3 tests/upgrade_integration.py
+          done

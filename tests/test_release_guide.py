@@ -1,0 +1,100 @@
+"""Check the read-only CLI grammar without shell expansion or router access."""
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import ctl
+from tools import check_release
+
+
+class Examples(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = ctl.argument_parser()
+        cls.options = {"--uninstall", "--purge", "--restore", "--verify", "--update", "--rail-file"}
+
+    def parse(self, command):
+        return check_release.check_command(command, self.parser, self.options)
+
+    def test_service_arguments_are_exactly_the_public_parser_values(self):
+        for command in [["run"], ["panel"], *[["run-profile", p] for p in ctl.profiles.IDS]]:
+            with self.subTest(command=command):
+                self.assertEqual(ctl._service_args(command), self.parser.parse_args(command))
+        for command in ([], ["status"], ["run", "--help"], ["panel", "start"], ["run-profile"],
+                        ["run-profile", "9"], ["run-profile", "../1"], ["run-profile", "1", "2"]):
+            self.assertIsNone(ctl._service_args(command))
+
+    def test_service_path_keeps_permissions_and_worker_lock_without_building_cli(self):
+        # Exercise the actual __main__ path without starting any service or
+        # touching the machine's /run, systemd or network.
+        code = """
+import argparse, os, runpy, sys
+from unittest.mock import patch
+path = sys.argv[1]
+sys.path.insert(0, os.path.dirname(path))
+from vless import monitor, profiles
+assert 'vless.web' not in sys.modules
+sys.argv = [path, 'run-profile', '8']
+with patch.object(profiles, 'worker_lock') as lock, patch.object(monitor, 'run') as start, \\
+     patch.object(argparse, 'ArgumentParser', side_effect=AssertionError('unexpected parser')):
+    with patch.object(os, 'geteuid', return_value=1000):
+        try:
+            runpy.run_path(path, run_name='__main__')
+        except SystemExit as exc:
+            assert 'root' in str(exc)
+        else:
+            raise AssertionError('missing root check')
+        start.assert_not_called()
+        lock.assert_not_called()
+    with patch.object(os, 'geteuid', return_value=0):
+        runpy.run_path(path, run_name='__main__')
+        lock.assert_called_once_with('8')
+        lock.return_value.__enter__.assert_called_once()
+        start.assert_called_once_with('8')
+        lock.return_value.__exit__.assert_called_once()
+        assert 'vless.web' not in sys.modules
+        sys.argv = [path, 'run']
+        runpy.run_path(path, run_name='__main__')
+        start.assert_called_with()
+        from vless import web
+        sys.argv = [path, 'panel']
+        with patch.object(web, 'serve') as serve, patch('vless.config.read', return_value={}):
+            runpy.run_path(path, run_name='__main__')
+            serve.assert_called_once()
+"""
+        subprocess.run([sys.executable, "-IB", "-c", code, ctl.__file__], check=True, timeout=30)
+
+    def test_installer_examples_pin_the_current_source_and_checksum_before_execution(self):
+        release = {"version":"1.0.0", "sha256":"a"*64}
+        url = "https://raw.githubusercontent.com/org/repo/release-1.0.0/install.sh"
+        archive = "https://github.com/org/repo/archive/refs/heads/release-1.0.0.tar.gz"
+        pin = "echo '" + release["sha256"] + "  install.sh' | sha256sum -c -"
+        online = f"```bash\ncurl {url}\n{pin}\nbash install.sh --update\n```\n"
+        offline = f"{archive}\n```sh\ntar -xf file.tar.gz\n{pin}\nbash install.sh --verify\n```\n"
+        check_release.verify_readme(online + offline, release, "org/repo")
+        for text in (online.replace(pin, "") + offline, online + offline.replace("a"*64, "b"*64),
+                     online + online.replace(url,url.replace("1.0.0","1.0.1")) + offline,
+                     online.replace(pin, "").replace("--update", "--update\n"+pin) + offline,
+                     online + offline.replace(archive, archive.replace("1.0.0","1.0.1"))):
+            with self.assertRaises(ValueError):
+                check_release.verify_readme(text, release, "org/repo")
+
+    def test_examples_are_not_executed(self):
+        with patch.object(ctl, "dispatch", side_effect=AssertionError), patch("subprocess.run", side_effect=AssertionError):
+            for cmd in ("udr-vless selftest --full --explain", "udr-vless purge --dry-run",
+                        'udr-vless update verify --version "$VERSION" --sha256 "$SHA256"',
+                        'bash install.sh --proxy "$PROXY" --web 192.168.10.1 --port 4443',
+                        "XRAY_ZIP=/tmp/xray.zip bash install.sh --update", "bash install.sh --verify &&",
+                        "udr-vless profiles quality 1 --recover 120", "udr-vless translate main --count 3"):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(self.parse(cmd))
+        self.assertFalse(self.parse("uname -a"))
+
+    def test_reject_stale_usage(self):
+        for cmd in ("udr-vless command-removed", "udr-vless selftest --not-a-flag",
+                    "udr-vless profiles quality", "udr-vless uninstall --purge",
+                    "bash install.sh --proxy", "bash install.sh --update --web 192.168.10.1",
+                    "udr-vless purge --confirm"):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                self.parse(cmd)
