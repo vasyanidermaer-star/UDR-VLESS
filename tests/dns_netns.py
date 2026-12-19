@@ -60,11 +60,11 @@ def server(address, marker, port):
         tcp.serve_forever()
 
 
-def client(address, source, proto, port, domain):
+def client(address, source, proto, port, domain, startup):
     msg = query(domain)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as sock:
-            sock.settimeout(2)
+            sock.settimeout(8 if startup else 2)
             if source != "-":
                 sock.bind((source, 0))
             sock.connect((address, port))
@@ -94,10 +94,11 @@ def router(client_ns):
         state = manager.status()
         if state["error"]:
             raise AssertionError(state)
-    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com"):
+    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com", *, startup=False):
         prefix = ["ip", "netns", "exec", ns] if ns else []
         got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
-                      str(port), name, capture=True, timeout=8).strip()
+                      str(port), name, "startup" if startup else "normal",
+                      capture=True, timeout=14 if startup else 8).strip()
         if got != expected:
             print("DNS status at failure:", manager.status(), flush=True)
             for table, chain in (("nat","OUTPUT"),("nat","PREROUTING"),("filter","INPUT"),("filter","OUTPUT")):
@@ -109,17 +110,22 @@ def router(client_ns):
         # before the first route, and must get an answer only from the chosen TUN.
         manager.reconcile(cfg, None, [], preparing=True)
         with ThreadPoolExecutor(max_workers=2) as visitors:
-            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10"),
-                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp")]
-            deadline = time.monotonic() + 3
+            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10", startup=True),
+                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp", startup=True)]
+            deadline = time.monotonic() + 5
             while manager.status()["waited"] < 2 and time.monotonic() < deadline:
                 time.sleep(.01)
             assert manager.status()["waited"] == 2 and not any(t.done() for t in tasks), manager.status()
+            # Emulate a slower router, beyond the normal route-change window.
+            time.sleep(dns.ACTIVATION_WAIT + .5)
+            assert not any(t.done() for t in tasks), manager.status()
             apply("vlmain")
             for task in tasks:
                 task.result(5)
         assert manager.status()["resumed"] == 2 and manager.status()["failed"] == 0
-        print("Startup UDP and TCP questions released through the confirmed TUN", flush=True)
+        assert manager.status()["wait_max_ms"] >= 2900 and manager.status()["startup_ms"] >= 2900
+        print("Startup UDP and TCP questions released through the confirmed TUN",
+              manager.status()["startup_ms"], "ms", flush=True)
         assert manager.status()["listeners"] == ["br7", "lo"]
         # Inspect actual iptables -S output with both rule owners active.
         # Neither should replace already correct rules on the next tick.
@@ -334,6 +340,6 @@ if __name__ == "__main__":
     elif sys.argv[1] == "server":
         server(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     elif sys.argv[1] == "client":
-        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
+        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup")
     elif sys.argv[1] == "router":
         router(sys.argv[2])

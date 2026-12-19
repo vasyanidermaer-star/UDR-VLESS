@@ -157,10 +157,10 @@ def question(msg, response=False):
     return (name, kind, cls), end + 4
 
 
-def shareable(msg, q, end):
-    """Only plain uncompressed IN A/AAAA/HTTPS questions, optionally an empty OPT."""
+def ordinary(msg, q, end):
+    """Single uncompressed IN lookup, optionally with one well-framed EDNS OPT."""
     name, kind, cls = q
-    if (kind not in (1, 28, 65) or cls != 1 or msg[6:10] != b"\0" * 4
+    if (not 0 < kind < 249 or cls != 1 or msg[6:10] != b"\0" * 4
             or end != 17 + sum(1 + len(label) for label in name)):
         return False
     pos = 12
@@ -172,8 +172,20 @@ def shareable(msg, q, end):
         return False
     if msg[10:12] == b"\0\0":
         return len(msg) == end
-    return (msg[10:12] == b"\0\1" and len(msg) == end + 11
-            and msg[end:end+3] == b"\0\0\x29" and msg[-2:] == b"\0\0")
+    pos = end + 11
+    if (msg[10:12] != b"\0\1" or len(msg) < pos or msg[end:end+3] != b"\0\0\x29"
+            or len(msg) - pos != struct.unpack_from("!H", msg, pos - 2)[0]):
+        return False
+    while pos < len(msg):
+        if pos + 4 > len(msg):
+            return False
+        pos += 4 + struct.unpack_from("!H", msg, pos + 2)[0]
+    return pos == len(msg)
+
+
+def shareable(msg, q, end):
+    """Only plain IN A/AAAA/HTTPS questions, optionally an empty OPT."""
+    return q[1] in (1, 28, 65) and len(msg) in (end, end + 11) and ordinary(msg, q, end)
 
 
 def cloud_question(q, d):

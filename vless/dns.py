@@ -18,6 +18,7 @@ from . import chain, cloud_dns, dnswire as wire, pbr, routeconfig
 TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
 NO_BRIDGE = "No eligible UniFi LAN bridge."
+STARTUP_WAIT = 8.0
 ACTIVATION_WAIT = 2.5
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
 EGRESS = ("iptables", "mangle", "POSTROUTING")
@@ -244,6 +245,19 @@ class TCPHandler(socketserver.BaseRequestHandler):
             return
 
 
+class _Activation:
+    """One absolute deadline per activation. New arrivals cannot extend it."""
+    def __init__(self, startup):
+        self.ready = Future()
+        self.startup = startup
+        self.start = None if startup else time.monotonic()
+
+    def begin(self):
+        if self.start is None:
+            self.start = time.monotonic()
+        return self.start + (STARTUP_WAIT if self.startup else ACTIVATION_WAIT)
+
+
 class Manager:
     def __init__(self, learn=None, use_ali=None):
         self.learn = learn
@@ -258,10 +272,12 @@ class Manager:
         self.bridges = []
         self.servers = {}
         self.requests = self.failed = self.recovered = self.coalesced = 0
-        self.failures = dict(inactive=0, changed=0, timeout=0, tls=0, network=0, response=0, routing=0)
+        self.failures = dict(inactive=0, activation=0, changed=0, timeout=0, tls=0,
+                             network=0, response=0, routing=0)
         self.inflight = {}
         self.opening = None
-        self.waited = self.resumed = 0
+        self.waited = self.resumed = self.wait_max_ms = 0
+        self.startup_ms = None
         self.doh = wire.DoHPool()
         self.doh_changed = threading.Event()
         self.error = None
@@ -347,7 +363,9 @@ class Manager:
     def _publish(self, pool=None):
         """Wake only unsent questions from this activation, under the manager lock."""
         if self.opening is not None:
-            self.opening.set_result(pool)
+            if pool is not None and self.opening.startup and self.opening.start is not None:
+                self.startup_ms = round((time.monotonic() - self.opening.start) * 1000)
+            self.opening.ready.set_result(pool)
             self.opening = None
 
     def answer(self, msg, iface, source):
@@ -365,20 +383,30 @@ class Manager:
         if iface == "lo" and not d["router"] and not special:
             return wire.error_reply(msg, code=5)
         simple = not special and wire.shareable(msg, q, end)
-        delayed = simple and opening is not None
+        # An ordinary question with EDNS options or a different record type
+        # can wait at boot but must still get its own unmodified exchange.
+        delayed = opening is not None and not special and (
+            simple or (opening.startup and wire.ordinary(msg, q, end)))
+        expired = False
         if delayed:
             # Only the existing 32 handler slots can wait. No DNS packet has left
             # the UDR yet. An established flow is never replayed on another TUN.
             with self.lock:
+                started = time.monotonic()
+                deadline = opening.begin()
                 self.waited += 1
             try:
-                ready = opening.result(timeout=ACTIVATION_WAIT)
+                ready = opening.ready.result(timeout=max(0, deadline - time.monotonic()))
             except WaitTimeout:
+                expired = True
                 ready = None
             with self.lock:
+                now = time.monotonic()
+                self.wait_max_ms = max(self.wait_max_ms, round((now - started) * 1000))
+                expired = expired or now >= deadline
                 if not self.allowed(iface, source):
                     return None
-                if ready is self.doh and self.settings == d and self.wan == wan:
+                if not expired and ready is self.doh and self.settings == d and self.wan == wan:
                     active, doh = self.active, ready
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
@@ -397,7 +425,7 @@ class Manager:
         def current():
             return self.doh is doh and self.active == active and self.settings == d and self.wan == wan
 
-        cause = "inactive"
+        cause = "activation" if expired else "inactive"
         if active:
             for index, (ip, host) in enumerate(dict.fromkeys(endpoints)):
                 with self.lock:
@@ -485,7 +513,7 @@ class Manager:
                     or self.protected != protected or not (preparing or active)):
                 self._publish()
             if self.opening is None and (preparing or (active and changed)):
-                self.opening = Future()
+                self.opening = _Activation(startup=preparing and not self.initialized)
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
                 self.active = None
@@ -530,6 +558,12 @@ class Manager:
                       for proto in ("udp", "tcp")}
             if d["router"] or d["cloud"]:
                 wanted.update({("lo", "udp"), ("lo", "tcp")})
+            if wanted:
+                with self.lock:
+                    if self.opening is not None:
+                        # The cold-start window begins when the listener is
+                        # about to accept queries, after the initial firewall.
+                        self.opening.begin()
             self.listeners(wanted)
             try:
                 self.cloud_wait = cloud_dns.sync(d["cloud_domains"] if d["cloud"] and not d["router"] else "")
@@ -582,4 +616,5 @@ class Manager:
                     "requests": self.requests, "failed": self.failed, "failures": self.failures.copy(),
                     "recovered": self.recovered, "coalesced": self.coalesced,
                     "waited": self.waited, "resumed": self.resumed,
+                    "startup_ms": self.startup_ms, "wait_max_ms": self.wait_max_ms,
                     "error": self.error or self.cloud_wait, **self.doh.status()}

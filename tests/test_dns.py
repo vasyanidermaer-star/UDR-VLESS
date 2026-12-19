@@ -303,17 +303,80 @@ class Activation(unittest.TestCase):
 
     def test_timeout_and_confirmed_outage_have_no_late_requests(self):
         msg = query()
-        with patch.object(dns, "ACTIVATION_WAIT", .02):
+        with patch.object(dns, "STARTUP_WAIT", .02):
             self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
         self.mgr.reconcile(self.cfg, None, [])
         self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
         self.mgr.reconcile(self.cfg, "vlmain", [])
         self.assertEqual((self.mgr.waited, self.mgr.resumed, self.mgr.failed), (1, 0, 2))
+        self.assertEqual(self.mgr.failures["activation"], 1)
+        self.assertEqual(self.mgr.failures["inactive"], 1)
+        self.assertIsNone(self.mgr.status()["startup_ms"])
         self.upstream.assert_not_called()
 
-    def test_cloud_extended_question_and_denied_clients_never_wait(self):
-        msg = query(qtype=16)
+    def test_cold_start_uses_one_longer_window_only_once(self):
+        msg = query()
+        gate = self.mgr.opening
+        self.assertTrue(gate.startup)
+        gate.start -= dns.ACTIVATION_WAIT + .2
+        task = self.start(msg)
+        self.mgr.reconcile(self.cfg, "vlex1", [])
+        self.assertEqual(task.result(1), response(msg))
+        elapsed = self.mgr.status()["startup_ms"]
+        self.assertGreater(elapsed, dns.ACTIVATION_WAIT * 1000)
+        self.assertGreaterEqual(self.mgr.status()["wait_max_ms"], 0)
+        self.mgr.reconcile(self.cfg, None, [], preparing=True)
+        self.assertFalse(self.mgr.opening.startup)
+        self.mgr.opening.start -= dns.ACTIVATION_WAIT + .2
         self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+        self.mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertEqual(self.mgr.status()["startup_ms"], elapsed)
+        self.assertEqual(self.mgr.failures["activation"], 1)
+        self.upstream.assert_called_once()
+
+    def test_late_arrivals_cannot_extend_activation_or_leave_after_timeout(self):
+        gate = self.mgr.opening
+        gate.start -= dns.STARTUP_WAIT + .5
+        deadline = gate.begin()
+        for kind in (1, 28, 65, 16):
+            msg = query(qtype=kind)
+            self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+            self.assertEqual(gate.begin(), deadline)
+        self.mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertEqual(self.mgr.failures["activation"], 4)
+        self.assertEqual(self.mgr.resumed, 0)
+        self.upstream.assert_not_called()
+
+    def test_first_boot_accepts_but_never_coalesces_extended_lookups(self):
+        plain = query()
+        opt = (plain[:10] + b"\0\1" + plain[12:] + struct.pack("!BHHIH", 0, 41, 1232, 0, 6)
+               + b"\x00\x0c\x00\x02\x00\x00")
+        barrier = threading.Barrier(4, timeout=2)
+
+        def exchange(*args, **kwargs):
+            barrier.wait()
+            return response(args[3])
+
+        self.upstream.side_effect = exchange
+        requests = [query(qtype=16), query(qtype=16, ident=b"\xab\xcd"), opt, b"\xcd\xef" + opt[2:]]
+        tasks = [self.start(msg) for msg in requests]
+        self.mgr.reconcile(self.cfg, "vlex1", [])
+        self.assertEqual([task.result(3) for task in tasks], [response(msg) for msg in requests])
+        self.assertEqual((self.mgr.coalesced, self.mgr.resumed), (0, 4))
+        self.assertCountEqual([c.args[3] for c in self.upstream.call_args_list], requests)
+        self.assertTrue(all(c.args[0] == "vlex1" for c in self.upstream.call_args_list))
+
+    def test_malformed_meta_and_policy_queries_never_wait(self):
+        msg = query()
+        opt = msg[:10] + b"\0\1" + msg[12:] + struct.pack("!BHHIH", 0, 41, 1232, 0, 4)
+        for invalid in (query(qtype=252), msg + b"\0", msg[:-2] + b"\0\3", opt,
+                        opt + b"\0\1\0\3", opt[:-1] + b"\2\0\1"):
+            self.assertFalse(wire.ordinary(invalid, *wire.question(invalid)))
+            self.assertEqual(self.mgr.answer(invalid, "lo", "127.0.0.1"), wire.error_reply(invalid))
+        self.assertEqual(self.mgr.waited, 0)
+        self.upstream.assert_not_called()
+
+    def test_cloud_and_denied_clients_never_wait(self):
         self.assertIsNone(self.mgr.answer(query(), "br0", "192.168.84.50"))
         self.mgr.settings = wire.normalize(dict(router=True, cloud=True, cloud_domains="ui.com"))
         self.assertEqual(self.mgr.answer(query(), "lo", "127.0.0.1"), wire.error_reply(query()))

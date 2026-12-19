@@ -95,7 +95,8 @@ function api(path) {
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
-      failures:{inactive:0, changed:1, timeout:3}, recovered:8, coalesced:12, waited:7, resumed:6,
+      failures:{inactive:0, activation:1, changed:1, timeout:3}, recovered:8, coalesced:12, waited:7, resumed:6,
+      startup_ms:3467, wait_max_ms:3150,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
   if (path === "/api/routing/vpn-subnets") return assignmentDemo?.noVpns ? {subnets:[]} : {subnets:[
@@ -1719,6 +1720,9 @@ async function verify({call, ev, errors}) {
     assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ожидали готовности канала 7" : "waited for the tunnel 7"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "получили ответ после ожидания 6" : "answered after waiting 6"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "до готовности DNS при запуске, мс 3467" : "DNS ready at startup, ms 3467"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "максимальное ожидание, мс 3150" : "longest wait, ms 3150"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "не дождались канала 1" : "tunnel wait expired 1"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответил запасной DNS 8" : "resolved by fallback DNS 8"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "истекло время 3" : "timed out 3"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));

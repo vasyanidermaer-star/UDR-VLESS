@@ -2,11 +2,11 @@
 
 UDR-VLESS направляет трафик выбранных устройств через Xray. Единственный клиентский VPN-транспорт — VLESS. Начните с одной ссылки `vless://` или [своего VPS](docs/vps.md). Если добавите резервный VLESS, роутер переключится на него при отказе основного.
 
-**[1.6.0-rc.82](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.6.0-rc.82) · релиз-кандидат** · [Изменения](docs/CHANGELOG.md) · [GitHub Actions](https://github.com/vasyanidermaer-star/UDR-VLESS/actions?query=branch%3Arelease-1.6.0-rc.82) · [ZIP](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.82.zip) · [TAR.GZ](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.82.tar.gz)
+**[1.6.0-rc.83](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.6.0-rc.83) · релиз-кандидат** · [Изменения](docs/CHANGELOG.md) · [GitHub Actions](https://github.com/vasyanidermaer-star/UDR-VLESS/actions?query=branch%3Arelease-1.6.0-rc.83) · [ZIP](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.83.zip) · [TAR.GZ](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.83.tar.gz)
 
 [Установка](#установка-с-веб-панелью) · [Обновление](#обновление-существующего-udr-vless) · [SSH и SOCKS5](#другие-способы-установки) · [Выбор выхода](#как-выбрать-выход) · [Проверка](#проверка-и-обслуживание)
 
-Команды ниже устанавливают **1.6.0-rc.82**. Для стабильной версии **[1.5.3](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.5.3)** из `main` используйте [отдельную инструкцию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.5.3/README.md#установка-с-веб-панелью).
+Команды ниже устанавливают **1.6.0-rc.83**. Для стабильной версии **[1.5.3](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.5.3)** из `main` используйте [отдельную инструкцию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.5.3/README.md#установка-с-веб-панелью).
 
 ## Что можно настроить
 
@@ -39,8 +39,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.82/install.sh
-  echo 'ace39f5a876e3a20fe28f7311b8352ee0a35197c4046d3100d39bc0f72d03d25  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.83/install.sh
+  echo 'bd3e6864d0139dfabebc5a284c9ba74e9f5ab2c57abd81d1c31c2d6fc6376d56  install.sh' | sha256sum -c -
   bash install.sh --web 192.168.10.1 --port 4443
 )
 ```
@@ -56,7 +56,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 
 **В панели** откройте **Настройки → Обновление UDR-VLESS**, выберите **Включая релиз-кандидаты** (`candidate`), нажмите **Сверить версию** и **Проверить комплект**. Проверьте номер выпуска и [SHA-256 установщика](install.sh.sha256), затем подтвердите обновление.
 
-**По SSH** можно обновиться до `1.6.0-rc.82`, в том числе с `1.5.3`. Флаг `--update` сохраняет настройки, ссылки VLESS, адрес панели и пароль администратора. Указывать `--web` или `--port` при обновлении не нужно.
+**По SSH** можно обновиться до `1.6.0-rc.83`, в том числе с `1.5.3`. Флаг `--update` сохраняет настройки, ссылки VLESS, адрес панели и пароль администратора. Указывать `--web` или `--port` при обновлении не нужно.
 
 ```bash
 (
@@ -65,8 +65,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.82/install.sh
-  echo 'ace39f5a876e3a20fe28f7311b8352ee0a35197c4046d3100d39bc0f72d03d25  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.83/install.sh
+  echo 'bd3e6864d0139dfabebc5a284c9ba74e9f5ab2c57abd81d1c31c2d6fc6376d56  install.sh' | sha256sum -c -
   bash install.sh --update
 )
 ```
@@ -87,8 +87,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.82/install.sh
-  echo 'ace39f5a876e3a20fe28f7311b8352ee0a35197c4046d3100d39bc0f72d03d25  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.83/install.sh
+  echo 'bd3e6864d0139dfabebc5a284c9ba74e9f5ab2c57abd81d1c31c2d6fc6376d56  install.sh' | sha256sum -c -
   bash install.sh
 )
 ```
@@ -108,8 +108,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 --proxy "$PROXY" --noproxy '' -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.82/install.sh
-  echo 'ace39f5a876e3a20fe28f7311b8352ee0a35197c4046d3100d39bc0f72d03d25  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.83/install.sh
+  echo 'bd3e6864d0139dfabebc5a284c9ba74e9f5ab2c57abd81d1c31c2d6fc6376d56  install.sh' | sha256sum -c -
   bash install.sh --proxy "$PROXY" --web 192.168.10.1 --port 4443
 )
 ```
@@ -119,7 +119,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 <details>
 <summary>Из локального архива или с предварительной проверкой</summary>
 
-Скачайте на компьютер [TAR.GZ 1.6.0-rc.82](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.82.tar.gz). Скопируйте его на UDR как `/tmp/udr-vless.tar.gz`. Для установки без доступа к GitHub также скопируйте [Xray 26.11.9 для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) в `/tmp/Xray-linux-arm64-v8a.zip`.
+Скачайте на компьютер [TAR.GZ 1.6.0-rc.83](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.83.tar.gz). Скопируйте его на UDR как `/tmp/udr-vless.tar.gz`. Для установки без доступа к GitHub также скопируйте [Xray 26.11.9 для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) в `/tmp/Xray-linux-arm64-v8a.zip`.
 
 Распакуйте комплект и выполните проверку, подставив LAN-адрес UDR. `--dry-run` не запускает установку.
 
@@ -127,7 +127,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 work=$(mktemp -d /tmp/udr-kit.XXXXXXXX) &&
 tar -xzf /tmp/udr-vless.tar.gz --no-same-owner --strip-components=1 -C "$work" &&
 cd "$work" &&
-echo 'ace39f5a876e3a20fe28f7311b8352ee0a35197c4046d3100d39bc0f72d03d25  install.sh' | sha256sum -c - &&
+echo 'bd3e6864d0139dfabebc5a284c9ba74e9f5ab2c57abd81d1c31c2d6fc6376d56  install.sh' | sha256sum -c - &&
 bash install.sh --verify &&
 bash install.sh --dry-run --web 192.168.10.1 --port 4443
 ```

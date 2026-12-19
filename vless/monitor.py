@@ -777,15 +777,18 @@ def run(profile=None):
                         servers = chain.servers(cfg)
                     dns, pending = start + 300, None
                     windows = {name: ProbeWindow() for name in names}
-                    if last_active is None:
-                        try:
-                            pbr.reconcile(cfg, None, names)
-                        except RuntimeError as exc:
-                            print("PBR ещё не готов.", exc, flush=True)
-                    # Refresh endpoint exclusions before starting/restarting Xray.
-                    if dns_manager:
-                        dns_manager.reconcile(cfg, last_active, ips,
-                                              preparing=bool(cfg.get("main") and not last_active))
+                    # Use the same short-lived table snapshots as the regular
+                    # monitor pass. Each commit invalidates its own family.
+                    with netfilter.snapshots():
+                        if last_active is None:
+                            try:
+                                pbr.reconcile(cfg, None, names)
+                            except RuntimeError as exc:
+                                print("PBR ещё не готов.", exc, flush=True)
+                        # Refresh endpoint exclusions before starting/restarting Xray.
+                        if dns_manager:
+                            dns_manager.reconcile(cfg, last_active, ips,
+                                                  preparing=bool(cfg.get("main") and not last_active))
                 latency = dict.fromkeys(names)
                 probe_failures = {}
                 test_token = None

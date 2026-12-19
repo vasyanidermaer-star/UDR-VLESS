@@ -722,6 +722,8 @@ function showDNS(data) {
     const causes = state.failures;
     const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
       ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
+      ["до готовности DNS при запуске, мс", state.startup_ms], ["максимальное ожидание, мс", state.wait_max_ms],
+      ["не дождались канала", causes.activation],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
       ["TLS", causes.tls], ["сбой сети", causes.network], ["ошибка ответа DNS", causes.response],
       ["ошибка правил", causes.routing]];
