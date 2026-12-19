@@ -8,21 +8,31 @@ import shlex
 import shutil
 import time
 
-from . import config, pbr, profiles
+from . import chain, config, pbr, profiles
 
 FILE = "wan-fallback.json"
+GUARDS = "forwarding-guard.json"
 LEASE = 20
 RANGES = ("0.0.0.0/1", "128.0.0.0/1")
 SLOTS = ("primary", *profiles.IDS)
 HASH = re.compile("[0-9a-f]{64}")
 
 
-def signature(cfg):
+def signature(cfg, owner=None):
     binding = pbr._validate(cfg)
     # A new pair, rebind or change of WAN must not inherit consent.
-    binding["pair"] = sorted(cfg[role] for role in config.base_roles(cfg))
-    if cfg.get("standbys"):
-        binding["standbys"] = [row["link"] for row in cfg["standbys"]]
+    if "shared" in cfg:
+        if (not config.configured(owner) or "shared" in owner or owner.get("wan") != cfg["wan"]
+                or not set(chain.shared_names(cfg["shared"], owner)) <= set(chain.names("primary", owner))):
+            raise ValueError("Проверьте общие каналы основного профиля.")
+        binding.update(owner=signature(owner), shared=cfg["shared"], only=cfg.get("only", False),
+                       links=[chain.link_at(owner, role) for role in cfg["shared"]])
+    else:
+        binding["pair"] = sorted(cfg[role] for role in config.base_roles(cfg))
+        if cfg.get("check_target") == 4 and "compat_targets" in cfg:
+            binding["targets"] = config.probe_addresses(cfg["compat_targets"])
+        if cfg.get("standbys"):
+            binding["standbys"] = [row["link"] for row in cfg["standbys"]]
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
@@ -40,6 +50,13 @@ def _entry(slot, base):
     return profiles.read_registry(base).get(slot)
 
 
+def current(slot, base):
+    cfg = _entry(slot, base)
+    if not cfg or not ("shared" in cfg or config.configured(cfg)):
+        raise ValueError("Сначала настройте VLESS в выбранном профиле.")
+    return signature(cfg, _entry("primary", base) if "shared" in cfg else None)
+
+
 def validate(fields):
     if (not isinstance(fields, dict) or set(fields) != {"profile", "allowed", "current", "confirm_direct"}
             or fields["profile"] not in SLOTS or type(fields["allowed"]) is not bool
@@ -55,7 +72,7 @@ def configure(fields, base=config.BASE):
         fcntl.flock(lock, fcntl.LOCK_EX)
         fcntl.flock(gate, fcntl.LOCK_EX)
         cfg = _entry(slot, base)
-        if not cfg or not config.configured(cfg) or signature(cfg) != fields["current"]:
+        if not cfg or current(slot, base) != fields["current"]:
             raise ValueError("Привязка или пара VLESS изменилась. Обновите список.")
         data = records(base)
         if fields["allowed"]:
@@ -65,7 +82,7 @@ def configure(fields, base=config.BASE):
             if not shutil.which("ipset"):
                 raise ValueError("Для ограничения времени доступа нужен ipset.")
             gateway(cfg)
-            data[slot] = signature(cfg)
+            data[slot] = fields["current"]
         else:
             data.pop(slot, None)
         config.save(base / FILE, data)
@@ -75,6 +92,9 @@ def configure(fields, base=config.BASE):
 
 def forget(base, slot, cfg, *, flush=True):
     """Call under the configuration lock when disabling or removing a binding."""
+    if (base / GUARDS).exists():
+        from . import guard_policy
+        guard_policy.forget(base, {slot}, flush=cfg if flush else None)
     if not (base / FILE).exists():
         return
     with (base / ".wan.lock").open("a") as lock:
@@ -86,13 +106,41 @@ def forget(base, slot, cfg, *, flush=True):
                 revoke(cfg)
 
 
+def forget_shared(base):
+    """Called under .config.lock when a physical link or its role changes.
+
+    The web worker cannot run ipset. The supervising worker withdraws each
+    expiring lease. Restoring an old link must never resurrect permission.
+    """
+    if not (base / FILE).exists() and not (base / GUARDS).exists():
+        return
+    borrowers = {slot for slot, row in profiles.read_registry(base).items() if "shared" in row}
+    if borrowers:
+        if (base / GUARDS).exists():
+            from . import guard_policy
+            guard_policy.forget(base, borrowers)
+        with (base / ".wan.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = records(base)
+            if borrowers.intersection(data):
+                config.save(base / FILE, {k: v for k, v in data.items() if k not in borrowers})
+
+
 def listing(base=config.BASE, runtime=config.RUN):
+    from . import guard_policy
     allowed = records(base)
+    exceptions = guard_policy.records(base)
     output = {}
-    for slot, cfg in {"primary": _entry("primary", base), **profiles.read_registry(base)}.items():
-        if not config.configured(cfg):
+    primary = _entry("primary", base)
+    for slot, cfg in {"primary": primary, **profiles.read_registry(base)}.items():
+        if not config.configured(cfg) and "shared" not in cfg:
             continue
-        key = signature(cfg)
+        try:
+            key = signature(cfg, primary)
+        except ValueError:
+            if "shared" not in cfg:
+                raise
+            continue
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
         folder = runtime if slot == "primary" else runtime / ("profile-" + slot)
         state = config.read(folder / "state.json", {})
@@ -100,6 +148,11 @@ def listing(base=config.BASE, runtime=config.RUN):
         permitted = allowed.get(slot) == key and cfg.get("enabled", True)
         output[slot] = dict(current=key, rail=cfg["rail"], allowed=permitted,
                             active=permitted and fresh and leased(state), enabled=cfg.get("enabled", True))
+        output[slot]["guard"] = guard_policy.view(exceptions.get(slot), key, cfg, state if fresh else {})
+        if slot == "primary" and "forwarding_draft" in cfg:
+            output[slot]["guard"]["draft"] = guard_policy.draft(cfg["forwarding_draft"])
+        if "shared" in cfg:
+            output[slot]["shared"] = list(cfg["shared"])
     return output
 
 
@@ -120,10 +173,11 @@ def protection(state):
     return None
 
 
-def eligible(cfg, windows, latency, fails, *, trial=False):
+def eligible(cfg, windows, latency, fails, *, trial=False, now=None):
+    now = time.monotonic() if now is None else now
     return bool(config.configured(cfg) and cfg.get("enabled", True) and not trial
                 and len(windows) == len(config.base_roles(cfg)) + len(cfg.get("standbys", [])) and windows.keys() == latency.keys()
-                and all(window.failed >= fails and name in latency and latency[name] is None
+                and all(window.failed >= fails and window.offline(now) and name in latency and latency[name] is None
                         for name, window in windows.items()))
 
 
@@ -144,20 +198,25 @@ def gateway(cfg):
 
 
 def _owned(cfg):
-    name = pbr.lease_name(cfg)
+    return owned_set(pbr.lease_name(cfg), "inet", RANGES, LEASE)
+
+
+def owned_set(name, family, ranges, seconds, *, require_full=False):
     if name not in pbr._run("ipset", "list", "-n").splitlines():
         return False
     rows = pbr._run("ipset", "save", name).splitlines()
     head = rows[0].split() if rows else []
     if (head[:3] != ["create", name, "hash:net"] or "timeout" not in head
-            or head[head.index("timeout") + 1:head.index("timeout") + 2] != [str(LEASE)]
-            or "family inet " not in rows[0]):
+            or head[head.index("timeout") + 1:head.index("timeout") + 2] != [str(seconds)]
+            or "family " + family + " " not in rows[0] or "maxelem 4 " not in rows[0] + " "):
         raise RuntimeError("Набор аварийного WAN имеет другой формат.")
     for row in rows[1:]:
         parts = row.split()
-        if (len(parts) != 5 or parts[:2] != ["add", name] or parts[2] not in RANGES
-                or parts[3] != "timeout" or not parts[4].isdigit() or not 0 < int(parts[4]) <= LEASE):
+        if (len(parts) != 5 or parts[:2] != ["add", name] or parts[2] not in ranges
+                or parts[3] != "timeout" or not parts[4].isdigit() or not 0 < int(parts[4]) <= seconds):
             raise RuntimeError("Посторонняя запись в наборе аварийного WAN.")
+    if require_full and {row.split()[2] for row in rows[1:]} != set(ranges):
+        return False
     return True
 
 
@@ -204,16 +263,33 @@ def verify(cfg):
         return False
 
 
-def activate(cfg, slot, names, base, generation):
+def activate(cfg, slot, names, base, generation, *, owner_generation=None, runtime=None):
     """No WAN permission until the binding, alternate FIB, local guard and timed set are ready."""
     if not (base / FILE).exists():
         return None
     with (base / ".wan.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if records(base).get(slot) != signature(cfg):
+        granted = records(base).get(slot)
+        if not granted:
             return None
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
-        if path.stat().st_mtime_ns != generation:
+        owner_path = base / "config.json"
+        def unchanged():
+            if path.stat().st_mtime_ns != generation or not cfg.get("enabled", True):
+                return False
+            if "shared" not in cfg:
+                return True
+            if (slot not in profiles.IDS or runtime is None or owner_generation is None
+                    or owner_path.stat().st_mtime_ns != owner_generation):
+                return False
+            # The selected VLESS exits can recover while setting up the FIB.
+            # Check fresh owner evidence again before opening either range.
+            from .shared import owner_snapshot
+            state = owner_snapshot(base, runtime, time.monotonic(), names)
+            return state["owner_generation"] == owner_generation and state["confirmed_outage"]
+        if not unchanged() or granted != signature(cfg, _entry("primary", base) if "shared" in cfg else None):
+            return None
+        if "shared" in cfg and (tuple(names) != chain.names(slot, cfg) or _entry(slot, base) != cfg):
             return None
         if pbr.detect(cfg["rail"]) != pbr._validate(cfg):
             raise RuntimeError("Привязка PBR изменилась.")
@@ -225,7 +301,17 @@ def activate(cfg, slot, names, base, generation):
         pbr.reconcile_wan(cfg, names, gw)
         if not pbr.effective_route(cfg, pbr.WAN, gw):
             raise RuntimeError("Ядро не подтвердило аварийный маршрут WAN.")
+        if not unchanged():
+            revoke(cfg)
+            return None
         deadline = time.monotonic() + LEASE
-        for subnet in RANGES:
-            pbr._run("ipset", "add", name, subnet, "timeout", str(LEASE), "-exist")
+        try:
+            for subnet in RANGES:
+                pbr._run("ipset", "add", name, subnet, "timeout", str(LEASE), "-exist")
+            if not unchanged():
+                revoke(cfg)
+                return None
+        except (OSError, ValueError, RuntimeError, TypeError, RecursionError, AttributeError, KeyError):
+            revoke(cfg)
+            raise
         return deadline

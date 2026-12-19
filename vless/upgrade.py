@@ -16,13 +16,14 @@ import time
 
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vless import update_log
 from vless import events, storage, wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
-         "web.crt", "rail.conf", "ssh", "route-lists.json", "geo-url-cn.json", "routes-refresh.json",
+         "web.crt", "web-network.json", "modules.json", "exporter.json", "update-channel.json", "ssh-login.json", "rail.conf", "ssh", "route-lists.json", "route-exits.json", "geo-url-cn.json", "routes-refresh.json",
          profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE,
-         accounting.SETTINGS, clients.LABELS, controller.FILE, fleet.FILE, maintenance.FILE, wan.FILE, wan_policy.FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
-CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "geo-url-cn.json", "routes-refresh.json"))
+         accounting.SETTINGS, clients.LABELS, controller.FILE, fleet.FILE, maintenance.FILE, wan.FILE, wan.GUARDS, wan_policy.FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
+CRITICAL = tuple(n for n in STATE if n not in ("route-lists.json", "route-exits.json", "geo-url-cn.json", "routes-refresh.json"))
 ARTIFACTS = ("app", "xray", "udr-vless")
 SERVICES = ("udr-vless", "udr-vless-web")
 
@@ -98,12 +99,16 @@ def backup_dir(base):
 
 def validate(base, stage):
     """Check existing config and auth without changing anything."""
-    from vless import backup_remote, backup_schedule, ipv6, chain
+    from vless import backup_remote, backup_schedule, ipv6, chain, modules, exporter, login_screen, display
 
     access.records(base)
     web_sessions.policy(base)
+    web.web_network.read(base)
     certificates.read(base)
     integrations.records(base)
+    modules.read(base)
+    exporter.settings(base)
+    login_screen.settings(base)
     mqtt.settings(base)
     notify.settings(base)
     bot.access(base)
@@ -118,6 +123,10 @@ def validate(base, stage):
     backup_remote.settings(base)
     cfg = config.read(base / "config.json")
     pbr._validate(cfg)
+    from vless import guard_policy
+    guard_policy.records(base)
+    if "forwarding_draft" in cfg:
+        guard_policy.draft(cfg["forwarding_draft"])
     ipv6.mode(cfg)
     config.preference(cfg)
     config.latency_limit(cfg)
@@ -127,11 +136,19 @@ def validate(base, stage):
         config.mtu_for(cfg, role)
     config.integer(cfg.get("recover", 60), 0, 86400, "Время возврата")
     dnswire.normalize(cfg.get("dns"))
+    display.normalize(cfg.get("display", {}))
+    if "service_draft" in cfg:
+        from vless import transfer
+        transfer.services(cfg["service_draft"])
+    if "wan_draft" in cfg:
+        wan_policy.validate(cfg["wan_draft"])
     routeconfig.normalize(cfg.get("routing"))
     if cfg.get("main") or cfg.get("backup") or cfg.get("single") or cfg.get("standbys"):
         chain.check(stage, "primary", cfg)
     registry = profiles.read_registry(base)
     if registry:
+        if config.preference(cfg) in profiles.route_only(registry):
+            raise ValueError(profiles.RESERVED)
         profiles.require_available(cfg, registry)
     for profile, entry in registry.items():
         pbr._validate(entry)
@@ -141,7 +158,10 @@ def validate(base, stage):
         config.latency_limit(entry)
         config.loss_limit(entry)
         config.checks(entry)
-        chain.check(stage, profile, entry)
+        if "shared" in entry:
+            chain.names(profile, entry)  # References have no separate credentials to render.
+        else:
+            chain.check(stage, profile, entry)
     auth = base / "web.auth"
     if auth.exists() and len(auth.read_bytes()) != 48:
         raise ValueError("Повреждён web.auth. Задайте пароль командой passwd; обновление отменено.")
@@ -240,6 +260,7 @@ def install_update(base, stage, units, *, health=False):
     Services that were inactive/disabled are not enabled or started by an update.
     """
     base, stage, units = map(Path, (base, stage, units))
+    update_log.step("check-services")
     for name in ARTIFACTS:
         old, new = base / name, stage / name
         if not old.exists() or old.is_symlink() or not new.exists() or new.is_symlink():
@@ -272,6 +293,7 @@ def install_update(base, stage, units, *, health=False):
         # Validate all PBR bindings, credentials, TLS and every staged Xray
         # configuration while traffic still flows. No need to stop the router
         # services for invalid input or run every Xray test during downtime.
+        update_log.step("check-config")
         critical = signature(base, CRITICAL)
         validate(base, stage)
         if signature(base, CRITICAL) != critical:
@@ -285,10 +307,12 @@ def install_update(base, stage, units, *, health=False):
         try:
             # Downloads/verification are completed before entering this step.
             # Quiesce both services so the snapshot includes the last saved state.
+            update_log.step("stop")
             for name in reversed(SERVICES):
                 if states[name] != "missing":
                     stopped.append(name)
                     service("stop", name)
+            update_log.step("snapshot")
             expected = snapshot(base, backup)
             # Closing the services can flush the list cache. Never trust a
             # different set of critical files than the one validated above.
@@ -303,6 +327,7 @@ def install_update(base, stage, units, *, health=False):
                     shutil.copy2(target, old_units / target.name)
             # Old program files reside in a persistent rollback directory,
             # outside the disposable installer stage.
+            update_log.step("replace")
             for name in ARTIFACTS:
                 os.replace(base / name, release / name)
                 moved.append(name)
@@ -310,6 +335,7 @@ def install_update(base, stage, units, *, health=False):
                 deployed.append(name)
             _sync_dir(base)
             _sync_dir(release)
+            update_log.step("units")
             for name in SERVICES:
                 target = units / (name + ".service")
                 unit_changes.append(name)
@@ -320,6 +346,7 @@ def install_update(base, stage, units, *, health=False):
             if signature(base) != expected:
                 raise RuntimeError("Настройки изменились во время обновления.")
             service("daemon-reload")
+            update_log.step("start")
             for name in active:
                 service("start", name)
             if active:
@@ -328,17 +355,20 @@ def install_update(base, stage, units, *, health=False):
                     if service_state(name) != "active":
                         raise RuntimeError("Не запустилась прежняя активная служба " + name)
             if baseline:
+                update_log.step("health")
                 deadline = time.monotonic() + 55
                 while not core.health_matches(installed_report(base, config.RUN), baseline):
                     if time.monotonic() >= deadline or service_state("udr-vless") != "active":
                         raise RuntimeError("После обновления не восстановились маршруты и каналы VLESS.")
                     time.sleep(2)
             # List cache can legitimately be refreshed by the new monitor.
+            update_log.step("verify-state")
             if signature(base, CRITICAL) != critical:
                 raise RuntimeError("Критические настройки изменились после запуска.")
         except BaseException:
             # Do not restore an older password/config over a concurrent
             # operator edit. The original snapshots remain available.
+            update_log.step("recover")
             try:
                 if moved or unit_changes:
                     for name in reversed(SERVICES):
@@ -364,8 +394,10 @@ def install_update(base, stage, units, *, health=False):
                 for name in active:
                     if service_state(name) != "active":
                         raise RuntimeError("Прежняя служба не запустилась: " + name)
+                update_log.step("restored")
                 print("Обновление отменено; прежние файлы программы и службы восстановлены.", flush=True)
             except BaseException:
+                update_log.step("recovery-failed")
                 print("Автооткат не завершён. Прежние файлы и настройки находятся в " + str(backup),
                       file=sys.stderr, flush=True)
             events.record("installer", "update", False, directory=base)
@@ -375,11 +407,14 @@ def install_update(base, stage, units, *, health=False):
     if (release / "app/install.sh").is_file():
         try:
             app_restore.remember(base, release, backup)
+            update_log.step("remember")
         except (OSError, ValueError, RecursionError):
+            update_log.step("no-previous")
             print("Прежний комплект не прошёл проверку для ручного отката.", flush=True)
     try:
         shutil.rmtree(release)
     except OSError:
+        update_log.step("retained")
         print("Прежние файлы программы оставлены в " + str(release), flush=True)
     print("Настройки, пароль admin, TLS и ключи SSH сохранены без изменений.", flush=True)
     events.record("installer", "update", True, directory=base)
@@ -400,7 +435,8 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     try:
         os.umask(0o077)
-        install_update(args.base, args.stage, args.units, health=args.base == config.BASE)
+        with update_log.operation(args.base, "app", "installer"):
+            install_update(args.base, args.stage, args.units, health=args.base == config.BASE)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, KeyboardInterrupt) as exc:
         # Never echo arbitrary JSON, credentials, or config contents.
         if storage.message(exc):

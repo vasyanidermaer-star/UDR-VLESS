@@ -2,13 +2,14 @@
 import fcntl
 import ipaddress
 import json
+import os
 import re
 import secrets
 import shlex
 import subprocess
 import time
 
-from . import chain, clients, config, dnswire, pbr, profiles, routeconfig as policy, routing, wantrace
+from . import chain, clients, config, dnswire, pbr, profiles, routeconfig as policy, route_sets, routing, wantrace
 
 TRACE_HOPS = 24
 
@@ -36,6 +37,8 @@ def contains(name, addr, depth=0):
     result = subprocess.run(["ipset", "test", name, addr], capture_output=True, timeout=3)
     if result.returncode == 0:
         return True
+    if route_sets.OWNED.fullmatch(name):
+        return False  # These are regular hash:ip or hash:net sets.
     # list:set userspace tests set names rather than packet addresses.
     try:
         raw = pbr._run("ipset", "list", "-t", name)
@@ -77,6 +80,55 @@ def validate(domain, mac="", source=""):
     return dict(domain=domain, mac=mac.lower(), source=src)
 
 
+def _membership(d, sets, addresses):
+    """Batch read-only lookups for larger policies instead of forking once per set and IP."""
+    names = {route_sets.name(row) for row in d.get("assignments", ()) if row["kind"] != "vpn"} & sets
+    if len(names) * len(addresses) < 12:
+        return contains
+    pairs = {(name, str(ipaddress.IPv4Address(ip))) for name in names for ip in addresses}
+    # Both fields come from canonical IPv4 values and internal SHA-256 set names.
+    commands = "".join("test %s %s\n" % pair for pair in sorted(pairs))
+    try:
+        result = subprocess.run(["ipset", "-"], input=commands, capture_output=True, timeout=4,
+                                text=True, errors="replace", env={**os.environ, "LC_ALL": "C"})
+        observed = {(name, ip): not negative for ip, negative, name in re.findall(
+            r"\b([0-9.]+) is (NOT )?in set (UVA_[a-zA-Z0-9_]+)\.", result.stderr + "\n" + result.stdout)}
+        if observed.keys() == pairs:
+            return lambda name, ip: observed[(name, ip)]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return contains
+
+
+def _describe_exit(row, live, category):
+    target = row["target"]
+    if target == "wan":
+        return "direct", category + " · WAN", None, None
+    kind, _, rail, node = policy.EXIT.fullmatch(target).groups()
+    exit_name = ("VLESS" if kind == "vless" else "Канал") + " · " + rail
+    if kind == "role":
+        exit_name += " · " + node
+    mark = pbr._mark(live["mark"]) if live.get("mark") else None
+    return "vpn", category + " · " + exit_name, mark, live.get("device")
+
+
+def _assignment(domain, ip, d, state, sets, member):
+    """Use the installed sets in packet order, including shared-IP conflicts."""
+    installed = {row["set"]: row for row in (state.get("exits") or {}).get("rows", [])}
+    for row in d.get("assignments", []):
+        if row["kind"] == "vpn":
+            continue
+        key = route_sets.name(row)
+        live = installed.get(key)
+        if not live or live["state"] == "pending" or key not in sets or not member(key, ip):
+            continue
+        category = {"domain": "Домен", "country": "GeoIP " + row["value"].upper(), "list": "Список IP"}[row["kind"]]
+        return _describe_exit(row, live, category)
+    if policy.domain_exit(domain, d):
+        return "unknown", "Адрес домена ещё не получен через контролируемый DNS.", None, None
+    return None
+
+
 def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
     args = validate(domain, mac, source)
     domain, mac = args["domain"], args["mac"]
@@ -89,30 +141,58 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
     ready = bool(state.get("ready"))
     sets = routing.set_names() if policy.enabled(d) and ready else set()
     addresses = resolve(domain)
+    member = _membership(d, sets, addresses)
     selected = policy.device_map(d["devices"]).get(mac.lower())
-    sources = policy.vpn_sources(d["extra_subnets"])
+    sources = policy.configured_vpns(d)
     extra = [net for net in sources if src and src in ipaddress.IPv4Network(net)]
-    pinned = any(sources[net] for net in extra)
-    unresolved = bool(extra and all(net in (state.get("missing") or []) for net in extra))
+    chosen = max(extra, key=lambda n: ipaddress.IPv4Network(n).prefixlen, default=None)
+    explicit = policy.vpn_targets(d).get(chosen)
+    pinned = bool(explicit or sources.get(chosen))
+    unresolved = chosen in (state.get("missing") or [])
+    live = next((r for r in (state.get("exits") or {}).get("rows", ())
+                 if explicit and r.get("set") == route_sets.name(explicit)), None)
+    local = set()
+    if explicit and ready:
+        try:
+            local = {ipaddress.IPv4Network(n) for n in routing.local_routes(cfg, d)[2]}
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
     rows = []
     keep = routing.read_keep(cfg, sets) if ready and state.get("effective_mode") != "all" else None
     for ip in addresses:
         addr = ipaddress.IPv4Address(ip)
+        expected, selected_mark = active, mark
         action, reason = "vpn", "UniFi PBR (предполагаемый выбранный клиент)"
         if ready:
-            if any(addr in net for net in policy.LOCAL4):
+            if any(addr in net for net in policy.LOCAL4) or any(addr in net for net in local):
                 action, reason = "direct", "локальная сеть"
             elif unresolved:
                 reason = ("Для VPN-подсети нет подтверждённого маршрута. "
-                          "На входе WireGuard Server и Teleport действует блокировка."
+                          "На входе VPN действует блокировка."
                           if pinned else "Для VPN-подсети не удалось подтвердить интерфейс.")
                 rows.append(dict(ip=ip, requested="vpn", effective="blocked" if pinned else "unknown",
                                  interface=None, reason=reason))
                 continue
             elif selected and not pinned:
                 action, reason = selected, "ручное правило MAC"
+            elif explicit:
+                if not live or live.get("state") != "ready":
+                    rows.append(dict(ip=ip, requested="direct" if explicit["target"] == "wan" else "vpn",
+                                     effective="blocked", interface=None, reason="Выход VPN-подсети недоступен."))
+                    continue
+                category = "VPN" + " · " + (live.get("ingress") or chosen)
+                action, reason, selected_mark, expected = _describe_exit(explicit, live, category)
+                if action == "vpn" and (not selected_mark or not expected):
+                    rows.append(dict(ip=ip, requested=action, effective="blocked", interface=None, reason=reason))
+                    continue
             elif extra and d["extra_mode"] == "all":
                 action, reason = "vpn", "подсеть VPN-сервера: весь интернет"
+            elif assigned := _assignment(domain, ip, d, state, sets, member):
+                action, reason, selected_mark, expected = assigned
+                if action == "unknown" or (action == "vpn" and (not selected_mark or not expected)):
+                    rows.append(dict(ip=ip, requested=action, effective="unknown" if action == "unknown" else "blocked",
+                                     interface=None, reason=reason))
+                    continue
             elif any(addr in ipaddress.IPv4Network(n) for n in d["direct_subnets"].split()):
                 action, reason = "direct", "IP/CIDR напрямую"
             elif routing.DIRECT in sets and contains(routing.DIRECT, ip):
@@ -138,12 +218,12 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
                         action, reason = "direct", "правило GeoIP/списка"
         try:
             route = pbr._run("ip", "-4", "route", "get", ip, "mark",
-                             mark.split("/")[0] if action == "vpn" else "0")
+                             selected_mark.split("/")[0] if action == "vpn" else "0")
             found = re.search(r"\bdev\s+(\S+)", route)
             iface = found.group(1) if found else None
         except RuntimeError:
             iface = None
-        effective = "blocked" if action == "vpn" and (not active or iface != active) else action
+        effective = "blocked" if action == "vpn" and (not expected or iface != expected) else action
         rows.append(dict(ip=ip, requested=action, effective=effective, interface=iface, reason=reason))
     return dict(domain=domain, active=active, rows=rows,
                 note="Оценка IPv4 для устройства под выделенным PBR; фактические правила других профилей, кэш DNS и IPv6 могут отличаться.")
@@ -152,6 +232,11 @@ def check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN):
 
 def request_check(domain, mac="", source="", directory=config.BASE, runtime=config.RUN, timeout=22):
     return _request("domain", validate(domain, mac, source), directory, runtime, timeout)
+
+
+def request_compare(domain, direct, directory=config.BASE, runtime=config.RUN, timeout=24):
+    from . import sitecheck
+    return _request("compare", sitecheck.validate(domain, direct), directory, runtime, timeout)
 
 
 def _trace_args(profile, role):
@@ -199,6 +284,9 @@ def _request(kind, args, directory, runtime, timeout):
 def _run_request(job, directory, runtime):
     args = job.get("args")
     if isinstance(args, dict):
+        if job.get("kind") == "compare" and set(args) == {"domain", "direct"}:
+            from . import sitecheck
+            return sitecheck.compare(directory=directory, runtime=runtime, **args)
         if job.get("kind") == "trace" and set(args) == {"profile", "role"}:
             return wantrace.trace(**_trace_args(**args), max_hops=TRACE_HOPS, directory=directory)
         if job.get("kind", "domain") == "domain" and set(args) == {"domain", "mac", "source"}:

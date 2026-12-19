@@ -44,6 +44,19 @@ class Standbys(unittest.TestCase):
             fields.setdefault("mtu", 1390)
         chain.edit(dict(action=action, profile=slot, **fields), self.root)
 
+    def test_independent_extra_role_history_restore_keeps_peer_and_priority(self):
+        self.change(link=link(3), mtu=1321)
+        self.change(link=link(4), mtu=1341)
+        self.change("replace", role="extra1", link=link(5), mtu=1361)
+        for n in range(versions.LIMIT + 2):
+            config.update(mtu_main=1301 + n, directory=self.root)
+        old = self.now()
+        current, saved = versions.listing(self.root, "extra1")
+        self.assertEqual((saved["host"], saved["mtu"]), ("192.0.2.3", 1321))
+        self.assertEqual(len(versions.listing(self.root, "extra2")), 1)
+        versions.restore("primary", saved["version"], current["version"], self.root, role="extra1")
+        self.assertEqual(self.now(), dict(old, standbys=[extra(3, 1321), extra(4, 1341)]))
+
     def test_scoped_order_restore_and_private_export(self):
         config.save(self.root / wan.FILE, {"primary": wan.signature(self.original)})
         self.change(link=link(3))
@@ -71,6 +84,50 @@ class Standbys(unittest.TestCase):
         self.assertEqual(self.now(), self.original)
         config.update(rollback=True, directory=self.root)
         self.assertEqual(self.now(), first)
+
+    def test_one_host_paired_ports_are_explicit_and_never_implicit_dns_collisions(self):
+        same = link(1).replace(":443?", ":8443?")
+        for first, second, grant in ((link(1), same, False), (link(1), link(1), True),
+                                     (link(1), link(2), True), (link(1), same, 1),
+                                     (link(1).replace("192.0.2.1","one.example"),
+                                      same.replace("192.0.2.1","one.example"), True)):
+            with self.assertRaises(ValueError):
+                config.update(first, second, same_ip=grant, directory=self.root)
+        with patch.object(config, "resolve", return_value="192.0.2.1"), self.assertRaises(ValueError):
+            config.update(link(1).replace("192.0.2.1", "one.example"),
+                          same.replace("192.0.2.1", "two.example"), directory=self.root)
+        self.assertEqual(self.now(), self.original)
+        pair = config.update(backup=same, same_ip=True, directory=self.root)
+        self.assertEqual(pair["ips"], ["192.0.2.1"]*2)
+        self.assertNotEqual(wan.signature(pair), wan.signature(self.original))
+        self.assertTrue(config.status(self.root, self.runtime)["same_ip"])
+        self.assertEqual([server["port"] for server in config.settings(pair)], [443,8443])
+        self.assertEqual(monitor.refresh(chain.servers(pair),pair["ips"],same_ip=True), pair["ips"])
+        with self.assertRaises(ValueError):
+            app_restore.compatible(self.root, "1.6.0-rc.72")
+        self.assertTrue(config.update(recover=80,directory=self.root)["same_ip"])
+        with self.assertRaises(ValueError):
+            config.update(backup=same.replace("8443","9001"),directory=self.root)
+        self.assertNotIn("same_ip", config.update(backup=link(2),directory=self.root))
+        self.assertTrue(config.update(rollback=True,directory=self.root)["same_ip"])
+        self.change(link=link(3))
+        with self.assertRaises(ValueError):
+            self.change(link=link(1).replace("443", "7443"))
+        self.change("remove", role="extra1")
+        self.change("remove", role="backup")
+        self.assertNotIn("same_ip", self.now())
+        self.assertTrue(self.now()["single"])
+
+    def test_two_ports_for_secondary_profile(self):
+        route = dict(ROUTE, rail="wgclt4", table=181, mark="0x21120000")
+        with patch.object(config,"BASE",self.root), patch.object(pbr,"detect",return_value=route), \
+                patch.object(pbr,"check_routes"), patch.object(pbr,"reconcile"), patch.object(pbr, "require_dedicated"):
+            primary = self.now()
+            profiles.set_profile("8", route, link(3), link(3).replace(":443?",":8443?"), same_ip=True)
+            self.assertTrue(self.now("8")["same_ip"])
+            profiles.set_profile("8", route, "", link(4))
+            self.assertNotIn("same_ip", self.now("8"))
+            self.assertEqual(self.now(), primary)
 
     def test_bounds_and_same_ip_rejected_without_writing(self):
         for i in range(3, 9):

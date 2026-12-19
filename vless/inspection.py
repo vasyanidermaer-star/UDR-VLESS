@@ -47,7 +47,7 @@ def system(base):
 def _live(pair):
     slot, role = pair
     try:
-        name = chain.device(slot, role)
+        name = chain.live_device(slot, role)
         before, _ = bench.snapshot(name)
         probe = diagnostics.probe_details(name)
         dns = diagnostics.safe(diagnostics.dns_probe, name) is True
@@ -65,8 +65,10 @@ def _live(pair):
 
 def checks(report):
     """Use a bounded pool. Do not mix checks of different profile revisions."""
+    from . import profiles
+    registry = profiles.read_registry(config.BASE)
     targets = [(slot, role) for slot, data in report["profiles"].items() if data["enabled"]
-               for role in data["diagnosis"]["channels"]]
+               for role in data["diagnosis"]["channels"] if "shared" not in registry.get(slot, {})]
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = dict(zip(targets, pool.map(_live, targets)))
     host = system(config.BASE)
@@ -77,6 +79,12 @@ def checks(report):
             host[field] = not bool(state[field].get("error"))
     for (slot, role), row in results.items():
         report["profiles"][slot]["diagnosis"]["channels"][role]["live"] = row
+    for slot, entry in registry.items():
+        if "shared" in entry and entry.get("enabled") and slot in report["profiles"]:
+            channels = report["profiles"][slot]["diagnosis"]["channels"]
+            for role, ref in zip(chain.ROLES, entry["shared"]):
+                if role in channels:
+                    channels[role]["live"] = results.get(("primary", ref), {})
     if report.get("backups", {}).get("verified_at_creation"):
         from . import backup_schedule
         try:
@@ -184,7 +192,7 @@ def inspect(full=False):
     return report
 
 
-def panel_report():
+def panel_report(*, full=True):
     """Only bounded checks and built-in advice may cross the local tool socket."""
     from . import profiles
 
@@ -199,7 +207,7 @@ def panel_report():
         return versions
 
     version = revision()
-    report = inspect(full=True)
+    report = inspect(full=full)
     if revision() != version:
         raise ValueError("Состав профилей изменился. Повторите самопроверку.")
     result = {}
@@ -207,12 +215,15 @@ def panel_report():
         data = report["profiles"].get(slot, {})
         if not data.get("enabled"):
             continue
-        tests = {key: data.get(key) is True for key in ("binding", "blackhole", "guard_ipv4", "guard_ipv6")}
+        tests = {key: data.get(key) is True for key in ("binding", "blackhole")}
+        tests.update(selftest.blocked_direct(data))
         tests["route"] = data.get("effective_route") is True and data.get("selected_route") is True
         tests["emergency"] = data.get("emergency_wan") is True
+        if data.get("native_mode") in ("ipv4", "ipv6", "both"):
+            tests["native_mode"] = data["native_mode"]
         tests["channels"] = {}
         for role, channel in data["diagnosis"]["channels"].items():
-            if role not in chain.ROLES:
+            if not full or role not in chain.ROLES:
                 continue
             live = channel.get("live") or {}
             tests["channels"][role] = dict(
@@ -226,6 +237,8 @@ def panel_report():
         if code in EXPLANATIONS or code in selftest.CAUSES:
             advice.append(_issue(code, slot if slot in chain.SLOTS else None, role if role in chain.ROLES else None))
     checks = report.get("system_checks", {})
+    if not full:
+        checks = {key: report.get(key) for key in ("manifest_ok", "service_active", "panel_active")}
     return dict(ok=report["ok"] is True, findings=advice, count=len(findings), profiles=result,
                 passed=sum(v is True for v in checks.values()), unknown=sum(v is None for v in checks.values()))
 
@@ -246,7 +259,7 @@ def explain(report):
                 for i, stage in enumerate(timing["failed_stages"], 1):
                     parts.append(f"цель {i} · сбой · {selftest.STAGES[stage]}")
                 if ms is not None:
-                    parts.append("ответила вторая цель")
+                    parts.append("ответила вторая цель" if len(timing["failed_stages"]) == 1 else "ответила третья цель")
             for key, label in (("udp_dns", "UDP DNS"), ("doh", "DoH"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
                 parts.append(label + (" OK" if live.get(key) else " —"))
             lines.append(" · ".join(parts))

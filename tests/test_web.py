@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import os
 import shutil
 import ssl
 import stat
@@ -23,6 +24,21 @@ class WebPolicy(unittest.TestCase):
             self.assertFalse(web._local(addr))
             with self.assertRaises(ValueError):
                 web._Panel(addr, 0, None, None, None)
+
+    def test_network_allowlist_is_explicit_and_private(self):
+        from vless import web_network as net
+        self.assertFalse(net.allows(net.DEFAULT, "100.64.0.1"))
+        settings=net.normalize(dict(allow=["100.64.0.0/10","10.0.0.1"],hosts=["UDR.home","192.168.1.1"]))
+        self.assertTrue(net.allows(settings,"100.65.0.2"))
+        self.assertTrue(net.allows(settings,"10.0.0.1"))
+        self.assertFalse(net.allows(settings,"10.0.0.2"))
+        self.assertEqual(net.authorities(settings,"router.home",443),{"router.home","udr.home","192.168.1.1"})
+        for bad in ([],["0.0.0.0/0"],["192.168.0.0/15"],["172.15.0.0/16"],["2001:db8::1"],[42],["8.8.8.8"]):
+            with self.assertRaises(ValueError):
+                net.normalize(dict(allow=bad,hosts=[]))
+        for name in ("*.home","http://router.home","x.lan:4443","example.org/","8.8.8.8","127.1","x.lan\n"):
+            with self.assertRaises(ValueError):
+                net.normalize(dict(allow=["10.0.0.0/8"],hosts=[name]))
 
     def test_password(self):
         with tempfile.TemporaryDirectory() as root:
@@ -72,7 +88,9 @@ class TestHTTPS(unittest.TestCase):
         self.cookie = ""
 
     def call(self, path, data=None, **headers):
-        conn = http.client.HTTPSConnection(self.panel.host, context=self.tls, timeout=5)
+        # Emulated CPUs can take several seconds for each PBKDF2 operation.
+        conn = http.client.HTTPSConnection(self.panel.host, context=self.tls,
+                                           timeout=float(os.environ.get("TEST_HTTPS_TIMEOUT", "5")))
         try:
             hdr = dict(self.headers, **headers)
             if self.cookie:
@@ -143,6 +161,14 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call(path, limits, **{"X-CSRF": ""})[0], 403)
         self.assertEqual(self.call(path, dict(limits, password="wrong"))[0], 400)
         self.assertEqual(self.call(path, dict(limits, revision="x"))[0], 400)
+        extended = dict(limits, lifetime_minutes=43200, requests_per_minute=600, posts_per_minute=150)
+        self.assertEqual(self.call(path, extended)[0], 400)
+        self.assertEqual(self.call(path, dict(extended, extended=True))[0], 200)
+        self.assertEqual(self.call("/api/login", self.login_data)[0], 200)
+        self.assertIn("Max-Age=2592000", self.received.get("Set-Cookie"))
+        self.cookie = self.received.get("Set-Cookie").split(";")[0]
+        self.headers["X-CSRF"] = json.loads(self.call("/api/status")[1])["csrf"]
+        self.assertEqual(json.loads(self.call("/api/access")[1])["limits"]["posts_per_minute"], 150)
         self.assertEqual(self.call(path, limits), (200, b'{"reauth": true}'))
         self.assertIn("Max-Age=0", self.received.get("Set-Cookie"))
         self.assertEqual(self.call("/api/status")[0], 401)
@@ -240,18 +266,27 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(json.loads(content)["bot"], {"mode": "control", "viewers": 1})
         self.assertNotIn(args["viewers"].encode(), content)
         self.assertNotIn(telegram["token"].encode(), content)
+        timing=dict(kind="telegram", password=request["password"], at="09:25", clock="router", daily=True, weekly=True)
+        self.assertEqual(self.call("/api/notify/schedule",timing)[0],200)
+        self.assertEqual(self.call("/api/notify/mute",dict(password=request["password"],seconds=60,index=1))[0],200)
+        self.assertEqual(json.loads(self.call("/api/notify")[1])["bot"]["mode"],"control")
         self.assertEqual(self.call("/api/notify/bot", dict(args, mode="off"))[0], 200)
         self.assertIn("processes", json.loads(self.call("/api/report/7")[1]))
         self.assertEqual(json.loads(self.call("/api/channels/history")[1])["profiles"], {})
+        self.assertEqual(json.loads(self.call("/api/channels/history/30")[1])["step_seconds"], 86400)
+        self.assertTrue(self.call("/api/channels/history/7.csv")[1].startswith(b"start_utc,until_utc,"))
+        self.assertEqual(self.call("/api/channels/history/365.csv")[0], 404)
         self.cookie = ""
         token = integrations.issue("reader", "read", 1, self.dir)
         headers = {"Authorization": "Bearer " + token}
         self.assertNotIn("processes", json.loads(self.call("/api/v1/report/7", **headers)[1]))
         self.assertEqual(self.call("/api/v1/report/365", **headers)[0], 404)
         self.assertEqual(json.loads(self.call("/api/v1/channels/history", **headers)[1])["step_seconds"], 3600)
+        self.assertTrue(self.call("/api/v1/channels/history/1.csv", **headers)[1].startswith(b"start_utc,"))
+        self.assertEqual(json.loads(self.call("/api/v1/channels/history/7", **headers)[1])["days"], 7)
         self.assertEqual(self.call("/api/notify", **headers)[0], 401)
 
-    def test_mqtt_requires_admin_password_and_blocks_reboot(self):
+    def test_mqtt_requires_admin_password_and_separate_reboot_consent(self):
         from vless import mqtt
         self.assertEqual(self.call("/api/mqtt")[0], 401)
         self.headers["X-CSRF"] = self.login()
@@ -268,6 +303,25 @@ class TestHTTPS(unittest.TestCase):
         self.assertFalse(json.loads(response)["settings"]["reboot"])
         self.assertNotIn(fields["password"].encode(), response)
         self.assertNotIn(fields["password"].encode(), self.call("/api/events")[1])
+        self.assertEqual(self.call("/api/mqtt/set",dict(args,confirm_reboot=True))[0],400)
+        path=self.dir/mqtt.FILE
+        before=path.read_bytes()
+        with patch.object(mqtt,"test",return_value={"ok":True}) as check:
+            self.assertEqual(self.call("/api/mqtt/test",dict(args,confirm_reboot="REBOOT"))[0],400)
+            self.assertEqual(self.call("/api/mqtt/test",args)[0],200)
+            check.assert_called_once_with(dict(fields,reboot=False))
+            self.assertEqual(before,path.read_bytes())
+        edited = dict(fields, password="", interval=90)
+        with patch.object(mqtt, "test", return_value={"ok":True}) as check:
+            self.assertEqual(self.call("/api/mqtt/test", dict(args, settings=dict(edited, port=8884)))[0], 400)
+            self.assertEqual(self.call("/api/mqtt/test", dict(args, settings=edited))[0], 200)
+            check.assert_called_once_with(dict(fields, reboot=False, interval=90))
+            self.assertEqual(before, path.read_bytes())
+        self.assertEqual(self.call("/api/mqtt/set", dict(args, settings=edited))[0], 200)
+        self.assertEqual(mqtt.settings(self.dir)["password"], fields["password"])
+        self.assertNotIn(fields["password"].encode(), self.call("/api/mqtt")[1])
+        self.assertEqual(self.call("/api/mqtt/set",dict(args,confirm_reboot="REBOOT"))[0],200)
+        self.assertTrue(mqtt.settings(self.dir)["reboot"])
         self.assertEqual(self.call("/api/mqtt/off", {"password": args["password"]})[0], 200)
         self.assertFalse((self.dir / mqtt.FILE).exists())
 
@@ -317,6 +371,190 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(self.call("/api/tokens/revoke", dict(name=new["name"], password=new["password"]))[0], 200)
         self.cookie = ""
         self.assertEqual(self.call(status_path, **write)[0], 401)
+
+    def test_extended_compat_is_a_separate_grant_and_never_opens_panel_routes(self):
+        from vless import integrations, rest_details
+        from test_links import MAIN, WS
+        self.headers["X-CSRF"] = self.login()
+        opts = dict(name="script", scope="control", days=10, extended=True, password=self.login_data["password"])
+        self.assertEqual(self.call("/api/tokens/issue", opts)[0], 400)
+        code, result = self.call("/api/tokens/issue", dict(opts, compat=True))
+        self.assertEqual(code, 201)
+        admin = {"Authorization": "Bearer " + json.loads(result)["token"]}
+        plain = {"Authorization": "Bearer " + integrations.issue("compat", "control", 2, self.dir, compat=True)}
+        read = {"Authorization": "Bearer " + integrations.issue("view", "read", 2, self.dir, compat=True, extended=True)}
+        self.assertEqual(self.call("/api/system", **admin)[0], 401)
+        self.cookie = ""
+        self.headers.pop("Origin")
+        self.headers.pop("X-CSRF")
+        config.save(self.dir / "config.json", dict(rail="wgclt1", main=MAIN, backup=WS, check_target=4))
+        for path in (*rest_details.READ, *rest_details.CONTROL):
+            self.assertEqual(self.call(path, **plain)[0], 401, path)
+        for path in rest_details.CONTROL:
+            self.assertEqual(self.call(path, {}, **read)[0], 403, path)
+        with patch("vless.tool_control.request", return_value={"update":False}) as check:
+            code, payload = self.call("/api/update/check", {}, **admin)
+            self.assertEqual((code, json.loads(payload)), (200, {"update":False}))
+            check.assert_called_once_with("app-version", {})
+            self.assertEqual(self.call("/api/bins/check",{"force":True},**admin)[0], 200)
+            check.assert_called_with("core-version", {"force":True})
+        self.assertEqual(self.call("/api/lists/update", {}, **admin)[0], 200)
+        for name in ("settings", "settings/export", "tunnel/fields?name=main", "tunnel/revisions?name=backup",
+                     "system", "lists", "speed", "logs?kind=audit&n=5", "update/log"):
+            code, result = self.call("/api/" + name, **read)
+            self.assertEqual(code, 200, (name, result))
+            self.assertNotIn(b"vless://", result)
+            self.assertNotIn(MAIN.partition("@")[2].split(":")[0].encode(), result)
+        self.assertEqual(self.call("/api/history.csv?range=7d", **read)[0], 200)
+        self.assertIn("text/csv", self.received["Content-Type"])
+        self.assertEqual(self.call("/api/logs/file?kind=audit", **read)[0], 200)
+        self.assertIn("text/plain", self.received["Content-Type"])
+        for invalid in ("history.csv?range=24h&range=7d", "logs?kind=journal", "logs?file=custom",
+                        "tunnel/revision?name=main&id=../config", "services?exec=test"):
+            self.assertEqual(self.call("/api/" + invalid, **admin)[0], 400)
+        for route in ("access", "status", "backup", "transfer/export", "xray", "notify", "mqtt", "vps/job"):
+            self.assertNotEqual(self.call("/api/" + route, **admin)[0], 200)
+        name, fields = "/api/tunnel/label", dict(name="main", label="Europe")
+        self.assertEqual(self.call(name, fields, **read)[0], 403)
+        self.assertEqual(self.call(name, fields, **plain)[0], 401)
+        self.assertEqual(self.call(name, dict(fields, main="bad"), **admin)[0], 400)
+        self.assertEqual(self.call(name, fields, **admin)[0], 200)
+        self.assertEqual(json.loads(self.call("/api/routes", **read)[1])["labels"]["main"], "Europe")
+        with patch("vless.tool_control.request") as request:
+            request.return_value = dict(https_ms=52, failed_stages=["tcp_connect"], doh=True, secret="sensitive", mtu=1350)
+            path = "/api/tunnel/test"
+            self.assertEqual(self.call(path, dict(name="main", target="192.168.10.1"), **admin)[0], 400)
+            self.assertEqual(self.call(path, dict(name="wan"), **admin)[0], 400)
+            self.assertEqual(self.call(path, dict(name="main"), **read)[0], 403)
+            with self.panel.updating:
+                self.assertEqual(self.call(path, dict(name="main"), **admin)[0], 409)
+            code, result = self.call(path, dict(name="main"), **admin)
+            self.assertEqual(code, 200)
+            self.assertNotIn(b"sensitive", result)
+            self.assertEqual(json.loads(result)["https"][1], dict(target="8.8.8.8", ok=True, ms=52))
+            request.assert_called_once_with("diagnose", dict(profile="primary", role="main"))
+            config.save(self.dir / "config.json", dict(rail="wgclt1", main=MAIN, backup=WS, check_target=4,
+                                                       compat_targets=["8.8.4.4", "1.0.0.1"]))
+            code, result = self.call(path, dict(name="main"), **admin)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(result)["https"][1]["target"], "custom-2")
+            self.assertNotIn(b"8.8.4.4", result)
+            self.assertNotIn(b"1.0.0.1", result)
+        integrations.revoke("script", self.dir)
+        self.assertEqual(self.call(name, fields, **admin)[0], 401)
+
+    def test_compat_jobs_and_downloads_are_bound_to_the_issuing_token(self):
+        from vless import integrations
+        self.headers.pop("Origin")
+        def key(name, scope="control"):
+            token = integrations.issue(name, scope, 1, self.dir, compat=True, extended=True)
+            return {"Authorization": "Bearer " + token}
+        admin, other, read = key("script"), key("other"), key("watch", "read")
+        path, report = "/api/tool", {"tool":"report"}
+        self.assertEqual(self.call(path, report, **read)[0], 403)
+        for invalid in ("switch-test", "dedup", "shell", "repair", "reboot", [], "self-reconnect"):
+            self.assertEqual(self.call(path, {"tool":invalid}, **admin)[0], 400)
+        self.assertEqual(self.call(path, dict(report, path="config.json"), **admin)[0], 400)
+        with self.panel.updating:
+            self.assertEqual(self.call(path, report, **admin)[0], 409)
+        started, release = threading.Event(), threading.Event()
+        def worker(kind, fields):
+            started.set()
+            release.wait(50)
+            return dict(ok=False, secret="private", profiles=dict(primary=dict(
+                checks=dict(guard_ipv6=False, hidden="private"), native_mode="ipv6")))
+        with patch("vless.tool_control.request", side_effect=worker) as run:
+            try:
+                status, result = self.call(path, {"tool":"guard-check"}, **admin)
+                self.assertEqual(status, 200)
+                job = "/api/job?id="+json.loads(result)["job"]
+                self.assertTrue(started.wait(5))
+                self.assertFalse(json.loads(self.call(job, **admin)[1])["done"])
+                self.assertEqual(self.call(job, **other)[0], 404)
+                self.assertEqual(self.call(path, report, **admin)[0], 409)
+            finally:
+                release.set()
+            self.assertTrue(self.panel.updating.acquire(timeout=10))
+            self.panel.updating.release()
+            run.assert_called_once_with("guard-check", {})
+        data = json.loads(self.call(job, **admin)[1])
+        self.assertTrue(data["done"] and data["rc"] == 1)
+        self.assertNotIn("private", repr(data))
+        self.assertIn("guard_ipv6=0", data["out"])
+        self.assertIn("native=ipv6", data["out"])
+        self.assertEqual(json.loads(self.call(job+"&from=4", **admin)[1])["out"], data["out"][4:])
+        for suffix in ("&from=-1", "&from=x", "&id=x", "&from=1&from=1"):
+            self.assertEqual(self.call(job+suffix, **admin)[0], 400)
+        status, result = self.call(path, report, **admin)
+        self.assertEqual(status, 200)
+        self.assertTrue(self.panel.updating.acquire(timeout=10))
+        self.panel.updating.release()
+        job = "/api/job?id="+json.loads(result)["job"]
+        row = json.loads(self.call(job, **admin)[1])
+        self.assertEqual(row["rc"], 0)
+        self.assertEqual(row["len"], len(row["out"]))
+        download = "/api/report/file?name="
+        filename = row["out"].strip()
+        self.assertRegex(filename, r"^awg-report-[0-9]{8}-[0-9]{6}\.txt$")
+        (self.dir / filename).write_text("private", encoding="ascii")
+        self.assertEqual(self.call(download+filename, **other)[0], 404)
+        self.assertEqual(self.call(download+filename, **read)[0], 404)
+        for name in ("../config.json", "%2e%2e%2f"+filename, filename+"&name="+filename, "app"):
+            self.assertEqual(self.call(download+name, **admin)[0], 400)
+        status, data = self.call(download+filename, **admin)
+        self.assertEqual(status, 200)
+        self.assertIn(b"UDR-VLESS", data)
+        self.assertNotIn(b"private", data)
+        self.assertIn("attachment", self.received["Content-Disposition"])
+        self.assertIn("text/plain", self.received["Content-Type"])
+        with self.panel.compat_jobs.lock:
+            for record in self.panel.compat_jobs.rows.values():
+                record["expires"] = 0
+        self.assertEqual(self.call(download+filename, **admin)[0], 404)
+        self.assertEqual(self.call(job, **admin)[0], 404)
+        integrations.revoke("script", self.dir)
+        self.assertEqual(self.call(job, **admin)[0], 401)
+
+    def test_rest_compat_explicit_paths_allow_shared_alias_without_ui_rights(self):
+        from vless import integrations
+        self.headers["X-CSRF"] = self.login()
+        issue = dict(name="bridge", scope="control", days=None, compat=True, password=self.login_data["password"])
+        self.assertEqual(self.call("/api/tokens/issue", issue)[0], 400)
+        status, response = self.call("/api/tokens/issue", dict(issue, confirm_permanent="PERMANENT"))
+        self.assertEqual(status, 201)
+        admin = {"Authorization": "Bearer " + json.loads(response)["token"]}
+        read = {"Authorization": "Bearer " + integrations.issue("ha", "read", 5, self.dir, compat=True)}
+        self.assertEqual(self.call("/api/history", **read)[0], 401)
+        self.cookie = ""
+        self.headers.pop("Origin")
+        self.headers.pop("X-CSRF")
+        config.save(self.dir / "config.json", dict(rail="wgclt1", main="private-main", backup="private-backup",
+                    display={"2": dict(alias="studio", label="Studio")}))
+        config.save(self.dir / profiles.REGISTRY, {"2": dict(rail="wgclt2", enabled=True, shared=["backup", "main"])})
+        for path in ("overview", "health", "live", "routes", "events?n=5", "report?days=1", "history",
+                     "history?range=7d", "history?range=30d"):
+            status, body = self.call("/api/" + path, **read)
+            self.assertEqual(status, 200, path)
+            self.assertNotIn(b"private-", body)
+        self.assertEqual(json.loads(self.call("/api/routes", **read)[1])["routes"][1]["id"], "studio")
+        self.assertEqual(self.call("/api/history?range=7d&range=24h", **read)[0], 400)
+        self.assertEqual(self.call("/api/access", **admin)[0], 401)
+        with patch("vless.profile_control.request") as request:
+            path, fields = "/api/route/switch", dict(id="studio", tunnel="backup")
+            self.assertEqual(self.call(path, fields, **read)[0], 403)
+            self.assertEqual(self.call(path, dict(fields, rail="wgclt9"), **admin)[0], 400)
+            self.assertEqual(self.call(path, dict(fields, tunnel="extra1"), **admin)[0], 400)
+            self.assertEqual(self.call(path, fields, Origin="https://elsewhere.test", **admin)[0], 403)
+            self.assertEqual(self.call("/api/tunnel/switch", {"name":"wan"}, **admin)[0], 400)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, fields, **admin)[0], 200)
+            self.assertEqual(request.call_args.args,
+                             ("priority", dict(id="2", rail="wgclt2", role="backup", seconds=0, until_failure=True)))
+            for name, body in (("switch", {"name":"backup"}), ("auto", {}), ("restart", {"name":"main"})):
+                self.assertEqual(self.call("/api/tunnel/" + name, body, **admin)[0], 200)
+            self.assertEqual(request.call_count, 4)
+        integrations.revoke("bridge", self.dir)
+        self.assertEqual(self.call("/api/overview", **admin)[0], 401)
 
     def test_metrics_token_is_scoped_and_revocable(self):
         from vless import metrics
@@ -371,6 +609,14 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/profiles/quality", loss)[0], 200)
             request.assert_called_with("quality", loss)
         self.assertEqual(self.call("/api/profiles/quality", dict(loss, loss_limit_pct=True))[0], 400)
+        path = "/api/profiles/restart-pause"
+        request = dict(id="1", rail="wgclt2", role="main")
+        with patch("vless.profile_control.request") as submit:
+            self.assertEqual(self.call(path, request)[0], 400)
+            self.assertEqual(self.call(path, dict(request, confirm=True, password="wrong"))[0], 403)
+            submit.assert_not_called()
+            self.assertEqual(self.call(path, dict(request, confirm=True, password=self.login_data["password"]))[0], 200)
+            submit.assert_called_once_with("restart-pause", request)
 
     def test_security_and_update(self):
         for path in web._ASSETS:
@@ -695,11 +941,23 @@ class TestHTTPS(unittest.TestCase):
             self.assertTrue(json.loads(self.call(path)[1])["pending"])
 
     def test_app_updates_require_confirmed_admin_and_do_not_forward_password(self):
+        from vless import update_log
         path = "/api/update"
         data = dict(operation="apply", channel="candidate", version="1.6.0-rc.30",
                     expected="a" * 64, sha256="b" * 64)
         self.assertEqual(self.call(path)[0], 401)
+        self.assertEqual(self.call("/api/update/log")[0], 401)
+        self.assertEqual(self.call("/api/system")[0], 401)
         self.headers["X-CSRF"] = self.login()
+        with update_log.operation(self.dir, "app", "check"):
+            update_log.step("metadata")
+        status, content = self.call("/api/update/log")
+        self.assertEqual(status, 200)
+        self.assertIn(b"app check metadata", content)
+        self.assertEqual(self.received["Content-Disposition"], 'attachment; filename="udr-vless-update.txt"')
+        self.assertIn("text/plain", self.received["Content-Type"])
+        with patch("vless.system_info.summary", return_value={"app": "1.6.0-rc.30"}):
+            self.assertEqual(json.loads(self.call("/api/system")[1])["app"], "1.6.0-rc.30")
         with patch("vless.profile_control.request") as request:
             self.assertEqual(self.call("/api/profiles/app-update", data)[0], 400)
             self.assertEqual(self.call(path, data)[0], 403)
@@ -753,6 +1011,10 @@ class TestHTTPS(unittest.TestCase):
         self.configure.assert_not_called()
         self.assertEqual(self.call("/api/configure", fields)[0], 200)
         self.configure.assert_called_once_with(fields["main"], "", single=True)
+        for bad in (dict(fields, same_ip=True), dict(backup="vless://fixture", same_ip=1)):
+            self.assertEqual(self.call("/api/configure", bad)[0], 400)
+        self.assertEqual(self.call("/api/configure", dict(backup="vless://fixture", same_ip=True))[0], 200)
+        self.configure.assert_called_with("", "vless://fixture", same_ip=True)
 
     def test_chain_admin_only_and_password_confirmed(self):
         path = "/api/chain"
@@ -798,6 +1060,60 @@ class TestHTTPS(unittest.TestCase):
             check.assert_called_once_with("router-preview", {}, timeout=15)
             self.assertEqual(self.call(path, {})[0], 404)
 
+    def test_password_archive_https_reauthentication_binary_and_no_secret_in_reports(self):
+        from vless import backup_password, profile_control
+        if not backup_password.available():
+            self.skipTest("optional password backup library")
+        path = "/api/backup"
+        password = self.login_data["password"]
+        phrase = "only for this test archive"
+        fields = dict(action="once-password", expected="off", confirm=True, password=password, passphrase=phrase)
+        self.headers["X-CSRF"] = self.login()
+        config.save(self.dir / "config.json",
+                    {"rail": "wgclt1", "table": 178, "mark": "0x21640000/0x3ffe0000", "wan": "eth3"})
+        runtime = self.dir / "run"
+        runtime.mkdir()
+        with patch.object(config, "BASE", self.dir), patch.object(config, "RUN", runtime), \
+                patch.object(profile_control, "request", side_effect=lambda op, args, **kw:
+                             profile_control._apply(op, args)) as worker:
+            self.assertEqual(self.call(path, dict(fields, password="invalid"))[0], 403)
+            self.assertEqual(self.call(path, dict(fields, passphrase=password))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, confirm=False))[0], 400)
+            worker.assert_not_called()
+            code, data = self.call(path, fields)
+            self.assertEqual(code, 200, data)
+            self.assertNotIn(phrase.encode(),data)
+            self.assertNotIn("password",worker.call_args.args[1])
+            row, = json.loads(self.call(path,dict(action="catalog",expected="off",page=0))[1])["items"]
+            self.assertTrue(row["password_format"])
+            code, raw = self.call(path,dict(action="download",confirm=True,expected="off",id=row["id"],password=password))
+            self.assertEqual(code,200,raw[:64])
+            self.assertEqual(self.received["Content-Type"],"application/octet-stream")
+            self.assertIn(".udrbak",self.received["Content-Disposition"])
+            self.assertTrue(backup_password.envelope(raw))
+            self.assertNotIn(phrase.encode(),self.call("/api/events")[1])
+            schedule = dict(fields, action="set-password", hours=48, keep=4)
+            for change in (dict(confirm=False), dict(passphrase=password), dict(passphrase="short"),
+                           dict(hours=True), dict(keep=0), dict(recipient="unwanted")):
+                self.assertEqual(self.call(path, dict(schedule, **change))[0], 400)
+            code, data = self.call(path, schedule)
+            self.assertEqual(code, 200, data)
+            self.assertNotIn(phrase.encode(), data)
+            self.assertNotIn(b"keybox", data)
+            view = json.loads(data)
+            self.assertEqual(view["format"], "udrbak")
+            run = dict(action="run", confirm=True, expected=view["revision"], password=password)
+            self.assertEqual(self.call(path, run)[0], 200)
+            item = next(r for r in json.loads(self.call(path, dict(action="catalog", expected=view["revision"], page=0))[1])["items"]
+                        if not r["manual"])
+            code, data = self.call(path, dict(run, action="inspect-password", passphrase=phrase, id=item["id"]))
+            self.assertEqual(code, 200, data)
+            self.assertNotIn(phrase.encode(), data)
+            code, raw = self.call(path, dict(run, action="download", id=item["id"]))
+            self.assertEqual(code, 200)
+            self.assertTrue(raw.startswith(backup_password.AUTO))
+            self.assertNotIn(phrase.encode(), self.call("/api/events")[1])
+
     def test_backup_rechecks_roles_password_and_certificate_before_worker(self):
         from vless import backup_schedule as schedule, profile_control
 
@@ -840,6 +1156,15 @@ class TestHTTPS(unittest.TestCase):
             code, data = self.call(path, run)
             self.assertEqual(code, 200, data)
             self.assertTrue(json.loads(data)["verified_at_creation"])
+            catalog = dict(action="catalog", page=0, expected=active["revision"])
+            item = json.loads(self.call(path, catalog)[1])["items"][0]
+            take = dict(action="download", expected=active["revision"], confirm=True, id=item["id"])
+            self.assertEqual(self.call(path, take)[0], 400)
+            code, cipher = self.call(path, dict(take,password=password))
+            self.assertEqual(code, 200)
+            self.assertEqual(self.received["Content-Type"], "application/pkcs7-mime")
+            self.assertIn("attachment",self.received["Content-Disposition"])
+            self.assertEqual(__import__("hashlib").sha256(cipher).hexdigest(), item["sha256"])
             code, data = self.call(path, dict(action="check", expected=active["revision"]))
             self.assertEqual(code, 200, data)
             self.assertRegex(json.loads(data)["check"]["sha256"], "^[0-9a-f]{64}$")
@@ -877,6 +1202,72 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
             request.assert_called_once_with("wan-fallback", data, timeout=20)
 
+    def test_traffic_mode_is_interactive_admin_only_and_never_relays_the_password(self):
+        path = "/api/traffic-mode"
+        plan = dict(mode="vpn", rails=["wgclt1"], wan="eth3", disabled=0, expected="d"*64)
+        change = dict(mode="direct", confirm_direct=True, expected=plan["expected"])
+        fields = dict(change, password=self.login_data["password"])
+        self.assertEqual(self.call(path)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = token
+        with patch("vless.profile_control.request", return_value=plan) as request:
+            self.assertEqual(self.call(path, Authorization="Bearer fixture")[0], 403)
+            self.assertEqual(self.call(path, fields, Authorization="Bearer fixture")[0], 403)
+            self.assertEqual(self.call(path, change)[0], 400)
+            for modified in (dict(confirm_direct=1), dict(extra=1), dict(expected="short"), dict(mode="vpn")):
+                self.assertEqual(self.call(path, dict(fields, **modified))[0], 400)
+            self.assertEqual(self.call(path, dict(fields, password="wrong"))[0], 403)
+            self.panel.tool_job["running"] = True
+            self.assertEqual(self.call(path, fields)[0], 409)
+            self.panel.tool_job["running"] = False
+            request.assert_not_called()
+            self.assertEqual(json.loads(self.call(path)[1]), plan)
+            request.assert_called_once_with("traffic-mode", {}, timeout=15)
+            request.reset_mock()
+            request.return_value = {"mode":"pausing"}
+            code, data = self.call(path, fields)
+            self.assertEqual((code, json.loads(data)), (202, request.return_value))
+            request.assert_called_once_with("traffic-mode", change, timeout=20)
+            request.reset_mock()
+            request.side_effect = ValueError(web.traffic_mode.CHANGED)
+            self.assertEqual(self.call(path, fields)[0], 409)
+            request.side_effect = ConnectionError()
+            self.assertEqual(self.call(path)[0], 503)
+
+    def test_traffic_pause_exposes_status_but_locks_network_changes_and_allows_resume(self):
+        self.status.return_value.update(traffic_mode={"phase":"direct", "count":2, "cloud_pending":True,
+                                                    "secret":"hidden", "expected":"d"*64})
+        self.headers["X-CSRF"] = self.login()
+        view = json.loads(self.call("/api/status")[1])
+        self.assertEqual(view["traffic_mode"], dict(phase="direct", count=2, cloud_pending=True))
+        with patch("vless.traffic_mode.paused", return_value=True), patch("vless.profile_control.request") as request:
+            for path in ("/api/profiles/priority", "/api/update", "/api/tools/start", "/api/forwarding-guard"):
+                self.assertEqual(self.call(path, {})[0], 409)
+            data = dict(mode="vpn", expected="c"*64)
+            self.assertEqual(self.call("/api/traffic-mode", dict(data, password="x"))[0], 400)
+            request.assert_not_called()
+            request.return_value = {"mode":"resuming"}
+            self.assertEqual(self.call("/api/traffic-mode", data)[0], 202)
+            request.assert_called_once_with("traffic-mode", data, timeout=20)
+            self.assertEqual(self.call("/api/logout", {})[0], 200)
+
+    def test_forwarding_guard_requires_explicit_consent_admin_password_and_csrf(self):
+        path = "/api/forwarding-guard"
+        data = dict(profile="primary", current="b" * 64, mode="ipv6", confirm_native=True)
+        self.assertEqual(self.call(path, data)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(path, data)[0], 403)
+        self.headers["X-CSRF"] = token
+        with patch("vless.profile_control.request") as request, patch("vless.wan.listing", return_value={"1": {}}):
+            self.assertEqual(self.call("/api/profiles/forwarding-guard", data)[0], 400)
+            self.assertEqual(self.call(path, data)[0], 403)
+            self.assertEqual(self.call(path, dict(data, confirm_native=False))[0], 400)
+            self.assertEqual(self.call(path, dict(data, password="wrong"))[0], 403)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
+            request.assert_called_once_with("forwarding-guard", data, timeout=20)
+
     def test_router_reconnect_requires_preview_code_confirm_and_admin_password(self):
         path = "/api/routing/router-reconnect"
         self.assertEqual(self.call(path)[0], 401)
@@ -910,6 +1301,23 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(path, dict(args, password=password))[0], 200)
             request.assert_called_once_with("security-unban", args, timeout=12)
 
+    def test_wan_editor_requires_review_and_password(self):
+        path="/api/security/policy"
+        body=dict(action="apply", operation="off", policy=None, expected="a"*64)
+        login=dict(password=self.login_data["password"], confirm=True)
+        self.assertEqual(self.call(path, body)[0],401)
+        token=self.login()
+        self.assertEqual(self.call(path, body)[0],403)
+        self.headers["X-CSRF"]=token
+        with patch("vless.tool_control.request", return_value={"applied":True}) as request:
+            self.assertEqual(self.call(path, body)[0],400)
+            self.assertEqual(self.call(path, dict(body, **login, extra=True))[0],400)
+            self.assertEqual(self.call(path, dict(body, confirm=True, password="wrong"))[0],403)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, dict(body, **login))[0],200)
+            request.assert_called_once_with("wan-policy",body)
+            self.assertEqual(self.call("/api/tools/start", {"kind":"wan-policy", **body})[0],400)
+
     def test_security_is_a_read_only_admin_view(self):
         path = "/api/security"
         self.assertEqual(self.call(path)[0], 401)
@@ -939,6 +1347,49 @@ class TestHTTPS(unittest.TestCase):
             request.assert_not_called()
             self.assertEqual(self.call(path, body)[0], 202)
             request.assert_called_once_with("services", {"action":"repair", "expected":"a"*64}, timeout=30)
+            self.assertEqual(self.call(path, dict(body, action="pause.wan_guard"))[0], 400)
+            self.assertEqual(self.call(path, dict(body, action="restart.mqtt"))[0], 202)
+            request.assert_called_with("modules", {"action":"restart.mqtt", "expected":"a"*64}, timeout=30)
+
+    def test_extra_authority_same_origin_private_sources_and_lockout_guard(self):
+        from vless import web_network as net
+        self.headers["X-CSRF"]=self.login()
+        current=json.loads(self.call("/api/access")[1])["network"]
+        alias="router.home:"+str(self.panel.server_port)
+        path="/api/panel/network"
+        body=dict(allow=["127.0.0.1/32","100.65.0.0/16"],hosts=["router.home"],
+                  expected=current["expected"],password=self.login_data["password"],confirm=True)
+        self.assertEqual(self.call("/",Host=alias)[0],421)
+        self.assertEqual(self.call(path,dict(body,allow=["10.1.0.0/16"]))[0],400)
+        self.assertEqual(self.call(path,dict(body,password="bad"))[0],403)
+        self.assertEqual(self.call(path,dict(body,expected="a"*64))[0],409)
+        self.assertEqual(self.call(path,body)[0],200)
+        self.assertEqual(self.call("/api/status")[0],401)
+        self.assertEqual(self.call("/",Host=alias)[0],200)
+        self.assertEqual(self.call("/",Host=alias+"1")[0],421)
+        self.assertEqual(self.call("/api/login",self.login_data,Host=alias)[0],403)
+        self.assertEqual(self.call("/api/login",self.login_data,Host=alias,Origin="https://"+alias)[0],200)
+        self.assertFalse(net.allows(net.read(self.dir),"192.168.0.4"))
+        self.assertTrue(net.allows(net.read(self.dir),"100.65.0.1"))
+        self.assertFalse(net.allows(net.read(self.dir),"100.66.0.1"))
+
+    def test_profile_display_optimistic_changes_and_public_allowlist(self):
+        from vless import config
+        path="/api/display"
+        config.save(self.dir / "config.json", {"main":"vless://private-main","backup":"vless://private-backup"})
+        self.assertEqual(self.call(path)[0],401)
+        csrf = self.login()
+        original=json.loads(self.call(path)[1])
+        self.assertNotIn("private",json.dumps(original))
+        record=dict(alias="Office",label="Офис",channels={"backup":"Запас"})
+        body=dict(profile="primary", changes=record, expected=original["expected"])
+        self.assertEqual(self.call(path,body)[0],403)
+        self.headers["X-CSRF"]=csrf
+        self.assertEqual(self.call(path,dict(body, changes={"main":"vless://bad"}))[0],400)
+        self.assertEqual(self.call(path,body)[0],200)
+        self.assertEqual(self.call(path,body)[0],409)
+        self.assertEqual(json.loads(self.call("/api/status")[1])["display"]["primary"], record)
+        self.assertEqual(config.read(self.dir/"config.json")["backup"],"vless://private-backup")
 
     def test_drift_is_an_admin_read_only_operation(self):
         path = "/api/drift"
@@ -966,16 +1417,24 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(status["role"], role)
             self.assertEqual(json.loads(self.call("/api/tools/job")[1]), {"running": False})
             self.headers["X-CSRF"] = status["csrf"]
+            self.assertEqual(self.call("/api/traffic-mode")[0], 403)
+            self.assertEqual(self.call("/api/traffic-mode", {"mode":"vpn","expected":"a"*64})[0], 403)
             self.assertEqual(self.call("/api/history")[0], 403)
+            self.assertEqual(self.call("/api/exporter")[0], 403)
+            self.assertEqual(self.call("/api/exporter", {})[0], 403)
             self.assertEqual(self.call("/api/xray")[0], 403)
             self.assertEqual(self.call("/api/backup")[0], 403)
             self.assertEqual(self.call("/api/backup", {"action": "check"})[0], 403)
             self.assertEqual(self.call("/api/drift")[0], 403)
             self.assertEqual(self.call("/api/services/apply", {})[0], 403)
+            self.assertEqual(self.call("/api/security/policy", {})[0], 403)
             self.assertEqual(self.call("/api/tools/start", {"kind":"switch-test"})[0], 403)
             self.assertEqual(self.call("/api/security")[0], 403)
             self.assertEqual(self.call("/api/security/unban", {})[0], 403)
             self.assertEqual(self.call("/api/update")[0], 403)
+            self.assertEqual(self.call("/api/update/log")[0], 403)
+            self.assertEqual(self.call("/api/system")[0], 403)
+            self.assertEqual(self.call("/api/profiles/restart-pause", {})[0], 403)
             self.assertEqual(self.call("/api/update", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback")[0], 403)
             self.assertEqual(self.call("/api/routing/router-preview")[0], 403)
@@ -986,14 +1445,20 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/ipv6")[0], 403)
             self.assertEqual(self.call("/api/ipv6", {})[0], 403)
             self.assertEqual(self.call("/api/wan-fallback", {})[0], 403)
+            self.assertEqual(self.call("/api/forwarding-guard", {})[0], 403)
             self.assertEqual(self.call("/api/xray", {})[0], 403)
             self.assertEqual(self.call("/api/events")[0], 403)
             self.assertEqual(self.call("/api/channels/history")[0], 403)
+            self.assertEqual(self.call("/api/channels/history/7.csv")[0], 403)
+            self.assertEqual(self.call("/api/display")[0], 403)
+            self.assertEqual(self.call("/api/panel/network",{})[0],403)
+            self.assertNotIn("network",json.loads(self.call("/api/access")[1]))
             self.assertEqual(self.call("/api/clients/active")[0], 403)
             self.assertEqual(self.call("/api/logs")[0], 403)
             self.assertEqual(self.call("/api/support")[0], 403)
             self.assertEqual(self.call("/api/users/remove", {"name": "admin"})[0], 403)
             self.assertEqual(self.call("/api/profiles/swap", {"id": "1", "rail": "wgclt2"})[0], 403)
+            self.assertEqual(self.call("/api/profiles/assign", {"id": "1", "role": "main", "target": "backup"})[0], 403)
             fields = {"id": "1", "rail": "wgclt2", "role": "main", "seconds": 300}
             with patch("vless.profile_control.request") as request:
                 self.assertEqual(self.call("/api/profiles/priority", fields)[0], 200 if role == "operator" else 403)
@@ -1057,6 +1522,30 @@ class TestHTTPS(unittest.TestCase):
         self.assertNotIn(self.login_data["password"].encode(), data)
         self.assertEqual(self.call(path, {"enabled": False})[0], 200)
 
+    def test_exporter_panel_needs_csrf_password_consent_and_current_revision(self):
+        from vless import exporter
+        path = "/api/exporter"
+        self.assertEqual(self.call(path)[0], 401)
+        csrf = self.login()
+        state = json.loads(self.call(path)[1])
+        self.assertEqual(state["settings"], exporter.DEFAULT)
+        settings = dict(bind="192.168.10.1", port=9105, compat=True, allow=["192.168.10.7"])
+        fields = dict(expected=state["expected"], settings=settings,
+                      confirm="HTTP", password=self.login_data["password"])
+        self.assertEqual(self.call(path, fields)[0], 403)
+        self.headers["X-CSRF"] = csrf
+        self.assertEqual(self.call(path, dict(fields, confirm=""))[0], 400)
+        self.assertEqual(self.call(path, dict(fields, password="wrong"))[0], 403)
+        self.assertFalse((self.dir / exporter.FILE).exists())
+        code, result = self.call(path, fields)
+        self.assertEqual(code, 200)
+        self.assertNotIn(b"some-test-pass", result)
+        self.assertEqual(json.loads(result)["settings"], dict(settings, allow=["192.168.10.7/32"]))
+        self.assertEqual(self.call(path, fields)[0], 409)
+        fields.update(settings=exporter.DEFAULT, confirm="", expected=json.loads(result)["expected"])
+        self.assertEqual(self.call(path, fields)[0], 200)
+        self.assertFalse((self.dir / exporter.FILE).exists())
+
     def test_history_masks_links_rechecks_export_password_and_guards_restore(self):
         path = "/api/history"
         self.assertEqual(self.call(path)[0], 401)
@@ -1068,6 +1557,10 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn(b"vless://", body)
         version = json.loads(body)["versions"][0]["version"]
+        channels = json.loads(body)["channels"]
+        self.assertEqual([row["role"] for row in channels], ["main", "backup"])
+        self.assertTrue(all(row["version"] == version for row in channels))
+        self.assertNotIn(b"12345678-1234", body)
         data = {"profile": "primary", "version": version}
         self.assertEqual(self.call(path + "/export", dict(data, password="no"))[0], 403)
         self.headers["X-CSRF"] = csrf
@@ -1078,6 +1571,29 @@ class TestHTTPS(unittest.TestCase):
         self.assertIn("no-store", self.received["Cache-Control"])
         self.assertEqual(self.call(path + "/restore", dict(data, current="stale"))[0], 400)
         self.assertEqual(self.call(path + "/restore", dict(data, current=version))[0], 400)
+
+    def test_explicit_source_import_is_not_granted_by_the_file_or_an_earlier_preview(self):
+        from test_versions import MAIN, BACKUP, CFG
+        with patch.object(config, "check"):
+            config.update(MAIN, BACKUP, route=CFG, directory=self.dir)
+        self.headers["X-CSRF"] = self.login()
+        request = dict(target="settings", bundle=dict(format="udr-amnezia-settings",
+                       settings=dict(RECOVER_SEC="30", LIST_URLS="https://feed.example/secret")))
+        base = "/api/transfer/"
+        for invalid in (1, "true", None):
+            self.assertEqual(self.call(base+"preview", dict(request, include_sources=invalid))[0], 400)
+        reply = json.loads(self.call(base+"preview", request)[1])
+        self.assertIn("LIST_URLS", reply["imported"]["skipped"])
+        fields = dict(request, include_sources=True, password=self.login_data["password"], ticket=reply["ticket"],
+                      confirm=True)
+        self.assertEqual(self.call(base+"apply", fields)[0], 409)
+        code, raw = self.call(base+"preview", dict(request, include_sources=True))
+        self.assertEqual(code, 200)
+        self.assertNotIn(b"secret", raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["imported"]["source_count"], 1)
+        self.assertEqual(self.call(base+"apply", dict(fields, ticket=reply["ticket"]))[0], 200)
+        self.assertEqual(config.read(self.dir/"config.json")["routing"]["list_urls"], "https://feed.example/secret")
 
     def test_encrypted_settings_transfer_requires_reauth_and_fresh_review(self):
         from test_versions import MAIN, BACKUP, UUID, CFG
@@ -1136,6 +1652,20 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call(base+"apply", data)[0], 200)
             self.assertEqual(self.call(base+"apply", data)[0], 409)
             self.assertEqual(config.read(self.dir / "config.json")["mtu_backup"], 1312)
+            sample = dict(format="udr-amnezia-settings", settings=dict(RECOVER_SEC="320", LIST_URLS="private.example"),
+                          labels={"awgbackup": "Paris"})
+            request = dict(target="settings", bundle=sample)
+            code, raw = self.call(base+"preview", request)
+            self.assertEqual(code, 200)
+            self.assertNotIn(b"private.example", raw)
+            self.assertEqual(json.loads(raw)["imported"]["skipped"], ["LIST_URLS"])
+            data = dict(request, ticket=json.loads(raw)["ticket"], confirm=True)
+            self.assertEqual(self.call(base+"apply", dict(data, password="bad"))[0], 403)
+            self.assertEqual(self.call(base+"apply", dict(data, password=export["password"]))[0], 200)
+            saved = config.read(self.dir / "config.json")
+            self.assertEqual(saved["recover"], 320)
+            self.assertEqual(saved["display"]["primary"]["channels"]["backup"], "Paris")
+            self.assertEqual(saved["backup"], BACKUP)
 
     def test_compare_and_assign_saved_node_through_https_and_local_socket(self):
         from functools import partial
@@ -1257,6 +1787,20 @@ class TestHTTPS(unittest.TestCase):
                     self.assertEqual(self.call("/api/subscriptions/apply", bad)[0], 400)
                 self.assertEqual(self.call("/api/subscriptions/apply", dict(selected, profile="1", follow=True))[0], 200)
                 apply.assert_called_once_with("example/1", "example/2", "1", True, self.dir)
+
+    def test_overview_assignment_requires_admin_csrf_and_serialized_profile_change(self):
+        path = "/api/profiles/assign"
+        fields = dict(id="primary", rail="wgclt1", role="extra2", target="backup", current="b" * 64)
+        with patch.object(web.profile_control, "request") as assign:
+            self.assertEqual(self.call(path, fields)[0], 401)
+            csrf = self.login()
+            self.assertEqual(self.call(path, fields)[0], 403)
+            self.headers["X-CSRF"] = csrf
+            with self.panel.updating:
+                self.assertEqual(self.call(path, fields)[0], 409)
+            assign.assert_not_called()
+            self.assertEqual(self.call(path, fields)[0], 200)
+            assign.assert_called_once_with("assign", fields)
 
     def test_role_swap_requires_csrf_and_serializes_settings_changes(self):
         path = "/api/channels/swap"
@@ -1390,6 +1934,43 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/routing/check", {"domain": "example.com"})[0], 200)
             check.assert_called_once_with(directory=self.dir, domain="example.com")
             self.assertEqual(self.call("/api/routing/check", {"domain":"example.com","exec":"x"})[0], 400)
+        with patch("vless.web.routecheck.request_compare", return_value={"tunnel": {}, "wan": {}}) as compare:
+            path = "/api/routing/compare"
+            for bad in ({"domain":"example.com"}, {"domain":"example.com","direct":1},
+                        {"domain":"example.com","direct":True,"ip":"127.0.0.1"}):
+                self.assertEqual(self.call(path, bad)[0], 400)
+            compare.assert_not_called()
+            self.assertEqual(self.call(path, {"domain":"example.com","direct":True})[0], 200)
+            compare.assert_called_once_with(directory=self.dir, domain="example.com", direct=True)
+
+    def test_site_to_site_selects_a_verified_profile_or_server_and_keeps_stale_writes_out(self):
+        from test_config import MAIN, BACKUP, CFG
+        from vless import chain
+        self.headers["X-CSRF"] = self.login()
+        path = self.dir / "config.json"
+        config.save(path, dict(CFG, main=MAIN, backup=BACKUP))
+        self.status.side_effect = lambda: config.status(self.dir, self.dir)
+        self.assertEqual(self.call("/api/status")[0], 200)
+        self.headers["If-Match"] = self.received["ETag"]
+        backup = chain.catalog(self.dir)["primary"]["channels"]["backup"]["id"]
+        data = {"assignments": [
+            dict(kind="vpn", value="10.80.1.0/24@vti64", target="vless:primary:wgclt2:" + backup),
+            dict(kind="vpn", value="10.80.2.0/24@wgsts1000", target="channel:primary:wgclt2"),
+            dict(kind="vpn", value="10.80.3.4@tlprt0", target="wan")]}
+        with patch("shutil.which", return_value="/sbin/ipset"):
+            old = path.read_bytes()
+            for field in ({"value": "10.80.4.0/24@wgclt2"}, {"target": "vless:primary:wgclt2:" + "0"*32}):
+                invalid = dict(data["assignments"][0], **field)
+                self.assertEqual(self.call("/api/routing", {"assignments": [invalid]})[0], 400)
+                self.assertEqual(path.read_bytes(), old)
+            code, response = self.call("/api/routing", data)
+            self.assertEqual(code, 200, response)
+            saved = json.loads(response)["routing"]
+            self.assertEqual(saved["assignments"][:2], data["assignments"][:2])
+            self.assertEqual(saved["assignments"][2]["value"], "10.80.3.4/32@tlprt0")
+            self.assertEqual(self.call("/api/routing", {})[0], 412)
+            self.assertEqual(json.loads(self.call("/api/status")[1])["routing"], saved)
+            self.assertEqual(config.read(path)["routing"], saved)
 
     def test_cn_bases_roundtrip(self):
         self.headers["X-CSRF"] = self.login()
@@ -1610,6 +2191,16 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/tools/start", bad)[0], 400)
         with self.panel.updating:
             self.assertEqual(self.call("/api/tools/start", data)[0], 409)
+        path = dict(kind="path-ping", role="wan", profile="primary", target="1.1.1.1", method="auto", count=3, direct=True)
+        for bad in (dict(path, direct=False), dict(path, role="main"), dict(path, count=True),
+                    dict(path, target="127.0.0.1"), dict(path, interface="eth0")):
+            self.assertEqual(self.call("/api/tools/start", bad)[0], 400)
+        with patch("vless.path_tools.run", return_value={"ok": True, "results": {}}) as check:
+            self.assertEqual(self.call("/api/tools/start", path)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=4))
+            self.panel.updating.release()
+            self.assertEqual(check.call_args.args[1], {k:v for k,v in path.items() if k != "kind"})
+            self.assertTrue(json.loads(self.call("/api/tools/job")[1])["ok"])
         with patch("vless.web.diagnostics.diagnose", return_value={"https_ms": 42, "udp_dns": True, "external_ip": None}):
             self.assertEqual(self.call("/api/tools/start", data)[0], 202)
             self.assertTrue(self.panel.updating.acquire(timeout=3))
@@ -1761,6 +2352,30 @@ class TestHTTPS(unittest.TestCase):
             fields.pop("password")
             self.assertEqual(received, [fields])
 
+    def test_vps_key_only_requires_fresh_console_consent_and_no_password_login(self):
+        path = "/api/vps/manage"
+        self.headers["X-CSRF"] = self.login()
+        fields = dict(operation="key-only", id="vps-" + "0"*12, password=self.login_data["password"],
+                      expected="a"*64, confirm=True, console=True)
+        received = []
+
+        def secure(data, base, **kwargs):
+            received.append(data.copy())
+            return {"ssh": {"key_only": True}}
+
+        with patch("vless.fleet.run", side_effect=secure):
+            for bad in (dict(fields, console=1), dict(fields, console=False), dict(fields, ssh_password="x")):
+                self.assertEqual(self.call(path, bad)[0], 400)
+            self.assertFalse(received)
+            self.assertEqual(self.call(path, fields)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            status = self.call("/api/vps/job")[1]
+            self.assertTrue(json.loads(status)["ok"])
+            self.assertNotIn(b"a"*64, status)
+            fields.pop("password")
+            self.assertEqual(received, [fields])
+
     def test_managed_vps_admin_only_and_password_required(self):
         from vless import fleet
         path = "/api/vps/manage"
@@ -1800,15 +2415,42 @@ class TestHTTPS(unittest.TestCase):
             scan.assert_called_once_with(host["host"], 2222, self.dir)
             self.assertEqual(self.call("/api/vps/setup", {"main": ""})[0], 400)
 
+    def test_vps_reserves_before_reauth_and_releases_on_error(self):
+        self.headers["X-CSRF"] = self.login()
+        for path, data in (("/api/vps/setup", {"main": {}}),
+                           ("/api/vps/manage", {"operation": "update"})):
+            with self.subTest(path=path):
+                attempts = []
+
+                def verify(*args, **kwargs):
+                    attempts.append((self.panel.updating.locked(), kwargs.get("check_only")))
+                    return 401, ""
+
+                with patch.object(self.panel.auth, "login", side_effect=verify):
+                    # Busy at arrival. A second request must not wait on a
+                    # password check which could outlive the first operation.
+                    with self.panel.updating:
+                        self.assertEqual(self.call(path, data)[0], 409)
+                    self.assertEqual(attempts, [])
+                    self.assertEqual(self.call(path, data)[0], 403)
+                    self.assertEqual(attempts, [(True, True)])
+                self.assertFalse(self.panel.updating.locked())
+                with patch.object(self.panel.auth, "login", side_effect=OSError):
+                    self.assertEqual(self.call(path, data)[0], 500)
+                self.assertFalse(self.panel.updating.locked())
+
     def test_vps_lock_and_redacted_job(self):
         self.headers["X-CSRF"] = self.login()
         entered, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
 
         def delayed(data, directory, progress, *, verify):
             self.assertEqual(verify, self.panel.verify_vps)
             progress("Подключение")
             entered.set()
-            finish.wait(5)
+            # Keep the mock busy through all competing requests. The finally
+            # block below and test cleanup both release it on failure.
+            finish.wait()
             raise RuntimeError(data["main"]["password"])
 
         job = {"main": {"password": "secret-test-only"}}

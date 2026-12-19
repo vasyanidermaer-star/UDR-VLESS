@@ -11,6 +11,10 @@ import shlex
 from . import netfilter, pbr, routelists
 
 _MAX_ENTRIES = 4096
+# Linux ipset limits one timeout to INT_MAX / 1000 seconds. A second,
+# independently ticking set represents the part above a 14-day tail.
+MAX_TIMEOUT = 2147483
+TAIL = 14 * 86400
 
 
 def _digest(obj):
@@ -72,10 +76,11 @@ class Firewall:
         self.tag = "udr-vless.wan." + owner
         self.recent = "UVW" + owner
         self.sets = {"closed": self.prefix + "T", "rate": self.prefix + "R"}
+        self.extension = self.prefix + "L"
         self.peer = self.prefix + "P"
 
     def _owned(self):
-        pattern = re.compile(self.prefix + r"(?:[TPRS]|[AG][a-f0-9]{10})")
+        pattern = re.compile(self.prefix + r"(?:[TPRSL]|[AG][a-f0-9]{10})")
         return {name for name in pbr._run("ipset", "list", "-n").splitlines() if pattern.fullmatch(name)}
 
     def _snapshot(self):
@@ -126,8 +131,12 @@ class Firewall:
         self._cleanup(set())
 
     def _rules(self, wan, policy, closed, allow, geo):
+        from . import wan_policy
         desired = []
-        timeout = str(3600 * policy["hours"])
+        settings = wan_policy.modern(policy)
+        duration = 3600 * settings["closed_hours"]
+        closed_timeout = str(min(MAX_TIMEOUT, duration))
+        rate_timeout = str(3600 * settings["rate_hours"])
         comment = "-m comment --comment " + self.tag
 
         for parent, chain in self.chains.items():
@@ -142,7 +151,11 @@ class Firewall:
             add("-m set --match-set " + self.peer + " src")
             if closed and local:
                 match = "-p tcp -m tcp --syn -m conntrack --ctstate NEW -m multiport --dports "
-                add(match + ",".join(map(str, closed)), "SET --add-set " + self.sets["closed"] + " src --timeout " + timeout)
+                if duration > MAX_TIMEOUT:
+                    add("-m set --match-set " + self.sets["closed"] + " src", "DROP")
+                    add(match + ",".join(map(str, closed)), "SET --add-set " + self.extension +
+                        " src --timeout " + str(duration - TAIL))
+                add(match + ",".join(map(str, closed)), "SET --add-set " + self.sets["closed"] + " src --timeout " + closed_timeout)
             if policy["closed"]:
                 add("-m set --match-set " + self.sets["closed"] + " src", "DROP")
             if not local and policy["rate"]:
@@ -160,10 +173,27 @@ class Firewall:
                 new = "-p tcp -m tcp --syn -m conntrack --ctstate DNAT --ctdir ORIGINAL -m recent --name " + self.recent
                 add(new + " --set --rsource", "")
                 add(new + " --rcheck --seconds 60 --hitcount %d --rsource" % policy["rate"],
-                    "SET --add-set " + self.sets["rate"] + " src --timeout " + timeout)
+                    "SET --add-set " + self.sets["rate"] + " src --timeout " + rate_timeout)
                 add("-m set --match-set " + self.sets["rate"] + " src", "DROP")
             desired.append(f"-I {parent} 1 -i {wan} {comment} -j {chain}")
         return desired
+
+    def _extend(self):
+        extra = _save(self.extension)
+        if not extra:
+            return
+        current = _save(self.sets["closed"])
+        changes = []
+        for ip, entry in extra.items():
+            remaining = TAIL + entry["seconds"]
+            if remaining > MAX_TIMEOUT - 60 or ip not in current:
+                continue
+            # First update the live restriction, then retire the marker.
+            # Retry is idempotent and a marker alone never blocks traffic.
+            changes.append(f"add {self.sets['closed']} {ip} timeout {remaining} -exist")
+            changes.append(f"del {self.extension} {ip} -exist")
+        if changes:
+            routelists.restore("\n".join(changes) + "\n")
 
     def _exempt_peers(self, peers):
         if peers:
@@ -179,7 +209,7 @@ class Firewall:
 
     def sync(self, wan, policy, closed, exempt, peers, geo, last=None):
         from . import wan_policy
-        policy = wan_policy.validate(policy)
+        policy = wan_policy.validate(policy, effective=True)
         if (not pbr.IFNAME.fullmatch(wan) or not set(closed) <= set(policy["closed"]) or
                 bool(geo) != bool(policy["countries"]) or geo and geo["countries"] != policy["countries"]):
             raise ValueError("Неполные параметры защиты WAN.")
@@ -194,7 +224,10 @@ class Firewall:
             if not re.fullmatch(self.prefix + "G[a-f0-9]{10}", country):
                 raise ValueError("Неверная привязка списка стран.")
             _net(country, geo["networks"], existing, temp)
-        for name in (*self.sets.values(), self.peer):
+        required = [*self.sets.values(), self.peer]
+        if self.extension in existing or closed and 3600 * wan_policy.modern(policy)["closed_hours"] > MAX_TIMEOUT:
+            required.append(self.extension)
+        for name in required:
             if name not in existing:
                 pbr._run("ipset", "create", name, "hash:ip", "family", "inet", "timeout", "3600",
                          "maxelem", str(_MAX_ENTRIES), "counters")
@@ -211,16 +244,21 @@ class Firewall:
             if (len(old["hooks"]) != 2 or not all(old["first"].values()) or
                     len(old["body"]) + 2 != len(desired)):
                 raise RuntimeError("Правила WAN не подтверждены после применения.")
-        self._cleanup({allow, country, self.peer, *self.sets.values()})
+        if self.extension in required:
+            self._extend()
+        self._cleanup({allow, country, *required})
         return dict(signature=signature, observed=_digest(old), peers=peers_count, repaired=not clean)
 
     def bans(self, key):
         rows = []
         existing = self._owned()
+        extra = _save(self.extension) if self.extension in existing else {}
         for kind, name in self.sets.items():
             if name not in existing:
                 continue
             for ip, entry in _save(name).items():
+                if kind == "closed" and ip in extra:
+                    entry = dict(entry, seconds=TAIL + extra[ip]["seconds"])
                 ident = hmac.new(key, (self.owner + "/" + kind + "/" + ip).encode(), "sha256").hexdigest()[:32]
                 label = hmac.new(self.owner.encode(), ip.encode(), "sha256").hexdigest()[:10]
                 rows.append(dict(entry, ip=ip, kind=kind, id=ident, label=label))
@@ -229,6 +267,8 @@ class Firewall:
     def release(self, kind, ip):
         addr = str(ipaddress.IPv4Address(ip))
         name = self.sets[kind]
+        if kind == "closed" and self.extension in self._owned():
+            pbr._run("ipset", "del", self.extension, addr, "-exist")
         if kind == "rate":
             recent = Path("/proc/net/xt_recent") / self.recent
             if recent.exists():

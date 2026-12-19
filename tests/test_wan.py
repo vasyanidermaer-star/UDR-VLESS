@@ -72,12 +72,17 @@ class EmergencyTest(unittest.TestCase):
             for window in windows.values():
                 self.assertFalse(wan.eligible(PAIR, windows, latency, 3))
                 window.observe(i, None, ["tcp_connect"])
-        self.assertTrue(wan.eligible(PAIR, windows, latency, 3))
-        self.assertFalse(wan.eligible(PAIR, windows, latency, 3, trial=True))
-        self.assertFalse(wan.eligible(dict(PAIR, enabled=False), windows, latency, 3))
-        self.assertFalse(wan.eligible(PAIR, windows, dict(latency, vlbackup=380), 3))
+        self.assertTrue(wan.eligible(PAIR, windows, latency, 3, now=2))
+        self.assertFalse(wan.eligible(PAIR, windows, latency, 3, trial=True, now=2))
+        self.assertFalse(wan.eligible(dict(PAIR, enabled=False), windows, latency, 3, now=2))
+        self.assertFalse(wan.eligible(PAIR, windows, dict(latency, vlbackup=380), 3, now=2))
+        self.assertFalse(wan.eligible(PAIR, windows, latency, 3, now=60))
+        self.assertFalse(wan.eligible(PAIR, windows, latency, 3, now=1))
+        for error in ("tls_certificate", "tunnel_setup", "tun_socket", "probe_unknown"):
+            windows["vlmain"].observe(3, None, [error])
+            self.assertFalse(wan.eligible(PAIR, windows, latency, 3, now=3))
         windows["vlmain"].observe(4, 400, [])
-        self.assertFalse(wan.eligible(PAIR, windows, latency, 3))
+        self.assertFalse(wan.eligible(PAIR, windows, latency, 3, now=4))
 
     def test_no_permission_before_successful_fib_check(self):
         self.grant_access()

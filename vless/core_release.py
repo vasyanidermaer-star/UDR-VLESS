@@ -9,7 +9,7 @@ import stat
 import subprocess
 import zipfile
 
-from . import chain, config, integrations, storage
+from . import chain, integrations, storage
 
 API = "https://api.github.com/repos/XTLS/Xray-core/releases/"
 DOWNLOAD = "https://github.com/XTLS/Xray-core/releases/download/"
@@ -76,7 +76,7 @@ def interfaces(via, base, runtime):
     if via not in ("auto", "tunnel"):
         raise ValueError("Выберите способ загрузки.")
     profile = integrations.snapshot(base, runtime)["profiles"]["primary"]
-    devices = [chain.device("primary", profile["active"])] if profile["active"] else []
+    devices = [chain.live_device("primary", profile["active"], base)] if profile["active"] else []
     if via == "auto":
         devices.append(None)
     if not devices:
@@ -86,6 +86,10 @@ def interfaces(via, base, runtime):
 
 def _fetch(url, dest, limit, devices):
     return download(url, dest, limit, devices, (API, DOWNLOAD), "Xray")
+
+
+class MissingRelease(ValueError):
+    """GitHub reported that the repository has no latest published release."""
 
 
 def download(url, dest, limit, devices, origins, project):
@@ -109,6 +113,9 @@ def download(url, dest, limit, devices, origins, project):
         if job.returncode == 23:
             # curl cannot write to the destination. A different route cannot fix it.
             raise storage.LocalError(storage.WRITE)
+        if (job.returncode == 22 and job.stdout == b"404" and url.endswith("/releases/latest")
+                and url.startswith("https://api.github.com/repos/")):
+            raise MissingRelease("У проекта нет опубликованного выпуска.")
         if job.returncode == 0 and job.stdout == b"200":
             try:
                 if 0 < dest.stat().st_size <= limit:
@@ -126,7 +133,9 @@ def parse_digest(data, filename):
     return hits[0]
 
 
-def describe(root, version, devices):
+def describe(root, version, devices, *, arch=None):
+    if arch is not None and arch not in FILES:
+        raise ValueError("Для этой платформы нет закреплённой сборки Xray.")
     selector = "latest"
     if version is not None:
         number(version)
@@ -142,7 +151,7 @@ def describe(root, version, devices):
             raise ValueError
         version = tag[1:]
         number(version)
-        arch = architecture()
+        arch = arch or architecture()
         filename = FILES[arch]
         prefix = DOWNLOAD + tag + "/"
         hashes = {}

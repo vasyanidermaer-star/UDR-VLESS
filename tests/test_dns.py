@@ -38,7 +38,8 @@ class Settings(unittest.TestCase):
         self.assertFalse(default["intercept"])
         self.assertEqual(default["mode"], "doh")
         for bad in ({"mode": "bad"}, {"primary": "127.0.0.1"}, {"primary": "198.18.253.1"},
-                    {"router": 1}, {"cloud": True}, {"clients": "0.0.0.0/0"},
+                    {"router": 1}, {"cloud": True, "cloud_domains": ""}, {"clients": "0.0.0.0/0"},
+                    {"mac_exempt": 1},
                     {"primary_host": "bad\r\nHost: x"}, {"secondary": "ff00::1"},
                     {"encrypted_ips": "1.1.1.1"}, {"command": "evil"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -456,7 +457,7 @@ class Transport(unittest.TestCase):
                     self.raw_requestline = None
                     try:
                         super().handle_one_request()
-                    except ConnectionResetError:
+                    except (ConnectionResetError, BrokenPipeError):
                         if self.raw_requestline is not None:
                             raise
                         self.close_connection = True

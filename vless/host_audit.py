@@ -76,6 +76,7 @@ def _rows(base, runtime, network, proc, net):
         raise ValueError
     jobs, rows = [], {}
     counts = Counter()
+    owner_pids = {}
     for slot, entry in entries.items():
         view = network[slot]
         local = slot == "primary"
@@ -88,12 +89,24 @@ def _rows(base, runtime, network, proc, net):
             continue
         checks["fresh"] = bool(state) and view["monitor"] and state.get("pbr_ok") is True
         names = chain.names(slot, entry)
+        if local:
+            owner_pids = state.get("pids", {})
         for role, name in zip(chain.ROLES, names):
             pid = state.get("pids", {}).get(name)
-            if type(pid) is int:
+            if "shared" in entry:
+                # Count the physical Xray exactly once. A borrower's PID must
+                # match the owner's observation for this particular device.
+                if owner_pids.get(name) != pid:
+                    pid = None
+                ref = entry["shared"][chain.ROLES.index(role)]
+                mtu = (chain.mtu_for(entries["primary"], ref)
+                       if name in chain.names("primary", entries["primary"]) else None)
+            else:
+                mtu = chain.mtu_for(entry, role)
+            if "shared" not in entry and type(pid) is int:
                 counts[pid] += 1
             status = view["diagnosis"]["channels"][role]["status"]
-            jobs.append((slot, role, name, pid, chain.mtu_for(entry, role), status == "up"))
+            jobs.append((slot, role, name, pid, mtu, status == "up"))
     for slot, role, name, pid, mtu, up in jobs:
         distinct = type(pid) is int and counts[pid] == 1
         rows[slot]["channels"][role] = channel(base, proc, net, name, pid, distinct, mtu, up)

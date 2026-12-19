@@ -4,11 +4,11 @@ import re
 import secrets
 import time
 
-from . import chain, config, events, fleet, pbr, priority, profile_control, profiles, ssh, versions, vps
+from . import chain, config, core_release, events, fleet, pbr, priority, profile_control, profiles, ssh, versions, vps, vps_release
 
 FILE = "vps-pending.json"
 ACTIONS = ("rotate", "update", "recover")
-PIN = "26.11.9"
+PIN = core_release.PIN
 REMOTE = Path(__file__).with_name("remote.py")
 WINDOW = 300
 STALE = "Настройки изменились. Проверьте привязки VPS."
@@ -62,13 +62,16 @@ def pending(base=config.BASE):
     obj = config.read(base / FILE, {})
     if not obj:
         return {}
-    if (not isinstance(obj, dict) or set(obj) != {"id", "operation", "token", "created", "targets", "new"}
+    if (not isinstance(obj, dict) or set(obj) - {"build"} != {"id", "operation", "token", "created", "targets", "new"}
             or obj["operation"] not in ("rotate", "update")
+            or "build" in obj and obj["operation"] != "update"
             or not isinstance(obj["id"], str) or not re.fullmatch("vps-[0-9a-f]{12}", obj["id"])
             or not isinstance(obj["token"], str) or not re.fullmatch("[a-f0-9]{32}", obj["token"])
             or type(obj["created"]) is not int or not isinstance(obj["new"], str)
             or not isinstance(obj["targets"], list) or not 1 <= len(obj["targets"]) <= len(chain.SLOTS)):
         raise ValueError("Проверьте журнал незавершённого обслуживания VPS.")
+    if "build" in obj:
+        vps_release.validate(obj["build"])
     seen = set()
     for item in obj["targets"]:
         if (not isinstance(item, dict) or set(item) != {"profile", "role", "old", "wan", "rail"}
@@ -103,7 +106,7 @@ def _remote(spec, action, tx, expected, base):
     data = response.get("installed") if isinstance(response, dict) else None
     if (not isinstance(data, dict) or set(data) != {"credential", "version"}
             or not isinstance(data["credential"], str) or not re.fullmatch("[a-f0-9]{64}", data["credential"])
-            or data["version"] not in (PIN, "26.10.31")):
+            or not isinstance(data["version"], str) or data["version"] not in vps_release.accepted(spec)):
         raise ValueError("Не удалось сверить применённые данные VPS.")
     return data
 
@@ -252,7 +255,7 @@ def _match(obj, spec, base, installed):
     if installed["credential"] not in (old_id, new_id):
         raise ValueError(STALE)
     if obj["operation"] == "update":
-        applied = installed["version"] == PIN
+        applied = installed["version"] == obj.get("build", {}).get("version", PIN)
     else:
         applied = installed["credential"] == new_id
     _apply(obj, spec, base, applied, repair=True)
@@ -262,11 +265,18 @@ def _match(obj, spec, base, installed):
 def _finish(obj, base, applied):
     if pending(base) != obj:
         raise ValueError(STALE)
+    if applied and "build" in obj:
+        rows = fleet.records(base)
+        record = fleet._get(rows, obj["id"])
+        record["build"] = vps_release.validate(obj["build"])
+        config.save(base / fleet.FILE, rows)
     (base / FILE).unlink()
     return dict(id=obj["id"], operation=obj["operation"], applied=applied, profiles=len(obj["targets"]))
 
 
 def recover(obj, spec, base):
+    if "build" in obj:
+        spec = dict(spec, candidate=vps_release.validate(obj["build"]))
     old_id = _identity(obj["targets"][0]["old"], spec)
     result = _remote(spec, "cancel", obj["token"], old_id, base)
     applied = _match(obj, spec, base, result)
@@ -285,9 +295,15 @@ def _same_targets(obj, spec, base, *, forward):
 def execute(fields, record, base, runtime=config.RUN, progress=lambda message: None, *, verify=None):
     """Called under both installation and fleet locks for the complete operation."""
     action = fields.get("operation")
-    if (action not in ACTIONS or set(fields) != {"operation", "id", "ssh_password", "confirm"}
+    versioned = action == "update" and "version" in fields
+    extra = {"version","sha256"} if versioned else set()
+    if (action not in ACTIONS or set(fields) != {"operation", "id", "ssh_password", "confirm", *extra}
             or fields["confirm"] is not True or fields["id"] != fleet._identifier(record)):
         raise ValueError("Подтвердите обслуживание выбранного VPS.")
+    if versioned:
+        core_release.number(fields["version"])
+        if not fleet.valid_digest(fields["sha256"]):
+            raise ValueError(vps_release.INVALID)
     spec = fleet._spec(record, fields["ssh_password"])
     outstanding = pending(base)
     if action == "recover":
@@ -302,7 +318,13 @@ def execute(fields, record, base, runtime=config.RUN, progress=lambda message: N
     audit = fleet.audit(spec, base)
     if not audit["healthy"] or len(audit["bindings"]) != len(targets):
         raise ValueError("Сначала устраните замечания аудита и проверьте привязки.")
-    if action == "update" and audit["version"] == PIN:
+    build = None
+    if versioned:
+        progress("Сверяю выпуск и SHA-256 серверного Xray…")
+        build = vps_release.inspect(audit, base, runtime, version=fields["version"], sha256=fields["sha256"])
+        if build:
+            spec["candidate"] = build
+    elif action == "update" and (core_release.number(audit["version"]) >= core_release.number(PIN) or "build" in spec):
         raise ValueError(vps.ERRORS["CURRENT"])
     moved = []
     try:
@@ -311,6 +333,8 @@ def execute(fields, record, base, runtime=config.RUN, progress=lambda message: N
         _divert(targets, base, runtime, moved)
         obj = dict(id=fields["id"], operation=action, token=secrets.token_hex(16),
                    created=int(time.time()), targets=targets, new="")
+        if build:
+            obj["build"] = build
         _same_targets(obj, spec, base, forward=False)
         config.save(base / FILE, obj)
         try:
@@ -326,7 +350,7 @@ def execute(fields, record, base, runtime=config.RUN, progress=lambda message: N
             _same_targets(obj, spec, base, forward=True)
             after = _identity(obj["new"], spec)
             result = _remote(spec, "confirm", obj["token"], after, base)
-            if result["credential"] != after or (action == "update" and result["version"] != PIN):
+            if result["credential"] != after or (action == "update" and result["version"] != (build or {}).get("version", PIN)):
                 raise ValueError(STALE)
             return _finish(obj, base, True)
         except (ValueError, OSError, RuntimeError) as exc:

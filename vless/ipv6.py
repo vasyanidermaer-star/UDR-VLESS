@@ -46,7 +46,7 @@ def configure(fields, base=config.BASE):
         primary = slot == "primary"
         path = base / ("config.json" if primary else profiles.REGISTRY)
         cfg = config.read(path, {}) if primary else entries.get(slot, {})
-        if not config.configured(cfg) or revision(cfg) != fields["current"]:
+        if (not config.configured(cfg) and "shared" not in cfg) or revision(cfg) != fields["current"]:
             raise ValueError("Настройки изменились. Обновите список профилей IPv6.")
         if fields["mode"] == mode(cfg):
             return
@@ -59,6 +59,8 @@ def configure(fields, base=config.BASE):
             cfg["ipv6"] = "route"
         else:
             cfg.pop("ipv6", None)
+        from . import guard_policy
+        guard_policy.forget(base, {slot}, flush=cfg)
         config.save(path, cfg if primary else entries)
 
 
@@ -67,6 +69,11 @@ def names_for(slot):
 
 
 def address(slot, dev):
+    if slot != "primary" and chain.primary(dev):
+        # A shared TUN gets a distinct source per policy table. Withdrawing
+        # a borrower must never remove the owner's own IPv6 address.
+        index = chain.layout("primary", count=chain.LIMIT)[0].index(dev)
+        dev = chain.layout(slot, count=chain.LIMIT)[0][index]
     if dev in names_for(slot):
         return str(SOURCES[2 * SLOTS.index(slot) + names_for(slot).index(dev) + 1])
     devices = chain.layout(slot, count=chain.LIMIT)[0]
@@ -105,6 +112,24 @@ def binding(row, cfg):
             and _number(row.get("fwmask", 0xffffffff)) == int(mask or "ffffffff", 16))
 
 
+def _unifi_kill_switch(row, native, rows):
+    """UniFi's late 251.blackhole lookup tests a separate bit, not another client rail."""
+    from . import routing
+    if (str(native.get("protocol")) != "0" or native.get("priority", 65533) >= 65533
+            or _number(native.get("fwmask", 0xffffffff)) & routing.KS):
+        return False
+    if (str(row.get("table")) != "251" or row.get("priority") != 65533 or str(row.get("protocol")) != "0"
+            or _number(row["fwmark"]) != routing.KS or _number(row.get("fwmask", 0xffffffff)) != routing.KS
+            or row.get("src", "all") != "all" or row.get("dst", "all") != "all"
+            or row.keys() - {"table", "priority", "protocol", "src", "dst", "fwmark", "fwmask"}
+            or sum(str(r.get("table")) == "251" for r in rows) != 1):
+        return False
+    # An empty v6 table is normal on UDR. Never exempt a forwarding table.
+    routes = json.loads(pbr._run("ip", "-j", "-6", "-N", "route", "show", "table", "251"))
+    return isinstance(routes, list) and all(isinstance(r, dict) and str(r.get("type")) in ("6", "blackhole")
+                                            for r in routes)
+
+
 def policy(cfg, slot, *, remove=False, check_only=False):
     """Reuse the native v6 rule. Add a private one only for an unambiguous empty binding."""
     route = pbr._validate(cfg)
@@ -126,6 +151,8 @@ def policy(cfg, slot, *, remove=False, check_only=False):
         num = _number(row["fwmark"])
         mask = _number(row.get("fwmask", 0xffffffff))
         if num and pbr.marks_overlap("%s/%s" % (hex(num), hex(mask)), route["mark"]):
+            if exact and _unifi_kill_switch(row, exact[0], rows):
+                continue
             raise RuntimeError("С этой меткой IPv6 уже связано другое правило.")
     if exact:
         return "managed" if owned else "unifi"
@@ -201,6 +228,7 @@ def _path(row, cfg, names):
 
 
 def inspect(base=config.BASE, runtime=config.RUN):
+    from . import guard_policy
     counts, output = {}, {}
     for row in json.loads(pbr._run("ip", "-j", "-6", "address", "show")):
         counts[row["ifname"]] = sum(1 for addr in row.get("addr_info", [])
@@ -210,27 +238,36 @@ def inspect(base=config.BASE, runtime=config.RUN):
     rules = _rules()
     raw = pbr._run("ip6tables", "-w", "3", "-t", "filter", "-S", "FORWARD")
     for slot, cfg in {"primary": primary, **profiles.read_registry(base)}.items():
-        if not config.configured(cfg):
+        if not config.configured(cfg) and "shared" not in cfg:
             continue
         route = pbr._validate(cfg)
         names = chain.names(slot, cfg)
         path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
         worker = runtime if slot == "primary" else runtime / ("profile-" + slot)
         state = config.read(worker / "state.json", {})
-        fresh = (state.get("generation") == path.stat().st_mtime_ns
+        generation = path.stat().st_mtime_ns
+        fresh = (state.get("generation") == generation
                  and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
         status = state.get("ipv6", {}) if fresh else {}
         dev = status.get("active")
         marked = lookup(route["mark"])
+        if "shared" in cfg and fresh:
+            cfg = dict(cfg, _shared_vision=state.get("shared_vision", []))
         forwarding = pbr.startup_policy(cfg, fresh and state.get("vision_pending") is True)
         guard = verified_guard(pbr.firewall_policy(forwarding, dev, names), raw, dev if dev in names else None)
         active = (dev in names and dev == state.get("active") and mode(cfg) == "route"
                   and guard and effective(route, dev))
+        status_name = status.get("status", "waiting" if mode(cfg) == "route" else "blocked")
+        if 6 in guard_policy.observed(cfg, slot, base, state, generation):
+            native = pbr.firewall_policy(dict(forwarding, _native=(6,)), state.get("active"), names)
+            status_name = "native" if verified_guard(native, raw, None) else "guard_error"
+        elif status_name == "blocked" and not guard:
+            status_name = "guard_error"
         output[slot] = dict(current=revision(cfg), rail=cfg["rail"], mode=mode(cfg),
                             enabled=cfg.get("enabled", True), wan_global=bool(counts.get(route["wan"])),
                             marked_route=_path(marked, route, names), unmarked_route=_path(ordinary, route, names),
                             rule=any(binding(row, route) for row in rules), guard=guard, active=bool(active),
-                            status=status.get("status", "waiting" if mode(cfg) == "route" else "blocked"),
+                            status=status_name,
                             latency_ms=status.get("latency_ms") if active else None)
     return dict(profiles=output, lan_global=sum(1 for dev, count in counts.items() if dev.startswith("br") and count))
 
@@ -254,12 +291,16 @@ def guard(cfg, active):
     pbr._sync_chain("ip6tables", "filter", "FORWARD", pbr.firewall_tag(cfg), pbr.forward6(cfg, active))
 
 
-def ancillary(cfg, names, *, remove=False):
+def ancillary(cfg, names, *, slot, remove=False):
     tag = pbr.firewall_tag(cfg)
     mss, nat = [], []
     if not remove:
         for name in names:
-            nat.append((name, "-o %s -j MASQUERADE" % name))
+            # One Xray TUN can carry several PBR marks. MASQUERADE on the
+            # interface alone could pick another profile's ULA. Its cleanup
+            # would then also evict this profile's live conntrack entries.
+            nat.append((name, "-o %s -m mark --mark %s -j SNAT --to-source %s"
+                        % (name, cfg["mark"], address(slot, name))))
             for direction in ("i", "o"):
                 mss.append((direction + name, "-%s %s -p tcp -m tcp --tcp-flags SYN,RST SYN "
                             "-j TCPMSS --clamp-mss-to-pmtu" % (direction, name)))
@@ -272,7 +313,7 @@ def withdraw(cfg, slot, names, *, addresses=False):
     route = pbr._validate(cfg)
     routes(route, names, None, remove=True)
     policy(route, slot, remove=True)
-    ancillary(route, names, remove=True)
+    ancillary(route, names, slot=slot, remove=True)
     if addresses:
         from pathlib import Path
         for dev in names:
@@ -389,7 +430,7 @@ class Manager:
             routes(cfg, self.names, None)
             return {"status": "probe_failed"}
         local = ensure_address(self.slot, active)
-        ancillary(cfg, self.names)
+        ancillary(cfg, self.names, slot=self.slot)
         routes(cfg, self.names, active)
         policy(cfg, self.slot)
         if not effective(cfg, active):

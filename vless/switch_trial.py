@@ -3,7 +3,7 @@ import re
 import secrets
 import time
 
-from . import chain, config, pbr, priority, telemetry, wan
+from . import chain, config, pbr, priority, profiles, telemetry, wan
 
 FILE = "switch-test.json"
 TTL = 45
@@ -72,7 +72,7 @@ def _preview(slot):
     names = chain.names(slot, cfg)
     active = state.get("active")
     preferred = config.preference(cfg)
-    preferred = names[0] if preferred == "auto" else chain.device(slot, preferred)
+    preferred = names[0] if preferred == "auto" else chain.device(slot, preferred, cfg)
     now = time.monotonic()
     if (state.get("mtu_test") or state.get("temporary_priority") or state.get("vision_pending")
             or priority.current(runtime, generation, now, cfg) or pending(runtime, generation, now)):
@@ -81,6 +81,8 @@ def _preview(slot):
             or not cfg.get("main")):
         raise ValueError(NOT_READY)
     latency = state.get("latency", {})
+    if slot == "primary":
+        latency = profiles.eligible(latency, profiles.route_only(profiles.read_registry(path.parent)), names)
     target = _select(names, active, preferred, latency)
     test = monitor.Failover(names)
     test.active = active

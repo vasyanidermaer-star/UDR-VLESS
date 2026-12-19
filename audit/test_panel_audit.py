@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from vless import config, routecheck, routeconfig, web
+from vless import config, routecheck, routeconfig, web, web_network
 
 
 class PanelAudit(unittest.TestCase):
@@ -31,6 +31,7 @@ class PanelAudit(unittest.TestCase):
                                     main=template.format(10), backup=template.format(20)))
         self.server = SimpleNamespace(
             directory=self.root, host="127.0.0.1:4443", server_port=4443, tls=object(),
+            network_policy=web_network.read(self.root),
             status=lambda: config.status(self.root, self.root),
             auth=SimpleNamespace(rate=lambda ip, post: True,
                                  get=lambda ip, token: {"user": "admin", "role": "admin", "csrf": "local-test"}),

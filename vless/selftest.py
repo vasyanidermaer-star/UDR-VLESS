@@ -7,7 +7,15 @@ import shlex
 import subprocess
 import time
 
-from . import chain, config, pbr, profiles, wan, ipv6
+from . import chain, config, guard_policy, pbr, profiles, wan, ipv6
+
+
+def blocked_direct(view):
+    """A rule may match the approved policy while still allowing native WAN."""
+    mode = view.get("native_mode") or "strict"
+    families = guard_policy.MODES.get(mode, (4, 6))
+    return dict(guard_ipv4=view.get("guard_ipv4") is True and not view.get("emergency_wan") and 4 not in families,
+                guard_ipv6=view.get("guard_ipv6") is True and 6 not in families)
 
 
 def command(*args):
@@ -67,10 +75,10 @@ def _lookup(cfg, active):
 
 def _firewall_snapshot():
     snapshot = {}
-    for tool, table, chain in CHAINS:
-        key = (tool, table, chain)
+    for tool, table, chain_name in CHAINS:
+        key = (tool, table, chain_name)
         try:
-            output = pbr._run(tool, "-w", "3", "-t", table, "-S", chain)
+            output = pbr._run(tool, "-w", "3", "-t", table, "-S", chain_name)
             snapshot[key] = [shlex.split(line)[2:] for line in output.splitlines() if line.startswith("-A ")]
         except (RuntimeError, ValueError):
             snapshot[key] = []
@@ -80,8 +88,8 @@ def _firewall_snapshot():
 def _firewall_checks(cfg, active, names, snapshot, *, active6=None):
     result = {"guard_ipv4": False}
     tag = pbr.firewall_tag(cfg)
-    for tool, table, chain, specs in pbr.firewall_rules(cfg, active, names, active6=active6):
-        key = (tool, table, chain)
+    for tool, table, chain_name, specs in pbr.firewall_rules(cfg, active, names, active6=active6):
+        key = (tool, table, chain_name)
         expected = [(label, pbr.normalize_rule(spec.split())) for label, spec in specs]
         found, head = [], True
         at_dns = table == "mangle"
@@ -189,6 +197,8 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     status6 = state.get("ipv6") or {}
     active6 = active if fresh and active in names and cfg.get("ipv6") == "route" and status6.get("active") == active else None
     pending = fresh and state.get("vision_pending") is True
+    if "shared" in cfg and fresh:
+        cfg = dict(cfg, _shared_vision=state.get("shared_vision", []))
     policy = pbr.firewall_policy(pbr.startup_policy(cfg, pending), path, names)
     result.update(_firewall_checks(policy, path, names, snapshot, active6=active6))
     if pending:
@@ -210,6 +220,10 @@ def _route(cfg, names, state, enabled, generation, snapshot):
     elif enabled and not result["active"]:
         result["issues"].append("no_active_channel" if fresh else "stale_monitor")
     result["issues"].extend(key for key in CHECKS if not result[key])
+    if families := pbr.native(policy):
+        result["native_mode"] = next(key for key, value in guard_policy.MODES.items() if value == families)
+        for family in families:
+            result[f"guard_ipv{family}"] = False
     if result["effective_route"] is False:
         result["issues"].append("effective_route")
     result["ok"] = not result["issues"]
@@ -222,7 +236,7 @@ def _channel(name, enabled, latency, failures):
     stages = failures.get(name)
     if not isinstance(stages, list):
         stages = []
-    stages = [stage for stage in stages[:2] if isinstance(stage, str) and stage in STAGES]
+    stages = [stage for stage in stages[:3] if isinstance(stage, str) and stage in STAGES]
     if not enabled:
         status = "disabled"
     elif ms is not None:
@@ -234,7 +248,9 @@ def _channel(name, enabled, latency, failures):
     return {"status": status, "latency_ms": ms, "failed_stages": stages}
 
 
-def _profile(cfg, names, state, enabled, generation, snapshot):
+def _profile(cfg, names, state, enabled, generation, snapshot, directory=config.BASE, slot="primary"):
+    if enabled and (families := guard_policy.observed(cfg, slot, directory, state, generation)):
+        cfg = dict(cfg, _native=families)
     view = _route(cfg, names, state, enabled, generation, snapshot)
     if not (enabled and view["monitor"]):
         state = {}
@@ -299,6 +315,8 @@ def explain(result):
         label = "Основной профиль" if profile == "primary" else "Профиль " + profile
         diagnosis = view["diagnosis"]
         lines.append(label + " · " + status_text[diagnosis["status"]])
+        for family in guard_policy.MODES.get(view.get("native_mode"), ()):
+            lines.append(f"  • Прямой выход IPv{family} через WAN зависит от правил UniFi")
         lines.extend("  • " + CAUSES[cause] for cause in diagnosis["causes"])
         for family in ("ipv4", "ipv6"):
             reject = view.get("vision_reject_" + family)
@@ -342,12 +360,12 @@ def report(directory=config.BASE, runtime=config.RUN):
         cfg = config.read(primary)
         result["profiles"]["primary"] = _profile(cfg, chain.names("primary", cfg),
                                                  config.read(runtime / "state.json", {}), True,
-                                                 primary.stat().st_mtime_ns, snapshot)
+                                                 primary.stat().st_mtime_ns, snapshot, directory)
     registry = directory / profiles.REGISTRY
     for profile, entry in sorted(profiles.read_registry(directory).items()):
         state = runtime / ("profile-" + profile) / "state.json"
         result["profiles"][profile] = _profile(entry, chain.names(profile, entry), config.read(state, {}),
-                                               entry["enabled"], registry.stat().st_mtime_ns, snapshot)
+                                               entry["enabled"], registry.stat().st_mtime_ns, snapshot, directory, profile)
     # Backup faults are actionable but must not trigger a transport rollback.
     from . import backup_panel
     backups = backup_panel.health(directory, runtime)

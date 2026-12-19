@@ -34,6 +34,35 @@ class Fleet(unittest.TestCase):
         return fleet.run(dict(operation=operation, **args), self.root)
 
     @patch.object(ssh, "deploy", return_value=response())
+    def test_repeat_registration_checks_release_and_server_before_commit(self, deploy):
+        first = fleet.run(self.fields, self.root)["id"]
+        self.assertEqual(self.call("forget", id=first)["servers"], [])
+        args = dict(version="28.1.1", arch="arm64", sha256="d"*64)
+        build = dict(args, binary="a"*64)
+        fields = dict(self.fields, **args)
+        deploy.reset_mock()
+        with patch("vless.vps_release.reattach", return_value=build) as approve:
+            for request in (dict(self.fields, arch="arm64"), dict(fields, build=build)):
+                with self.assertRaises(ValueError):
+                    fleet.run(request, self.root)
+            approve.assert_not_called()
+            deploy.assert_not_called()
+            for change in (dict(version=remote.VERSION), dict(arch="amd64"), dict(active=False),
+                           dict(credential="f"*64)):
+                deploy.return_value = response(**dict(dict(version="28.1.1", arch="arm64"), **change))
+                with self.assertRaises(ValueError):
+                    fleet.run(fields, self.root)
+                self.assertEqual(fleet.records(self.root), {})
+            deploy.return_value = response(version="28.1.1", arch="arm64")
+            result = fleet.run(fields, self.root)
+            approve.assert_called_with(self.root, config.RUN, **args)
+            self.assertEqual(deploy.call_args.args[0]["build"], build)
+            self.assertEqual(result["id"], first)
+            self.assertEqual(fleet.records(self.root)[first]["build"], build)
+            self.assertTrue(result["audit"]["healthy"])
+            self.assertNotIn(SPEC["password"], str(fleet.records(self.root)))
+
+    @patch.object(ssh, "deploy", return_value=response())
     def test_explicit_import_audit_role_changes_and_forget(self, deploy):
         self.assertEqual(self.call("list")["servers"], [])
         self.assertEqual(len(self.call("list")["channels"]), 1)
@@ -149,6 +178,89 @@ class Fleet(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], fields)
                 self.assertEqual(events.cli_action(parsed), "vps.protect" if extra else None)
             secret.assert_not_called()
+
+    @patch.object(ssh, "deploy", return_value=response())
+    def test_addkey_only_for_confirmed_target_and_uses_key_for_verification(self, deploy):
+        identifier = fleet.run(self.fields, self.root)["id"]
+        deploy.reset_mock()
+        plan = self.call("key-preview", id=identifier)
+        self.assertIn(self.fields["ip"], plan["target"])
+        self.assertTrue(plan["public_key"].startswith("ssh-ed25519 "))
+        self.assertNotIn(SPEC["password"], str(plan))
+        payload = dict(id=identifier, confirm=True, expected=plan["expected"], ssh_password="synthetic-only")
+        for change in (dict(confirm=False), dict(ssh_password=""), dict(expected="0"*64), dict(key="injected")):
+            with self.assertRaises(ValueError):
+                self.call("addkey", **dict(payload, **change))
+        self.call("rename", id=identifier, name="Test")
+        with self.assertRaises(ValueError):
+            self.call("addkey", **payload)
+        deploy.assert_not_called()
+        payload["expected"] = self.call("key-preview", id=identifier)["expected"]
+        deploy.side_effect = [dict(added=True), response(), dict(added=False), response()]
+        for added in (True, False):
+            self.assertEqual(self.call("addkey", **payload), dict(id=identifier, added=added, verified=True))
+            send, verify = deploy.call_args_list[-2:]
+            self.assertEqual(send.kwargs, dict(action="addkey", expected=plan["public_key"].split()[1]))
+            self.assertEqual(verify.kwargs, dict(action="audit"))
+            self.assertEqual(verify.args[0]["password"], "")
+        self.assertNotIn(payload["ssh_password"], (self.root / fleet.FILE).read_text())
+        deploy.side_effect = [dict(added=True), ValueError("sensitive")]
+        with self.assertRaisesRegex(ValueError, "authorized_keys"):
+            self.call("addkey", **payload)
+        config.save(self.root / "config.json", {})
+        with self.assertRaises(ValueError):
+            self.call("key-preview", id=identifier)
+
+    def test_authorize_preserves_existing_options_and_refuses_symlinks(self):
+        from vless import ssh_authorize
+        blob = self.call("key")["public_key"].split()[1]
+        home, foreign = self.root / "home", self.root / "foreign"
+        home.mkdir()
+        folder = home / ".ssh"
+        folder.mkdir(mode=0o700)
+        path = folder / "authorized_keys"
+        foreign.write_bytes(b"existing")
+        path.symlink_to(foreign)
+        with self.assertRaises(OSError):
+            ssh_authorize.authorize(str(home), blob)
+        self.assertEqual(foreign.read_bytes(), b"existing")
+        path.unlink()
+        path.write_bytes(b"existing")
+        self.assertTrue(ssh_authorize.authorize(str(home), blob))
+        self.assertFalse(ssh_authorize.authorize(str(home), blob))
+        self.assertEqual(path.read_text(), "existing\nrestrict ssh-ed25519 " + blob + " udr-vless\n")
+        original = 'command="restricted" ssh-ed25519 ' + blob + " personal\n"
+        path.write_text(original)
+        self.assertFalse(ssh_authorize.authorize(str(home), blob))
+        self.assertEqual(path.read_text(), original)
+        path.chmod(0o666)
+        with self.assertRaises(ValueError):
+            ssh_authorize.authorize(str(home), blob)
+        with self.assertRaises(ValueError):
+            ssh_authorize.authorize(str(home), "x"*68)
+
+    @patch.object(ssh, "deploy", return_value=response())
+    def test_vps_route_checks_target_and_preserves_choice_across_registration(self, deploy):
+        identifier = fleet.run(self.fields, self.root)["id"]
+        row = self.call("list")["servers"][0]
+        fields = dict(id=identifier, via="primary/backup", confirm=True, expected=row["route_revision"])
+        with patch.object(ssh, "scan", return_value=dict(fingerprint="wrong")) as check:
+            with self.assertRaises(ValueError):
+                self.call("route", **fields)
+            self.assertNotIn("via", self.call("list")["servers"][0])
+            check.return_value = {"fingerprint": SPEC["fingerprint"]}
+            after = self.call("route", **fields)["servers"][0]
+            check.assert_called_with(SPEC["ip"], 22, self.root, selected="primary/backup")
+            self.assertEqual(after["via"], "primary/backup")
+            with self.assertRaises(ValueError):
+                self.call("route", **dict(fields, via="system"))
+            self.call("audit", id=identifier, ssh_password="")
+            self.assertEqual(deploy.call_args.args[0]["via"], "primary/backup")
+            self.assertEqual(fleet.run(self.fields, self.root)["id"], identifier)
+            self.assertEqual(self.call("list")["servers"][0]["via"], "primary/backup")
+            restored = self.call("route", **dict(fields, via="system", expected=after["route_revision"]))
+            self.assertNotIn("via", restored["servers"][0])
+            self.assertEqual(check.call_count, 2)
 
     def test_validate_stored_fields(self):
         records = {}

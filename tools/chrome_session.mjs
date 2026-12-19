@@ -64,11 +64,13 @@ function control(ws) {
   return {call, ev, errors};
 }
 
-export async function withChrome(task, {proxy, tcp=false}={}) {
-  if (typeof WebSocket !== "function") throw Error("Use Node.js 22+ with WebSocket support");
-  const parent = resolve(tmpdir());
-  const prefix = "udr-chrome-";
-  const folder = await fs.mkdtemp(join(parent, prefix));
+async function launch(folder, task, {proxy, tcp=false}) {
+  // A second process may see the previous port until Chrome rewrites this file.
+  const portFile = join(folder, "DevToolsActivePort");
+  const prior = await fs.readFile(portFile, "utf8").catch(e => {
+    if (e.code !== "ENOENT") throw e;
+    return null;
+  });
   let browser, ws;
   try {
     browser = spawn(chrome, ["--headless", "--disable-gpu", "--disable-background-networking",
@@ -77,16 +79,29 @@ export async function withChrome(task, {proxy, tcp=false}={}) {
       proxy ? "--proxy-server=socks5://" + proxy : "--no-proxy-server", ...(tcp ? ["--disable-quic"] : []),
       "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", "about:blank"],
       {stdio:["ignore","ignore","pipe"], windowsHide:true});
-    let log = "";
-    browser.stderr.setEncoding("utf8").on("data", data => { log = (log + data).slice(-1800); });
+    let log = "", startupPort = 0;
+    browser.stderr.setEncoding("utf8").on("data", data => {
+      if (startupPort) return;
+      log = (log + data).slice(-4096);
+      const entry = log.match(/(?:^|[\r\n])DevTools listening on ws:\/\/127\.0\.0\.1:(\d{2,5})\/devtools\/browser\/[a-fA-F0-9-]+(?:[\r\n]|$)/);
+      if (entry) {
+        startupPort = Number(entry[1]);
+        log = "";
+      }
+    });
     await once(browser, "spawn");
-    // A cold Ubuntu runner may need tens of seconds before opening CDP.
+    // Opening the port file for reads during startup can prevent a write on Windows.
+    // Prefer this child's loopback endpoint. Allow a slower file-only startup too.
+    const fallbackAfter = Date.now() + 2000;
     const port = await wait(async () => {
       // Windows launchers may hand off the profile and exit with code 0.
       if (browser.exitCode || browser.signalCode) return -1;
-      return Number((await fs.readFile(join(folder, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]);
-    }, "Chrome", 900).catch(error => { throw Error("Chrome startup failed: " + log, {cause:error}); });
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("Chrome stopped: " + log);
+      if (startupPort) return startupPort;
+      if (Date.now() < fallbackAfter) return 0;
+      const current = await fs.readFile(portFile, "utf8");
+      return current === prior ? 0 : Number(current.split(/\r?\n/)[0]);
+    }, "Chrome", 900);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error("Chrome stopped");
     const endpoint = "127.0.0.1:" + port;
     const tab = await wait(async () => {
       const res = await fetch("http://" + endpoint + "/json/list", {redirect:"error", signal:AbortSignal.timeout(2000)});
@@ -102,7 +117,12 @@ export async function withChrome(task, {proxy, tcp=false}={}) {
   } finally {
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({id:0, method:"Browser.close"}));
-      await delay(450);
+      // Wait for the process to finish persisting this temporary profile.
+      if (browser.exitCode === null && !browser.signalCode) {
+        await once(browser, "exit", {signal:AbortSignal.timeout(4000)}).catch(e => {
+          if (e.name !== "AbortError") throw e;
+        });
+      }
     }
     ws?.close();
     if (browser?.pid && browser.exitCode === null && !browser.signalCode) {
@@ -110,6 +130,22 @@ export async function withChrome(task, {proxy, tcp=false}={}) {
       browser.kill();
       await stopped;
     }
+  }
+}
+
+export async function withChrome(task, {proxy, tcp=false, prepare}={}) {
+  if (typeof WebSocket !== "function") throw Error("Use Node.js 22+ with WebSocket support");
+  const parent = resolve(tmpdir());
+  const prefix = "udr-chrome-";
+  const folder = await fs.mkdtemp(join(parent, prefix));
+  try {
+    if (prepare) await launch(folder, prepare, {proxy,tcp});
+    return await launch(folder, async client => {
+      // Only a profile we just created and prepared, never a user's browser cache.
+      if (prepare) await client.call("Network.clearBrowserCache");
+      return task(client);
+    }, {proxy,tcp});
+  } finally {
     if (dirname(folder) !== parent || !basename(folder).startsWith(prefix) ||
         (await fs.lstat(folder)).isSymbolicLink()) throw Error("Unexpected temporary Chrome directory");
     await fs.rm(folder, {recursive:true, force:true, maxRetries:8, retryDelay:250});

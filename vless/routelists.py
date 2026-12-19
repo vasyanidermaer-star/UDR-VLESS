@@ -133,7 +133,7 @@ def restore(text, timeout=45):
         raise RuntimeError("ipset restore: " + result.stderr.strip()[:160])
 
 
-def swap(name, nets):
+def swap(name, nets, *, temp=TEMP):
     if not nets or len(nets) > MAX_NETS:
         raise ValueError("Пустой или слишком большой список.")
     # All lines were validated before saving. Validate cached values again
@@ -149,18 +149,18 @@ def swap(name, nets):
     if len(set(parsed)) != len(parsed):
         raise ValueError("Повторяющиеся сети в списке.")
     names = pbr._run("ipset", "list", "-n").splitlines()
-    if TEMP in names:
-        pbr._run("ipset", "destroy", TEMP)
+    if temp in names:
+        pbr._run("ipset", "destroy", temp)
     pbr._run("ipset", "create", name, "hash:net", "family", "inet",
              "hashsize", "16384", "maxelem", str(MAX_NETS), "-exist")
     try:
-        lines = ["create %s hash:net family inet hashsize 16384 maxelem %d" % (TEMP, MAX_NETS)]
-        lines.extend("add %s %s" % (TEMP, x) for x in parsed)
+        lines = ["create %s hash:net family inet hashsize 16384 maxelem %d" % (temp, MAX_NETS)]
+        lines.extend("add %s %s" % (temp, x) for x in parsed)
         restore("\n".join(lines) + "\n")
-        pbr._run("ipset", "swap", TEMP, name)
+        pbr._run("ipset", "swap", temp, name)
     finally:
-        if TEMP in pbr._run("ipset", "list", "-n").splitlines():
-            pbr._run("ipset", "destroy", TEMP)
+        if temp in pbr._run("ipset", "list", "-n").splitlines():
+            pbr._run("ipset", "destroy", temp)
 
 
 class Lists:

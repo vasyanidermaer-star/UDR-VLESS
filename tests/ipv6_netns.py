@@ -17,12 +17,16 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, ipv6, monitor, pbr, routing
+from vless import config, guard_policy, ipv6, monitor, pbr, routing, selftest, wan
 
 
 PY = sys.executable
 SCRIPT = str(Path(__file__).resolve())
 ID = "abc12345-1234-1234-1234-123456789abc"
+# Bound to the local server namespace only, like ipv6.TARGET. The server
+# rejects documentation ranges, so use the same test address as the VLESS lab.
+SITE4 = "1.1.1.1"
+CLIENT4 = "10.77.7.10"
 CFG = dict(rail="wgclt1", table=178, mark="0x200000/0x3ffe0000", wan="wan6",
            mtu=1400, ips=["10.77.6.2", "10.77.6.3"], recover=0)
 for role, ip in zip(config.ROLES, CFG["ips"]):
@@ -53,25 +57,27 @@ class Echo(socketserver.TCPServer):
 class Marker(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.recv(20)
-        self.request.sendall(b"WAN" if self.client_address[0].startswith("fd02:") else b"VLESS")
+        self.request.sendall(b"WAN" if self.client_address[0].startswith(("fd02:", "10.77.7.")) else b"VLESS")
 
 
 def site(root):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "cert.pem", root / "key.pem")
-    with Site((ipv6.TARGET, 443), Probe) as https, Echo((ipv6.TARGET, 5443), Marker) as echo:
+    with Site((ipv6.TARGET, 443), Probe) as https, Echo((ipv6.TARGET, 5443), Marker) as echo, \
+            socketserver.TCPServer((SITE4, 5443), Marker) as echo4:
         https.socket = tls.wrap_socket(https.socket, server_side=True)
         threading.Thread(target=https.serve_forever, daemon=True).start()
+        threading.Thread(target=echo4.serve_forever, daemon=True).start()
         print("ready", flush=True)
         echo.serve_forever()
 
 
 def client(source):
     try:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as conn:
+        with socket.socket(socket.AF_INET6 if ":" in source else socket.AF_INET, socket.SOCK_STREAM) as conn:
             conn.settimeout(1.7)
             conn.bind((source, 0))
-            conn.connect((ipv6.TARGET, 5443))
+            conn.connect((ipv6.TARGET if ":" in source else SITE4, 5443))
             conn.sendall(b"hello")
             print(conn.recv(32).decode() or "BLOCK")
     except OSError:
@@ -127,6 +133,76 @@ def vpn_clients(root, lan, wg, teleport):
     print("IPv6 for WireGuard Server and Teleport: binding, route loss and cleanup OK", flush=True)
 
 
+def forwarding_guard(root, cfg, test):
+    """A native WAN rule must remain subject to UniFi and expire even when all workers stop."""
+    run("iptables", "-t", "mangle", "-A", "PREROUTING", "-i", "br7", "-s", CLIENT4,
+        "-j", "MARK", "--set-xmark", cfg["mark"])
+    test("VLESS", CLIENT4)
+    selected = ("priority", "991", "to", SITE4 + "/32", "lookup", "main")
+    run("ip", "-4", "rule", "add", *selected)
+    test("BLOCK", CLIENT4)
+    session = guard_policy.Session(root, "primary")
+    revision = (root / "config.json").stat().st_mtime_ns
+
+    def select(mode):
+        row = wan.listing(root, config.RUN)["primary"]
+        assert not row["allowed"]
+        guard_policy.configure(dict(profile="primary", current=row["guard"]["current"], mode=mode,
+                                    confirm_native=mode != "strict"), root)
+
+    def renew(mode):
+        settings = session.prepare(cfg, revision, True)
+        assert pbr.native(settings) == guard_policy.MODES[mode]
+        pbr.reconcile(settings, "vlmain")
+        assert pbr.kill_switch(settings, "vlmain") is False
+        evidence = session.finish(settings, revision, "vlmain", config.NAMES)
+        assert evidence.get("native_mode") == mode, evidence
+        state = dict(generation=revision, stamp=time.monotonic(), active="vlmain", pbr_ok=True,
+                     kill_switch=False, ipv6=dict(status="blocked"), **evidence)
+        config.save(config.RUN / "state.json", state)
+        observed = selftest._profile(cfg, config.NAMES, state, True, revision, selftest._firewall_snapshot(), root)
+        assert observed["ok"] and observed.get("native_mode") == mode, observed
+        assert observed["guard_ipv4"] == (mode == "ipv6") and not observed["guard_ipv6"]
+        assert ipv6.inspect(root, config.RUN)["profiles"]["primary"]["status"] == "native"
+        return evidence["native_until"]
+
+    select("ipv6")
+    cold = session.prepare(cfg, revision, True)
+    pbr.reconcile(cold, "vlmain")
+    test("BLOCK")
+    renew("ipv6")
+    test("WAN")
+    test("BLOCK", CLIENT4)
+    # A lower priority firewall DROP is still effective. UDR-VLESS did not add an ACCEPT.
+    rule = ("FORWARD", "-s", "fd02:7::10", "-o", "wan6", "-j", "DROP")
+    run("ip6tables", "-A", *rule)
+    test("BLOCK")
+    run("ip6tables", "-D", *rule)
+    select("both")
+    until = renew("both")
+    test("WAN")
+    test("WAN", CLIENT4)
+    print("Explicit UniFi forwarding, IPv6 alone and dual stack, lower firewall rules verified", flush=True)
+    time.sleep(max(0, until + 2 - time.monotonic()))
+    test("BLOCK")
+    test("BLOCK", CLIENT4)
+    test("WAN", "fd02:7::11")
+    assert not wan.listing(root, config.RUN)["primary"]["guard"]["active"]
+    renew("both")
+    select("strict")
+    test("BLOCK")
+    test("BLOCK", CLIENT4)
+    run("ip", "-4", "rule", "del", *selected)
+    strict = session.prepare(cfg, revision, True)
+    pbr.reconcile(strict, "vlmain")
+    assert not session.finish(strict, revision, "vlmain", config.NAMES)
+    session.close(cfg)
+    assert pbr.kill_switch(cfg, "vlmain")
+    assert not any(pbr.native_set(cfg, family) in run("ipset", "list", "-n").splitlines() for family in (4, 6))
+    test("VLESS", CLIENT4)
+    print("Kernel expired both WAN exceptions without a controller, explicit revocation restored strict rules", flush=True)
+
+
 def scenario(root, lan):
     config.BASE = monitor.BASE = root
     config.RUN = monitor.RUN = root / "run"
@@ -154,8 +230,8 @@ def scenario(root, lan):
     def test(expected, source="fd02:7::10"):
         observed = run("ip", "netns", "exec", lan, PY, SCRIPT, "client", source)
         if observed != expected:
-            print("Router IPv6 routes", run("ip", "-6", "route", "show", "table", "all"), flush=True)
-            print("Router IPv6 filter", run("ip6tables", "-nvL", "FORWARD"), flush=True)
+            print("Router routes", run("ip", "-6" if ":" in source else "-4", "route", "show", "table", "all"), flush=True)
+            print("Router filter", run("ip6tables" if ":" in source else "iptables", "-nvL", "FORWARD"), flush=True)
         assert observed == expected, (observed, expected, source)
 
     def change(mode):
@@ -193,6 +269,7 @@ def scenario(root, lan):
             tick("vlmain", "blocked")
             test("WAN", "fd02:7::11")
             test("BLOCK")
+            forwarding_guard(root, cfg, test)
             change("route")
             for name in config.NAMES:
                 result = tick(name, "routed")
@@ -278,11 +355,17 @@ def main():
             ip(srv, "-6", "route", "add", "fd02:7::/64", "via", "2001:db8:7::1")
             ip(srv, "-6", "addr", "add", ipv6.TARGET + "/128", "dev", "lo", "nodad")
             ip(r, "addr", "add", "10.77.6.1/24", "dev", "wan6")
+            ip(r, "addr", "add", "10.77.7.1/24", "dev", "br7")
+            ip(lan, "addr", "add", CLIENT4 + "/24", "dev", "eth0")
+            ip(lan, "-4", "route", "add", "default", "via", "10.77.7.1")
             # Match the UDR underlay: an IPv4 default and a separate IPv6
             # default. Neither test network has any external connectivity.
             ip(r, "-4", "route", "add", "default", "via", "10.77.6.2")
             for addr in CFG["ips"]:
                 ip(srv, "addr", "add", addr + "/24", "dev", "eth0")
+            ip(srv, "-4", "route", "add", "10.77.7.0/24", "via", "10.77.6.1")
+            ip(srv, "addr", "add", SITE4 + "/32", "dev", "lo")
+            run(*ns(r, "sysctl", "-qw", "net.ipv4.ip_forward=1"))
             run(*ns(r, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"))
             (root / "xray").symlink_to(Path(os.environ["XRAY_BIN"]).resolve(strict=True))
             config.save(root / "server.json", dict(log=dict(loglevel="warning"),
@@ -301,7 +384,7 @@ def main():
                 assert baseline == "WAN", ("unfiltered baseline", baseline, source)
             print("Initial IPv6 forwarding verified before starting the controller", flush=True)
             subprocess.run(ns(r, PY, SCRIPT, "vpn", tmp, lan, wg, teleport), check=True, timeout=60)
-            subprocess.run(ns(r, PY, SCRIPT, "scenario", tmp, lan), check=True, timeout=90)
+            subprocess.run(ns(r, PY, SCRIPT, "scenario", tmp, lan), check=True, timeout=180)
         finally:
             for job in jobs:
                 job.terminate()

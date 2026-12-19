@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vless import chain, bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
-from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, wan as emergency
+from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, guard_policy, wan as emergency
 from vless.config import BASE, read, save
 
 
@@ -103,12 +103,12 @@ def choose_rail(name):
             print(exc)
 
 
-def change_links(single=False):
+def change_links(single=False, same_ip=False):
     if read(BASE / "config.json", {}).get("main"):
         print("Оставьте поле пустым, чтобы сохранить прежний сервер.")
     main = secret("Основной vless://   ")
     backup = "" if single else secret("Резервный vless://  ")
-    config.update(main, backup, single=single)
+    config.update(main, backup, single=single, **({"same_ip": True} if same_ip else {}))
     print("Конфигурация проверена Xray и сохранена.")
 
 
@@ -287,6 +287,7 @@ def _install_route(route, old, changing):
                 emergency.cleanup(old)
             ipv6.cleanup(BASE, "primary", old)
             pbr.cleanup(old, chain.names("primary", old))
+            guard_policy.cleanup(BASE, old)
         return config.update(route=route, expected=old)
     except (Exception, KeyboardInterrupt):
         if changing:
@@ -298,6 +299,8 @@ def setup(args):
     if args.cmd != "setup":
         return _setup(args)
     wizard.apply(args)
+    if getattr(args, "quiet_login", False) and not getattr(args, "ssh_login", None):
+        raise ValueError("Для --quiet-login выберите --ssh-login summary или dashboard.")
     if getattr(args, "dry_run", False):
         report = wizard.inspect(args, BASE)
         print(json.dumps(report, indent=2))
@@ -307,7 +310,14 @@ def setup(args):
     if getattr(args, "validate_only", False):
         return
     with wizard.recording(args, BASE):
-        return _setup(args)
+        result = _setup(args)
+    if getattr(args, "ssh_login", None):
+        from vless import login_screen
+        try:
+            login_screen.configure(args.ssh_login, args.quiet_login, BASE)
+        except (OSError, ValueError):
+            print("Экран SSH не настроен. Проверьте udr-vless ssh-login status.", file=sys.stderr)
+    return result
 
 
 def _setup(args):
@@ -382,16 +392,42 @@ def check_options(parser):
     parser.add_argument("--recover", type=int, help="Стабильная работа до возврата на приоритетный канал, с")
     parser.add_argument("--min-dwell", type=int, help="Минимальный интервал между сменами по качеству, с (0–3600)")
     parser.add_argument("--check-rx-min", type=int, help="Пропуск HTTPS при приёме от 16384 байт за цикл, 0 выключает")
-    parser.add_argument("--check-max-age", type=int, help="Предельный возраст проверки при приёме трафика, 10–60 с")
+    parser.add_argument("--check-max-age", type=int, help="Предельный возраст проверки при приёме трафика, 10–3600 с")
+    parser.add_argument("--quality-preset", choices=("classic", "compat"), help="Набор параметров контроля каналов")
+    for key, (lo, hi, _, _) in config.ADVANCED_CHECKS.items():
+        help_text = ("Цели HTTPS. 0 и 1 — два адреса в разном порядке, 2 — 1.1.1.1, "
+                     "3 — 8.8.8.8, 4 — настраиваемая группа, 5 — 9.9.9.9") if key == "check_target" else None
+        parser.add_argument("--" + key.replace("_", "-"), type=int, metavar=f"{lo}..{hi}", help=help_text)
+
+
+def check_arguments(args):
+    values = {}
+    if args.quality_preset:
+        values.update(config.COMPAT_CHECKS if args.quality_preset == "compat" else config.CHECK_DEFAULTS)
+        values.update(latency_limit_ms=0, loss_limit_pct=0)
+    for key in (*config.CHECK_BOUNDS, "latency_limit_ms", "loss_limit_pct"):
+        if getattr(args, key) is not None:
+            values[key] = getattr(args, key)
+    return values
 
 
 def argument_parser():
     """Build the CLI grammar without reading the router or performing actions."""
+    from vless import display
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("menu", help="Меню управления установленным комплектом")
+    login = sub.add_parser("ssh-login", help="Экран root при интерактивном входе по SSH", allow_abbrev=False)
+    login.add_argument("action", choices=("status", "off", "summary", "dashboard", "show"), default="status", nargs="?")
+    login.add_argument("--quiet", action="store_true", help="Скрыть MOTD и время входа для root через .hushlogin")
     for name in ("run", "panel", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
-    sub.add_parser("configure", allow_abbrev=False).add_argument("--single", action="store_true")
+    traffic = sub.add_parser("traffic-mode", help="Прямой выход всех профилей до возврата в VPN", allow_abbrev=False)
+    traffic.add_argument("action", choices=("status", "direct", "vpn"), default="status", nargs="?")
+    traffic.add_argument("--confirm-direct", action="store_true", help="Разрешить прямой выход без VPN и защиты DNS")
+    mode = sub.add_parser("configure", allow_abbrev=False).add_mutually_exclusive_group()
+    mode.add_argument("--single", action="store_true")
+    mode.add_argument("--same-ip", action="store_true", help="Два порта одного IPv4, без защиты от отказа сервера")
     check = sub.add_parser("selftest", help="Проверить службу, каналы, маршруты и kill switch")
     check.add_argument("--explain", action="store_true", help="Показать причины по профилям и каналам")
     check.add_argument("--full", action="store_true", help="Свежие сетевые пробы и проверка прав, MTU и служб")
@@ -399,12 +435,14 @@ def argument_parser():
     diagnosis.add_argument("--full", action="store_true", help="Добавить сетевые и системные проверки")
     diagnosis.add_argument("--json", action="store_true", help="Вернуть обезличенный JSON")
     failover = sub.add_parser("failover-test", help="Проверить готовность к переключению на резерв", allow_abbrev=False)
-    failover.add_argument("--profile", choices=chain.SLOTS, default="primary")
+    failover.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, default="primary")
     failover.add_argument("--switch", action="store_true", help="Перевести трафик на резерв. Соединения могут прерваться")
     stats = sub.add_parser("stats", help="Сводка работы каналов за период")
     scope = stats.add_mutually_exclusive_group()
-    scope.add_argument("--days", type=int, choices=reports.PERIODS, default=1)
-    scope.add_argument("--channels", action="store_true", help="За последние 24 часовых интервала по каждому каналу")
+    scope.add_argument("period", type=int, nargs="?", choices=range(1, 31), metavar="N", help="Дни, по умолчанию 7")
+    scope.add_argument("--days", type=int, choices=range(1, 31), metavar="N", help="Период от 1 до 30 дней")
+    stats.add_argument("--channels", action="store_true", help="По каналам, по умолчанию за 24 часа")
+    stats.add_argument("--csv", action="store_true", help="Выгрузить историю по каналам в CSV (UTC)")
     for name, help_text in (("ip", "Внешний IPv4 через VLESS, по умолчанию скрыта вторая половина"),
                             ("probe", "Проверить HTTPS, UDP DNS, DoH, MTU и наличие внешнего IPv4"),
                             ("ping", "HTTPS через VLESS или ICMP с резервом TCP через WAN"),
@@ -412,12 +450,16 @@ def argument_parser():
                             ("mtu", "Текущий MTU или пробный подбор на неактивном канале")):
         command = sub.add_parser(name, help=help_text, allow_abbrev=False)
         command.add_argument("role", nargs="?", default="active",
-                             choices=("active", *chain.ROLES) + (("wan",) if name == "ping" else ()))
-        command.add_argument("--profile", choices=chain.SLOTS, default="primary")
+                             choices=("active", *chain.ROLES) + (("wan",) if name == "ping" else ("wan", "all") if name == "ip" else ()))
+        command.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, default="primary")
         if name in ("ping", "translate"):
             command.add_argument("--count", type=int, default=3)
         if name == "ip":
             command.add_argument("--show-address", action="store_true", help="Показать полный адрес")
+            command.add_argument("--include-wan", action="store_true", help="Добавить прямой WAN при выборе all")
+        if name == "ping":
+            command.add_argument("--target", help="Одно публичное DNS-имя или IPv4")
+            command.add_argument("--method", choices=("auto", "icmp", "tcp"), help="Для VLESS TCP проверяется по TLS")
         if name == "mtu":
             command.add_argument("--test", action="store_true",
                                  help="Разрешить временные перезапуски и загрузку до 48 МиБ")
@@ -426,7 +468,7 @@ def argument_parser():
     actions.add_parser("status")
     for mode in chain.ACTIONS:
         change = actions.add_parser(mode, allow_abbrev=False)
-        change.add_argument("--profile", choices=chain.SLOTS, required=True)
+        change.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, required=True)
         if mode != "append":
             change.add_argument("role", choices=("backup", *chain.EXTRAS) if mode == "remove" else chain.EXTRAS)
         if mode in ("append", "replace"):
@@ -435,31 +477,59 @@ def argument_parser():
     v6cmd = v6.add_subparsers(dest="action", required=True)
     v6cmd.add_parser("status")
     for mode in ("route", "block"):
-        v6cmd.add_parser(mode).add_argument("--profile", choices=("primary", *profiles.IDS), required=True)
+        v6cmd.add_parser(mode).add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), required=True)
+    group = sub.add_parser("targets", help="Адреса HTTPS для режима 4. Смена активной группы сбрасывает разрешения WAN")
+    targetcmd = group.add_subparsers(dest="action", required=True)
+    for mode in ("status", "set", "reset"):
+        change = targetcmd.add_parser(mode, allow_abbrev=False)
+        change.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), required=True)
+        if mode == "set":
+            source = change.add_mutually_exclusive_group(required=True)
+            source.add_argument("--ip", action="append", help="Публичный IPv4 с проверяемым HTTPS. До трёх адресов")
+            source.add_argument("--from-env", action="store_true", help="Прочитать список IPv4 из переменной TARGETS")
+    guard = sub.add_parser("guard", help="Защита от прямого выхода через WAN по профилям")
+    guardcmd = guard.add_subparsers(dest="action", required=True)
+    guardcmd.add_parser("status")
+    for mode in guard_policy.MODES:
+        change = guardcmd.add_parser(mode, allow_abbrev=False)
+        change.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), required=True)
+        if mode != "strict":
+            change.add_argument("--allow-direct", required=True, action="store_true",
+                                help="Допустить прямой выход через WAN по правилам UniFi")
     failopen = sub.add_parser("wan-fallback", help="Явно разрешить или запретить аварийный прямой выход")
     fallback = failopen.add_subparsers(dest="action", required=True)
     fallback.add_parser("status")
     for mode in ("on", "off"):
         change = fallback.add_parser(mode, allow_abbrev=False)
-        change.add_argument("--profile", choices=("primary", *profiles.IDS), required=True)
+        change.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), required=True)
         if mode == "on":
             change.add_argument("--allow-direct", required=True, action="store_true",
                                 help="Разрешить открытый выход IPv4 при недоступности VLESS")
     boot = sub.add_parser("boot", help="Восстановление после обновления прошивки")
     boot.add_argument("action", choices=("status", "enable", "disable", "recover"), default="status", nargs="?")
+    from vless import modules
+    module = sub.add_parser("modules", help="Управление фоновыми модулями")
+    module.add_argument("action", choices=("status", *modules.OPS), default="status", nargs="?")
+    module.add_argument("module", choices=modules.NAMES, nargs="?")
     drift = sub.add_parser("drift", help="Сверить файлы, службы и привязки UniFi")
-    drift.add_argument("action", choices=("status", "repair"), default="status", nargs="?")
+    drift.add_argument("action", choices=("status", "save", "show", "repair"), default="status", nargs="?")
     sub.add_parser("dedup", help="Сверить и исправить собственные правила активных мониторов")
     summary = sub.add_parser("report", help="Вывести обезличенный отчёт о работе")
     summary.add_argument("--days", type=int, choices=reports.PERIODS, help="Сводка работы профилей за период")
+    sub.add_parser("versions", help="Версии компонентов UDR-VLESS и системы")
     app = sub.add_parser("update", help="Каналы обновления и проверка выпусков UDR-VLESS")
     actions = app.add_subparsers(dest="action", required=True)
     actions.add_parser("status")
-    actions.add_parser("channel").add_argument("channel", choices=("stable", "candidate"))
+    actions.add_parser("log", help="Журнал обновления UDR-VLESS и Xray")
+    channel_cmd = actions.add_parser("channel")
+    channel_cmd.add_argument("channel", choices=("stable", "candidate", "beta", "branch"))
+    channel_cmd.add_argument("--branch", help="Имя ветки проекта для канала branch")
     for name in ("check", "verify", "apply", "rollback"):
         task = actions.add_parser(name, allow_abbrev=False)
         if name != "rollback":
-            task.add_argument("--channel", choices=("stable", "candidate"))
+            task.add_argument("--channel", choices=("stable", "candidate", "beta", "branch"))
+            task.add_argument("--branch", help="Имя ветки проекта для канала branch")
+            task.add_argument("--commit", help="Проверенный идентификатор коммита, 40 знаков")
             task.add_argument("--version")
             task.add_argument("--via", choices=("auto", "tunnel", "direct"), default="auto")
         if name != "check":
@@ -488,9 +558,11 @@ def argument_parser():
     log = sub.add_parser("events", help="События панели, CLI и переключений")
     log.add_argument("--limit", type=int, default=None)
     log.add_argument("--system", action="store_true", help="Включить события служб и статистику")
+    log.add_argument("--kind", choices=events.KINDS, help="Службы, установка, обновления, аудит или события")
+    log.add_argument("--text", action="store_true", help="Выгрузить коды событий текстом с отметками UTC")
     log.add_argument("--source", choices=(*events.ORIGINS, "controller", "web", "updates", "core"))
     log.add_argument("--level", choices=("ok", "warning", "error", "info"))
-    log.add_argument("--profile", choices=chain.SLOTS)
+    log.add_argument("--profile", type=display.resolve, choices=chain.SLOTS)
     log.add_argument("--hours", type=int, choices=(1, 24, 168))
     lan = sub.add_parser("clients", help="Устройства LAN и исключения по MAC")
     client_actions = lan.add_subparsers(dest="action", required=True)
@@ -513,26 +585,33 @@ def argument_parser():
     device_edit.add_argument("mac", nargs="+")
     history = sub.add_parser("history", help="Версии настроек пары VLESS")
     revisions = history.add_subparsers(dest="action", required=True)
-    revisions.add_parser("list")
+    revisions.add_parser("list").add_argument("--role", choices=chain.ROLES, help="Показать историю одного канала")
     for action in ("restore", "export"):
         revision = revisions.add_parser(action)
         revision.add_argument("version", help="Идентификатор из history list")
-        revision.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+        revision.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), default="primary")
         if action == "export":
             revision.add_argument("destination", type=Path, help="Новый файл с секретными ссылками VLESS")
         else:
             revision.add_argument("--current", required=True, help="Версия, которую нужно заменить")
+            revision.add_argument("--role", choices=chain.ROLES, help="Восстановить только ссылку и MTU указанного канала")
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
 
+    def protection_options(command):
+        protection = command.add_mutually_exclusive_group(required=True)
+        protection.add_argument("--recipient", type=Path)
+        protection.add_argument("--password", dest="archive_password", action="store_true",
+                                help="Копия с отдельным паролем, ввод в терминале")
+
     def decryption_options(command):
-        command.add_argument("--key", type=Path, required=True)
+        command.add_argument("--key", type=Path)
         command.add_argument("--ask-key-passphrase", action="store_true")
 
     for action in ("export", "inspect", "unpack", "restore"):
-        command = actions_backup.add_parser(action)
+        command = actions_backup.add_parser(action, allow_abbrev=False)
         command.add_argument("archive", type=Path)
-        command.add_argument("--recipient", type=Path, required=True)
+        protection_options(command)
         if action != "export":
             decryption_options(command)
         if action == "unpack":
@@ -540,15 +619,20 @@ def argument_parser():
     scheduled = actions_backup.add_parser("schedule", help="Локальные копии по расписанию")
     schedule_actions = scheduled.add_subparsers(dest="schedule_action", required=True)
     schedule_set = schedule_actions.add_parser("set")
-    schedule_set.add_argument("--recipient", type=Path, required=True)
+    protection_options(schedule_set)
     schedule_set.add_argument("--hours", type=int, default=24)
     schedule_set.add_argument("--keep", type=int, default=7)
+    schedule_edit = schedule_actions.add_parser("retime", help="Изменить срок и число копий без смены ключа")
+    schedule_edit.add_argument("--hours", type=int, required=True)
+    schedule_edit.add_argument("--keep", type=int, required=True)
     for action in ("status", "run", "check", "off"):
         schedule_actions.add_parser(action)
     telegram = actions_backup.add_parser("telegram", help="Отправка новых копий в личный чат владельца через VLESS")
     telegram_actions = telegram.add_subparsers(dest="telegram_action", required=True)
     telegram_enable = telegram_actions.add_parser("enable")
     telegram_enable.add_argument("--confirm", action="store_true", required=True)
+    telegram_enable.add_argument("--include-admins", action="store_true",
+                                 help="Также подтвердить личные ID всех дополнительных администраторов бота")
     for action in ("status", "sync", "off"):
         telegram_actions.add_parser(action)
     remote = actions_backup.add_parser("remote", help="Отправка и восстановление копий по SFTP")
@@ -566,21 +650,31 @@ def argument_parser():
     rotation.add_argument("--confirm", action="store_true", help="Разрешить удаление собственных копий сверх лимита")
     remote_restore = remote_actions.add_parser("restore")
     remote_restore.add_argument("archive")
-    remote_restore.add_argument("--recipient", type=Path, required=True)
+    protection_options(remote_restore)
     decryption_options(remote_restore)
     manual = sub.add_parser("switch", help="Выбрать канал до отмены, отказа или перезагрузки UDR")
     manual.add_argument("role", choices=chain.ROLES)
     automatic = sub.add_parser("auto", help="Вернуть автоматический выбор канала")
     automatic.set_defaults(role="auto")
     for choice in (manual, automatic):
-        choice.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
+        choice.add_argument("--profile", type=display.resolve, choices=profiles.IDS, help="ID дополнительного профиля")
         choice.set_defaults(seconds=0)
     temporary = sub.add_parser("priority", help="Временный приоритет канала")
     temporary.add_argument("role", choices=(*chain.ROLES, "auto"))
     temporary.add_argument("--seconds", type=int, help="Срок действия от 60 до 3600 секунд")
-    temporary.add_argument("--profile", choices=profiles.IDS, help="ID дополнительного профиля")
+    temporary.add_argument("--profile", type=display.resolve, choices=profiles.IDS, help="ID дополнительного профиля")
     export = sub.add_parser("metrics", help="Вывести метрики работоспособности")
     export.add_argument("--format", choices=("prometheus", "json"), default="prometheus")
+    exporter_args = sub.add_parser("metrics-export", help="Фоновый файл Prometheus и отдельный порт в локальной сети")
+    endpoint = exporter_args.add_subparsers(dest="action", required=True)
+    endpoint.add_parser("status", help="Проверить обновление файла и работу порта")
+    file_mode = endpoint.add_parser("file", help="Оставить только фоновый файл, выключить отдельный порт")
+    http_mode = endpoint.add_parser("http", help="Открыть только GET /metrics на частном IPv4")
+    for mode in (file_mode, http_mode):
+        mode.add_argument("--compat", action="store_true", help="Дополнительно выводить совместимые имена awg_*")
+    http_mode.add_argument("--bind", required=True, help="Адрес LAN или 127.0.0.1")
+    http_mode.add_argument("--port", type=int, required=True, help="Порт 1024–65535")
+    http_mode.add_argument("--allow", action="append", required=True, help="Частная подсеть или адрес клиента")
     metric_token = sub.add_parser("metrics-token", help="Выпустить или отозвать токен HTTPS-метрик")
     metric_token.add_argument("--revoke", action="store_true")
     alerts = sub.add_parser("notify", help="Уведомления Telegram, ntfy и HTTPS-вебхуки")
@@ -589,21 +683,36 @@ def argument_parser():
     chat_commands = alert_actions.add_parser("bot", help="Команды в личном чате Telegram")
     chat_commands.add_argument("mode", choices=("off", *bot.MODES))
     chat_commands.add_argument("--viewers", action="store_true", help="Запросить ID дополнительных читателей")
+    chat_commands.add_argument("--admins", action="store_true", help="Запросить личные ID дополнительных администраторов")
+    chat_commands.add_argument("--group-read", action="store_true", help="Разрешить общую сводку в группах получателей")
+    chat_commands.add_argument("--extended", action="store_true", help="Расширенная диагностика и управление службами в личных чатах")
     pause = alert_actions.add_parser("mute", help="Пауза обычных уведомлений в минутах. 0 для отмены")
     pause.add_argument("minutes", type=int)
-    for name in ("set", "off", "test"):
+    pause.add_argument("--chat-index", type=int, choices=range(1,11), help="Номер получателя Telegram из notify status")
+    for name in ("set", "off", "test", "schedule"):
         target = alert_actions.add_parser(name)
         target.add_argument("kind", choices=notify.KINDS)
         if name == "set":
             target.add_argument("--allow-wan", action="store_true", help="Разрешить запасную доставку через WAN")
+            target.add_argument("--recipients", action="store_true", help="Запросить дополнительные чаты Telegram")
+            target.add_argument("--lan-ip", help="Закрепить адрес локального получателя, без WAN и VLESS")
+            mode = target.add_mutually_exclusive_group()
+            mode.add_argument("--allow-lan-http", action="store_true", help="Разрешить открытый HTTP только для адреса LAN, без секретов")
+            mode.add_argument("--lan-spki", action="store_true", help="Запросить SHA-256 открытого ключа HTTPS в LAN, Base64")
+        if name in ("set","schedule"):
+            target.add_argument("--at", default="09:00", help="Время отчёта ЧЧ:ММ")
+            target.add_argument("--clock", choices=("router","utc"), default="router")
             target.add_argument("--daily", action="store_true", help="Суточная сводка")
             target.add_argument("--weekly", action="store_true", help="Недельная сводка")
     home = sub.add_parser("mqtt", help="Интеграция Home Assistant через MQTT")
     mqtt_actions = home.add_subparsers(dest="action", required=True)
     mqtt_actions.add_parser("status")
+    mqtt_actions.add_parser("test",help="Проверить вход с сохранёнными параметрами без публикации")
     mqtt_actions.add_parser("off")
     mqtt_set = mqtt_actions.add_parser("set")
-    mqtt_set.add_argument("address", help="IPv4 брокера")
+    mqtt_set.add_argument("address", help="IPv4 брокера или DNS-имя для TLS")
+    mqtt_set.add_argument("--prefix",default="homeassistant",help="Префикс MQTT Discovery")
+    mqtt_set.add_argument("--interval",type=int,default=15,help="Интервал публикации, 10–600 с")
     mqtt_set.add_argument("--port", type=int)
     mqtt_set.add_argument("--node", default="udrvless")
     mqtt_set.add_argument("--hostname", default="", help="Имя брокера в сертификате")
@@ -619,23 +728,43 @@ def argument_parser():
     token_issue = token_actions.add_parser("issue")
     token_issue.add_argument("name")
     token_issue.add_argument("--scope", choices=integrations.SCOPES, default="read")
-    token_issue.add_argument("--days", type=int, default=90)
-    restart_parser = sub.add_parser("restart-channel", help="Перезапустить один канал под защитой второго")
+    lifetime = token_issue.add_mutually_exclusive_group()
+    lifetime.add_argument("--days", type=int, default=90)
+    lifetime.add_argument("--no-expiry", action="store_true",help="Без срока действия, с отдельным подтверждением")
+    token_issue.add_argument("--compat", action="store_true",help="Открыть совместимые маршруты UDR-Amnezia")
+    token_issue.add_argument("--extended", action="store_true", help="Расширенный REST вместе с --compat")
+    restart_parser = sub.add_parser("restart-channel", help="Перезапустить один канал VLESS")
+    restart_parser.add_argument("--allow-pause", action="store_true", help="Разрешить перерыв с блокировкой трафика без резерва")
     restart_parser.add_argument("role", choices=chain.ROLES)
-    restart_parser.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+    restart_parser.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), default="primary")
     worker = sub.add_parser("run-profile", help=argparse.SUPPRESS)
     worker.add_argument("id", choices=profiles.IDS)
     profile = sub.add_parser("profiles", help="Дополнительные профили UniFi PBR")
     actions = profile.add_subparsers(dest="action", required=True)
     actions.add_parser("status")
+    actions.add_parser("names", help="Показать ID и подписи профилей и каналов")
+    edit = actions.add_parser("label", help="Изменить подписи без замены ссылки VLESS")
+    edit.add_argument("id", type=display.resolve, choices=chain.SLOTS)
+    edit.add_argument("--alias", help="Уникальный текстовый ID для команд")
+    edit.add_argument("--label", help="Подпись маршрута")
+    edit.add_argument("--channel", choices=chain.ROLES)
+    edit.add_argument("--name", help="Новое имя выбранного канала")
     add = actions.add_parser("set")
-    add.add_argument("id", choices=profiles.IDS)
+    add.add_argument("id", type=display.resolve, choices=profiles.IDS)
     add.add_argument("--rail", required=True)
-    add.add_argument("--single", action="store_true", help="Только основной канал")
+    mode = add.add_mutually_exclusive_group()
+    mode.add_argument("--single", action="store_true", help="Только основной канал")
+    mode.add_argument("--same-ip", action="store_true", help="Два порта одного IPv4, без защиты от отказа сервера")
+    share = actions.add_parser("share", help="Использовать существующие каналы основного профиля")
+    share.add_argument("id", type=display.resolve, choices=profiles.IDS)
+    share.add_argument("--rail", required=True)
+    share.add_argument("--channels", nargs="+", required=True, choices=chain.ROLES)
+    share.add_argument("--only", action=argparse.BooleanOptionalAction,
+                       help="Исключить выбранные резервы из основного маршрута. --no-only снимает ограничение этого профиля")
     for action in ("disable", "remove", "swap"):
-        actions.add_parser(action).add_argument("id", choices=profiles.IDS)
+        actions.add_parser(action).add_argument("id", type=display.resolve, choices=profiles.IDS)
     quality = actions.add_parser("quality", help="Задать пороги качества HTTPS для профиля")
-    quality.add_argument("id", choices=profiles.IDS)
+    quality.add_argument("id", type=display.resolve, choices=profiles.IDS)
     check_options(quality)
     quality.add_argument("--latency-limit-ms", type=int, help="0 отключает порог")
     quality.add_argument("--loss-limit-pct", type=int, help="Доля неудачных проб HTTPS в процентах, 0 отключает")
@@ -684,9 +813,13 @@ def argument_parser():
     timeout = choices.add_parser("set")
     timeout.add_argument("--idle-minutes", type=int, required=True)
     timeout.add_argument("--lifetime-minutes", type=int, required=True)
+    timeout.add_argument("--extended", action="store_true", help="Подтверждаю срок сеанса более суток, до 30 дней")
+    timeout.add_argument("--requests-per-minute", type=int, help="Лимит запросов с IP, 60–6000")
+    timeout.add_argument("--posts-per-minute", type=int, help="Лимит POST с IP, 10–1200")
     local_users = sub.add_parser("users", help="Доступ к панели и второй фактор")
     user_actions = local_users.add_subparsers(dest="action", required=True)
     user_actions.add_parser("list")
+    user_actions.add_parser("network-reset", help="Вернуть стандартные сети и Host панели, отозвать сеансы")
     for action in ("set", "remove", "totp", "totp-off"):
         operation = user_actions.add_parser(action)
         operation.add_argument("name")
@@ -701,40 +834,65 @@ def argument_parser():
         vps_actions.add_parser(role).add_argument("--single", action="store_true", default=argparse.SUPPRESS)
     vps_actions.add_parser("list", help="Управляемые VPS и привязки")
     vps_actions.add_parser("key", help="Показать открытый ключ UDR или создать локальную пару Ed25519")
+    addkey = vps_actions.add_parser("addkey", help="Показать план установки ключа UDR для своего VPS", allow_abbrev=False)
+    addkey.add_argument("id", help="Идентификатор из vps list")
+    addkey.add_argument("--apply", metavar="SHA256", help="Подтвердить план из поля expected предыдущей проверки")
+    addkey.add_argument("--confirm", action="store_true", help="Добавить открытый ключ в authorized_keys выбранного пользователя")
     register = vps_actions.add_parser("register", help="Проверить и добавить ранее установленный сервер")
-    register.add_argument("--profile", choices=chain.SLOTS, default="primary")
+    register.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, default="primary")
     register.add_argument("--role", choices=chain.ROLES, required=True)
     register.add_argument("--user", default="root")
     register.add_argument("--ssh-port", default=22, type=int)
     register.add_argument("--fingerprint", required=True, help="Сверенный SHA256 ключа SSH на VPS")
     register.add_argument("--name", default="")
+    register.add_argument("--version", help="Для повторной регистрации обновлённого Xray укажите версию, архитектуру и хеш")
+    register.add_argument("--arch", choices=("amd64", "arm64"), help="Архитектура Xray на VPS")
+    register.add_argument("--sha256", help="Проверенный SHA-256 архива Xray для этой версии и архитектуры")
     register.add_argument("--password", action="store_true", help="Запросить одноразовый ввод пароля SSH")
+    register.add_argument("--via", help="Канал SSH в формате профиль/роль, например primary/backup")
+    via = vps_actions.add_parser("route", allow_abbrev=False, help="Сохранить маршрут SSH для выбранного VPS")
+    via.add_argument("id", help="Идентификатор из vps list")
+    via.add_argument("--via", required=True, help="Профиль/роль, например primary/backup, или system")
+    via.add_argument("--confirm", action="store_true", required=True, help="Подтверждаю выбор маршрута SSH")
     protect = vps_actions.add_parser("protect", help="Проверить защиту своего VPS через ключ UDR", allow_abbrev=False)
     protect.add_argument("id", help="Идентификатор из vps list")
     protect.add_argument("--apply", metavar="SHA256", help="Подтвердить план из поля expected предыдущей проверки")
     protect.add_argument("--confirm", action="store_true", help="Разрешить установку пакетов и настройку Fail2ban и APT")
-    for action in ("audit", "rename", "forget", "rotate", "update", "recover"):
+    keys_only = vps_actions.add_parser("key-only", help="Проверить или включить вход на VPS только по ключам", allow_abbrev=False)
+    keys_only.add_argument("id", help="Идентификатор из vps list")
+    keys_only.add_argument("--apply", metavar="SHA256", help="План из поля expected предыдущей проверки режима SSH")
+    keys_only.add_argument("--console", action="store_true", help="Проверил независимый доступ к консоли провайдера")
+    keys_only.add_argument("--confirm", action="store_true", help="Отключить вход по паролю SSH для всех пользователей VPS")
+    for action in ("audit", "rename", "forget", "rotate", "update", "recover", "versions"):
         command = vps_actions.add_parser(action)
         command.add_argument("id", help="Идентификатор из vps list")
         if action in ("rotate", "update", "recover"):
             command.add_argument("--confirm", required=True, action="store_true",
                                  help="Подтверждаю обслуживание своего VPS и возможный перерыв VLESS")
-        if action in ("audit", "rotate", "update", "recover"):
+        if action in ("audit", "rotate", "update", "recover", "versions"):
             command.add_argument("--password", action="store_true", help="Ввести пароль SSH вместо ключа")
+        if action in ("versions", "update"):
+            command.add_argument("--version", help="Стабильный выпуск Xray для архитектуры VPS")
+        if action == "versions":
+            command.add_argument("--verify", action="store_true", help="Сверить архив и архитектуру Xray без установки")
+        if action == "update":
+            command.add_argument("--sha256", help="Хеш архива, полученный при проверке версии")
         if action == "rename":
             command.add_argument("--name", required=True)
     p = sub.add_parser("bench", help="Сравнить скорость загрузки с Cloudflare в одно и несколько соединений")
-    p.add_argument("role", choices=chain.ROLES)
+    p.add_argument("role", choices=(*chain.ROLES, "wan", "all"))
+    p.add_argument("--include-wan", action="store_true", help="Добавить прямой WAN при выборе all")
     p.add_argument("--streams", type=int, choices=bench.STREAMS, default=4, help="Параллельных соединений (4)")
     p.add_argument("--mib", type=int, choices=bench.SIZES, default=16, help="МиБ для каждого из двух замеров (16)")
-    p.add_argument("--profile", choices=profiles.IDS)
+    p.add_argument("--profile", type=display.resolve, choices=profiles.IDS)
     p = sub.add_parser("trace", help="Трассировка TCP через WAN до сервера VLESS")
-    p.add_argument("role", choices=chain.ROLES)
-    p.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
+    p.add_argument("role", choices=(*chain.ROLES, "wan"))
+    p.add_argument("--target", help="Трассировать до выбранного публичного IPv4 или домена через заданный выход")
+    p.add_argument("--profile", type=display.resolve, choices=("primary", *profiles.IDS), default="primary")
     p.add_argument("--max-hops", type=int, default=16)
     p.add_argument("--show-addresses", action="store_true", help="Показать IP-адреса в отчёте")
     p = sub.add_parser("bulk-check", help="Проверить полную загрузку через каналы VLESS")
-    p.add_argument("--profile", choices=("all", "primary", *profiles.IDS), default="all")
+    p.add_argument("--profile", type=display.resolve, choices=("all", "primary", *profiles.IDS), default="all")
     p.add_argument("--mib", choices=bulkcheck.SIZES, type=int, default=3)
     p.add_argument("--samples", type=int, default=2)
     p.add_argument("--timeout", type=int, default=12)
@@ -745,6 +903,8 @@ def argument_parser():
             p.add_argument("--vps", action="store_true")
             p.add_argument("--single", action="store_true", help="Настроить один канал без резерва")
             p.add_argument("--web", metavar="LAN_IP")
+            p.add_argument("--ssh-login", choices=("summary", "dashboard"), help="Показывать состояние при входе по SSH")
+            p.add_argument("--quiet-login", action="store_true", help="Вместе с --ssh-login скрыть MOTD для root")
             p.add_argument("--port", type=int)
             p.add_argument("--record", type=Path, help="Сохранить ответы без секретов")
             p.add_argument("--answers", type=Path, help="Повторить ответы из JSON")
@@ -756,6 +916,7 @@ def argument_parser():
     p.add_argument("--port", type=int, default=4443)
     p = sub.add_parser("domain", help="Inspect IPv4 route for a domain and PBR client")
     p.add_argument("domain")
+    p.add_argument("--compare-wan", action="store_true", help="Открыть HTTPS-сайт и через VLESS, и напрямую по WAN")
     p.add_argument("--mac", default="")
     p.add_argument("--source", default="")
     p = sub.add_parser("routing", help="Routing settings, list refresh, emergency disable")
@@ -805,7 +966,22 @@ def main():
 
 
 def dispatch(args):
-    if args.cmd == "dashboard":
+    if args.cmd == "menu":
+        from vless import menu
+        menu.run(BASE)
+    elif args.cmd == "ssh-login":
+        from vless import login_screen
+        if args.quiet and args.action not in ("summary", "dashboard"):
+            raise ValueError("Для --quiet выберите summary или dashboard.")
+        if args.action == "show":
+            mode = login_screen.settings(BASE)["mode"]
+            if mode != "off" and sys.stdin.isatty() and sys.stdout.isatty():
+                dashboard.run(once=mode == "summary" or os.environ.get("TERM", "") in ("", "dumb"))
+        elif args.action == "status":
+            print(json.dumps(login_screen.status(BASE), indent=2))
+        else:
+            print(json.dumps(login_screen.configure(args.action, args.quiet, BASE), indent=2))
+    elif args.cmd == "dashboard":
         dashboard.run(args.once, args.page)
     elif args.cmd == "security":
         from vless import wan_guard
@@ -822,23 +998,43 @@ def dispatch(args):
         from vless import support
         print(json.dumps(support.report(BASE, config.RUN), indent=2, allow_nan=False))
     elif args.cmd == "events":
-        if args.system or args.source or args.level or args.profile or args.hours:
+        if args.system or args.source or args.level or args.profile or args.hours or args.kind or args.text:
             from vless import support
             view = support.select(support.feed(BASE, support.journal()), source=args.source, level=args.level,
-                                  profile=args.profile, hours=args.hours)
+                                  profile=args.profile, hours=args.hours, kind=args.kind)
             if args.limit is not None:
                 config.integer(args.limit, 1, 200, "Число событий")
                 view["limited"] |= len(view["events"]) > args.limit
                 view["events"] = view["events"][:args.limit]
         else:
             view = events.recent(50 if args.limit is None else args.limit, BASE)
-        print(json.dumps(view, indent=2, ensure_ascii=False))
+        if args.text:
+            print(support.log_text(view["events"]), end="")
+        else:
+            print(json.dumps(view, indent=2, ensure_ascii=False))
     elif args.cmd in ("setup", "rebind"):
         setup(args)
     elif args.cmd == "rail":
         rail_file()
     elif args.cmd == "run":
         monitor.run()
+    elif args.cmd == "traffic-mode":
+        if args.confirm_direct != (args.action == "direct"):
+            raise ValueError("Только для прямого выхода укажите traffic-mode direct --confirm-direct.")
+        if args.action == "status":
+            from vless import traffic_mode
+            result = traffic_mode.status(config.RUN)
+            if result is None:
+                result = {"phase": "vpn" if config.status()["running"] else "offline"}
+        else:
+            plan = profile_control.request("traffic-mode", {}, timeout=15)
+            if (plan["mode"] == "vpn") != (args.action == "direct"):
+                raise ValueError("Режим уже выбран. Проверьте traffic-mode status.")
+            fields = dict(mode=args.action, expected=plan["expected"])
+            if args.confirm_direct:
+                fields["confirm_direct"] = True
+            result = profile_control.request("traffic-mode", fields, timeout=20)
+        print(json.dumps(result, ensure_ascii=False))
     elif args.cmd == "chain":
         if args.action != "status":
             entry = versions.current(BASE, args.profile)
@@ -857,12 +1053,35 @@ def dispatch(args):
             entry = versions.current(BASE, args.profile)
             ipv6.configure(dict(profile=args.profile, current=ipv6.revision(entry), mode=args.action))
         print(json.dumps(ipv6.inspect(), indent=2))
+    elif args.cmd == "targets":
+        from vless import quality
+        values = os.environ.get("TARGETS", "").split() if getattr(args, "from_env", False) else getattr(args, "ip", None)
+        print(json.dumps(quality.target_group(BASE, args.profile, args.action, values), indent=2))
+    elif args.cmd == "guard":
+        if args.action != "status":
+            listing = emergency.listing(BASE, config.RUN)
+            if args.profile not in listing:
+                raise ValueError("Сначала настройте VLESS в выбранном профиле.")
+            guard_policy.configure(dict(profile=args.profile, current=listing[args.profile]["guard"]["current"],
+                                        mode=args.action, confirm_native=getattr(args, "allow_direct", False)), BASE)
+        print(json.dumps({key: row["guard"] for key, row in emergency.listing(BASE, config.RUN).items()}, indent=2))
     elif args.cmd == "wan-fallback":
         if args.action != "status":
-            entry = versions.current(BASE, args.profile)
-            emergency.configure(dict(profile=args.profile, current=emergency.signature(entry),
+            emergency.configure(dict(profile=args.profile, current=emergency.current(args.profile, BASE),
                                      allowed=args.action == "on", confirm_direct=getattr(args, "allow_direct", False)))
         print(json.dumps(emergency.listing(), indent=2))
+    elif args.cmd == "modules":
+        from vless import modules
+        if (args.action == "status") != (args.module is None):
+            raise ValueError("Укажите модуль только для pause, resume или restart.")
+        if args.action != "status":
+            modules.change(dict(action=args.action + "." + args.module,
+                                expected=modules.view(BASE)["expected"]), BASE, "cli")
+        try:
+            result = profile_control.request("modules", {}, timeout=5)
+        except (ValueError, OSError):
+            result = modules.view(BASE)
+        print(json.dumps(result, indent=2))
     elif args.cmd in ("boot", "drift"):
         from vless import boot, core
         if args.cmd == "boot":
@@ -880,19 +1099,27 @@ def dispatch(args):
             value = boot.status()
         else:
             if args.action == "repair":
-                with core._lock(BASE / "install.lock"):
-                    boot.restore(mode="repair")
-                print("Файлы и службы восстановлены. Через 15 секунд повторите udr-vless drift.")
-                return
-            value = boot.drift()
+                value = boot.repair()
+            elif args.action == "save":
+                with core._lock(BASE / "install.lock"), core._lock(BASE / ".config.lock"):
+                    value = boot.drift(save=True)
+            else:
+                value = boot.drift(show=args.action == "show")
         print(json.dumps(value, indent=2))
         if not value.get("ok", True):
             raise SystemExit(1)
+    elif args.cmd == "versions":
+        from vless import system_info
+        print(json.dumps(system_info.summary(BASE), indent=2))
+    elif args.cmd == "update" and args.action == "log":
+        from vless import update_log
+        print(update_log.text(BASE), end="")
     elif args.cmd == "update":
         from vless import core, updates
         core.protect()
         value = updates.run(args.action, selected=getattr(args, "channel", None),
                             version=getattr(args, "version", None), sha256=getattr(args, "sha256", None),
+                            branch=getattr(args, "branch", None), commit=getattr(args, "commit", None),
                             via=getattr(args, "via", "auto"))
         print(json.dumps(value, indent=2))
     elif args.cmd == "xray":
@@ -903,8 +1130,21 @@ def dispatch(args):
         print(value["current"]["version"] if args.action == "version" else json.dumps(value, indent=2))
     elif args.cmd == "backup":
         from_remote = args.backup_action == "remote" and args.remote_action == "restore"
+        passphrase = None
+        if getattr(args, "archive_password", False):
+            if getattr(args, "key", None) is not None or getattr(args, "ask_key_passphrase", False):
+                raise ValueError("Укажите пароль архива или сертификат и ключ получателя.")
+            from vless import backup_password
+            backup_password._crypto()
+            passphrase = secret("Отдельный пароль архива  ")
+            if args.backup_action in ("export", "schedule") and passphrase != secret("Повторите пароль архива  "):
+                raise ValueError("Пароли архива не совпадают.")
+        elif args.backup_action in ("inspect", "unpack", "restore") or from_remote:
+            if args.key is None:
+                raise ValueError("Для архива CMS укажите сертификат --recipient и закрытый ключ --key.")
+            if args.ask_key_passphrase:
+                passphrase = secret("Пароль закрытого ключа  ")
         if args.backup_action == "restore" or from_remote:
-            passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
 
             def interrupt(*_):
                 raise KeyboardInterrupt
@@ -915,12 +1155,18 @@ def dispatch(args):
             original = restore(args.archive, args.recipient, args.key, passphrase)
             print("Настройки восстановлены. Прежняя конфигурация сохранена в " + str(original))
         elif args.backup_action == "export":
-            backup.export(args.archive, args.recipient)
+            backup.export(args.archive, args.recipient, password=passphrase)
             print("Зашифрованная копия сохранена.")
         elif args.backup_action == "schedule":
             if args.schedule_action == "set":
-                backup_schedule.configure(args.recipient, args.hours, args.keep)
+                if args.archive_password:
+                    backup_schedule.configure_password(passphrase, args.hours, args.keep)
+                else:
+                    backup_schedule.configure(args.recipient, args.hours, args.keep)
                 print("Расписание резервного копирования сохранено.")
+            elif args.schedule_action == "retime":
+                backup_schedule.retime(args.hours, args.keep)
+                print("Расписание изменено без замены ключа.")
             elif args.schedule_action == "status":
                 print(json.dumps(backup_schedule.status(), ensure_ascii=False))
             elif args.schedule_action == "check":
@@ -934,7 +1180,10 @@ def dispatch(args):
             from vless import backup_telegram
             if args.telegram_action == "enable":
                 chat = secret("ID личного чата владельца из уведомлений Telegram  ")
-                backup_telegram.enable(chat, args.confirm)
+                admins = secret("ID всех дополнительных администраторов бота через запятую  ") if args.include_admins else ""
+                if args.include_admins:
+                    backup_telegram.admin_ids(admins)
+                backup_telegram.enable(chat, args.confirm, admins=admins)
             elif args.telegram_action == "sync":
                 backup_telegram.sync()
             elif args.telegram_action == "off":
@@ -961,9 +1210,9 @@ def dispatch(args):
                 backup_remote.disable()
                 print("Отправка на VPS отключена.")
         else:
-            passphrase = secret("Пароль закрытого ключа: ") if args.ask_key_passphrase else None
             if args.backup_action == "inspect":
-                print(json.dumps(backup.inspect(args.archive, args.recipient, args.key, passphrase)))
+                from vless import archives
+                print(json.dumps(archives.inspect(args.archive, args.recipient, args.key, passphrase)))
             else:
                 backup.unpack(args.archive, args.destination, args.recipient, args.key, passphrase)
                 print("Настройки распакованы в отдельный каталог.")
@@ -983,27 +1232,56 @@ def dispatch(args):
             print(json.dumps(data, ensure_ascii=False))
         else:
             print(metrics.prometheus(data), end="")
+    elif args.cmd == "metrics-export":
+        from vless import exporter
+        if args.action == "http":
+            policy = exporter.normalize(dict(bind=args.bind, port=args.port, allow=args.allow, compat=args.compat))
+            print("Разрешённые клиенты смогут читать метрики без шифрования и токена.")
+            print(json.dumps(policy, ensure_ascii=False))
+            exporter.configure(policy, confirm=input("Для запуска введите HTTP   "))
+        elif args.action == "file":
+            exporter.configure(dict(compat=args.compat))
+        print(json.dumps(exporter.status(), ensure_ascii=False, indent=2))
     elif args.cmd == "notify":
         if args.action == "status":
             print(json.dumps(dict(notify.status(), bot=bot.public()), indent=2))
         elif args.action == "bot":
             viewers = secret("ID личных чатов для просмотра через пробел   ") if args.viewers else ""
-            bot.configure(args.mode, viewers)
+            admins = secret("Личные ID администраторов через пробел   ") if args.admins else ""
+            bot.configure(args.mode, viewers, admins=admins,group_read=args.group_read,extended=args.extended)
             print("Настройки команд Telegram сохранены.")
+        elif args.action == "schedule":
+            notify.schedule(args.kind,at=args.at,clock=args.clock,daily=args.daily,weekly=args.weekly)
+            print("Расписание уведомлений сохранено.")
         elif args.action == "set":
-            fields = dict(wan=args.allow_wan, daily=args.daily, weekly=args.weekly)
+            fields = dict(wan=args.allow_wan, daily=args.daily, weekly=args.weekly, **notify.timing(args.at,args.clock))
+            if args.recipients and args.kind != "telegram":
+                raise ValueError("Дополнительные чаты доступны только для Telegram.")
+            if (args.lan_spki or args.allow_lan_http) and not args.lan_ip:
+                raise ValueError("Сначала укажите локальный IPv4 получателя через --lan-ip.")
+            if args.lan_ip is not None:
+                if args.kind == "telegram" or args.allow_wan:
+                    raise ValueError("Локальная доставка доступна для ntfy и вебхука без резерва WAN.")
+                fields["lan_ip"] = args.lan_ip
+                if args.lan_spki:
+                    fields["lan_spki"] = secret("SHA-256 открытого ключа сервера в Base64   ")
+                if args.allow_lan_http:
+                    fields["lan_http"] = True
+                    print("Сообщения и путь будут видны в LAN. Не указывайте секреты в адресе.")
             if args.kind == "telegram":
                 fields.update(token=secret("Токен Telegram   "), chat=secret("Числовой ID чата   "))
+                if args.recipients:
+                    fields["recipients"] = secret("Дополнительные ID чатов через пробел   ").replace(","," ").split()
             elif args.kind == "ntfy":
-                fields.update(url=secret("HTTPS-адрес темы ntfy   "), token=secret("Токен, если нужен   "))
+                fields.update(url=secret("Адрес темы ntfy   "), token="" if args.allow_lan_http else secret("Токен, если нужен   "))
             else:
-                fields["url"] = secret("HTTPS-адрес вебхука   ")
-                fields["header"] = secret("Authorization или X-…, если нужен   ")
+                fields["url"] = secret("Адрес вебхука   ")
+                fields["header"] = "" if args.allow_lan_http else secret("Authorization или X-…, если нужен   ")
                 fields["value"] = secret("Значение заголовка   ") if fields["header"] else ""
             notify.configure(args.kind, fields)
             print("Получатель уведомлений сохранён.")
         elif args.action == "mute":
-            notify.mute(args.minutes * 60)
+            notify.mute(args.minutes * 60, index=args.chat_index)
             print("Режим уведомлений изменён.")
         elif args.action == "test":
             if not notify.enqueue("info", "test", "Проверка уведомлений", target=args.kind):
@@ -1015,6 +1293,8 @@ def dispatch(args):
     elif args.cmd == "mqtt":
         if args.action == "status":
             print(json.dumps(mqtt.public(), indent=2))
+        elif args.action == "test":
+            print(json.dumps(mqtt.test(mqtt.settings()),indent=2))
         elif args.action == "off":
             mqtt.configure(None)
             print("MQTT выключен.")
@@ -1024,6 +1304,7 @@ def dispatch(args):
             if args.allow_reboot and input("Для разрешения перезагрузки UDR через MQTT введите REBOOT   ") != "REBOOT":
                 raise ValueError("Разрешение не подтверждено. Настройки не изменены.")
             mqtt.configure(dict(address=args.address, port=port, node=args.node, tls=not args.plain,
+                                prefix=args.prefix, interval=args.interval,
                                 hostname=args.hostname, fingerprint=args.fingerprint, username=args.username,
                                 password=password_value, control=args.control, reboot=args.allow_reboot))
             print("Настройки сохранены. Проверьте подключение командой mqtt status.")
@@ -1031,13 +1312,17 @@ def dispatch(args):
         if args.action == "list":
             print(json.dumps(integrations.listing(), indent=2))
         elif args.action == "issue":
-            print(integrations.issue(args.name, args.scope, args.days))
+            if args.no_expiry and input("Чтобы выдать токен без срока действия, введите PERMANENT   ") != "PERMANENT":
+                raise ValueError("Подтверждение не получено.")
+            print(integrations.issue(args.name, args.scope, None if args.no_expiry else args.days,
+                                     compat=args.compat, extended=args.extended, permanent=args.no_expiry))
         else:
             integrations.revoke(args.name)
             print("Токен отозван.")
     elif args.cmd == "restart-channel":
         entry = integrations.snapshot()["profiles"].get(args.profile, {})
-        profile_control.request("restart", {"id": args.profile, "rail": entry.get("rail"), "role": args.role})
+        profile_control.request("restart-pause" if args.allow_pause else "restart",
+                                {"id": args.profile, "rail": entry.get("rail"), "role": args.role})
         print("Запрос принят. Итог перезапуска появится в журнале.")
     elif args.cmd == "metrics-token":
         if args.revoke:
@@ -1048,13 +1333,29 @@ def dispatch(args):
         with profiles.worker_lock(args.id):
             monitor.run(args.id)
     elif args.cmd == "profiles":
+        from vless import display
         if args.action == "status":
             print(json.dumps(profiles.status(), indent=2, ensure_ascii=False))
+        elif args.action in ("label", "names"):
+            if args.action == "label":
+                if (args.name is None) != (args.channel is None):
+                    raise ValueError("Для канала укажите --channel и --name.")
+                fields = {k:v for k,v in (("alias",args.alias), ("label",args.label)) if v is not None}
+                if args.channel:
+                    fields["channels"] = {args.channel:args.name}
+                view = display.update(BASE, args.id, fields)
+            else:
+                view = display.view(BASE)
+            print(json.dumps({slot: view["names"].get(slot, {}) for slot in view["roles"]}, indent=2, ensure_ascii=False))
         elif args.action == "set":
             route = choose_rail(args.rail)
             main_link = secret("Основная ссылка VLESS ")
             backup_link = "" if args.single else secret("Резервная ссылка VLESS ")
-            profiles.set_profile(args.id, route, main_link, backup_link, single=args.single)
+            profiles.set_profile(args.id, route, main_link, backup_link, single=args.single,
+                                 **({"same_ip": True} if args.same_ip else {}))
+        elif args.action == "share":
+            profiles.set_shared(args.id, choose_rail(args.rail), args.channels, only=args.only)
+            print("Профиль использует общие каналы VLESS.")
         elif args.action == "disable":
             profiles.disable(args.id)
         elif args.action == "remove":
@@ -1063,8 +1364,7 @@ def dispatch(args):
             profiles.swap_roles(args.id)
             print("Основной и резервный каналы профиля поменялись ролями.")
         elif args.action == "quality":
-            profiles.set_quality(args.id, args.latency_limit_ms, args.loss_limit_pct,
-                                 **{k: getattr(args, k) for k in config.CHECK_BOUNDS})
+            profiles.set_quality(args.id, **check_arguments(args))
             print("Пороги качества сохранены.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
@@ -1102,7 +1402,7 @@ def dispatch(args):
                 args.tcp_only and any(row["tcp_ms"] is not None for row in result["rows"])):
             raise SystemExit(1)
     elif args.cmd == "configure":
-        change_links(args.single)
+        change_links(args.single, **({"same_ip": True} if args.same_ip else {}))
     elif args.cmd == "vps":
         from vless import fleet
         if args.action in (None, "main", "backup"):
@@ -1111,30 +1411,80 @@ def dispatch(args):
         if args.single:
             raise ValueError("Режим --single применяется только для установки.")
         fields = {"operation": args.action}
-        if args.action == "protect":
-            if bool(args.apply) != args.confirm:
+        if args.action == "addkey":
+            if bool(args.apply) != args.confirm or args.confirm and not fleet.valid_digest(args.apply):
                 raise ValueError("Укажите вместе --apply SHA256 и --confirm либо выполните проверку без этих флагов.")
-            fields = dict(operation="protect-check", id=args.id)
+            fields = dict(operation="key-preview", id=args.id)
             if args.confirm:
-                fields.update(operation="protect", confirm=True, expected=args.apply)
+                fields.update(operation="addkey", confirm=True, expected=args.apply,
+                              ssh_password=secret("Одноразовый ввод пароля SSH   "))
+        if args.action in ("protect", "key-only"):
+            if bool(args.apply) != args.confirm or args.confirm and not fleet.valid_digest(args.apply):
+                raise ValueError("Укажите вместе --apply SHA256 и --confirm либо выполните проверку без этих флагов.")
+            if args.action == "key-only" and args.console != args.confirm:
+                raise ValueError("При смене режима SSH подтвердите доступ к консоли VPS флагом --console.")
+            fields = dict(operation=args.action + "-check", id=args.id)
+            if args.confirm:
+                fields.update(operation=args.action, confirm=True, expected=args.apply)
+                if args.action == "key-only":
+                    fields["console"] = True
         if args.action == "register":
             target, _ = fleet.endpoint(versions.current(BASE, args.profile), args.role)
             fields.update(ip=target["ip"], profile=args.profile, role=args.role, name=args.name,
                           user=args.user, ssh_port=args.ssh_port, fingerprint=args.fingerprint)
+            if any(item is not None for item in (args.version, args.arch, args.sha256)):
+                if not all((args.version, args.arch, args.sha256)):
+                    raise ValueError("Укажите вместе --version, --arch и --sha256 для обновлённого Xray.")
+                fields.update(version=args.version, arch=args.arch, sha256=args.sha256)
+            if args.via:
+                fields["via"] = args.via
+        if args.action == "route":
+            rows = fleet.records(BASE)
+            current = fleet._get(rows, args.id)
+            fields.update(id=args.id, via=args.via, expected=fleet._route_revision(rows, current), confirm=args.confirm)
         if args.action in ("rotate", "update", "recover"):
             fields["confirm"] = args.confirm
-        if args.action in ("audit", "forget", "rename", "rotate", "update", "recover"):
+        if args.action in ("audit", "forget", "rename", "rotate", "update", "recover", "versions"):
             fields["id"] = args.id
-        if args.action in ("register", "audit", "rotate", "update", "recover"):
+        if args.action == "update" and (args.sha256 is not None or args.version is not None):
+            if not args.version or not fleet.valid_digest(args.sha256):
+                raise ValueError("Укажите --version и --sha256 вместе по результатам проверки версии.")
+            fields.update(version=args.version, sha256=args.sha256)
+        if args.action == "versions" and args.version:
+            fields["version"] = args.version
+        if args.action == "versions" and args.verify:
+            fields["verify"] = True
+        if args.action in ("register", "audit", "rotate", "update", "recover", "versions"):
             fields["ssh_password"] = secret("Пароль SSH: ") if args.password else ""
         if args.action == "rename":
             fields["name"] = args.name
         report = fleet.run(fields, progress=lambda message: print(message, file=sys.stderr, flush=True))
         print(json.dumps(report, indent=2, ensure_ascii=False))
+    elif args.cmd in ("ip", "bench") and (args.role in ("wan", "all") or args.include_wan):
+        from vless import path_tools
+        if args.include_wan and args.role != "all":
+            raise ValueError("Укажите all для сравнения с WAN.")
+        data = dict(role=args.role, profile=args.profile or "primary", direct=args.role == "wan" or args.include_wan)
+        if args.cmd == "bench":
+            data.update(mib=args.mib, streams=args.streams)
+        result = path_tools.run("path-ip" if args.cmd == "ip" else "path-speed", data,
+                                show=getattr(args, "show_address", False))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.cmd == "bench":
         measured = bench.run(args.role, args.streams, args.mib, profile=args.profile)
         reports.record_speed(args.profile or "primary", args.role, measured)
     elif args.cmd == "trace":
+        if args.target is not None or args.role == "wan":
+            from vless import path_tools
+            data = dict(role=args.role, profile=args.profile, direct=args.role == "wan",
+                        target=args.target, hops=args.max_hops)
+            result = path_tools.run("path-trace", data, show=args.show_addresses)
+            print(json.dumps(result, indent=2))
+            if not result["ok"]:
+                raise SystemExit(1)
+            return
         result = wantrace.trace(args.role, args.profile, args.max_hops, args.show_addresses)
         print(json.dumps(result, indent=2))
         if not result["reached"]:
@@ -1151,12 +1501,18 @@ def dispatch(args):
         config.swap_roles()
         print("Основной и резервный каналы поменялись ролями.")
     elif args.cmd == "set":
-        print(config.apply_tuning(recover=args.recover, mtu=args.mtu, mtu_main=args.mtu_main,
+        print(config.apply_tuning(mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred,
-                                  min_dwell=args.min_dwell, check_rx_min=args.check_rx_min, check_max_age=args.check_max_age,
-                                  latency_limit_ms=args.latency_limit_ms, loss_limit_pct=args.loss_limit_pct))
+                                  **check_arguments(args)))
     elif args.cmd == "domain":
-        print(json.dumps(routecheck.check(args.domain, args.mac, args.source), indent=2, ensure_ascii=False))
+        if args.compare_wan:
+            from vless import sitecheck
+            if args.mac or args.source:
+                raise ValueError("Для сравнения сайта укажите только домен и --compare-wan.")
+            answer = sitecheck.compare(args.domain, direct=True)
+        else:
+            answer = routecheck.check(args.domain, args.mac, args.source)
+        print(json.dumps(answer, indent=2, ensure_ascii=False))
     elif args.cmd == "routing":
         if args.off:
             config.update_routing({})
@@ -1238,13 +1594,13 @@ def dispatch(args):
             print("Политика устройств сохранена.")
     elif args.cmd == "history":
         if args.action == "list":
-            print(json.dumps(versions.listing(), indent=2, ensure_ascii=False))
+            print(json.dumps(versions.listing(role=args.role), indent=2, ensure_ascii=False))
         elif args.action == "export":
             versions.export(args.profile, args.version, args.destination)
             print("Секретные ссылки записаны в новый файл с правами 0600.")
         else:
-            versions.restore(args.profile, args.version, args.current)
-            print("Пара VLESS восстановлена. Проверьте каналы командой selftest --explain.")
+            versions.restore(args.profile, args.version, args.current, role=args.role)
+            print("Настройки VLESS восстановлены. Проверьте каналы командой selftest --explain.")
     elif args.cmd == "dedup":
         result = selftest.dedup()
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -1274,6 +1630,12 @@ def dispatch(args):
             result.update(profile=args.profile, role=role, external_ip=bool(result["external_ip"]))
             result["ok"] = result["https_ms"] is not None and all(
                 result[k] for k in ("udp_dns", "doh", "external_ip", "mtu_ok"))
+        elif args.cmd == "ping" and (args.target is not None or args.method):
+            from vless import path_tools
+            role = args.role if args.role != "active" else probes.selected("active", args.profile)[0]
+            result = path_tools.run("path-ping", dict(role=role, profile=args.profile, direct=role == "wan",
+                                    target=args.target if args.target is not None else "1.1.1.1",
+                                    method=args.method or "auto", count=args.count))
         elif args.cmd == "ping":
             result = probes.ping(args.role, args.profile, args.count)
         elif args.cmd == "translate":
@@ -1284,16 +1646,29 @@ def dispatch(args):
                 result = channel_tools.tune(role, lambda line: print(line, file=sys.stderr, flush=True),
                                             profile=args.profile)
             else:
-                entry, state, _, _ = channel_tools.channel(role, args.profile)
-                saved, actual = chain.mtu_for(entry, role), state.get("mtu_actual", {}).get(name)
+                from vless import shared
+                ref = shared.probe_ref(args.profile, role)
+                physical, slot = (ref.owner_role, "primary") if ref else (role, args.profile)
+                entry, state, _, _ = channel_tools.channel(physical, slot)
+                saved, actual = chain.mtu_for(entry, physical), state.get("mtu_actual", {}).get(name)
+                if ref:
+                    ref.check()
                 result = dict(profile=args.profile, role=role, saved=saved, actual=actual,
                               active=name == state.get("active"), ok=saved == actual)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if result.get("ok") is False:
             raise SystemExit(1)
-    elif args.cmd == "stats" and args.channels:
-        print(json.dumps(reports.channels(BASE, config.RUN), indent=2, allow_nan=False))
-    elif args.cmd in ("stats", "report") and args.days:
+    elif args.cmd == "stats":
+        days = args.days or args.period
+        if args.channels or args.csv:
+            data = reports.channels(BASE, config.RUN, days=days or 1)
+            if args.csv:
+                print(reports.channel_csv(data), end="")
+            else:
+                print(json.dumps(data, indent=2, allow_nan=False))
+        else:
+            print(json.dumps(reports.report(days or 7, BASE, config.RUN, rolling=True), indent=2, allow_nan=False))
+    elif args.cmd == "report" and args.days:
         print(json.dumps(reports.report(args.days), indent=2))
     elif args.cmd == "router":
         print(json.dumps(dict(reports.report(1), processes=reports.processes()), indent=2))
@@ -1306,7 +1681,8 @@ def dispatch(args):
         if args.cmd == "selftest" and not diagnostics["ok"]:
             raise SystemExit(1)
     elif args.cmd == "cleanup":
-        from vless import wan_guard
+        from vless import direct_rules, wan_guard
+        direct_rules.recover()
         wan_guard.cleanup(BASE, config.RUN, preserve=True)
         from vless import web_sessions
         web_sessions.invalidate(BASE)
@@ -1323,11 +1699,13 @@ def dispatch(args):
                 emergency.cleanup(cfg)
             ipv6.cleanup(BASE, "primary", cfg)
             pbr.cleanup(cfg, chain.names("primary", cfg))
+            guard_policy.cleanup(BASE, cfg)
         for profile_id, entry in profiles.read_registry(BASE).items():
             if (BASE / emergency.FILE).exists():
                 emergency.cleanup(entry)
             ipv6.cleanup(BASE, profile_id, entry)
             pbr.cleanup(entry, chain.names(profile_id, entry))
+            guard_policy.cleanup(BASE, entry)
     elif args.cmd == "certificate":
         selected = certificates.read() if args.mode == "status" else certificates.choice(args.mode, args.hostname)
         if args.check or args.mode == "status":
@@ -1343,16 +1721,24 @@ def dispatch(args):
     elif args.cmd == "sessions":
         from vless import web_sessions
         if args.action == "status":
-            print(json.dumps(web_sessions.public(web_sessions.policy())))
+            settings = web_sessions.policy()
+            print(json.dumps(dict(web_sessions.public(settings), **web_sessions.limits(settings))))
         else:
             fields = None if args.action == "revoke-all" else dict(
-                idle_minutes=args.idle_minutes, lifetime_minutes=args.lifetime_minutes)
+                idle_minutes=args.idle_minutes, lifetime_minutes=args.lifetime_minutes, extended=args.extended)
+            if fields is not None:
+                fields.update({key: getattr(args, key) for key in web_sessions.RATES if getattr(args, key) is not None})
             with access._lock(config.BASE):
                 limits = web_sessions.change(config.BASE, fields)
+                limits.update(web_sessions.limits(web_sessions.policy()))
             print(json.dumps(dict(limits, revoked=True)))
     elif args.cmd == "users":
         if args.action == "list":
             print(json.dumps(access.public(access.identities()), indent=2))
+        elif args.action == "network-reset":
+            from vless import web_network
+            web_network.reset(BASE)
+            print("Стандартные сети сохранены. Для применения выполните systemctl restart udr-vless-web.")
         elif args.action == "set":
             first = secret("Новый пароль пользователя   ")
             if first != secret("Повторите пароль   "):

@@ -1,6 +1,7 @@
 """Small MQTT 3.1.1 clean-session client. QoS 1 discovery, QoS 0 telemetry and commands."""
 import hashlib
 import hmac
+import secrets
 import select
 import socket
 import ssl
@@ -64,8 +65,10 @@ def receive(sock, *, limit=MAX_INPUT, deadline=None):
         sock.settimeout(5)
 
 
-def connect(cfg, topic):
-    sock = socket.create_connection((cfg["address"], cfg["port"]), timeout=5)
+def connect(cfg, topic, *, probe=False):
+    from . import mqtt
+    address = mqtt.resolve(cfg)
+    sock = socket.create_connection((address, cfg["port"]), timeout=5)
     try:
         if cfg["tls"]:
             pin = cfg["fingerprint"]
@@ -81,15 +84,16 @@ def connect(cfg, topic):
             if pin and not hmac.compare_digest(hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest(), pin):
                 raise ssl.SSLError("MQTT fingerprint")
         # Retained offline will, clean session, 45-second keepalive.
-        flags = 0x26
-        payload = field(cfg["node"]) + field(topic + "/availability") + field("offline")
+        flags = 0x02 if probe else 0x26
+        payload = (field("uvtest" + secrets.token_hex(8)) if probe else
+                   field(cfg["node"]) + field(topic + "/availability") + field("offline"))
         if cfg["username"]:
             flags |= 0xC0
             payload += field(cfg["username"]) + field(cfg["password"])
         sock.sendall(packet(0x10, field("MQTT") + bytes((4, flags, 0, 45)) + payload))
         if receive(sock) != (0x20, b"\x00\x00"):
             raise ConnectionError("MQTT CONNACK")
-        if cfg["control"]:
+        if cfg["control"] and not probe:
             sock.sendall(packet(0x82, b"\x00\x01" + field(topic + "/cmd/#") + b"\x00"))
             # A broker can send matching messages before SUBACK. Never act on those.
             for _ in range(8):

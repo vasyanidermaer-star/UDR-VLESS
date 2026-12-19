@@ -133,8 +133,58 @@ class HTTPSOnly(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+CATALOG = ()
+
+
+def _arch():
+    return {"aarch64": "arm64", "x86_64": "amd64"}.get(platform.machine())
+
+
+def _catalog(raw):
+    """Only numeric versions and checked digests may supplement this kit's pinned builds."""
+    try:
+        if not isinstance(raw, str) or not re.fullmatch("[0-9a-f]{2,1600}", raw):
+            raise ValueError
+        rows = json.loads(bytes.fromhex(raw))
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 2 or not _arch():
+            raise ValueError
+        previous = tuple(map(int, VERSION.split(".")))
+        for item in rows:
+            if (not isinstance(item, dict) or set(item) != {"version", "arch", "sha256", "binary"}
+                    or item["arch"] != _arch() or not re.fullmatch(r"[1-9][0-9]{0,3}(?:\.(?:0|[1-9][0-9]{0,2})){2}", item["version"])
+                    or any(not re.fullmatch("[0-9a-f]{64}", item[k]) for k in ("sha256", "binary"))):
+                raise ValueError
+            number = tuple(map(int, item["version"].split(".")))
+            if number <= previous:
+                raise ValueError
+            previous = number
+        return tuple(rows)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise Failure("CHECKSUM") from None
+
+
+def _build():
+    filename, archive, binary = BUILDS[platform.machine()]
+    if CATALOG:
+        archive, binary = CATALOG[-1]["sha256"], CATALOG[-1]["binary"]
+    return filename, archive, binary
+
+
+def _version(path, allow_previous=True):
+    sha = digest(path)
+    if sha == _build()[2]:
+        return CATALOG[-1]["version"] if CATALOG else VERSION
+    if allow_previous:
+        known = {BUILDS[platform.machine()][2]: VERSION, PREVIOUS[platform.machine()]: "26.10.31"}
+        known.update({item["binary"]: item["version"] for item in CATALOG})
+        if sha in known:
+            return known[sha]
+    raise Failure("CONFLICT")
+
+
 def download(archive, file):
-    url = "https://github.com/XTLS/Xray-core/releases/download/v%s/%s" % (VERSION, file)
+    target = CATALOG[-1]["version"] if CATALOG else VERSION
+    url = "https://github.com/XTLS/Xray-core/releases/download/v%s/%s" % (target, file)
     try:
         with urllib.request.build_opener(HTTPSOnly).open(url, timeout=30) as src, archive.open("xb") as dst:
             deadline = time.monotonic() + 120
@@ -158,18 +208,26 @@ def digest(path):
 
 
 def core(directory):
-    filename, expected_zip, expected_binary = BUILDS[platform.machine()]
+    filename, expected_zip, expected_binary = _build()
     archive = directory / "release.zip"
     exe = directory / "xray"
     download(archive, filename)
     if digest(archive) != expected_zip:
         raise Failure("CHECKSUM")
-    with zipfile.ZipFile(archive) as z, z.open("xray") as src, exe.open("xb") as dst:
-        shutil.copyfileobj(src, dst)
+    with zipfile.ZipFile(archive) as z:
+        candidates = [i for i in z.infolist() if i.filename == "xray"]
+        if len(candidates) != 1 or not 0 < candidates[0].file_size <= 128 * 1024 * 1024:
+            raise Failure("CHECKSUM")
+        with z.open(candidates[0]) as src, exe.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
     archive.unlink()
     if digest(exe) != expected_binary:
         raise Failure("CHECKSUM")
     exe.chmod(0o755)
+    if CATALOG:
+        fields = command(str(exe), "version", error="XRAY").stdout.split()
+        if len(fields) < 2 or fields[0] != b"Xray" or fields[1] != CATALOG[-1]["version"].encode("ascii"):
+            raise Failure("CHECKSUM")
     return exe
 
 
@@ -215,10 +273,8 @@ def existing(port, sni, logs=False, bbr=False, *, allow_previous=False, director
             if path.is_symlink() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
                 raise Failure("CONFLICT")
         unit = UNIT.read_text()
-        accepted = {BUILDS[platform.machine()][2]}
-        if allow_previous:
-            accepted.add(PREVIOUS[platform.machine()])
-        if (unit not in (UNIT_TEXT, QUIET_UNIT) or digest(directory / "xray") not in accepted
+        _version(directory / "xray", allow_previous)
+        if (unit not in (UNIT_TEXT, QUIET_UNIT)
                 or (directory / "server.json").stat().st_mode & 0o077
                 or (directory / "client.json").stat().st_mode & 0o077):
             raise Failure("CONFLICT")
@@ -265,7 +321,7 @@ def audit(port, sni):
 
     return {"audit": {
         "credential": credential_hash(client),
-        "version": VERSION if digest(BASE / "xray") == BUILDS[platform.machine()][2] else "26.10.31",
+        "version": _version(BASE / "xray"), "arch": _arch(),
         "unit": UNIT.read_text() == (UNIT_TEXT if logs else QUIET_UNIT),
         "active": check(SERVICE), "enabled": check(SERVICE, "is-enabled"),
         "listening": listening, "logs": logs, "bbr": bool(stream.get("sockopt")),
@@ -383,7 +439,7 @@ def _prepare_trial(port, sni, token, operation, expected):
     client, _ = existing(port, sni, allow_previous=True)
     if credential_hash(client) != expected:
         raise Failure("BINDING")
-    if operation == "update" and digest(BASE / "xray") == BUILDS[platform.machine()][2]:
+    if operation == "update" and digest(BASE / "xray") == _build()[2]:
         raise Failure("CURRENT")
     saved = json.loads((BASE / "server.json").read_text())
     logs = saved["log"]["loglevel"] != "none"
@@ -510,9 +566,7 @@ def _finish(port, sni, token, operation, expected):
     if stage.exists():
         _discard(stage)
     client, _ = existing(port, sni, allow_previous=True)
-    return {"installed": {"credential": credential_hash(client),
-                          "version": VERSION if digest(BASE / "xray") == BUILDS[platform.machine()][2]
-                          else "26.10.31"}}
+    return {"installed": {"credential": credential_hash(client), "version": _version(BASE / "xray")}}
 
 
 def maintain(operation, token, expected, port, sni):
@@ -925,12 +979,18 @@ def parse_protection(args):
 
 
 def main():
+    global CATALOG
     os.umask(0o077)
     os.environ.update(LC_ALL="C", PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     os.chdir("/")
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
     try:
+        if sys.argv[1:2] == ["catalog"]:
+            if len(sys.argv) < 4:
+                raise Failure("ARGUMENTS")
+            CATALOG = _catalog(sys.argv[2])
+            del sys.argv[1:3]
         if sys.argv[1:2] == ["maintain"]:
             if len(sys.argv) != 7:
                 raise Failure("ARGUMENTS")

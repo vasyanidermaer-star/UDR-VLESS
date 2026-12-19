@@ -335,6 +335,30 @@ class Configuration(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
+    def test_three_targets_require_new_worker_but_existing_modes_still_downgrade(self):
+        from vless import app_restore
+        self.update(MAIN, BACKUP)
+        for selection in (4, 5):
+            config.update(check_target=selection, directory=self.base)
+            with self.assertRaisesRegex(ValueError, "Quad9"):
+                app_restore.compatible(self.base, "1.6.0-rc.73")
+        config.update(check_target=3, directory=self.base)
+        app_restore.compatible(self.base, "1.6.0-rc.73")
+
+    def test_dns_preserves_downgrade_until_a_new_mode_is_enabled(self):
+        from vless import app_restore
+        self.update(MAIN, BACKUP)
+        old = "1.6.0-rc.72"
+        with patch("shutil.which", return_value="/test/ipset"):
+            for policy in ({"router": True, "mac_exempt": True}, {"cloud": True, "router": False}):
+                config.update_dns(policy, self.base)
+                with self.assertRaisesRegex(ValueError, "DNS"):
+                    app_restore.compatible(self.base, old)
+                config.update_dns({"router": True, "cloud": True, "mac_exempt": False}, self.base)
+                self.assertNotIn("mac_exempt", config.read(self.path)["dns"])
+                self.assertFalse(config.status(self.base, self.base)["dns"]["mac_exempt"])
+                app_restore.compatible(self.base, old)
+
     def test_dns_update_is_independent_and_default_off(self):
         self.assertFalse(config.status(self.base, self.base)["dns"]["router"])
         with self.assertRaises(ValueError):

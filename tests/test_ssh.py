@@ -125,6 +125,59 @@ class Transport(unittest.TestCase):
             execute.assert_called_once()
 
     @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_route_never_uses_direct_keyscan_or_unbound_authentication(self, discover):
+        from vless import config
+        import time
+        via = "primary/backup"
+        example = dict(SPEC, via=via)
+        path = self.base / "config.json"
+        config.save(path, dict(main="m",backup="b",ips=[SPEC["ip"], "192.0.2.3"]))
+        state = dict(generation=path.stat().st_mtime_ns, stamp=time.monotonic(),
+                     pids={"vlbackup":477}, latency={"vlbackup":12})
+        with patch.object(config, "RUN", self.base), patch.object(ssh, "_execute", return_value=(0, b'{"audit": {}}')) as run:
+            for bad in (dict(state, stamp=0), dict(state, latency={}), dict(state, generation=0), dict(state, pids={})):
+                config.save(self.base / "state.json", bad)
+                with self.assertRaises(ValueError):
+                    ssh.deploy(example, self.base, SCRIPT, action="audit")
+            run.assert_not_called()
+            discover.assert_not_called()
+            config.save(self.base / "state.json", state)
+            ssh.deploy(example, self.base, SCRIPT, action="audit")
+            proxy = discover.call_args.args[3]
+            self.assertIn("-oProxyUseFdpass=yes", proxy)
+            self.assertTrue(proxy[1].endswith(" vlbackup 192.0.2.4 2222"))
+            self.assertIn(proxy[1], run.call_args.args[0])
+            self.assertNotIn(SPEC["password"], str(proxy))
+            for invalid in ("primary/main", "primary/wan", "vlbackup", "primary/main -v", None, []):
+                with self.assertRaises(ValueError):
+                    ssh._channel(invalid, SPEC["ip"], self.base, self.base)
+
+    def test_probe_with_proxy_skips_direct_keyscan(self):
+        with patch.object(ssh, "_anonymous_probe", return_value=RECORD) as anonymous, patch.object(ssh, "_execute") as direct:
+            proxy = ["-oProxyUseFdpass=yes", "-oProxyCommand=test"]
+            self.assertEqual(ssh._discover(SPEC["ip"], SPEC["ssh_port"], self.base, proxy), (FP, RECORD))
+            anonymous.assert_called_once_with(SPEC["ip"], SPEC["ssh_port"], self.base, proxy)
+            direct.assert_not_called()
+
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
+    def test_key_install_is_single_password_login_without_sudo(self, discover):
+        spec = dict(SPEC, user="cloud")
+        blob = RECORD.split()[2].decode("ascii")
+        with patch.object(ssh, "_execute", return_value=(0, b'{"added": true}')) as execute:
+            result = ssh.deploy(spec, self.base, SCRIPT, action="addkey", expected=blob)
+            self.assertTrue(result["added"])
+            args = execute.call_args.args[0]
+            self.assertEqual(args[-5:], ["python3", "-I", "-", "cloud", blob])
+            self.assertIn("-oStrictHostKeyChecking=yes", args)
+            self.assertIn("-oNumberOfPasswordPrompts=1", args)
+            self.assertNotIn("sudo", args)
+            self.assertNotIn(SPEC["password"], str(args))
+            for value in (blob + " ", "a;b", "A"*67):
+                with self.assertRaises(ValueError):
+                    ssh.deploy(spec, self.base, SCRIPT, action="addkey", expected=value)
+            execute.assert_called_once()
+
+    @patch("vless.ssh._discover", return_value=(FP, RECORD))
     def test_protection_uses_only_the_pinned_endpoint_and_key_authentication(self, discover):
         spec = dict(SPEC, password="")
         key = ssh._folder(self.base) / "id_ed25519"

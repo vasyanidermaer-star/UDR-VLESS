@@ -42,7 +42,7 @@ def remember(base, release, backup):
         raise ValueError("Нет каталога для копии.")
     info = package.verify(release / "app")
     if (package.number(info["version"]) < package.number(MINIMUM)
-            or info["version"] == package.read(base / "app/VERSION").decode("ascii").strip()):
+            or info["sha256"] == package.digest(package.read(base / "app/install.sh"))):
         return
     copy(release / "app", backup / "kit", info)
     config.save(base / POINTER, dict(folder=backup.name, version=info["version"], sha256=info["sha256"]))
@@ -54,6 +54,81 @@ def compatible(base, version):
     if package.number(version) < package.number("1.6.0-rc.50") and (base / wan_policy.FILE).exists():
         raise ValueError("Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.")
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if package.number(version) < package.number("1.6.0-rc.80"):
+        from . import routeconfig
+        routing = entries[0].get("routing") or {}
+        if routeconfig.vpn_targets(routing) or any(
+                iface and not routeconfig.VPN_SERVER.fullmatch(iface)
+                for iface in routeconfig.vpn_sources(routing.get("extra_subnets", "")).values()):
+            raise ValueError("Перед откатом снимите назначения выходов для VPN и привязки новых типов туннелей.")
+    if package.number(version) < package.number("1.6.0-rc.78"):
+        if (entries[0].get("routing") or {}).get("assignments"):
+            raise ValueError("Перед откатом снимите назначения выходов для доменов, списков и стран.")
+        if any(cfg.get("tun_order") for cfg in entries):
+            raise ValueError("Перед откатом верните исходный порядок интерфейсов VLESS.")
+    if package.number(version) < package.number("1.6.0-rc.74"):
+        from . import guard_policy, integrations, notify, wan
+        if guard_policy.records(base):
+            raise ValueError("Перед откатом верните строгую защиту трафика во всех профилях.")
+        if "keybox" in config.read(base / config.BACKUP_SCHEDULE, {}):
+            raise ValueError("Перед откатом выключите расписание копий с паролем и сохраните файлы .udrbak отдельно.")
+        if any(row.get("extended") for row in integrations.records(base).values()):
+            raise ValueError("Перед откатом отзовите токены расширенного REST.")
+        if any("compat_targets" in cfg for cfg in entries):
+            raise ValueError("Перед откатом сбросьте собственные адреса проверки HTTPS.")
+        if any(cfg.get("check_target", 0) > 3 for cfg in entries):
+            raise ValueError("Перед откатом выберите цели проверок без Quad9.")
+        if any("lan_http" in row or "lan_spki" in row for row in notify.settings(base).values()):
+            raise ValueError("Перед откатом верните обычный HTTPS для уведомлений в LAN или отключите получателя.")
+        if any("shared" in cfg and slot in wan.records(base) for slot, cfg in profiles.read_registry(base).items()):
+            raise ValueError("Перед откатом отключите аварийный WAN у профилей с общими каналами.")
+        from . import mqtt
+        broker = mqtt.settings(base)
+        if broker and not broker["tls"] and not broker["address"].replace(".", "").isdigit():
+            raise ValueError("Перед откатом укажите IPv4 локального брокера MQTT или включите TLS.")
+    if package.number(version) < package.number("1.6.0-rc.73"):
+        if any(cfg.get("same_ip") for cfg in entries):
+            raise ValueError("Перед откатом укажите разные IPv4 основного и резервного серверов.")
+        dns = entries[0].get("dns") or {}
+        if "mac_exempt" in dns or dns.get("cloud") and not dns.get("router"):
+            raise ValueError("Перед откатом отключите отдельный DNS облака и исключения DNS по MAC, затем сохраните настройки DNS.")
+        from . import access, web_network, web_sessions, modules
+        if set(web_sessions.policy(base)) != set(web_sessions.DEFAULT):
+            raise ValueError("Перед откатом верните срок сеанса до суток и лимиты запросов 1200 и 240.")
+        if (base / "ssh-login.json").exists():
+            raise ValueError("Перед откатом отключите экран SSH командой ssh-login off.")
+        if config.read(base / "update-channel.json", {}).get("channel") in ("beta", "branch"):
+            raise ValueError("Для отката сначала сохраните канал stable или candidate.")
+        from . import bot, notify
+        if any("lan_ip" in row or ("url" in row and notify.notification_target.endpoint(row["url"])[1] != 443)
+               for row in notify.settings(base).values()):
+            raise ValueError("Проверьте уведомления. Предыдущий выпуск требует публичный HTTPS на порту 443.")
+        from . import mqtt
+        from . import exporter, integrations
+        from . import fleet
+        if any("build" in row for row in fleet.records(base).values()):
+            raise ValueError("Предыдущий выпуск не поддерживает установленную версию серверного Xray.")
+        if any("via" in row for row in fleet.records(base).values()):
+            raise ValueError("Предыдущий выпуск не поддерживает выбор канала VLESS для SSH. Проверьте маршруты VPS.")
+        if exporter.settings(base) != exporter.DEFAULT:
+            raise ValueError("Перед откатом верните обычный режим метрик командой metrics-export file.")
+        if any(row.get("compat") or row.get("permanent") for row in integrations.records(base).values()):
+            raise ValueError("Перед откатом отзовите бессрочные токены и токены совместимости.")
+        if not mqtt.legacy_compatible(base):
+            raise ValueError("Перед откатом сохраните IPv4 брокера MQTT, префикс homeassistant и интервал 15 секунд или отключите MQTT.")
+        if (any("at" in target or "recipients" in target for target in notify.settings(base).values())
+                or "admins" in config.read(base / bot.FILE, {})):
+            raise ValueError("Проверьте уведомления. Предыдущий выпуск не поддерживает новые расписания и права Telegram.")
+        rules = (wan_policy.settings(base) or {}).get("policy")
+        if rules and "hours" not in rules:
+            raise ValueError("Проверьте защиту WAN. Предыдущий выпуск не поддерживает отдельные сроки блокировки.")
+        if any(not row["enabled"] for row in modules.read(base).values()):
+            raise ValueError("Предыдущий выпуск возобновит остановленные модули. Проверьте их перед откатом.")
+        if (web_network.read(base) != web_network.DEFAULT
+                or any(row.get("role") == "admin" for row in access.records(base).values())):
+            raise ValueError("Предыдущий выпуск не поддерживает ограничения сети панели и дополнительных администраторов. Проверьте доступ перед откатом.")
+    if package.number(version) < package.number("1.6.0-rc.73") and any("shared" in cfg for cfg in entries):
+        raise ValueError("Перед откатом на этот выпуск удалите маршруты с общими каналами VLESS.")
     if (package.number(version) < package.number("1.6.0-rc.57")
             and "@" in (entries[0].get("routing") or {}).get("extra_subnets", "")):
         raise ValueError("Этот выпуск не поддерживает привязки VPN-подсетей к интерфейсам. Перед откатом проверьте маршруты и уберите привязки @ в настройках маршрутизации.")

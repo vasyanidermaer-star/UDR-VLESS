@@ -235,6 +235,9 @@ class Transaction(unittest.TestCase):
         self.assertEqual(self.binary.read_bytes(), script(release.PIN))
         self.assertEqual(self.command("rollback")["current"]["version"], NEXT)
         self.assertFalse(self.command("pinned", release.PIN)["current"]["managed"])
+        log = core.update_log.text(self.base)
+        for entry in ("check check-config", "update replace", "update verify-state", "rollback ok", "pinned ok"):
+            self.assertIn("xray " + entry, log)
         self.assertEqual(len(list((self.base / core.BACKUP).iterdir())), 1)
         self.assertEqual(upgrade.signature(self.base), before)
 

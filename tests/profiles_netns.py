@@ -78,7 +78,7 @@ def scenario():
         fields = {"id": "1", "rail": ROUTE["rail"]}
 
         def action(name, **changes):
-            profile_control.request(name, dict(fields, **changes), runtime=run, timeout=30 if name == "swap" else 10)
+            profile_control.request(name, dict(fields, **changes), runtime=run, timeout=55 if name in ("swap","assign") else 10)
 
         def link(address):
             return ("vless://12345678-1234-1234-1234-123456789abc@" + address
@@ -236,6 +236,43 @@ def scenario():
             assert len(config.read(state)["pids"]) == 4
             assert all(config.read(state)["pids"][n] == original_pids[n] for n in pair)
             assert config.read(state)["mtu_actual"][names[3]] == 1350
+            # The overview changes priority and the saved roles without
+            # restarting any Xray process or losing the original addresses.
+            initial = profiles.read_registry(root)["1"]
+            identities = config.read(state)["pids"]
+            for role, target in (("backup", "main"), ("main", "backup"),
+                                 ("extra1", "main"), ("extra1", "main"),
+                                 ("extra2", "backup"), ("extra2", "backup")):
+                current = profiles.read_registry(root)["1"]
+                action("assign", role=role, target=target, current=roles.revision(current))
+                new = profiles.read_registry(root)["1"]
+                assert chain.link_at(new, target) == chain.link_at(current, role)
+                names = chain.names("1", new)
+                wait_active(names[0])
+                status = config.read(state)
+                assert status["pids"] == identities and status["kill_switch"] is True, status
+                assert profiles.status()["1"]["active"] == "main"
+                assert all(chain.device("1", key, new) == name for key, name in zip(chain.ROLES, names))
+                assert all(chain.mtu_for(new, key) == status["mtu_actual"][name]
+                           for key, name in zip(chain.ROLES, names))
+            assert profiles.read_registry(root)["1"] == initial
+            print("Live primary, backup and extra role exchanges preserved all four Xray PIDs.", flush=True)
+            action("assign", role="extra2", target="main", current=chain.revision(initial))
+            promoted = profiles.read_registry(root)["1"]
+            names = chain.names("1", promoted)
+            wait_active(names[0])
+            promoted_name = names[0]
+            extend("remove", role="extra2")
+            wait_active(promoted_name)
+            assert config.read(state)["pids"] == {n: identities[n] for n in names}
+            extend("append", link=initial["main"], mtu=chain.mtu_for(initial, "main"))
+            wait_active(promoted_name)
+            restored = profiles.read_registry(root)["1"]
+            action("assign", role="extra2", target="main", current=chain.revision(restored))
+            names = chain.names("1", profiles.read_registry(root)["1"])
+            wait_active(pair[0])
+            assert all(config.read(state)["pids"][n] == identities[n] for n in names[1:])
+            print("Removing a demoted spare kept every remaining Xray process alive.", flush=True)
             # The worker must actually recreate only the tested Xray TUN and
             # restore the saved MTU once the web/CLI request is removed.
             before = config.read(state)["pids"]
@@ -329,6 +366,16 @@ def scenario():
             wait_active(pair[0])
             assert names == (pair[0],) and config.read(state)["pids"] == {pair[0]: before_single}
             assert not (Path("/sys/class/net") / pair[1]).exists()
+            # A different restart earlier in this fast-forwarded scenario can be less than a minute old.
+            with patch.object(profile_control.restart, "COOLDOWN", 0):
+                action("restart-pause", role="main")
+            wait_active(None, "restart")
+            paused = config.read(state)
+            assert paused["kill_switch"] is True and not wan.leased(paused)
+            assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")
+            wait_active(pair[0])
+            assert config.read(state)["pids"][pair[0]] != before_single
+            print("Guarded restart without a standby closed forwarding and replaced the single Xray: OK")
             (root / "fail-main").touch()
             wait_active(None, "unavailable")
             assert "blackhole default" in cmd("ip", "-4", "route", "show", "table", "179")

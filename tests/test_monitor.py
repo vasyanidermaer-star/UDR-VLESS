@@ -176,6 +176,9 @@ class QualityWindowTest(unittest.TestCase):
             tunnels[MAIN].measure.return_value = (40, [], 40)
             windows[BACKUP].retry_at = 200
             self.assertEqual(check(130, force=True)[2], {MAIN, BACKUP})
+            windows[BACKUP].retry_at = 200
+            self.assertEqual(check(135, shared_groups=[(MAIN, BACKUP)])[2], {MAIN})
+            self.assertEqual(check(140, shared_groups=[(BACKUP,)])[2], {MAIN, BACKUP})
 
     def test_partial_failures_require_evidence_and_an_improvement(self):
         policy = Failover()

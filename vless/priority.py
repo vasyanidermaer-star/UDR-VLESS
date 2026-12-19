@@ -37,6 +37,8 @@ def binding(entry):
     identity["enabled"] = entry.get("enabled", True)
     identity["preferred"] = entry.get("preferred", "auto")
     identity["extras"] = [s.get("link") for s in entry.get("standbys", [])]
+    if "shared" in entry:
+        identity["shared"] = entry["shared"]
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -160,12 +162,14 @@ def set_priority(profile, rail, role, seconds, *, until_failure=False, directory
         if role == "auto":
             _write(runtime, None)
             return
+        if profile == "primary":
+            profiles.require_available_role(directory, role)
         if profile != "primary" and not entry.get("enabled"):
             raise ValueError("Сначала включите профиль.")
         generation = path.stat().st_mtime_ns
         now = time.monotonic()
         state = config.read(runtime / "state.json", {})
-        names = chain.names(profile, entry)
+        names = chain.names(profile, entry, base=directory)
         if len(names) == 1:
             raise ValueError("Выбор приоритета доступен после добавления резерва.")
         if role not in chain.roles(names):

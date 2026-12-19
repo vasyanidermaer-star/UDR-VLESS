@@ -12,7 +12,7 @@ import time
 # install.sh also invokes this from a verified kit, before installing it.
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import config, core_release as release, selftest, storage, upgrade
+from vless import config, core_release as release, selftest, storage, update_log, upgrade
 
 SELECTED = "xray-selected.json"
 PREVIOUS = "xray-previous.json"
@@ -37,15 +37,7 @@ def _lock(path, exclusive=True):
 
 
 def _read(base, name):
-    path = base / name
-    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 8192)):
-        raise ValueError("Небезопасный файл состояния Xray.")
-    if not path.exists():
-        return None
-    data = config.read(path)
-    if not isinstance(data, dict):
-        raise ValueError("Повреждено состояние Xray.")
-    return data
+    return config.read_settings(base / name, limit=8192, default=None, error="Небезопасный файл состояния Xray.")
 
 
 def _set(base, name, data):
@@ -208,6 +200,7 @@ def _restore(base, runtime, journal, stage):
 
 
 def _install(base, runtime, stage, old, new):
+    update_log.step("check-config")
     upgrade.validate(base, stage)
     previous = _previous(base)
     if old["sha256"] == new["sha256"]:
@@ -215,33 +208,42 @@ def _install(base, runtime, stage, old, new):
             raise ValueError("Несовместимые данные о версии Xray.")
         if old != new:
             _set(base, SELECTED, new if new["managed"] else None)
+        update_log.step("unchanged")
         return {"changed": False, "current": new}
     active = [n for n in upgrade.SERVICES if upgrade.service_state(n) == "active"]
     expected = _baseline(active, base, runtime)
     critical = upgrade.signature(base, upgrade.CRITICAL)
     storage.backup(base, [(base / "xray", False)])
+    update_log.step("snapshot")
     _keep(base, stage, old)
     storage.require(base, storage.MIB, storage.BACKUP)
     journal = dict(old=old, new=new, previous=previous, active=active)
     _set(base, PENDING, journal)
     try:
+        update_log.step("stop")
         _stop(active)
         if upgrade.signature(base, upgrade.CRITICAL) != critical:
             raise RuntimeError("Настройки изменились при остановке служб.")
         if release.digest(stage / "xray") != new["sha256"]:
             raise ValueError("Подготовленный Xray изменился.")
+        update_log.step("replace")
         os.replace(stage / "xray", base / "xray")
         upgrade._sync_dir(base)
         _set(base, SELECTED, new if new["managed"] else None)
+        update_log.step("start")
         _start(active, base, runtime, expected)
+        update_log.step("verify-state")
         if upgrade.signature(base, upgrade.CRITICAL) != critical:
             raise RuntimeError("Настройки изменились при запуске служб.")
         _set(base, PREVIOUS, old)
         _set(base, PENDING, None)
     except BaseException as exc:
+        update_log.step("recover")
         try:
             _restore(base, runtime, journal, stage)
+            update_log.step("restored")
         except BaseException:
+            update_log.step("recovery-failed")
             raise RuntimeError("Автооткат не завершён. Выполните udr-vless xray recover.") from None
         raise RuntimeError("Новая версия не прошла проверку. Прежний Xray восстановлен.") from exc
     _trim(base, previous, old)
@@ -258,7 +260,7 @@ def run(action="status", *, version=None, archive=None, via="auto", base=config.
         raise ValueError("Для этой операции архив не нужен.")
     if archive is not None and not version and action != "pinned":
         raise ValueError("Для локального архива укажите --version.")
-    with _lock(base / "install.lock", action in MUTATIONS):
+    with _lock(base / "install.lock", action in MUTATIONS), update_log.operation(base, "xray", action):
         pending = _read(base, PENDING)
         if pending is not None and action not in ("status", "recover"):
             raise ValueError("Сначала выполните udr-vless xray recover.")
@@ -266,10 +268,14 @@ def run(action="status", *, version=None, archive=None, via="auto", base=config.
             if pending is None:
                 raise ValueError("Нет прерванного обновления Xray.")
             with _lock(base / ".config.lock"), tempfile.TemporaryDirectory(dir=base) as tmp:
-                return {"recovered": _restore(base, runtime, pending, Path(tmp))}
+                update_log.step("recover")
+                recovered = _restore(base, runtime, pending, Path(tmp))
+                update_log.step("restored", recovered)
+                return {"recovered": recovered}
         if action == "status" and pending is not None:
             return dict(pending=True, pinned=release.PIN)
         old = current(base)
+        update_log.step("current", old)
         if expected is not None and expected != old["sha256"]:
             raise ValueError("Версия Xray изменилась. Обновите страницу.")
         if action in ("version", "status"):
@@ -278,27 +284,33 @@ def run(action="status", *, version=None, archive=None, via="auto", base=config.
         with tempfile.TemporaryDirectory(dir=base, prefix=".xray-stage-") as tmp:
             stage = Path(tmp)
             if action == "latest":
+                update_log.step("metadata")
                 info = release.describe(stage, None, release.interfaces(via, base, runtime))
+                update_log.step("target", info)
                 return dict(current=old, latest=info, newer=release.number(info["version"]) > release.number(old["version"]))
             if action == "rollback":
                 new = _previous(base)
                 if new is None:
                     raise ValueError("Предыдущая версия Xray не сохранена.")
+                update_log.step("local-copy")
                 _copy(_path(base, new), stage / "xray", new)
                 if new["version"] != release.PIN:
                     new = dict(new, managed=True)
             else:
                 if action == "pinned":
                     version = release.PIN
+                update_log.step("local-copy" if archive is not None else "download-xray")
                 info = release.stage(stage, version, archive, via, base, runtime)
                 new = dict(info, managed=action != "pinned" and
                            (info["version"] != release.PIN or old["managed"] and old["sha256"] == info["sha256"]))
                 if action == "update" and release.number(new["version"]) < release.number(old["version"]):
                     raise ValueError("Понижение версии возможно только через rollback или pinned.")
+            update_log.step("target", new)
             if target is not None and new["version"] != target:
                 raise ValueError("Целевая версия Xray изменилась.")
             with _lock(base / ".config.lock"):
                 if action == "check":
+                    update_log.step("check-config")
                     upgrade.validate(base, stage)
                     return dict(validated=True, current=old, candidate=new)
                 return _install(base, runtime, stage, old, new)

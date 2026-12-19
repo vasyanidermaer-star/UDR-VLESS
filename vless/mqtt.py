@@ -14,24 +14,61 @@ FILE = "mqtt.json"
 STATUS = "mqtt-status.json"
 INVENTORY = "mqtt-components.json"
 KEYS = {"address", "port", "node", "tls", "hostname", "fingerprint", "username", "password",
-        "control", "reboot"}
+        "control", "reboot", "prefix", "interval"}
+LEGACY = KEYS - {"prefix", "interval"}
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8"))
 DEFAULTS = dict(address="", port=8883, node="udrvless", tls=True, hostname="", fingerprint="",
-                username="", password="", control=False, reboot=False)
+                username="", password="", control=False, reboot=False, prefix="homeassistant", interval=15)
+
+
+def _private(address):
+    private = any(address in net for net in PRIVATE)
+    if not private and (not address.is_global or address.is_multicast or address.is_reserved):
+        raise ValueError("Укажите индивидуальный адрес брокера MQTT.")
+    return private
+
+
+def resolve(cfg):
+    """Resolve names to a validated IPv4 before the TCP and certificate checks."""
+    try:
+        address = ipaddress.IPv4Address(cfg["address"])
+    except ValueError:
+        from . import routecheck
+        addresses = routecheck.resolve(cfg["address"])
+        if not addresses:
+            raise ValueError("Не удалось определить IPv4 брокера MQTT.")
+        if not cfg["tls"]:
+            # Recheck on each reconnect. A split DNS answer must not silently
+            # send even anonymous telemetry to a public or loopback address.
+            for value in addresses:
+                candidate = ipaddress.IPv4Address(value)
+                if candidate.is_loopback or not _private(candidate):
+                    raise ValueError("Без TLS допускается только анонимная телеметрия в локальной сети.")
+        address = ipaddress.IPv4Address(addresses[0])
+    if not _private(address) and not cfg["tls"]:
+        raise ValueError("Без TLS допускается только анонимная телеметрия в локальной сети.")
+    return str(address)
 
 
 def validate(cfg):
-    if (not isinstance(cfg, dict) or set(cfg) != KEYS
-            or any(type(cfg[k]) is not type(v) for k, v in DEFAULTS.items())):
+    if (not isinstance(cfg, dict) or set(cfg) not in (KEYS, LEGACY)
+            or any(type(cfg[k]) is not type(DEFAULTS[k]) for k in cfg)):
         raise ValueError("Проверьте поля настройки MQTT.")
     cfg = dict(cfg)
     try:
         address = ipaddress.IPv4Address(cfg["address"])
     except ValueError:
-        raise ValueError("Укажите IPv4 брокера MQTT.") from None
-    private = any(address in net for net in PRIVATE)
-    if not private and (not address.is_global or address.is_multicast):
-        raise ValueError("Укажите индивидуальный адрес брокера MQTT.")
+        if cfg["address"].replace(".", "").isdigit():
+            raise ValueError("Укажите IPv4 брокера MQTT.") from None
+        cfg["address"] = dnswire.hostname(cfg["address"])
+        private = None  # resolved and checked before every connection
+    else:
+        private = _private(address)
+    prefix = cfg.get("prefix",DEFAULTS["prefix"])
+    if len(prefix)>64 or not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*",prefix):
+        raise ValueError("Проверьте префикс Discovery. Допустимы буквы, цифры, дефис, подчёркивание и разделитель /.")
+    if not 10 <= cfg.get("interval",15) <= 600:
+        raise ValueError("Интервал публикации MQTT должен быть от 10 до 600 секунд.")
     config.integer(cfg["port"], 1, 65535, "Порт MQTT")
     if not re.fullmatch(r"[a-z][a-z0-9]{2,22}", cfg["node"]):
         raise ValueError("ID устройства MQTT должен начинаться с буквы, 3–23 знака a–z и 0–9.")
@@ -46,14 +83,14 @@ def validate(cfg):
             raise ValueError("Проверьте длину и формат учётных данных MQTT.")
     if bool(cfg["username"]) != bool(cfg["password"]):
         raise ValueError("Укажите имя и пароль MQTT вместе.")
-    if not cfg["tls"] and (not private or cfg["hostname"] or pin or cfg["username"] or cfg["control"]):
+    if not cfg["tls"] and (private is False or cfg["hostname"] or pin or cfg["username"] or cfg["control"]):
         raise ValueError("Без TLS допускается только анонимная телеметрия в локальной сети.")
     if (cfg["control"] and not cfg["username"]) or (cfg["reboot"] and not cfg["control"]):
         raise ValueError("Для управления MQTT нужны TLS и учётная запись. Для перезагрузки включите управление.")
     return cfg
 
 
-def settings(directory=config.BASE):
+def _stored(directory):
     path = directory / FILE
     # An administrator may disable MQTT while the listener checks settings.
     # Treat disappearance as an orderly shutdown so retained discovery is cleared.
@@ -64,14 +101,57 @@ def settings(directory=config.BASE):
     return validate(fields)
 
 
-def configure(fields, directory=config.BASE):
-    cfg = validate(fields) if fields is not None else None
+def settings(directory=config.BASE):
+    cfg = _stored(directory)
+    return dict(DEFAULTS, **cfg) if cfg else None
+
+
+def legacy_compatible(directory):
+    cfg = _stored(directory)
+    return cfg is None or set(cfg) == LEGACY and cfg["address"].replace(".", "").isdigit()
+
+
+def panel_settings(fields, directory):
+    """Only reuse the saved secret for precisely the same authenticated peer."""
+    if isinstance(fields, dict) and fields.get("username") and fields.get("password") == "":
+        candidate = validate(dict(fields, password="pending"))
+        previous = settings(directory)
+        if (not previous or not candidate["tls"] or not previous["password"]
+                or any(previous[k] != candidate[k]
+                       for k in ("address", "port", "tls", "hostname", "fingerprint", "username"))):
+            raise ValueError("Для другого брокера, пользователя или настроек TLS введите пароль MQTT заново.")
+        return dict(candidate, password=previous["password"])
+    return validate(fields)
+
+
+def configure(fields, directory=config.BASE, *, from_panel=False):
+    if isinstance(fields, dict) and fields.get("tls") is False:
+        resolve(validate(fields))
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if cfg is None:
+        if fields is None:
             (directory / FILE).unlink(missing_ok=True)
-        else:
-            config.save(directory / FILE, cfg)
+            return
+        cfg = panel_settings(fields, directory) if from_panel else validate(fields)
+        cfg = dict(DEFAULTS, **cfg)
+        if (cfg["address"].replace(".", "").isdigit()
+                and all(cfg[key] == DEFAULTS[key] for key in KEYS - LEGACY)):
+            # Keep the old format when this would have been a valid rc.72 broker.
+            cfg = {key: value for key, value in cfg.items() if key in LEGACY}
+        config.save(directory / FILE, cfg)
+
+
+def test(fields):
+    cfg = validate(fields)
+    try:
+        # A temporary ID, no last will, no subscription, no retained publications.
+        with mqttwire.connect(cfg, topics(cfg["node"])[0], probe=True) as sock:
+            sock.sendall(mqttwire.packet(0xE0))
+    except ssl.SSLError:
+        raise ValueError("Не удалось проверить TLS брокера.") from None
+    except (OSError,ValueError):
+        raise ValueError("Брокер MQTT не подтвердил подключение.") from None
+    return {"ok":True, "tls":cfg["tls"]}
 
 
 def _revision(directory):
@@ -89,7 +169,7 @@ def public(directory=config.BASE, runtime=config.RUN):
         status = config.read(runtime / STATUS, {}) if cfg else {}
     except (OSError, ValueError):
         status = {}
-    result = {k: v for k, v in (cfg or DEFAULTS).items() if k != "password"}
+    result = {k: v for k, v in dict(DEFAULTS,**(cfg or {})).items() if k != "password"}
     fresh = (isinstance(status, dict) and revision is not None and revision == status.get("revision")
              and status.get("node") == result["node"] and type(status.get("when")) is int
              and 0 <= time.time() - status["when"] <= 45)
@@ -98,8 +178,8 @@ def public(directory=config.BASE, runtime=config.RUN):
             "state": state if state in ("online", "tls", "unavailable") else "pending" if cfg else "disabled"}
 
 
-def topics(node):
-    return "udrvless/" + node, "homeassistant/device/" + node + "/config"
+def topics(node, prefix="homeassistant"):
+    return "udrvless/" + node, prefix + "/device/" + node + "/config"
 
 
 def encode(value):
@@ -185,14 +265,17 @@ def message(cfg, snapshot):
 
 def _binding(cfg):
     """Identify a discovery target independently of credentials and permissions."""
-    return hashlib.sha256(encode([cfg["address"], cfg["port"], cfg["node"]])).hexdigest()
+    key = [cfg["address"], cfg["port"], cfg["node"]]
+    if cfg.get("prefix","homeassistant") != "homeassistant":
+        key.append(cfg["prefix"])
+    return hashlib.sha256(encode(key)).hexdigest()
 
 
 class Discovery:
     """Retire removed entities across reconnects without republishing secrets."""
     def __init__(self, directory, cfg):
         self.path = directory / INVENTORY
-        self.topic = topics(cfg["node"])[1]
+        self.topic = topics(cfg["node"],cfg.get("prefix","homeassistant"))[1]
         self.binding = _binding(cfg)
         self.identifier = 1  # 1 was used by SUBSCRIBE
         try:
@@ -239,7 +322,7 @@ class Discovery:
 def handle(action, fields, directory, runtime):
     if action != "reboot":
         return integrations.operate("mqtt", action, fields, directory, runtime)
-    # This permission can only be granted in the SSH CLI.
+    # Recheck the separate reboot grant even for an authenticated command.
     if not (settings(directory) or {}).get("reboot"):
         raise ValueError("Перезагрузка через MQTT запрещена.")
     from . import reboot
@@ -248,7 +331,9 @@ def handle(action, fields, directory, runtime):
 
 def _status(directory, runtime, cfg, state):
     revision = _revision(directory)
-    if revision is not None and cfg and config.read(directory / FILE, {}) == cfg:
+    # IPv4 with default Discovery settings is deliberately saved in rc.72
+    # format. Compare the effective values, including the implicit defaults.
+    if revision is not None and cfg and settings(directory) == cfg:
         config.save(runtime / STATUS, dict(node=cfg["node"], revision=revision, state=state, when=int(time.time())))
 
 
@@ -274,7 +359,7 @@ def session(stop, directory, runtime, cfg):
                 mqttwire.publish(sock, topic + "/state", encode(values))
                 mqttwire.publish(sock, topic + "/availability", b"online", True)
                 _status(directory, runtime, cfg, "online")
-                next_update = now + 15
+                next_update = now + cfg.get("interval",15)
             if now >= ping:
                 if waiting:
                     raise TimeoutError("MQTT ping")
@@ -283,6 +368,8 @@ def session(stop, directory, runtime, cfg):
             incoming = mqttwire.poll(sock, 1)
             if incoming == "pong":
                 waiting = False
+                if cfg.get("interval",15)>20:
+                    _status(directory, runtime, cfg, "online")
             elif (cfg["control"] and incoming in commands and time.monotonic() >= next_command
                   and not stop.is_set() and settings(directory) == cfg):
                 next_command = time.monotonic() + 5

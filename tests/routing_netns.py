@@ -11,8 +11,6 @@ import tempfile
 import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from vless import accounting, active_clients, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
-from test_routing import query, answer
 
 PY=sys.executable
 SCRIPT=str(Path(__file__).resolve())
@@ -58,7 +56,7 @@ def failover_drill(root, apply, ask):
     """Send marked packets through a real transition, including the readiness/receipt protocol."""
     from concurrent.futures import ThreadPoolExecutor
     from unittest.mock import patch
-    from vless import monitor, switch_trial
+    from vless import config, monitor, pbr, switch_trial
 
     path = root / "config.json"
     cfg = config.read(path)
@@ -117,6 +115,9 @@ def failover_drill(root, apply, ask):
 
 
 def router(lan,extra,wireguard,base):
+    # Each packet probe starts a fresh client. Load the control plane only on the router.
+    from vless import accounting, active_clients, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
+    from test_routing import query, answer
     cfg=dict(rail="wgclt1",table=179,mark="0x200000/0x3ffe0000",wan="wan0",
              routing=dict(mode="geoip",countries="cn",direct_domains="direct.example",
                           tunnel_domains="tunnel.example",direct_subnets="4.2.2.2",
@@ -202,6 +203,12 @@ def router(lan,extra,wireguard,base):
             print(cmd("iptables","-t","filter","-S",capture=True),flush=True)
         assert got==expected,(ip,src,got,expected)
 
+    def learn(domain, ip, ttl=3600):
+        # A learned address must outlive the whole failover scenario even
+        # under software emulation. Exercise expiration separately below.
+        msg = query(domain)
+        mgr.learn(msg, answer(msg, ip, ttl=ttl))
+
     try:
         cache(["1.1.1.1/32","1.0.0.1/32"])
         state=apply("vlmain")
@@ -241,8 +248,8 @@ def router(lan,extra,wireguard,base):
         cmd("ipset", "destroy", dns.UISET)
         apply("vlmain")
         print("UniFi cloud and encrypted DNS follow the final local egress: OK", flush=True)
-        mgr.learn(query("direct.example"),answer(query("direct.example"),"8.8.4.4"))
-        mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"1.1.1.1"))
+        learn("direct.example", "8.8.4.4")
+        learn("tunnel.example", "1.1.1.1")
         ask("1.1.1.1","MAIN")
         # A replied UDP session identifies the tunnel via its NAT reply tuple.
         # This read is independent of the opt-in byte counters below.
@@ -291,7 +298,7 @@ def router(lan,extra,wireguard,base):
         print("Vision refuses UDP/443 on LAN only, direct WAN and explicit UDP/443 still reply.", flush=True)
         ask("9.9.9.9","WAN","10.77.0.11")
         ask("1.1.1.1","MAIN","10.77.0.11")
-        mgr.learn(query("tunnel.example"),answer(query("tunnel.example"),"9.9.9.9"))
+        learn("tunnel.example", "9.9.9.9")
         ask("9.9.9.9","MAIN","10.77.0.11")
         # A fresh country member with no explicit force rule remains direct.
         cache(["1.1.1.1/32","1.0.0.1/32","4.2.2.2/32","8.8.8.8/32"])
@@ -360,22 +367,33 @@ def router(lan,extra,wireguard,base):
         apply("vlbackup")
         ask("9.9.9.9","BACKUP")
         ask("8.8.8.8","WAN")
+        ask("9.9.9.9","BACKUP","10.77.0.11")
         apply(None)
         ask("9.9.9.9","BLOCK")
         ask("1.0.0.1","BLOCK")
         ask("4.2.2.2","WAN")
         ask("8.8.8.8","WAN")
+        cmd("ipset", "test", routing.TUNNEL, "9.9.9.9")
         ask("9.9.9.9","BLOCK","10.77.0.11")
         ask("9.9.9.9","BLOCK","10.88.0.2",extra)
         ask("9.9.9.9","BLOCK","10.89.0.2",wireguard)
         print("Failover and both-down fail-closed except explicit direct traffic: OK",flush=True)
+        # Only .10 is in UniFi PBR. After DNS expiry .11 returns to its
+        # default path, while .10 remains blocked with both tunnels down.
+        learn("tunnel.example", "9.9.9.9", ttl=1)
+        time.sleep(1.2)
+        ask("9.9.9.9","WAN","10.77.0.11")
+        ask("9.9.9.9","BLOCK","10.77.0.10")
+        print("Expired DNS override restores the configured per-client policy: OK", flush=True)
         pair = dict(cfg, main=link % "192.0.2.2", backup=link % "192.0.2.3")
         config.save(p / "config.json", pair)
         generation = (p / "config.json").stat().st_mtime_ns
         args = (pair, "primary", config.NAMES, p, generation)
         assert wan.activate(*args) is None
         consent = dict(profile="primary", current=wan.signature(pair), allowed=True, confirm_direct=True)
-        with patch("vless.pbr.detect", return_value=pbr._validate(cfg)), patch("vless.wan.LEASE", 9):
+        # Use the service's real kernel lifetime. Booting a fresh process for
+        # every client can exhaust a shorter lease on an emulated router.
+        with patch("vless.pbr.detect", return_value=pbr._validate(cfg)):
             wan.configure(consent, p)
             assert wan.activate(*args)
             mgr.reconcile(dict(cfg, _wan_lease=True), None, [])
@@ -397,8 +415,9 @@ def router(lan,extra,wireguard,base):
                     pass
                 else:
                     raise AssertionError("Emergency route was used by the router itself")
-            assert wan.activate(*args)
-            time.sleep(wan.LEASE + 1)
+            deadline = wan.activate(*args)
+            assert deadline and wan.verify(cfg)
+            time.sleep(max(0, deadline - time.monotonic()) + 1)
             assert not wan.verify(cfg)
             ask("9.9.9.9","BLOCK")
             ask("1.0.0.1","BLOCK")
@@ -513,7 +532,10 @@ def run():
         with tempfile.TemporaryDirectory() as tmp:
             # The router runs the entire scenario, including many fresh
             # Python processes and expected packet timeouts under emulation.
-            cmd("ip","netns","exec",r,PY,SCRIPT,"router",c,x,g,tmp,timeout=200)
+            # A software-emulated guest can be much slower than native Linux.
+            # Keep each packet, subprocess and handover deadline unchanged.
+            limit = int(os.environ.get("TEST_ROUTER_SCENARIO_TIMEOUT", "200"))
+            cmd("ip","netns","exec",r,PY,SCRIPT,"router",c,x,g,tmp,timeout=limit)
     finally:
         for proc in processes:
             proc.terminate()

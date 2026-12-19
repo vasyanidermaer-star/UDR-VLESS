@@ -80,6 +80,8 @@ def check_command(command, parser, installer_options):
         if mode in ("--uninstall", "--purge", "--restore", "--verify", "--update", "--rail-file"):
             require(mode in installer_options, "Unknown installer action")
             if mode != "--update":
+                if mode == "--purge" and words[1:2] == ["--include-archives"]:
+                    words = [mode, *words[2:]]
                 require(not words[1:] or (mode in ("--uninstall", "--purge") and words[1:] == ["--dry-run"])
                         or (mode == "--purge" and len(words) == 3 and words[1] == "--confirm"),
                         "Invalid maintenance arguments")

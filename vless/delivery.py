@@ -1,11 +1,10 @@
-"""HTTPS delivery bound to a verified VLESS device, with explicit WAN fallback."""
+"""HTTPS over VLESS or optional WAN. LAN delivery targets one adjacent recipient."""
 import json
 import os
 import re
 import subprocess
-from urllib.parse import urlsplit
 
-from . import chain, config, integrations, pbr, profiles, routeconfig, routelists
+from . import chain, config, integrations, notification_target, pbr, profiles, routeconfig, routelists
 
 TELEGRAM = "https://api.telegram.org/bot"
 PRIORITY = {"critical": "5", "warning": "4", "info": "3", "ok": "2"}
@@ -22,15 +21,24 @@ class Failure(Exception):
 
 def paths(allow_wan, base=config.BASE, runtime=config.RUN):
     snapshot = integrations.snapshot(base, runtime)
+    registry = profiles.read_registry(base)
     ordered, standby = [], []
     for slot, profile in snapshot["profiles"].items():
         if not profile["enabled"] or not profile["ready"]:
             continue
         for role, row in profile["channels"].items():
-            name = chain.device(slot, role)
+            entry = registry.get(slot, {})
+            if "shared" in entry:
+                names = chain.names(slot, entry, base=base)
+                index = chain.ROLES.index(role)
+                if index >= len(names):
+                    continue
+                name = names[index]
+            else:
+                name = chain.live_device(slot, role, base)
             if row["up"]:
                 (ordered if profile["active"] == role else standby).append(name)
-    result = ordered + standby
+    result = list(dict.fromkeys(ordered + standby))
     if allow_wan is True:
         wan = config.read(base / "config.json", {}).get("wan")
         if isinstance(wan, str) and pbr.IFNAME.fullmatch(wan) and wan not in result and wan != "lo":
@@ -45,35 +53,46 @@ def _quote(value):
         "\n", "\\n").replace("\t", "\\t") + '"'
 
 
-def post(url, body, headers, devices, timeout=12):
-    """Only public HTTPS. The complete URL, headers and body are fed on stdin."""
+def post(url, body, headers, devices, timeout=12, *, lan_ip=None, lan_http=False, lan_spki=None):
+    """The complete URL, headers and body are fed on stdin."""
     if body.startswith("@") or len(body) > 32768:
+        raise Failure("request")
+    if lan_http and set(headers) - {"Content-Type", "Idempotency-Key", "Priority", "Title", "Tags"}:
         raise Failure("request")
     options = ["data-binary = " + _quote(body)]
     for name, value in headers.items():
         if not re.fullmatch(r"[a-zA-Z0-9-]{1,48}", name) or not re.fullmatch(r"[ -~]{1,1024}", value):
             raise Failure("request")
         options.append("header = " + _quote(name + ": " + value))
-    return _submit(url, options, devices, timeout)
+    return _submit(url, options, devices, timeout, lan_ip=lan_ip, lan_http=lan_http, lan_spki=lan_spki)
 
 
-def _submit(url, options, devices, timeout, pass_fds=()):
+def _submit(url, options, devices, timeout, pass_fds=(), *, lan_ip=None, lan_http=False, lan_spki=None):
     if not devices:
         raise Failure("offline")
-    routeconfig.source_url(url)
-    host = urlsplit(url).hostname
-    try:
-        ip = routelists.resolve_public(host)
-    except ValueError:
-        raise Failure("dns") from None
-    if not ip or not routeconfig.public4(ip):
-        raise Failure("dns")
-    options = ["globoff", "url = " + _quote(url), "resolve = " + _quote(host + ":443:" + ip), *options]
+    host, port = notification_target.endpoint(url, lan_ip, lan_http=lan_http, lan_spki=lan_spki)
+    transport = ["--proto", "=http" if lan_http else "=https"]
+    if lan_spki:
+        # A local administrator may trust an exact SPKI instead of the system CA set.
+        # Pinning is independent of curl's CA and name checks. Never retry without the pin.
+        transport.extend(("--pinnedpubkey", "sha256//" + lan_spki, "--insecure"))
+    if lan_ip is not None:
+        if len(devices) != 1 or not devices[0].startswith("br"):
+            raise Failure("offline")
+        ip = lan_ip
+    else:
+        try:
+            ip = routelists.resolve_public(host)
+        except ValueError:
+            raise Failure("dns") from None
+        if not ip or not routeconfig.public4(ip):
+            raise Failure("dns")
+    options = ["globoff", "url = " + _quote(url), "resolve = " + _quote(f"{host}:{port}:{ip}"), *options]
     payload = ("\n".join(options) + "\n").encode("utf-8")
     for device in devices:
         if not isinstance(device, str) or not pbr.IFNAME.fullmatch(device):
             continue
-        args = ["curl", "-q", "-4", "--silent", "--proto", "=https", "--noproxy", "*",
+        args = ["curl", "-q", "-4", "--silent", *transport, "--noproxy", "*",
                 "--connect-timeout", "4", "--max-time", str(timeout), "--max-filesize", str(MAX_REPLY),
                 "--interface", "if!" + device, "--write-out", "\n%{http_code}", "--config", "-"]
         try:
@@ -130,7 +149,7 @@ def telegram_backup(cfg, archive, expected, device):
     chat = telegram(cfg, "getChat", {"chat_id": cfg["chat"]}, [device])
     if not _private(chat, cfg["chat"]):
         raise Failure("recipient")
-    filename = "udr-" + digest + ".cms"
+    filename = "udr-" + digest + (".udrbak" if archive.suffix == ".udrbak" else ".cms")
     with os.fdopen(os.memfd_create("udr-encrypted-backup", os.MFD_CLOEXEC), "wb") as stream:
         stream.write(data)
         stream.flush()
@@ -150,20 +169,52 @@ def telegram_backup(cfg, archive, expected, device):
         raise Failure("document")
 
 
+def telegram_report(cfg, chat, base, runtime, *, authorized):
+    """Only the fixed, redacted support projection, via a verified private chat and VLESS."""
+    from . import support
+    if not isinstance(chat, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", chat) or not authorized():
+        raise Failure("recipient")
+    devices = [d for d in paths(False,base,runtime) if chain.allowed(d)]
+    if not devices:
+        raise Failure("offline")
+    data = json.dumps(support.cached("support",base,runtime),ensure_ascii=False,indent=2).encode("utf-8")
+    if not data or len(data)>262144:
+        raise Failure("size")
+    if not _private(telegram(cfg,"getChat",{"chat_id":chat},devices), chat) or not authorized():
+        raise Failure("recipient")
+    filename = "udr-vless-support.json"
+    with os.fdopen(os.memfd_create("udr-support", os.MFD_CLOEXEC),"wb") as stream:
+        stream.write(data)
+        stream.flush()
+        fd = stream.fileno()
+        form = ["form-string = " + _quote("chat_id=" + chat),
+                "form-string = " + _quote("disable_content_type_detection=true"),
+                "form = " + _quote(f"document=@/proc/self/fd/{fd};type=application/json;filename={filename}")]
+        response = _submit(TELEGRAM + cfg["token"] + "/sendDocument",form,devices[:1],30,(fd,))
+    result = response.get("result") if isinstance(response,dict) and response.get("ok") is True else None
+    if not isinstance(result,dict) or not _private(result.get("chat"),chat):
+        raise Failure("recipient")
+    doc = result.get("document")
+    if not isinstance(doc,dict) or doc.get("file_name") != filename or doc.get("file_size") != len(data):
+        raise Failure("document")
+
+
 def send(kind, cfg, event, devices):
     message = "UDR-VLESS · " + event["level"].upper() + "\n" + event["text"]
+    local = {key: cfg[key] for key in ("lan_ip", "lan_http", "lan_spki") if key in cfg}
     if kind == "telegram":
         telegram(cfg, "sendMessage", {"chat_id": cfg["chat"], "text": message,
                                       "link_preview_options": {"is_disabled": True}}, devices)
     elif kind == "ntfy":
-        headers = {"Content-Type": "text/plain; charset=utf-8", "Priority": PRIORITY[event["level"]]}
+        headers = {"Content-Type": "text/plain; charset=utf-8", "Priority": PRIORITY[event["level"]],
+                   "Title": "UDR-VLESS - " + event["level"].upper(), "Tags": event["level"]}
         if cfg["token"]:
             headers["Authorization"] = "Bearer " + cfg["token"]
-        post(cfg["url"], message, headers, devices)
+        post(cfg["url"], message, headers, devices, **local)
     elif kind == "webhook":
         headers = {"Content-Type": "application/json", "Idempotency-Key": event["id"]}
         if cfg["header"]:
             headers[cfg["header"]] = cfg["value"]
-        post(cfg["url"], json.dumps(event), headers, devices)
+        post(cfg["url"], json.dumps(event), headers, devices, **local)
     else:
         raise Failure("request")

@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 
-from . import chain, config, profiles, wan
+from . import chain, config, guard_policy, profiles, wan
 
 TOKEN_FILE = "metrics.auth"
 HEALTH_FILE = "router-health.json"
@@ -22,6 +22,8 @@ _PROFILE = (
     ("kill_switch", "kill_switch", "IPv4 blackhole and marked IPv4 and IPv6 forwarding guards verified."),
     ("ipv6_active", "ipv6_active", "Selected VLESS channel forwards marked IPv6."),
     ("emergency_wan", "emergency_wan", "Profile has a temporary direct WAN route."),
+    ("native_ipv4", "native_ipv4", "Profile allows existing UniFi IPv4 forwarding on the bound WAN."),
+    ("native_ipv6", "native_ipv6", "Profile allows existing UniFi IPv6 forwarding on the bound WAN."),
 )
 _CHANNEL = (
     ("active", "channel_active", "Channel selected for routing."),
@@ -137,7 +139,9 @@ def _profile(enabled, state, names):
             "cpu_ratio": _number(row.get("cpu"), 100),
         }
     ipv6_active = bool(enabled and active in names and _row(state.get("ipv6")).get("active") == active)
+    native = guard_policy.live_mode(state) if enabled and active in names else None
     return {"enabled": enabled, "ready": bool(state), "ipv6_active": ipv6_active, "emergency_wan": bool(enabled and wan.leased(state)),
+            "native_ipv4": native in ("ipv4", "both"), "native_ipv6": native in ("ipv6", "both"),
             "kill_switch": wan.protection(state) if enabled else None,
             "active": next((role for role, row in channels.items() if row["active"]), None),
             "channels": channels}
@@ -174,7 +178,8 @@ def _health(runtime, rows):
             complete = False
         elif row["kill_switch"] is False:
             issues += 1
-            critical = True
+            if not (row.get("native_ipv4") or row.get("native_ipv6")):
+                critical = True
         failed = sum(not ch["up"] for ch in row["channels"].values())
         issues += failed
         if not row["active"]:

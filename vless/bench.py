@@ -20,6 +20,10 @@ def _download_command(name, ip, size, timeout, fields):
     # Pin the IPv4 address across all samples and require certificate verification.
     if not chain.allowed(name):
         raise ValueError("Неизвестный туннель.")
+    return _bound_download(name, ip, size, timeout, fields)
+
+
+def _bound_download(name, ip, size, timeout, fields):
     return ["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
            "--resolve", "%s:443:%s" % (HOST, ip), "--http1.1", "--silent",
            "--max-time", str(timeout), "--connect-timeout", str(min(10, timeout)), "--max-filesize", str(size),
@@ -68,9 +72,14 @@ def run(role, streams=4, mib=16, profile=None):
     if role not in chain.ROLES or streams not in STREAMS or mib not in SIZES:
         raise ValueError("Проверьте канал, число соединений и объём теста.")
     if profile is not None:
-        if not profiles.read_registry().get(profile, {}).get("enabled"):
+        from . import shared
+        if ref := shared.probe_ref(profile, role):
+            result = run(ref.owner_role, streams, mib)
+            ref.check()
+            return result
+        if not profiles.read_registry(config.BASE).get(profile, {}).get("enabled"):
             raise ValueError("Профиль VLESS не включён.")
-    name = chain.device("primary" if profile is None else profile, role)
+    name = chain.live_device("primary" if profile is None else profile, role)
     identity, _ = snapshot(name)
     ip = config.resolve(HOST)
     print("%s → %s. Два замера по %d МиБ, всего %d МиБ без учёта заголовков." %

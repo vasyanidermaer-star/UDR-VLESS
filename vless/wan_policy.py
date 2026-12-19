@@ -12,10 +12,20 @@ AGE = 7 * 86400
 PEER_MAX_AGE = 180
 MAX_PORTS = 15
 BASE = {"closed": [], "ports": [], "countries": [], "allow": [], "skip": [25, 80], "rate": 0, "hours": 1}
+DEFAULTS = {**{k: v for k, v in BASE.items() if k != "hours"},
+            "closed_hours": 24, "rate_hours": 1, "geo_tunnels": False}
 
 
-def validate(policy):
-    if not isinstance(policy, dict) or set(policy) != set(BASE):
+def modern(data):
+    if "hours" not in data:
+        return dict(data)
+    result = dict(data)
+    hours = result.pop("hours")
+    return dict(result, closed_hours=hours, rate_hours=hours, geo_tunnels=False)
+
+
+def validate(policy, *, effective=False):
+    if not isinstance(policy, dict) or set(policy) not in (set(BASE), set(DEFAULTS)):
         raise ValueError("Неверные поля защиты WAN.")
     result = {}
     for key in ("closed", "ports", "skip"):
@@ -27,7 +37,8 @@ def validate(policy):
     if set(result["closed"]) & set(result["ports"]):
         raise ValueError("Порт не может быть закрытым и доступным по стране одновременно.")
     countries = policy["countries"]
-    if (type(countries) is not list or len(countries) > 8 or
+    limit = 16 if effective and policy.get("geo_tunnels") is True else 8
+    if (type(countries) is not list or len(countries) > limit or
             any(not isinstance(x, str) or x not in routeconfig.COUNTRIES for x in countries)):
         raise ValueError("Укажите до восьми двухбуквенных кодов стран.")
     result["countries"] = sorted(set(countries))
@@ -47,14 +58,24 @@ def validate(policy):
             raise ValueError("Укажите доверенный IPv4 или сеть с маской от /8 до /32.") from None
         networks.append(str(network))
     result["allow"] = sorted(set(networks))
-    rate, hours = policy["rate"], policy["hours"]
+    rate = policy["rate"]
     if type(rate) is not int or rate != 0 and not 2 <= rate <= 20:
         raise ValueError("Порог новых подключений за минуту должен быть от 2 до 20 или 0.")
-    if type(hours) is not int or not 1 <= hours <= 24:
-        raise ValueError("Срок блокировки должен быть от 1 до 24 часов.")
+    if "hours" in policy:
+        if type(policy["hours"]) is not int or not 1 <= policy["hours"] <= 24:
+            raise ValueError("Срок блокировки должен быть от 1 до 24 часов.")
+        result["hours"] = policy["hours"]
+    else:
+        for field, limit in (("closed_hours", 720), ("rate_hours", 168)):
+            if type(policy[field]) is not int or not 1 <= policy[field] <= limit:
+                raise ValueError("Срок для закрытых портов от 1 до 720 ч, для частых подключений от 1 до 168 ч.")
+            result[field] = policy[field]
+        if type(policy["geo_tunnels"]) is not bool or policy["geo_tunnels"] and not result["countries"]:
+            raise ValueError("Сначала укажите разрешённые страны и порты GeoIP.")
+        result["geo_tunnels"] = policy["geo_tunnels"]
     if not (result["closed"] or result["ports"] or rate):
         raise ValueError("Укажите закрытые порты, ограничение по странам или частоте.")
-    return dict(result, rate=rate, hours=hours)
+    return dict(result, rate=rate)
 
 
 def parse(args):
@@ -66,18 +87,32 @@ def parse(args):
             raise ValueError("Перечислите номера портов через запятую.")
         return list(map(int, parts(value)))
 
-    return validate(dict(allow=parts(args.allow), skip=ports(args.skip_ports), countries=parts(args.countries.lower()),
-                         closed=ports(args.closed_ports), ports=ports(args.geo_ports), rate=args.rate, hours=args.hours))
+    data = dict(allow=parts(args.allow), skip=ports(args.skip_ports), countries=parts(args.countries.lower()),
+                closed=ports(args.closed_ports), ports=ports(args.geo_ports), rate=args.rate)
+    if args.hours is not None:
+        if args.closed_hours is not None or args.rate_hours is not None or args.geo_tunnels:
+            raise ValueError("Используйте либо --hours, либо отдельные сроки.")
+        return validate(dict(data, hours=args.hours))
+    return validate(dict(data, closed_hours=24 if args.closed_hours is None else args.closed_hours,
+                         rate_hours=1 if args.rate_hours is None else args.rate_hours, geo_tunnels=args.geo_tunnels))
 
 
 def settings(base):
     item = config.read(base / FILE, {})
     if not item and not (base / FILE).exists():
         return None
-    if (not isinstance(item, dict) or set(item) != {"owner", "policy"} or not isinstance(item["owner"], str)
+    if (not isinstance(item, dict) or set(item) not in ({"owner", "policy"}, {"owner", "policy", "derived"})
+            or not isinstance(item["owner"], str)
             or not re.fullmatch(r"[a-f0-9]{12}", item["owner"])):
         raise ValueError("Проверьте файл настроек защиты WAN.")
     policy = validate(item["policy"]) if item["policy"] is not None else None
+    if (policy or {}).get("geo_tunnels"):
+        from . import wan_geo
+        derived = wan_geo.validate(item.get("derived"))
+        wan_geo.merge(policy, derived)
+        return dict(owner=item["owner"], policy=policy, derived=derived)
+    if "derived" in item:
+        raise ValueError("Проверьте файл настроек защиты WAN.")
     return dict(owner=item["owner"], policy=policy)
 
 
@@ -276,7 +311,10 @@ def preview(base, policy):
     policy = validate(policy)
     wan = interface(base)
     safe = closed(policy, wan)
+    settings = modern(policy)
     return {"wan": wan, "closed": safe, "skipped": sorted(set(policy["closed"]) - set(safe)),
-            "countries": policy["countries"], "geo_ports": policy["ports"], "hours": policy["hours"],
+            "countries": policy["countries"], "geo_ports": policy["ports"],
+            "closed_hours": settings["closed_hours"], "rate_hours": settings["rate_hours"],
+            **({"hours":policy["hours"]} if "hours" in policy else {}),
             "rate": policy["rate"], "skip_ports": policy["skip"], "allow_count": len(policy["allow"]),
             "recent_peers": len(peers(int(time.time()))), "read_only": True}

@@ -40,7 +40,28 @@ def cidrs(value, limit=128):
     return list(dict.fromkeys(out))
 
 
+# Only these server interfaces may receive a synthetic on-link return
+# route. Routed tunnels (including VPNs with a gateway) use their native
+# routes. Never turn a WAN, an outgoing UniFi client or a VLESS TUN into
+# a selectable source just because it has an address.
 VPN_SERVER = re.compile(r"(?:wgsrv|wgserver|tlprt)[0-9]+")
+VPN_PREFIXES = {
+    "wireguard": ("wgsrv", "wgserver"),
+    "teleport": ("tlprt",),
+    "site": ("wgsts", "wgs2s", "wgsite", "wgsm", "wgmesh", "s2s"),
+    "ipsec": ("vti", "ipsec", "xfrm"),
+    "openvpn": ("vtun", "ovpnsrv", "ovpns", "ovpns2s", "openvpn"),
+    "tunnel": ("wg", "tun", "ppp", "tailscale"),
+}
+
+
+def vpn_kind(iface):
+    if not isinstance(iface, str) or not 1 <= len(iface) <= 15:
+        return None
+    match = re.fullmatch(r"([a-z][a-z0-9]*?)[0-9]+", iface)
+    if match:
+        return next((kind for kind, names in VPN_PREFIXES.items() if match[1] in names), None)
+    return None
 
 
 def vpn_sources(value):
@@ -48,8 +69,8 @@ def vpn_sources(value):
     result = {}
     for entry in words(value, 32):
         raw, separator, iface = entry.partition("@")
-        if not raw or (separator and (len(iface) > 15 or not VPN_SERVER.fullmatch(iface))):
-            raise ValueError("Укажите IPv4/CIDR или IPv4/CIDR с интерфейсом VPN-сервера после @.")
+        if not raw or (separator and not vpn_kind(iface)):
+            raise ValueError("Укажите IPv4/CIDR или IPv4/CIDR с входящим VPN-интерфейсом после @.")
         cidr = ipaddress.IPv4Network(cidrs(raw, 1)[0])
         if cidr in result and result[cidr] != iface:
             raise ValueError("Для каждой VPN-подсети укажите только один интерфейс.")
@@ -57,6 +78,26 @@ def vpn_sources(value):
             raise ValueError("Пересекающиеся VPN-подсети должны иметь одинаковую привязку к интерфейсу.")
         result[cidr] = iface
     return {str(net): dev for net, dev in result.items()}
+
+
+def vpn_targets(d):
+    """Network to explicit assignment. Each source is independent of the destination lists."""
+    return {row["value"].split("@")[0]: row for row in d.get("assignments", ()) if row["kind"] == "vpn"}
+
+
+def configured_vpns(d):
+    """Combine legacy policy sources with per-network exits, preserving known ingress pins."""
+    known = vpn_sources(d.get("extra_subnets", ""))
+    for net, row in vpn_targets(d).items():
+        pin = row["value"].partition("@")[2]
+        if pin and known.get(net) and pin != known[net]:
+            raise ValueError("Для каждой VPN-подсети укажите только один интерфейс.")
+        known[net] = pin or known.get(net, "")
+    if len(known) > 32:
+        raise ValueError("Можно добавить до 32 подсетей.")
+    # Recheck overlaps across both types of settings. A more specific exit
+    # (for example one client /32) is allowed on the same incoming link.
+    return vpn_sources(" ".join(n + ("@" + dev if dev else "") for n, dev in known.items()))
 
 
 def public4(ip):
@@ -101,12 +142,91 @@ def device_map(value):
     return result
 
 
+EXIT = re.compile(r"(channel|role|vless):(primary|[1-8]):(wgclt[0-9]{1,10})(?::([a-f0-9]{32}|main|backup|extra[1-6]))?")
+KINDS = ("domain", "list", "country", "vpn")
+
+
+def assignments(rows):
+    """Explicit destination and incoming VPN rules independent of the GeoIP mode."""
+    if not isinstance(rows, list) or len(rows) > 360:
+        raise ValueError("Проверьте размер списка назначений.")
+    found, result = set(), []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"kind", "value", "target"}:
+            raise ValueError("Проверьте назначение маршрута.")
+        kind, src, dest = row["kind"], row["value"], row["target"]
+        if kind not in KINDS or not isinstance(src, str) or not isinstance(dest, str):
+            raise ValueError("Проверьте вид назначения и выход.")
+        if dest != "wan":
+            match = EXIT.fullmatch(dest)
+            if (not match or (match[1] == "channel") != (match[4] is None)
+                    or (match[1] == "vless") != (len(match[4] or "") == 32)):
+                raise ValueError("Выберите канал, сервер VLESS или WAN.")
+        src = src.strip()
+        if kind == "domain":
+            src = dnswire.hostname(src.lstrip(".").rstrip("."))
+            if src.replace(".", "").isdigit():
+                raise ValueError("Введите домены без протокола и пути.")
+        elif kind == "country":
+            src = src.lower()
+            if src not in COUNTRIES:
+                raise ValueError("Выберите страну из списка.")
+        elif kind == "vpn":
+            if not src or len(src) > 35 or re.search(r"[\s,]", src):
+                raise ValueError("Укажите одну VPN-подсеть для каждого назначения.")
+            [(network, iface)] = vpn_sources(src).items()
+            src = network + ("@" + iface if iface else "")
+        else:
+            src = source_url(src)
+        identity = (kind, src.split("@")[0] if kind == "vpn" else src)
+        if identity in found:
+            raise ValueError("Для каждого назначения выберите один выход.")
+        found.add(identity)
+        result.append(dict(kind=kind, value=src, target=dest))
+    for k, limit in (("domain", 256), ("country", 64), ("list", 8)):
+        if sum(r["kind"] == k for r in result) > limit:
+            raise ValueError("Доступно до 256 доменов, 64 стран и 8 списков.")
+    if sum(r["kind"] == "vpn" for r in result) > 32:
+        raise ValueError("Можно добавить до 32 подсетей.")
+    if sum(len(r["value"]) for r in result) > 32768:
+        raise ValueError("Сократите список назначений.")
+    return sorted(result, key=lambda r: (KINDS.index(r["kind"]), r["target"] == "wan", r["value"]))
+
+
+def validate_exits(d, previous, base):
+    """Recheck new bindings under the configuration lock. Old broken pins stay closed."""
+    from . import chain
+    rows = d.get("assignments", [])
+    old = (previous or {}).get("assignments", [])
+    updates = [row for row in rows if row["target"] != "wan" and row not in old]
+    if not updates:
+        return
+    available = chain.catalog(base)
+    for row in updates:
+        kind, slot, rail, node = EXIT.fullmatch(row["target"]).groups()
+        entry = available.get(slot)
+        channels = {role: row["id"] for role, row in (entry or {}).get("channels", {}).items()
+                    if not row.get("reserved")}
+        if (not entry or entry["rail"] != rail or kind != "channel" and entry["shared"]
+                or kind == "vless" and node not in channels.values() or kind == "role" and node not in channels):
+            raise ValueError("Выбранный канал или VLESS изменился. Обновите список выходов.")
+
+
+def domain_exit(name, d):
+    matches = (r for r in d.get("assignments", []) if r["kind"] == "domain"
+               and (name == r["value"] or name.endswith("." + r["value"])))
+    return max(matches, default=None, key=lambda r: len(r["value"]))
+
+
 def normalize(value=None):
     if value is None:
         value = {}
-    if not isinstance(value, dict) or set(value) - set(DEFAULT):
+    if not isinstance(value, dict) or set(value) - set(DEFAULT) - {"assignments"}:
         raise ValueError("Маршрутизация: неизвестные параметры.")
     d = dict(DEFAULT, **value)
+    rows = assignments(d.pop("assignments", []))
+    if rows:
+        d["assignments"] = rows
     if d["mode"] not in ("all", "blocked", "geoip", "only_countries"):
         raise ValueError("Маршрутизация: неверный режим.")
     if d["extra_mode"] not in ("all", "policy") or d["list_path"] not in ("auto", "tunnel", "direct"):
@@ -132,6 +252,8 @@ def normalize(value=None):
         d[key] = "\n".join(cidrs(d[key]))
     d["extra_subnets"] = "\n".join(cidr + ("@" + iface if iface else "")
                                      for cidr, iface in vpn_sources(d["extra_subnets"]).items())
+    if rows:
+        configured_vpns(d)
     d["devices"] = "\n".join("%s %s" % pair for pair in sorted(device_map(d["devices"]).items()))
     return d
 
@@ -141,7 +263,7 @@ def enabled(d):
 
 
 def lan_enabled(d):
-    return d["mode"] != "all" or any(d[x] for x in ("direct_domains", "tunnel_domains",
+    return bool(d.get("assignments")) or d["mode"] != "all" or any(d[x] for x in ("direct_domains", "tunnel_domains",
         "direct_subnets", "tunnel_subnets", "devices", "extra_subnets"))
 
 

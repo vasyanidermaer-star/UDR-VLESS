@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from vless import backup, backup_check, backup_schedule as schedule, config, events
+from vless import backup, backup_check, backup_password, backup_schedule as schedule, config, events
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CMS required")
@@ -36,6 +36,97 @@ class ScheduledBackup(unittest.TestCase):
                         "-subj", "/CN=udr-schedule-test", "-keyout", str(key), "-out", str(cert)],
                        capture_output=True, check=True)
         return cert, key
+
+    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    def test_portable_scheduled_password_without_saved_passphrase_or_original_router(self):
+        from vless import archives, backup_panel, app_restore
+        password = "only the owner knows this пароль"
+        def action(name, **kwargs):
+            return backup_panel.apply(dict(action=name, **kwargs), self.base, self.runtime)
+        params = dict(hours=24, keep=2, confirm=True, expected="off", passphrase=password)
+        view = action("set-password", **params)
+        rev = view["revision"]
+        self.assertEqual(view["format"], "udrbak")
+        self.assertNotIn(password, repr(view))
+        self.assertNotIn("keybox", repr(view))
+        path = self.base / schedule.SCHEDULE
+        plan = schedule.settings(self.base)
+        self.assertNotIn(password.encode(), path.read_bytes())
+        self.assertEqual(set(plan), {"fingerprint", "hours", "keep", "keybox"})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, "udrbak"):
+            app_restore.compatible(self.base, "1.6.0-rc.73")
+        # There is no password derivation, persistent plaintext or private
+        # recipient key read when an unattended timer runs.
+        with patch.object(backup_password, "_key", side_effect=AssertionError):
+            first = schedule.run_now(force=False, **self.options)
+            self.assertIsNone(schedule.run_now(force=False, **self.options))
+            second = schedule.run_now(**self.options)
+        self.assertNotEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual(second.suffix, ".udrbak")
+        self.assertEqual(schedule.verify(**self.options)["sha256"], backup_check.expected(second))
+        listing = action("catalog", expected=rev, page=0)
+        self.assertEqual(listing["total"], 2)
+        row = next(r for r in listing["items"] if r["name"] == second.name)
+        self.assertTrue(row["password_format"])
+        self.assertFalse(row["manual"])
+        self.assertNotIn(plan["keybox"], repr(listing))
+        data = action("download", expected=rev, id=row["id"], confirm=True)
+        self.assertEqual(backup.download_type(data), "application/octet-stream")
+        checked = action("inspect-password", expected=rev, id=row["id"], passphrase=password, confirm=True)
+        self.assertEqual(checked["inspected"]["files"], 2)
+        new = action("retime", expected=rev, hours=12, keep=1, confirm=True)
+        self.assertNotEqual(rev, new["revision"])
+        self.assertEqual(new["recipient_sha256"], plan["fingerprint"])
+        with self.assertRaises(ValueError):
+            schedule.retime(1, 1, expected=rev, **self.options)
+        third = schedule.run_now(**self.options)
+        self.assertFalse(first.exists() or second.exists())
+        self.assertTrue(third.is_file())
+        schedule.disable(**self.options)
+        self.assertFalse(path.exists())
+        standalone = self.root / "elsewhere.udrbak"
+        standalone.write_bytes(data)
+        other = self.root / "fresh"
+        other.mkdir()
+        destination = self.root / "restore-here"
+        with self.assertRaises(ValueError):
+            backup.unpack(standalone, destination, None, None, "not the same password", other)
+        self.assertFalse(destination.exists())
+        backup.unpack(standalone, destination, None, None, password, other)
+        self.assertEqual(config.read(destination / "config.json"), config.read(self.base / "config.json"))
+        self.assertEqual(schedule.settings(destination), plan)
+        self.assertEqual(archives.inspect(standalone, None, None, password, other)["files"], 2)
+
+    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    def test_scheduled_key_rotation_corruption_and_failed_readback_preserve_good_files(self):
+        password = "my strong passphrase"
+        schedule.configure_password(password, 1, 1, **self.options)
+        first = schedule.run_now(**self.options)
+        plan = schedule.settings(self.base)
+        with patch.object(backup_password, "check_scheduled", return_value=b"incomplete"):
+            with self.assertRaises(ValueError):
+                schedule.run_now(**self.options)
+        self.assertEqual([path for _, path in schedule._archives(first.parent, plan["fingerprint"])], [first])
+        for change in (dict(keybox=None), dict(keybox="!" * len(plan["keybox"])), dict(fingerprint="0"*64),
+                       dict(keybox=plan["keybox"][:-1]), dict(recipient="oops"), dict(password=password)):
+            config.save(self.base / schedule.SCHEDULE, dict(plan, **change))
+            with self.assertRaises(ValueError):
+                schedule.settings(self.base)
+        config.save(self.base / schedule.SCHEDULE, plan)
+        schedule.configure_password("a different password", 1, 1, **self.options)
+        second = schedule.run_now(**self.options)
+        self.assertTrue(first.exists())
+        self.assertNotEqual(schedule.settings(self.base)["fingerprint"], plan["fingerprint"])
+        with self.assertRaises(ValueError):
+            backup.inspect(second, None, None, password, self.base)
+        self.assertEqual(backup.inspect(first, None, None, password, self.base)["files"], 2)
+        for i in (0, len(backup_password.AUTO) + 1, backup_password.BOX - 1,
+                  backup_password.BOX + 1, backup_password.AUTO_HEADER - 1, -1):
+            data = bytearray(first.read_bytes())
+            data[i] ^= 1
+            with self.assertRaises(ValueError):
+                backup_password.unseal(bytes(data), password)
 
     def test_schedule_due_retention_and_unpackable_archive(self):
         combined = self.root / "combined.pem"
@@ -75,6 +166,37 @@ class ScheduledBackup(unittest.TestCase):
         self.assertTrue(fake.is_symlink())
         self.assertEqual(unowned.read_bytes(), b"untouched")
         self.assertFalse(next_backup.exists())
+
+    def test_rotation_only_deletes_verified_archives_of_the_selected_format(self):
+        from vless import archives, backup_targets
+        schedule.configure(self.cert, 24, 1, **self.options)
+        first = schedule.run_now(**self.options)
+        original = first.read_bytes()
+        self.assertEqual(set(archives.managed_members(first)), {first, backup_check.receipt(first)})
+        # A foreign file under the same prefix cannot postpone the next scheduled copy.
+        wrong = first.with_suffix(".udrbak")
+        wrong.write_bytes(original)
+        wrong.chmod(0o600)
+        self.assertEqual(schedule.status(**self.options)["copies"], 1)
+        fake = first.with_name(first.name[:-16] + "feed00123456.cms")
+        fake.write_bytes(b"not an archive")
+        fake.chmod(0o600)
+        backup_check.record(fake, hashlib.sha256(fake.read_bytes()).hexdigest())
+        duplicate = first.with_name(first.name[:-16] + "112233445566.cms")
+        os.link(first, duplicate)
+        second = schedule.run_now(**self.options)
+        self.assertTrue(first.exists() and duplicate.exists() and second.exists())
+        duplicate.unlink()
+        marker = backup_targets.marker(first)
+        config.save(marker, {"unrelated": "keep"})
+        schedule.run_now(**self.options)
+        self.assertEqual(marker.read_bytes().strip().count(b"keep"), 1)
+        self.assertTrue(first.exists() and wrong.exists() and fake.exists())
+        self.assertFalse(second.exists())
+        marker.unlink()
+        schedule.run_now(**self.options)
+        self.assertFalse(first.exists())
+        self.assertTrue(wrong.exists() and fake.exists())
 
     def test_failed_creation_leaves_old_copies_and_records_error(self):
         schedule.configure(self.cert, 24, 1, **self.options)

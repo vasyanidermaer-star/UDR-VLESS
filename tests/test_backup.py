@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from vless import backup, config, upgrade
+from vless import backup, backup_password, config, upgrade
 
 ROUTE = {"rail": "wgclt1", "table": 178, "mark": "0x21640000/0x3ffe0000", "wan": "eth3"}
 UUID = "12345678-1234-1234-1234-123456789abc"
@@ -72,6 +73,77 @@ class BackupTest(unittest.TestCase):
         self.archive.write_bytes(weak)
         with self.assertRaises(ValueError):
             backup.inspect(self.archive, self.cert, self.key, "unit-test-only", self.base)
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional password backup library")
+    def test_manual_password_only_is_authenticated_and_not_a_scheduled_cms(self):
+        destination = self.root / "manual.udrbak"
+        phrase = "Фраза для копии № 1"
+        with self.assertRaises(ValueError):
+            backup.export(destination, self.cert, self.base, password=phrase)
+        with self.assertRaises(ValueError):
+            backup.export(destination, None, self.base, password=phrase, verify=True)
+        for invalid in ("short", " " * 22, "x" * 257, "x" * 22 + "\n"):
+            with self.assertRaises(ValueError):
+                backup.export(destination, None, self.base, password=invalid)
+            self.assertFalse(destination.exists())
+        backup.export(destination, None, self.base, password=phrase)
+        sealed = destination.read_bytes()
+        self.assertTrue(sealed.startswith(backup_password.MAGIC))
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(phrase.encode(), sealed)
+        self.assertNotIn(b"synthetic-test-secret", sealed)
+        self.assertNotIn(phrase.encode(), b"".join(p.read_bytes() for p in self.base.rglob("*")
+                                                   if p.is_file() and not p.is_symlink()))
+        with self.assertRaises(ValueError):
+            backup.inspect(destination, self.cert, self.key, phrase, self.base)
+        with self.assertRaisesRegex(ValueError, "повреждён"):
+            backup.inspect(destination, None, None, "incorrect demo password", self.base)
+        work = self.root / "restored"
+        backup.unpack(destination, work, None, None, phrase, self.base)
+        self.assertEqual(upgrade.signature(work), upgrade.signature(self.base))
+        with patch.object(backup, "_restore_state", return_value="verified") as restore:
+            self.assertEqual(backup.restore(destination, None, None, phrase, self.base), "verified")
+            for position in (0, len(backup_password.MAGIC), len(sealed) - 1):
+                bad = bytearray(sealed)
+                bad[position] ^= 1
+                destination.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "повреждён"):
+                    backup.restore(destination, None, None, phrase, self.base)
+            restore.assert_called_once()
+
+    def test_password_cli_never_takes_a_secret_in_argv_and_requires_confirmation(self):
+        import ctl
+        parser = ctl.argument_parser()
+        args = parser.parse_args(["backup", "export", str(self.archive), "--password"])
+        self.assertTrue(args.archive_password)
+        with patch.object(backup_password, "_crypto", side_effect=ValueError("not installed")), \
+                patch.object(ctl, "secret") as secret, self.assertRaisesRegex(ValueError, "not installed"):
+            ctl.dispatch(args)
+        secret.assert_not_called()
+        with patch.object(backup_password, "_crypto"), patch.object(ctl, "secret", side_effect=["one", "two"]), \
+                self.assertRaisesRegex(ValueError, "не совпадают"):
+            ctl.dispatch(args)
+        self.assertFalse(self.archive.exists())
+        with self.assertRaisesRegex(ValueError, "ключ"):
+            ctl.dispatch(parser.parse_args(["backup", "inspect", "file.udrbak", "--key", "secret", "--password"]))
+        with self.assertRaisesRegex(ValueError, "ключ"):
+            ctl.dispatch(parser.parse_args(["backup", "inspect", "file.cms", "--recipient", "public.crt"]))
+        for invalid in (["--password", "cleartext"], ["--password=cleartext"], ["--recipient", "file.crt", "--password"]):
+            with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                parser.parse_args(["backup", "schedule", "set", *invalid])
+        request = parser.parse_args(["backup", "schedule", "set", "--password", "--hours", "18"])
+        with patch.object(backup_password, "_crypto"), patch.object(ctl.backup_schedule, "configure_password") as save:
+            with patch.object(ctl, "secret", side_effect=["one", "two"]), self.assertRaisesRegex(ValueError, "не совпадают"):
+                ctl.dispatch(request)
+            save.assert_not_called()
+            with patch.object(ctl, "secret", return_value="strong test password") as read:
+                ctl.dispatch(request)
+            self.assertEqual(read.call_count, 2)
+            save.assert_called_once_with("strong test password", 18, 7)
+        remote = parser.parse_args(["backup", "remote", "restore", "file.udrbak", "--password"])
+        self.assertTrue(remote.archive_password)
+        self.assertIsNone(remote.recipient)
+        self.assertIsNone(remote.key)
 
     def test_archive_rejects_outside_and_special_entries(self):
         for name, kind in (("../outside", tarfile.REGTYPE), ("ssh/key", tarfile.SYMTYPE),

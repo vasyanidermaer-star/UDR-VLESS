@@ -11,13 +11,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import chain, bench, config, dnswire, monitor, profiles, selftest
+from . import chain, bench, config, dnswire, monitor, profiles, restart, selftest, shared
 
 CANDIDATES = (1280, 1380, 1400, 1420, 1500)
 
 
 def name_for(role, profile="primary"):
-    return chain.device(profile, role)
+    return chain.live_device(profile, role)
 
 
 def locations(profile):
@@ -30,12 +30,12 @@ def locations(profile):
 
 def channel(role, profile="primary"):
     """Match the current named TUN, saved MTU and settings without exporting a link."""
-    name = name_for(role, profile)
     path, runtime = locations(profile)
     generation = path.stat().st_mtime_ns
     cfg = config.read(path) if profile == "primary" else profiles.read_registry(config.BASE).get(profile, {})
     if profile != "primary" and not cfg.get("enabled"):
         raise ValueError("Выбранный профиль VLESS не включён.")
+    name = chain.device(profile, role, cfg)
     if name not in chain.names(profile, cfg):
         raise ValueError("В профиле нет такого канала.")
     state = config.read(runtime / "state.json", {})
@@ -46,6 +46,10 @@ def channel(role, profile="primary"):
 
 
 def speed_context(role, profile):
+    if ref := shared.probe_ref(profile, role):
+        digest, mtu, version = speed_context(ref.owner_role, "primary")
+        ref.check()
+        return chain.revision((digest, ref.owner_role)), mtu, (ref.generation, version, ref.pid)
     cfg, state, generation, name = channel(role, profile)
     mtu = chain.mtu_for(cfg, role)
     if state.get("mtu_test") or state.get("mtu_actual", {}).get(name) != mtu:
@@ -172,6 +176,12 @@ def doh_probe(name):
     if not chain.allowed(name):
         raise ValueError("Неизвестный туннель.")
     query = _question()
+    answer = _doh_request(name, query)
+    return answer is not None and _answer(query, answer)
+
+
+def _doh_request(name, query):
+    """Caller supplies an already verified tunnel or explicitly selected WAN."""
     result = subprocess.run(["curl", "-q", "-4", "--silent", "--fail", "--interface", "if!" + name,
                              "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3",
                              "--max-time", "6", "--max-filesize", "65535",
@@ -179,7 +189,7 @@ def doh_probe(name):
                              "--header", "Content-Type: application/dns-message",
                              "--data-binary", "@-", "https://1.1.1.1/dns-query"],
                             input=query, capture_output=True, timeout=8)
-    return result.returncode == 0 and _answer(query, result.stdout)
+    return result.stdout if not result.returncode and len(result.stdout) <= 65535 else None
 
 
 def safe(fn, *args):
@@ -197,17 +207,29 @@ def probe_fields(sample):
 
     stages = sample.get("failed_stages")
     return dict(https_ms=duration("https_ms"), https_total_ms=duration("https_total_ms"),
-                failed_stages=[s for s in stages[:2] if isinstance(s, str) and s in selftest.STAGES]
+                failed_stages=[s for s in stages[:3] if isinstance(s, str) and s in selftest.STAGES]
                 if isinstance(stages, list) else [])
 
 
 def probe_details(name):
-    """Time the original probe including its optional second target. No extra traffic."""
-    ms, stages, elapsed = monitor.timed_probe(name)
+    """Use the physical channel's configured targets, including in manual diagnostics."""
+    if chain.primary(name):
+        cfg = config.read(config.BASE / "config.json", {})
+    elif match := bench.PROFILE_TUN.fullmatch(name):
+        cfg = profiles.read_registry(config.BASE).get(match[1], {})
+    else:
+        raise ValueError("Неизвестный туннель.")
+    from . import quality
+    target = quality.selection(cfg, config.checks(cfg)["check_target"])
+    ms, stages, elapsed = monitor.timed_probe(name, target) if target else monitor.timed_probe(name)
     return probe_fields(dict(https_ms=ms, https_total_ms=elapsed, failed_stages=stages))
 
 
 def diagnose(role, profile="primary"):
+    if ref := shared.probe_ref(profile, role):
+        result = diagnose(ref.owner_role)
+        ref.check()
+        return result
     name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -223,23 +245,27 @@ def diagnose(role, profile="primary"):
                 mtu=mtu, mtu_ok=mtu == chain.mtu_for(cfg, role))
 
 
-def upload(name, ip, mib):
+def upload(name, ip, mib, timeout=90):
     size = mib * bench.MIB
     start = time.monotonic()
     reply = subprocess.run(["curl", "-q", "-4", "--interface", "if!" + name, "--noproxy", "*",
                             "--resolve", "%s:443:%s" % (bench.HOST, ip), "--http1.1",
-                            "--silent", "--max-time", "90", "--connect-timeout", "10",
+                            "--silent", "--max-time", str(timeout), "--connect-timeout", "10",
                             "--header", "Content-Type: application/octet-stream", "--header", "Expect:",
                             "--data-binary", "@-", "--output", "/dev/null", "--max-filesize", "4096",
                             "--write-out", "%{http_code} %{size_upload}",
                             "https://%s/__up?bytes=%d" % (bench.HOST, size)],
-                           input=b"\0" * size, capture_output=True, timeout=95)
+                           input=b"\0" * size, capture_output=True, timeout=timeout + 5)
     if reply.returncode or reply.stdout.split() != [b"200", str(size).encode()]:
         return None
     return round(size * 8 / max(time.monotonic() - start, .001) / 1e6, 2)
 
 
 def speed(role, streams, mib, profile="primary"):
+    if ref := shared.probe_ref(profile, role):
+        result = speed(ref.owner_role, streams, mib)
+        ref.check()
+        return result
     name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
     result = bench.run(role, streams, mib, profile=None if profile == "primary" else profile)
@@ -252,6 +278,8 @@ def speed(role, streams, mib, profile="primary"):
 
 
 def state_for(role, generation, profile="primary", *, active=None):
+    if not restart.independent(profile, role, config.BASE):
+        raise ValueError("Канал используется общим маршрутом. Подбор MTU отменён.")
     cfg, state, current, name = channel(role, profile)
     if current != generation:
         raise ValueError("Конфигурация изменилась. Подбор остановлен.")

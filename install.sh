@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.72
-MANIFEST=8f9f861625899334243abf82aa3e526ccc932e6ea5dc2016b5b970ea954b1907
+VERSION=1.6.0-rc.80
+MANIFEST=bc16f14afb67f2bc84244ff4a29fe6a332ea88a70db1a3674fee58a369ff14e5
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -136,9 +136,11 @@ case "${1:-}" in
         echo 'bash install.sh [--rail wgcltN] [--web LAN_IP] [--port 4443] [--vps] [--single]'
         echo 'bash install.sh --update | --rail-file | --restore | --verify'
         echo 'bash install.sh --uninstall [--dry-run]'
-        echo 'bash install.sh --purge [--dry-run | --confirm КОД]'
+        echo 'bash install.sh --purge [--include-archives] [--dry-run | --confirm КОД]'
         echo 'bash install.sh --dry-run [--rail wgcltN] [--web LAN_IP]'
-        echo 'bash install.sh --self-update --sha256 SHA256 [--channel stable|candidate] [--via auto|tunnel|direct]'
+        echo 'bash install.sh --self-update --sha256 SHA256 [--channel stable|candidate|beta|branch] [--branch NAME] [--commit SHA] [--via auto|tunnel|direct]'
+        echo 'Повторный запуск без параметров в терминале открывает меню установленного комплекта.'
+        echo 'Экран root при входе по SSH включается опциями --ssh-login summary|dashboard [--quiet-login].'
         echo 'Для новой установки можно указать --record FILE или --answers FILE [--secrets FILE].'
         echo 'Дополнительно: --socks5 HOST:PORT или --proxy socks5h://HOST:PORT (DNS через прокси)'
         echo 'Можно задать UDR_VLESS_PROXY=socks5h://HOST:PORT; обычные curl proxy-переменные тоже поддерживаются.'
@@ -189,6 +191,12 @@ case "${1:-}" in
     --rail-file) ;;
     *)
         if [[ -e "$BASE/config.json" || -L "$BASE/config.json" ]]; then
+            if [[ $# == 0 && -t 0 && -t 1 && -s "$BASE/config.json" && ! -L "$BASE/config.json" &&
+                  -x "$BASE/udr-vless" && ! -L "$BASE/udr-vless" && ! -L "$BASE/app" && ! -L "$BASE/app/vless" &&
+                  -f "$BASE/app/vless/menu.py" && ! -L "$BASE/app/vless/menu.py" ]]; then
+                exec 9>&-
+                exec "$BASE/udr-vless" menu
+            fi
             die "Настройки UDR-VLESS уже существуют. Для обновления используйте --update, для восстановления служб --restore. Настройка панели: udr-vless web LAN_IP --port PORT."
         fi ;;
 esac
@@ -234,6 +242,7 @@ cat > "$TMP/udr-vless" <<'CMD'
 #!/bin/bash
 set -eu
 BASE=/data/udr-vless
+if [[ $# == 0 && -t 0 && -t 1 ]]; then set -- menu; fi
 if [[ "${1:-}" != "backup" && "${1:-}" != "xray" ]]; then cd "$BASE"; fi
 case "${1:-}" in
     restore|uninstall|purge)
@@ -244,7 +253,7 @@ case "${1:-}" in
         # Prevent CLI mutations during an installer transaction. The
         # installer itself calls ctl.py directly while holding the lock.
         # Restore and Xray maintenance acquire their own installer lock.
-        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-} ${2:-}" != "drift repair" && "${1:-} ${2:-}" != "boot recover" ]]; then
+        if [[ "${1:-} ${2:-}" != "backup restore" && "${1:-} ${2:-} ${3:-}" != "backup remote restore" && "${1:-}" != "xray" && "${1:-}" != "update" && "${1:-}" != "menu" && "${1:-} ${2:-}" != "drift repair" && "${1:-} ${2:-}" != "boot recover" ]]; then
             exec 8>"$BASE/install.lock"
             flock -sn 8 || { echo "UDR-VLESS installation/update is running." >&2; exit 1; }
         fi

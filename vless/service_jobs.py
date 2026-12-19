@@ -13,7 +13,7 @@ from vless import app_jobs, boot, chain, config, core, core_jobs, events, mainte
 
 UNIT = "udr-vless-service-maintenance"
 JOB = "service-job.json"
-ACTIONS = (*upgrade.SERVICES, "repair")
+ACTIONS = (*upgrade.SERVICES, "repair", "baseline", "dedup")
 CHANGED = "Состояние служб изменилось. Повторите сверку."
 BUSY = "Завершите обслуживание UDR-VLESS и повторите сверку."
 
@@ -54,17 +54,25 @@ def snapshot(base, units, link):
         if active == "active" and state[name] == "match":
             actions.append(name)
     revisions = {}
-    for file in ("config.json", profiles.REGISTRY, "web.json"):
+    from vless import baseline
+    for file in ("config.json", profiles.REGISTRY, "web.json", baseline.FILE):
         try:
             revisions[file] = (base / file).stat().st_mtime_ns
         except FileNotFoundError:
             pass
+    if "config.json" in revisions and "udr-vless" in actions:
+        actions.extend(("baseline", "dedup"))
     return dict(expected=chain.revision([verified["sha256"], details, revisions, cli]),
                 allowed=[*actions, "repair"], services=details)
 
 
 def view(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LINK):
+    from vless import modules
     report = boot.drift(base, runtime, units, link)
+    try:
+        report["modules"] = modules.view(base)
+    except (OSError, ValueError, RecursionError):
+        report["modules"] = {"error": modules.BAD}
     job = _last(base)
     if job:
         report["job"] = dict(action=job["action"], started=job["started"],
@@ -74,6 +82,8 @@ def view(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LINK)
             snapshot_now = snapshot(base, units, link)
             if snapshot_now["services"] == report["services"]:
                 report.update(snapshot_now)
+                if not report["current_ok"] and "baseline" in report["allowed"]:
+                    report["allowed"].remove("baseline")
         except (ValueError, RuntimeError, OSError):
             pass
     return report
@@ -96,16 +106,18 @@ def _check(fields, base, units, link):
         raise ValueError(CHANGED)
 
 
-def launch(fields, base=config.BASE, units=boot.UNITS, link=boot.LINK):
+def launch(fields, base=config.BASE, units=boot.UNITS, link=boot.LINK, *, origin="panel"):
     validate(fields)
+    if origin not in ("panel","bot") or origin == "bot" and fields["action"] not in upgrade.SERVICES:
+        raise ValueError(CHANGED)
     with _exclusive(base), core._lock(base / ".config.lock"):
         if (_last(base) or {}).get("running"):
             raise ValueError(BUSY)
         _check(fields, base, units, link)
         key = secrets.token_hex(16)
         action = fields["action"]
-        job = dict(fields, id=key, running=True, started=int(time.time()))
-        if not events.record("panel", "service.request." + action, True, directory=base):
+        job = dict(fields, id=key, running=True, started=int(time.time()), origin=origin)
+        if not events.record(origin, "service.request." + action, True, directory=base):
             raise ValueError("Не удалось записать запрос в журнал.")
         core._set(base, JOB, job)
         try:
@@ -135,6 +147,16 @@ def worker(key, action, expected, base=config.BASE, units=boot.UNITS, link=boot.
         with _exclusive(base):
             if _last(base) != job:
                 return False
+            if action in ("baseline", "dedup"):
+                with core._lock(base / ".config.lock"):
+                    _check(fields, base, units, link)
+                    if action == "baseline":
+                        ok = boot.drift(base, config.RUN, units, link, save=True)["ok"]
+                        return ok
+                # The monitor owns firewall writes. Do not retain its config lock while waiting.
+                from vless import selftest
+                ok = selftest.dedup(base, config.RUN)["ok"]
+                return ok
             if action == "repair":
                 boot.restore(base, units, "repair", link, preflight=lambda: _check(fields, base, units, link))
                 affected = boot._required(base)
@@ -152,7 +174,7 @@ def worker(key, action, expected, base=config.BASE, units=boot.UNITS, link=boot.
     finally:
         if (core._read(base, JOB) or {}).get("id") == key:
             core._set(base, JOB, dict(job, running=False, ok=ok))
-            events.record("panel", "service.result." + action, ok, directory=base)
+            events.record("bot" if job.get("origin") == "bot" else "panel", "service.result." + action, ok, directory=base)
     return ok
 
 

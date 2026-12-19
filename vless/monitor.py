@@ -1,4 +1,4 @@
-"""One supervisor per ordered chain. All decisions use end-to-end HTTPS."""
+"""One supervisor per ordered chain. Availability always requires end-to-end HTTPS."""
 import functools
 import ipaddress
 import os
@@ -11,13 +11,14 @@ import subprocess
 import sys
 import threading
 import time
+from . import quality as health, guard_policy
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
-from .config import BASE, RUN, NAMES, TUN_IP, base_roles, reversed_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
+from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
@@ -33,12 +34,14 @@ class ProbeWindow:
         self.check_count = self.error_count = self.latency_sum = 0
         self.failed = 0
         self.retry_at = 0
+        self.failed_since = self.last_check = None
         self.failures = []
         self.observed_ms = self.last_total_ms = self.received = None
         self.skipped = 0
         self.errors = deque(maxlen=20)
 
-    def observe(self, now, ms, failures, elapsed=None):
+    def observe(self, now, ms, failures, elapsed=None, options=None):
+        self.last_check = now
         self.last_total_ms = elapsed
         self.failures = failures
         self.samples.append((now, ms is None))
@@ -50,11 +53,24 @@ class ProbeWindow:
         self.failed = self.failed + 1 if ms is None else 0
         # Only failed standbys back off. The optional RX shortcut is independent.
         delay = 60 if self.failed >= 24 else 30 if self.failed >= 18 else 15 if self.failed >= 12 else 0
+        if self.failed <= 1:
+            self.failed_since = now if self.failed else None
+        if options and options["retry_after"]:
+            age = now - self.failed_since if self.failed else 0
+            delay = (options["retry_late_every"] if age >= options["retry_late_after"] else
+                     options["retry_every"] if age >= options["retry_after"] else 0)
         self.retry_at = now + delay
 
     def counters(self):
         # Cumulative completed HTTPS checks. Never sum overlapping 20-probe windows.
         return [self.started, self.check_count, self.error_count, self.latency_sum, self.skipped]
+
+    def offline(self, now):
+        """Only recent end-to-end failures can authorize a borrowing profile."""
+        stages = {"tcp_connect", "tls_handshake", "http_exchange", "http_status"}
+        last = list(self.errors)[-FAILS:]
+        return (len(last) == FAILS and all(failed and errors and set(errors) <= stages
+                and 0 <= now - when <= 45 for when, errors, failed in last))
 
     def stats(self, now):
         while self.samples and now - self.samples[0][0] > 120:
@@ -68,7 +84,7 @@ class ProbeWindow:
     def details(self, now, source):
         data = self.stats(now)
         data["source"] = source
-        data["age_seconds"] = max(0, round(now - self.samples[-1][0])) if self.samples else None
+        data["age_seconds"] = max(0, round(now - self.last_check)) if self.last_check is not None else None
         data["skipped"] = self.skipped
         # A failed first target followed by a successful second target is not a lost probe.
         data["stages"] = dict(Counter(stage for t, stages, failed in self.errors
@@ -82,7 +98,7 @@ class ProbeWindow:
 
     def can_defer(self, now, current, minimum, age):
         if (not minimum or not current or not self.received or self.failed or self.observed_ms is None
-                or not self.samples or not 0 <= now - self.samples[-1][0] <= age - INTERVAL):
+                or self.last_check is None or not 0 <= now - self.last_check <= age - INTERVAL):
             return False
         stamp, previous = self.received
         if not 0 < now - stamp <= 2 * INTERVAL or current[:2] != previous[:2]:
@@ -93,7 +109,8 @@ class ProbeWindow:
         return packets > 0 and delta >= minimum and delta >= packets * 512
 
 
-def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60):
+def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, rx_min=0, max_age=60,
+                 options=None, shared_groups=()):
     latency = dict.fromkeys(tunnels)
     elapsed = {}
     failures = {name: window.failures for name, window in windows.items()}
@@ -104,20 +121,25 @@ def measure_pair(pool, tunnels, configs, windows, active, now, force=False, *, r
             deferred = active
             windows[active].skipped += 1
             latency[active] = windows[active].observed_ms
-    jobs = {name: pool.submit(tunnel.measure, configs[name]) for name, tunnel in tunnels.items()
+    extra = (options["check_target"],) if options and options["check_target"] else ()
+    jobs = {name: pool.submit(tunnel.measure, configs[name], *extra) for name, tunnel in tunnels.items()
             if name != deferred and (force or not active or name == active or windows[name].retry_at <= now)}
     for name in tunnels:
         if name in jobs:
             latency[name], failures[name], elapsed[name] = jobs[name].result()
     # Do not let a backoff postpone a hard failover, even for one cycle.
-    if active and latency[active] is None:
-        early = {name: pool.submit(tunnels[name].measure, configs[name])
-                 for name in tunnels.keys() - jobs.keys()}
+    needed = set(tunnels) if active and latency[active] is None else set()
+    for group in shared_groups:
+        if all(latency.get(name) is None for name in group):
+            needed.update(tunnels.keys() & set(group))
+    if needed:
+        early = {name: pool.submit(tunnels[name].measure, configs[name], *extra)
+                 for name in needed - jobs.keys()}
         jobs.update(early)
         for name, result in early.items():
             latency[name], failures[name], elapsed[name] = result.result()
     for name in jobs:
-        windows[name].observe(now, latency[name], failures[name], elapsed[name])
+        windows[name].observe(now, latency[name], failures[name], elapsed[name], options)
     if rx_min and active:
         # Sample after the request so its bytes do not count as real traffic.
         value = tunnels[active].received(configs[active])
@@ -134,12 +156,15 @@ class Failover:
         self.degraded = 0
         self.healthy_since = {}
         self.reason = None
+        self.series_count, self.series_id = 0, None
 
     def reset_quality(self):
         self.degraded = 0
+        self.series_count, self.series_id = 0, None
         self.healthy_since = {}
 
-    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False, min_dwell=0):
+    def choose(self, latency, now, recover, preferred=MAIN, *, limit=0, loss=0, quality=None, trial=False,
+               min_dwell=0, network=None):
         first = preferred if preferred in self.names else self.names[0]
         order = (first, *(name for name in self.names if name != first))
         up = [name for name in order if latency.get(name) is not None]
@@ -155,14 +180,17 @@ class Failover:
             errors = stats["failed"] * 100
             return errors >= loss * n, errors <= loss * n * 4 // 5
 
+        estimates = {name: health.verdict((quality or {}).get(name, {}), network, now) for name in order}
         good = [name for name in up if not trial and (not limit or latency[name] <= recovery_limit)
-                and loss_state(name)[1]]
+                and loss_state(name)[1] and estimates[name][1]]
         self.healthy_since = {name: self.healthy_since.get(name, now) for name in good}
         self.reason = None
         if self.active not in order:
             self.active = up[0] if up else None
             self.chosen_at = now if self.active else None
             self.reason = "available"
+            self.failed = self.degraded = self.series_count = 0
+            self.series_id = None
             return self.active
 
         if self.chosen_at is None:
@@ -175,20 +203,31 @@ class Failover:
         other = next((name for name in good if name != self.active), None)
         quality_bad = other is not None and (slow or losing)
         self.degraded = self.degraded + 1 if quality_bad else 0
+        bad, _, stamp = estimates[self.active]
+        if not bad or trial or current_ms is None:
+            self.series_count = 0
+        elif self.series_id != stamp:
+            self.series_count += 1
+        self.series_id = stamp
+        network_bad = bool(network and other and self.series_count >= network["network_bad"])
         recovered = next((name for name in order[:order.index(self.active)]
                           if name in good and now >= self.healthy_since[name] + recover), None)
         if self.failed >= FAILS:
             self.active = next((name for name in up if name != self.active), None)
             self.reason = "unavailable"
+        elif settled and network_bad:
+            self.active = other
+            self.reason = "network"
         elif settled and self.degraded >= FAILS:
             self.active = other
             self.reason = "loss" if losing else "quality"
-        elif settled and recovered:
+        elif (settled or network and network["network_interval"]) and recovered:
             self.active = recovered
             self.reason = "preferred"
         if self.reason:
             self.chosen_at = now if self.active else None
             self.failed = self.degraded = 0
+            self.series_id, self.series_count = None, 0
         return self.active
 
 
@@ -201,6 +240,38 @@ def repair_token(runtime):
     except (OSError, ValueError, RecursionError, AttributeError):
         pass
     return None
+
+
+def route_candidates(policy, latency, reserved):
+    """Keep the live health snapshot intact for borrowers and diagnostics."""
+    if reserved and chain.role_for(policy.names, policy.active) in reserved:
+        # A newly reserved channel must not survive the normal failure delay.
+        policy.active = None
+        policy.reset_quality()
+    return profiles.eligible(latency, reserved, policy.names)
+
+
+def has_pins(cfg, profile=None, base=None):
+    """Pinned connections use the same source IP but a different routing mark."""
+    try:
+        owner = read((base or BASE) / "config.json", {}) if profile else cfg
+        prefix = (profile or "primary") + ":" + cfg["rail"] + ":"
+        return any(row["target"].startswith(("role:" + prefix, "vless:" + prefix))
+                   for row in owner.get("routing", {}).get("assignments", ()))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return True  # Never clear other sessions when ownership is uncertain.
+
+
+def forget_ipv4(address, cfg, *, shared):
+    if not shutil.which("conntrack"):
+        return
+    # A shared TUN has a single IPv4 MASQUERADE address. Without a matching
+    # connection mark ownership is ambiguous, so leave that flow untouched.
+    selector = ["--mark", cfg["mark"]] if shared else []
+    try:
+        subprocess.run(["conntrack", "-D", "-q", address, *selector], capture_output=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def apply_route(cfg, policy, latency, *, active6=None):
@@ -250,7 +321,7 @@ class _ProbeError(OSError):
         self.stage = stage
 
 
-def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None):
+def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None, tls_only=False):
     """Check a literal destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
     if source6:
@@ -260,7 +331,10 @@ def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None
             raise ValueError("Недопустимый адрес проверки IPv6.")
         label = server6
     else:
-        ip = label = str(ipaddress.IPv4Address(target.hostname))
+        ip = str(ipaddress.IPv4Address(target.hostname))
+        # Quad9 uses a DNS name in its certificate. The connection itself
+        # stays pinned to 9.9.9.9 on the selected TUN, without a DNS lookup.
+        label = "dns.quad9.net" if url == health.QUAD9 else ip
     if (not chain.allowed(name)
             or target.scheme != "https" or target.port is not None):
         raise ValueError("Проверьте интерфейс и адрес проверки.")
@@ -287,6 +361,8 @@ def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None
             stage = "tls_handshake"
             sock.settimeout(remaining())
             with _tls().wrap_socket(sock, server_hostname=label) as conn:
+                if tls_only:
+                    return True
                 stage = "http_exchange"
                 conn.settimeout(remaining())
                 conn.sendall(request)
@@ -306,9 +382,9 @@ def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None
         raise _ProbeError(stage) from None
 
 
-def probe_result(name):
+def probe_result(name, target=0):
     failures = []
-    for url in TARGETS:
+    for url in health.targets(target):
         start = time.monotonic()
         try:
             if https_status(name, url):
@@ -322,10 +398,10 @@ def probe_result(name):
     return None, failures
 
 
-def timed_probe(name):
-    """Time both targets together, leaving the failover latency signal unchanged."""
+def timed_probe(name, target=0):
+    """Time all attempts together, leaving the failover latency signal unchanged."""
     start = time.monotonic_ns()
-    ms, stages = probe_result(name)
+    ms, stages = probe_result(name, target) if target else probe_result(name)
     elapsed = round((time.monotonic_ns() - start) / 1_000_000)
     return ms, stages, max(1, ms or 0, elapsed)
 
@@ -406,27 +482,30 @@ class Tunnel:
         except (OSError, ValueError):
             return None
 
-    def measure(self, config):
+    def measure(self, config, target=0):
         try:
             self.ensure(config)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
             return None, ["tunnel_setup"], None
-        return timed_probe(self.name)
+        return timed_probe(self.name, target) if target else timed_probe(self.name)
 
 
-def refresh(servers, ips, followed=False):
+def refresh(servers, ips, followed=False, same_ip=False, targets=()):
     # A DNS outage shouldn't take down either already configured tunnel.
     result = list(ips)
     for i, srv in enumerate(servers):
         try:
             candidate = resolve(srv["host"])
+            if candidate in targets:
+                print("DNS вернул адрес цели проверки HTTPS. Сохраняю прежний адрес канала.", flush=True)
+                continue
             if not followed or (ipaddress.IPv4Address(candidate).is_global
                                 and not ipaddress.IPv4Address(candidate).is_multicast):
                 result[i] = candidate
         except ValueError:
             continue
-    if len(set(result)) != len(result) or (len(result) > 2 and not chain.safe(result)):
+    if not chain.safe(result, same_ip=same_ip):
         print("DNS вернул недопустимое сочетание адресов. Сохраняю прежние IPv4.", flush=True)
         return ips
     return result
@@ -443,11 +522,17 @@ def updated_ips(cfg, candidate, ips):
     for row in chain.items(candidate):
         cached, live = prior.get(row["link"], (None, None))
         kept.append(live if cached == row["ip"] else row["ip"])
-    if len(kept) == 1:
-        return kept
-    if len(kept) == 2:
-        return kept if kept[0] != kept[1] else candidate["ips"]
-    return kept if chain.safe(kept) else chain.addresses(candidate)
+    if cfg.get("tun_order") != candidate.get("tun_order"):
+        # A DNS refresh may already have superseded a stored endpoint IP.
+        live = {(chain.link_at(cfg, key), ip): addr
+                for key, ip, addr in zip(chain.ROLES, chain.addresses(cfg), ips)}
+        kept = [live.get((chain.link_at(candidate, key), ip), ip)
+                for key, ip in zip(chain.ROLES, chain.addresses(candidate))]
+    if candidate.get("check_target") == 4 and candidate.get("compat_targets"):
+        # A previous DNS refresh may have learned one of the newly selected targets.
+        original = chain.addresses(candidate)
+        kept = [original[i] if ip in candidate["compat_targets"] else ip for i, ip in enumerate(kept)]
+    return kept if chain.safe(kept, same_ip=candidate.get("same_ip")) else chain.addresses(candidate)
 
 
 def boot_id():
@@ -476,13 +561,14 @@ def transient_config(cfg, generation, active, slot="primary"):
                 or not re.fullmatch(r"[0-9a-f]{32}", job["token"])
                 or job.get("boot_id") != boot_id()):
             return cfg, None
-        name = chain.device(slot, role)
+        name = chain.device(slot, role, cfg)
         devices = chain.names(slot, cfg)
         if (job.get("profile", "primary") != slot or name not in devices or active == name
+                or not restart.independent(slot, role, BASE)
                 or active not in devices or job.get("active", active) != active):
             return cfg, None
         candidate = chain.with_mtu(cfg, role, job.get("mtu"))
-        return candidate, job["token"]
+        return dict(candidate, _mtu_probe_device=name), job["token"]
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
         return cfg, None
 
@@ -506,31 +592,52 @@ def _background(target, *args):
 def run(profile=None):
     os.umask(0o077)
     stop = threading.Event()
+    shutdown = threading.Event()
+
+    def terminate(*_):
+        shutdown.set()
+        stop.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, terminate)
     primary = profile is None
+    if not primary and "shared" in profiles.read_registry(BASE).get(profile, {}):
+        from . import shared
+        return shared.run(profile, stop, BASE, RUN)
     names, addresses = (NAMES, TUN_IP) if primary else profiles.layout(profile)
-    main = names[0]
     runtime = RUN if primary else RUN / ("profile-" + profile)
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     six = ipv6.Manager(profile or "primary", runtime, base=BASE)
     workers = profiles.Workers() if primary else None
-    counter = mqtt_worker = report_worker = None
+    counter = mqtt_worker = report_worker = export_worker = None
     if primary:
-        from . import firmware, wan_guard
+        from . import direct_rules, firmware, traffic_mode, wan_guard
         from . import accounting, backup_remote, backup_schedule, backup_telegram, mqtt, reports, notify, bot, maintenance, tool_control
 
-        report_worker = _background(reports.run, stop, BASE, RUN)
-        _background(notify.run, stop, BASE, RUN)
-        _background(bot.run, stop, BASE, RUN)
-        mqtt_worker = _background(mqtt.run, stop, BASE, RUN)
-        counter = _background(accounting.run, stop, BASE, RUN)
+        # A previous process may have died without revoking its kernel lease.
+        # Never resume a direct session from disk or start a TUN under it.
+        direct_rules.recover()
+        switch = traffic_mode.Switch(BASE, RUN, stop, shutdown)
+        restoring = traffic_mode.status(RUN)
+
+        from . import exporter, modules
+        def optional(module):
+            name = module.__name__.split(".")[-1]
+            return _background(modules.supervise, stop, name, module.run, BASE, RUN)
+
+        report_worker = optional(reports)
+        export_worker = optional(exporter)
+        optional(notify)
+        optional(bot)
+        mqtt_worker = optional(mqtt)
+        counter = optional(accounting)
 
         inspector = threading.Thread(target=routecheck.serve_requests, args=(stop,), daemon=True)
         inspector.start()
-        threading.Thread(target=profile_control.serve, args=(stop,), daemon=True).start()
+        controller = threading.Thread(target=profile_control.serve, args=(shutdown, RUN, switch), daemon=True)
+        controller.start()
         _background(tool_control.serve, stop, RUN)
-        _background(wan_guard.run, stop, BASE, RUN)
+        _background(wan_guard.run, shutdown, BASE, RUN)
         _background(firmware.run, stop, BASE, RUN)
         _background(subscriptions.run_refreshes, stop)
         _background(backup_schedule.run_scheduled, stop, BASE, RUN)
@@ -559,9 +666,12 @@ def run(profile=None):
     worker_error = None
     published_ips = None
     was_wan = False
+    native = guard_policy.Session(BASE, profile or "primary")
     cleanup_wan = (BASE / wan.FILE).exists()
     installing = netfilter.installing(BASE)
-    with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool:
+    observer = health.Background()
+    shared_groups = ()
+    with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool, ThreadPoolExecutor(max_workers=3) as background:
         try:
             while not stop.is_set():
                 start = time.monotonic()
@@ -587,12 +697,18 @@ def run(profile=None):
                     if path.stat().st_mtime_ns != version:
                         continue
                     if proposal:
-                        if roles.revision(candidate) == proposal["expected"] and candidate.get("backup"):
-                            candidate = reversed_roles(candidate)
+                        trial_config = roles.proposed_if_current(candidate, proposal)
+                        if trial_config is not None:
+                            candidate = trial_config
                         else:
                             proposal, next_generation = None, version
                     next_names, next_addresses = chain.layout(profile or "primary", candidate)
-                    if next_names != names or chain.items(cfg or {}) != chain.items(candidate):
+                    if names != next_names and set(next_names) == set(names):
+                        # Reassign priority without tearing down live TUNs. Do
+                        # not wait out the failback timer for an explicit edit.
+                        names = six.names = next_names
+                        policy = Failover(names)
+                    elif next_names != names or chain.items(cfg or {}) != chain.items(candidate):
                         # Withdraw the IPv6 route before retiring its device. Do
                         # not restart unchanged Xray processes or the first pair.
                         if was_wan:
@@ -625,7 +741,8 @@ def run(profile=None):
                         if preference(cfg) != preference(candidate):
                             policy = Failover(names)
                         elif (changed or latency_limit(cfg) != latency_limit(candidate)
-                              or loss_limit(cfg) != loss_limit(candidate)):
+                              or loss_limit(cfg) != loss_limit(candidate) or checks(cfg) != checks(candidate)
+                              or cfg.get("compat_targets") != candidate.get("compat_targets")):
                             policy.reset_quality()
                             if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
                                 policy = Failover(names)
@@ -658,8 +775,10 @@ def run(profile=None):
                 requested = None if proposal else priority.current(runtime, generation, start, cfg)
                 repair = repair_token(runtime)
                 trial_job = switch_trial.pending(runtime, generation, start)
-                restart_role, last_restart = restart.take(runtime, generation, last_restart, start)
+                order, last_restart = restart.take(runtime, generation, last_restart, start, detailed=True)
+                restart_role = (order or {}).get("role")
                 limits = checks(cfg)
+                limits["check_target"] = health.selection(cfg, limits["check_target"])
                 if cfg.get("main") and (primary or cfg.get("enabled")):
                     if pending is not None and pending.done():
                         fresh_ips, pending = pending.result(), None
@@ -670,7 +789,9 @@ def run(profile=None):
                         if dns_manager:
                             dns_manager.reconcile(cfg, last_active, ips)
                     if start >= dns and pending is None:
-                        pending = pool.submit(refresh, servers, ips, bool(cfg.get("follow")))
+                        targets = limits["check_target"]
+                        pending = pool.submit(refresh, servers, ips, bool(cfg.get("follow")), cfg.get("same_ip", False),
+                                              targets if isinstance(targets, tuple) else ())
                         dns = start + 300
                     if not primary and ips != published_ips:
                         save(runtime / "endpoints.json", list(ips))
@@ -688,7 +809,7 @@ def run(profile=None):
                         force=bool(test_token or trial_job or requested != previous_priority or restart_role
                                    or repair != last_repair or last_error),
                         rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
-                        max_age=limits["check_max_age"])
+                        max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups)
                     for n in measured:
                         if windows[n].failed and windows[n].failed % 12 == 0:
                             tunnels[n].close()
@@ -703,7 +824,30 @@ def run(profile=None):
                 quality = {name: window.details(now, "https" if name in measured else
                                                 "rx" if latency[name] is not None else "backoff" if window.failed else "idle")
                            for name, window in windows.items()}
+                live = {n: (windows[n].started, t.child.pid) for n, t in tunnels.items()
+                        if latency[n] is not None and t.child and t.child.poll() is None
+                        and not (test_token or trial_job or proposal)}
+                observer.sample(background, now, limits, live, last_active, quality)
+                reserved, shared_roles = set(), set()
+                registry_ok = True
+                if primary:
+                    try:
+                        registry = profiles.read_registry(BASE)
+                        reserved = profiles.route_only(registry)
+                        shared_roles = {role for row in registry.values() for role in row.get("shared", ())}
+                        shared_groups = tuple(chain.shared_names(row["shared"], cfg) for row in registry.values()
+                                              if row.get("enabled") and row.get("shared"))
+                    except (OSError, ValueError, TypeError, RecursionError):
+                        # Do not silently release any reservation on a failed read.
+                        registry_ok = False
+                        reserved, shared_roles = set(chain.ROLES[1:]), set(chain.ROLES)
+                available = route_candidates(policy, latency, reserved)
                 temporary = None if proposal else priority.current(runtime, generation, now, cfg)
+                if temporary and temporary["role"] in reserved:
+                    temporary = None
+                if restart_role in reserved or (restart_role and not restart.unused_by_groups(
+                        profile or "primary", restart_role, BASE, runtime, generation)):
+                    restart_role = None
                 if test_token is not None and temporary != previous_priority:
                     temporary = None
                 if temporary != previous_priority:
@@ -711,31 +855,40 @@ def run(profile=None):
                     previous_priority = temporary
                     priority_applied = False
                 preferred = preference(cfg)
+                if preferred in reserved:
+                    preferred = "auto"
                 role = temporary["role"] if temporary else preferred
-                preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else main
+                preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else names[0]
                 apply_now = (temporary is not None and not priority_applied and test_token is None
-                             and latency[preferred_name] is not None)
-                policy.choose(latency, now, 0 if apply_now else limits["recover"], preferred_name,
+                             and available[preferred_name] is not None)
+                policy.choose(available, now, 0 if apply_now else limits["recover"], preferred_name,
                               min_dwell=0 if apply_now else limits["min_dwell"],
                               limit=0 if temporary else latency_limit(cfg),
-                              loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None)
+                              loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None,
+                              network=None if temporary else limits)
+                if policy.active and limits["network_interval"]:
+                    quality[policy.active]["bad_series"] = policy.series_count
                 repairing = repair != last_repair
                 last_repair = repair
-                target = restart.prepare(policy, restart_role, latency) if test_token is None else None
+                pause = bool(order and order.get("pause") is True and not (was_wan or installing or trial_job or proposal)
+                             and path.stat().st_mtime_ns == generation
+                             and restart.independent(profile or "primary", restart_role, BASE))
+                target = (restart.prepare(policy, restart_role, available, allow_pause=pause)
+                          if test_token is None and not trial_job and not proposal else None)
                 # A later update must not remove rules from a running worker.
                 installing = installing and netfilter.installing(BASE)
                 forwarding = pbr.startup_policy(cfg, installing)
                 with netfilter.snapshots():
                     if trial_job or drill.receipt:
                         drill.step(trial_job, runtime=runtime, path=path, generation=generation, cfg=cfg,
-                                   active6=six.previous(cfg), policy=policy, preferred=preferred_name, latency=latency,
+                                   active6=six.previous(cfg), policy=policy, preferred=preferred_name, latency=available,
                                    pids={n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None},
                                    busy=bool(last_active != policy.active or installing or was_wan or test_token
                                              or temporary or requested or restart_role or repairing or last_error
                                              or set(names) != measured))
                     wan_until = wan_error = None
-                    if (policy.active is None and not restart_role and not proposal and
-                            wan.eligible(cfg, windows, latency, FAILS, trial=test_token is not None)):
+                    if (registry_ok and policy.active is None and not restart_role and not proposal and
+                            wan.eligible(cfg, windows, latency, FAILS, trial=bool(test_token or trial_job or installing))):
                         try:
                             wan_until = wan.activate(cfg, profile or "primary", names, BASE, generation)
                         except (OSError, ValueError, RuntimeError, TypeError, RecursionError):
@@ -744,18 +897,12 @@ def run(profile=None):
                         active, pbr_ok, problem = None, True, None
                         policy.reason = "emergency"
                     else:
-                        active, pbr_ok, problem = apply_route(forwarding, policy, latency, active6=six.previous(cfg))
+                        permit = (registry_ok and available.get(policy.active) is not None
+                                  and not (order or installing or trial_job or proposal or test_token or drill.receipt))
+                        forwarding = native.prepare(forwarding, generation, permit)
+                        active, pbr_ok, problem = apply_route(forwarding, policy, available, active6=six.previous(cfg))
                         problem = problem or wan_error
                         cleanup_wan = bool(cleanup_wan or was_wan or wan_error)
-                    if restart_role:
-                        safe = bool(target and active and target != active and pbr_ok and latency[active] is not None)
-                        if safe:
-                            tunnels[target].close()
-                            latency[target] = None
-                            windows[target] = ProbeWindow()
-                            quality[target] = windows[target].details(now, "idle")
-                            priority_applied = False
-                        events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
                     if active != last_active:
                         policy.chosen_at = now if active else None
                     if problem and last_error != problem:
@@ -774,12 +921,32 @@ def run(profile=None):
                     child = tunnels[active].child if active else None
                     pid = child.pid if child and child.poll() is None else None
                     status6 = six.reconcile(forwarding, active if pbr_ok else None, pid, pool)
+                    exception = native.finish(forwarding, generation, active if pbr_ok and pid else None, names,
+                                              status6.get("active"))
                     guard = None
                     if pbr_ok:
                         guard = pbr.kill_switch(forwarding, pbr.WAN if wan_until else active, names,
                                                 active6=status6.get("active"))
+                    if restart_role:
+                        safe = restart.confirmed(target, active, pbr_ok, available, pause=pause,
+                                                 guard=guard, status6=status6)
+                        if safe:
+                            safe = (path.stat().st_mtime_ns == generation
+                                    and restart.unused_by_groups(profile or "primary", restart_role, BASE, runtime, generation)
+                                    and (bool(active) or restart.independent(profile or "primary", restart_role, BASE)))
+                        if safe:
+                            tunnels[target].close()
+                            latency[target] = None
+                            windows[target] = ProbeWindow()
+                            quality[target] = windows[target].details(now, "idle")
+                            priority_applied = False
+                        events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
                     if primary:
-                        route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active")),
+                        route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active"),
+                                                     _guard_confirmed=guard is True,
+                                                     _exit_live=tuple(n for n, t in tunnels.items()
+                                                         if available.get(n) is not None and t.child is not None
+                                                         and t.child.poll() is None and not test_token)),
                                                 active, ips, pbr_ok=pbr_ok)
                         dns_manager.reconcile(cfg, active, ips)
                 if cleanup_wan and not wan_until:
@@ -792,13 +959,9 @@ def run(profile=None):
                     except (OSError, RuntimeError):
                         problem = "Проверьте правила аварийного WAN."
                 if active != last_active or was_wan != bool(wan_until) or (active and pid != last_identity):
-                    if last_active and shutil.which("conntrack"):
-                        # Evict only NAT state belonging to the previous TUN.
-                        try:
-                            subprocess.run(["conntrack", "-D", "-q", addresses[last_active]],
-                                           capture_output=True, timeout=3)
-                        except (OSError, subprocess.TimeoutExpired):
-                            pass
+                    if last_active:
+                        forget_ipv4(addresses[last_active], cfg,
+                                    shared=(chain.role_for(names, last_active) in shared_roles or has_pins(cfg, profile)))
                     label = "WAN" if wan_until else active
                     print("Активный канал", label or "отсутствует", flush=True)
                     history.append({"time": int(time.time()), "from": "WAN" if was_wan else last_active, "to": label,
@@ -811,11 +974,15 @@ def run(profile=None):
                     was_wan = bool(wan_until)
                     last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
+                confirmed_down = []
+                if primary and registry_ok and not (proposal or test_token or trial_job or installing or order):
+                    confirmed_down = [n for n in names if n in measured and n in pids and windows[n].offline(now)]
                 telemetry_snapshot = sampler.sample(pids)
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
                                          "vision_pending": installing,
                                          "failure_streak": {n: windows[n].failed for n in names},
+                                         "confirmed_down": confirmed_down,
                                          "quality": quality, "repaired": repair if pbr_ok else None,
                                          "probe_totals": {n: window.counters() for n, window in windows.items()},
                                          "pids": pids, "history": history,
@@ -823,12 +990,20 @@ def run(profile=None):
                                          "telemetry": telemetry_snapshot, "counter_ids": sampler.counter_ids(),
                                          "switch_trial": drill.result(active, pbr_ok, guard),
                                          "mtu_test": test_token,
+                                         "mtu_device": effective.get("_mtu_probe_device") if test_token else None,
                                          "temporary_priority": temporary,
                                          "dns": dns_manager.status() if primary else None,
                                          "routing": route_manager.status() if primary else None,
-                                         "stamp": time.monotonic(), "generation": generation})
+                                         "stamp": time.monotonic(), "generation": generation,
+                                         "native_error": native.error, **exception})
+                if primary and restoring:
+                    with switch.lock:
+                        if switch.plan is None and restoring["phase"] != "failed":
+                            (RUN / traffic_mode.STATUS).unlink(missing_ok=True)
+                        restoring = None
                 stop.wait(max(0.1, INTERVAL - (time.monotonic() - start)))
         finally:
+            observer.close()
             stop.set()
             if counter:
                 counter.join(timeout=8)
@@ -836,6 +1011,8 @@ def run(profile=None):
                 mqtt_worker.join(timeout=2)
             if report_worker:
                 report_worker.join(timeout=3)
+            if export_worker:
+                export_worker.join(timeout=3)
             if workers:
                 workers.close()
             if dns_manager:
@@ -850,6 +1027,17 @@ def run(profile=None):
                         wan.cleanup(cfg)
                 except (RuntimeError, OSError) as exc:
                     print("Не удалось проверить блокировку PBR.", exc, flush=True)
+                finally:
+                    native.close(cfg)
             for tunnel in tunnels.values():
                 tunnel.close()
             (runtime / "state.json").unlink(missing_ok=True)
+    if primary and switch.plan is not None and not shutdown.is_set():
+        # All tunnel workers and the DNS proxy are now stopped. The local
+        # control socket, the separate HTTPS service and WAN protection stay up.
+        switch.hold()
+        if not shutdown.is_set():
+            # Start a fresh monitoring pass without inheriting background jobs,
+            # stale DNS pools or failover counters. Keep the systemd main PID.
+            entry = Path(__file__).resolve().parents[1] / "ctl.py"
+            os.execv(sys.executable, [sys.executable, "-IB", str(entry), "run"])

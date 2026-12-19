@@ -53,7 +53,7 @@ def tests(base, runtime, rate_supported):
     original = pbr.rule_snapshot("iptables", "filter")
     probe(12003)
     probe(12001)
-    initial = dict(wan_policy.BASE, closed=[12001, 12002, 12003, 12004, 12005, 12006], allow=[ALLOWED])
+    initial = dict(wan_policy.DEFAULTS, closed=[12001, 12002, 12003, 12004, 12005, 12006], allow=[ALLOWED], closed_hours=720)
     assert wan_policy.preview(base, initial)["closed"] == [12006]
     assert pbr.rule_snapshot("iptables", "filter") == original
     wan_guard.change(base, runtime, initial)
@@ -79,8 +79,19 @@ def tests(base, runtime, rate_supported):
     view = wan_guard.summary(base, runtime)
     assert view["total"] == 1 and "ip" not in view["bans"][0]
     assert wan_guard.bans(base)[0]["ip"] == EDGE
+    assert 719 * 3600 < wan_guard.bans(base)[0]["seconds"] <= 720 * 3600
+    assert 0 < wan_filter._save(fw.sets["closed"])[EDGE]["seconds"] <= wan_filter.MAX_TIMEOUT
+    assert EDGE in wan_filter._save(fw.extension)
+    # Advance both timeouts in the namespace into the final renewal window.
+    pbr._run("ipset", "add", fw.extension, EDGE, "timeout", "3600", "-exist")
+    pbr._run("ipset", "add", fw.sets["closed"], EDGE, "timeout", "1800", "-exist")
+    wan_guard.tick(base, runtime, {})
+    assert wan_filter.TAIL < wan_filter._save(fw.sets["closed"])[EDGE]["seconds"] <= wan_filter.TAIL + 3600
+    assert EDGE not in wan_filter._save(fw.extension)
+    pbr._run("ipset", "add", fw.extension, EDGE, "timeout", "3600", "-exist")
     fields = dict(id=view["bans"][0]["id"], confirm=True)
     assert wan_guard.unban(base, fields=fields) == {"released": 1}
+    assert EDGE not in wan_filter._save(fw.extension)
     probe(12003)
     probe(12001)
     probe(12006, ok=False)
@@ -131,7 +142,7 @@ def tests(base, runtime, rate_supported):
     assert attempts and wan_policy.settings(base)["policy"] == wan_policy.validate(zone)
     probe(12003, ok=False)
     if rate_supported:
-        counter = dict(wan_policy.BASE, rate=3, skip=[12004])
+        counter = dict(wan_policy.DEFAULTS, rate=3, skip=[12004], rate_hours=168)
         wan_guard.change(base, runtime, counter)
         for _ in range(4):
             probe(12004)
@@ -139,6 +150,7 @@ def tests(base, runtime, rate_supported):
         probe(12003)
         probe(12003, ok=False)
         assert wan_guard.bans(base)[0]["kind"] == "rate"
+        assert 167 * 3600 < wan_guard.bans(base)[0]["seconds"] <= 168 * 3600
         probe(12001)  # rate only applies to forwarded traffic
         wan_guard.unban(base, ip=EDGE)
         probe(12003)

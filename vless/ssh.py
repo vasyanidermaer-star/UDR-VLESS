@@ -9,6 +9,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -124,11 +125,58 @@ def _args(port, file):
     return ["ssh", "-F", "/dev/null", "-4", "-T", "-p", _port(port), *_options(file)]
 
 
-def _anonymous_probe(ip, port, work):
+def via(value):
+    from . import chain
+    if not isinstance(value, str) or value not in {slot + "/" + role for slot in chain.SLOTS for role in chain.ROLES}:
+        raise _Failure("Выберите профиль и канал VLESS для SSH.")
+    return value
+
+
+def _channel(value, dest, base, runtime):
+    from . import chain, config, profiles
+    slot, role = via(value).split("/")
+    path = base / ("config.json" if slot == "primary" else profiles.REGISTRY)
+    folder = runtime if slot == "primary" else runtime / ("profile-" + slot)
+    try:
+        generation = path.stat().st_mtime_ns
+        cfg = config.read(path) if slot == "primary" else profiles.read_registry(base).get(slot, {})
+        device = chain.device(slot, role, cfg)
+        state = config.read(folder / "state.json", {})
+        address = chain.addresses(cfg)[chain.ROLES.index(role)]
+        if (not config.configured(cfg) or slot != "primary" and cfg.get("enabled") is not True
+                or device not in chain.names(slot, cfg) or address == dest or state.get("mtu_test")
+                or state.get("generation") != generation or path.stat().st_mtime_ns != generation
+                or not state.get("stamp") or not config.request_current(state["stamp"], time.monotonic(), 25)
+                or not state.get("pids", {}).get(device) or state.get("latency", {}).get(device) is None):
+            raise ValueError
+        return device
+    except (OSError, KeyError, TypeError, IndexError, AttributeError, ValueError, RecursionError):
+        raise _Failure("Канал управления SSH недоступен. Нужен свежий рабочий канал через другой VPS.") from None
+
+
+def _proxy(ip, port, directory, selected=None):
+    from . import config, fleet
+    bound = {row["via"] for row in fleet.records(directory).values()
+             if row["ip"] == ip and row["ssh_port"] == port and row.get("via")}
+    if len(bound) > 1:
+        raise _Failure("У этого узла SSH разные маршруты. Проверьте записи VPS.")
+    chosen = selected if selected is not None else next(iter(bound), None)
+    if chosen is None:
+        return []
+    device = _channel(chosen, ip, directory, config.RUN)
+    worker = str(Path(__file__).resolve().with_name("ssh_channel.py"))
+    if any(c in worker for c in '%\r\n$"\\'):
+        raise _Failure("Проверьте путь к программе UDR-VLESS.")
+    _endpoint(ip, port)
+    command = shlex.join(["/usr/bin/python3", "-IB", worker, device, ip, str(port)])
+    return ["-oProxyUseFdpass=yes", "-oProxyCommand=" + command]
+
+
+def _anonymous_probe(ip, port, work, proxy=()):
     # Works even on routers without ssh-keyscan. The first connection is
     # deliberately anonymous, has no agent, and cannot use any default key.
     probe = work / "probe"
-    args = _args(port, probe) + [
+    args = _args(port, probe) + list(proxy) + [
         "-oStrictHostKeyChecking=accept-new", "-oBatchMode=yes", "-oPreferredAuthentications=none",
         "-oIdentityFile=none", "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
         "-oNumberOfPasswordPrompts=0", "-oHostbasedAuthentication=no", "-oGSSAPIAuthentication=no",
@@ -137,13 +185,13 @@ def _anonymous_probe(ip, port, work):
     return probe.read_bytes()
 
 
-def _discover(ip, port, work):
+def _discover(ip, port, work, proxy=()):
     record = b""
-    if shutil.which("ssh-keyscan", path=_ENV["PATH"]):
+    if not proxy and shutil.which("ssh-keyscan", path=_ENV["PATH"]):
         _, record = _execute(["ssh-keyscan", "-4", "-T", "8", "-t", "ed25519", "-p", str(port), ip],
                              work, timeout=12)
         record = b"\n".join(line for line in record.splitlines() if not line.startswith(b"#"))
-    return _key_record(ip, port, record or _anonymous_probe(ip, port, work))
+    return _key_record(ip, port, record or _anonymous_probe(ip, port, work, proxy))
 
 
 def _key_record(ip, port, record):
@@ -190,12 +238,13 @@ def _pin(folder, record, save):
         return known
 
 
-def scan(ip, ssh_port, directory):
+def scan(ip, ssh_port, directory, *, selected=None):
     try:
         _endpoint(ip, ssh_port)
         folder = _folder(directory)
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            fingerprint, record = _discover(ip, ssh_port, Path(tmp))
+            proxy = _proxy(ip, ssh_port, directory, selected)
+            fingerprint, record = _discover(ip, ssh_port, Path(tmp), proxy)
             return {"fingerprint": fingerprint, "known": _pin(folder, record, False)}
     except _Failure:
         raise
@@ -218,8 +267,12 @@ def _response(code, output, action="install"):
     expected = {"uuid", "public_key", "short_id"}
     if action == "audit":
         expected = {"audit"}
+    elif action == "addkey":
+        expected = {"added"}
     elif action in ("protect-check", "protect"):
         expected = {"protection"}
+    elif action in ("ssh-check", "ssh-begin", "ssh-confirm"):
+        expected = {"ssh"}
     elif action in ("rotate", "update"):
         expected = {"trial"}
     elif action in ("confirm", "cancel"):
@@ -238,6 +291,17 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
             if (spec.get("password") != "" or transaction or not isinstance(expected, str)
                     or (expected != "" if action == "protect-check" else not re.fullmatch("[a-f0-9]{64}", expected))):
                 raise _Failure("Для защиты VPS нужны вход по ключу UDR и проверка настроек.")
+        elif action in ("ssh-check", "ssh-begin", "ssh-confirm"):
+            preview = action == "ssh-check"
+            if (spec.get("password") != "" or not isinstance(expected, str) or not isinstance(transaction, str)
+                    or preview and (transaction or expected)
+                    or not preview and (not re.fullmatch("[a-f0-9]{64}", expected)
+                                        or not re.fullmatch("[a-f0-9]{32}", transaction))):
+                raise _Failure("Для защиты VPS нужны вход по ключу UDR и проверка настроек.")
+        elif action == "addkey":
+            if (not spec.get("password") or transaction or not isinstance(expected, str)
+                    or not re.fullmatch("[a-zA-Z0-9+/]{68}", expected)):
+                raise _Failure("Нужны пароль SSH и открытый ключ UDR.")
         elif action not in ("install", "audit"):
             raise _Failure("Неизвестная операция VPS.")
         ip, port = spec["ip"], spec["ssh_port"]
@@ -258,7 +322,8 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             work = Path(tmp)
             checked = work / "known_hosts"
-            args = _args(port, checked) + ["-oStrictHostKeyChecking=yes"]
+            proxy = _proxy(ip, port, directory, spec.get("via"))
+            args = _args(port, checked) + proxy + ["-oStrictHostKeyChecking=yes"]
             if password:
                 args += ["-oPubkeyAuthentication=no", "-oPreferredAuthentications=password",
                          "-oIdentityFile=none", "-oNumberOfPasswordPrompts=1"]
@@ -269,7 +334,7 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
                     raise _Failure("Введите пароль или установите ssh/id_ed25519 на роутере с правами 0600.")
                 args += ["-i", str(identity), "-oPasswordAuthentication=no",
                          "-oPreferredAuthentications=publickey", "-oBatchMode=yes"]
-            fingerprint, record = _discover(ip, port, work)
+            fingerprint, record = _discover(ip, port, work, proxy)
             if not hmac.compare_digest(fingerprint, spec["fingerprint"]):
                 raise _Failure(_CHANGED)
             _pin(folder, record, True)
@@ -277,9 +342,22 @@ def deploy(spec, directory, script, *, action="install", transaction="", expecte
             # different key pinned for the same IP on port 22 cannot match.
             checked.write_bytes(record + b"\n")
             args.append(user + "@" + ip)
+            if action == "addkey":
+                args += ["python3", "-I", "-", user, expected]
+                return _response(*_execute(args, work, script, password, timeout=40), action=action)
             if user != "root":
                 args += ["sudo", "-n", "--"]
             args += ["python3", "-I", "-"]
+            if action in ("ssh-check", "ssh-begin", "ssh-confirm"):
+                args += [action, _port(port), transaction or "-", expected or "-", '"${SSH_CONNECTION##* }"']
+                return _response(*_execute(args, work, script, timeout=70), action=action)
+            if "build" in spec or "candidate" in spec:
+                from . import vps_release
+                approved = []
+                for field in ("build", "candidate"):
+                    if field in spec and spec[field] not in approved:
+                        approved.append(vps_release.validate(spec[field]))
+                args += ["catalog", json.dumps(approved, separators=(",", ":")).encode("ascii").hex()]
             if action == "audit":
                 args += ["audit", listen, sni]
                 return _response(*_execute(args, work, script, password, timeout=60), action=action)

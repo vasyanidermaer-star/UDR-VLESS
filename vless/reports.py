@@ -1,5 +1,7 @@
 """Minute observations aggregated by UTC hour. No endpoints, domains or client IDs."""
+import csv
 import fcntl
+import io
 import math
 import os
 from pathlib import Path
@@ -108,11 +110,18 @@ def vpn_check(base, runtime):
     """Check selected client routes from the current worker, without retaining any address."""
     try:
         cfg, state = metrics.primary_state(base, runtime)
-        if not (cfg.get("routing") or {}).get("extra_subnets"):
+        policy = cfg.get("routing") or {}
+        vpn = [r for r in policy.get("assignments", ()) if r["kind"] == "vpn"]
+        if not policy.get("extra_subnets") and not vpn:
             return {}
         routing = state.get("routing") or {}
         if routing.get("error"):
             return {"vpn_subnets": False}
+        if vpn:
+            from . import route_sets
+            states = {row["set"]: row["state"] for row in (routing.get("exits") or {}).get("rows", ())}
+            if any(states.get(route_sets.name(row)) != "ready" for row in vpn):
+                return {"vpn_subnets": False}
         missing = routing.get("missing")
         if isinstance(missing, list) and isinstance(routing.get("ready"), bool):
             return {"vpn_subnets": routing["ready"] and not missing}
@@ -161,7 +170,10 @@ def observe(base, runtime):
                   or ("blocked" if profile["ready"] else "unknown"))
         endpoints = {}
         for role, row in profile["channels"].items():
-            name = chain.device(slot, role)
+            if role not in keys:
+                # A shared profile adds routing time, never a second copy of owner bytes or probes.
+                continue
+            name = chain.device(slot, role, entry)
             source = state.get("quality", {}).get(name, {}).get("source")
             endpoints[role] = {"key": keys[role], "counters": state.get("probe_totals", {}).get(name),
                                "available": row["up"] if source in ("https", "rx", "backoff") else None,
@@ -286,8 +298,10 @@ def _combine(hours):
     return observed, output
 
 
-def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=None):
-    if type(days) is not int or days not in PERIODS:
+def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=None, rolling=False):
+    if type(days) is not int or days not in (range(1, 31) if rolling else PERIODS):
+        if rolling:
+            raise ValueError("Выберите от 1 до 30 дней.")
         raise ValueError("Выберите 1, 7 или 30 дней.")
     now = int(time.time()) if now is None else int(now)
     today = now // DAY
@@ -297,14 +311,15 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
     state = _read(runtime / FILE)
     hours, timeline, points = [], [], []
     last_hour = min(now // 3600, last * 24 + 23)
-    for day in range(last - max(7, days) + 1, last + 1):
+    first_hour = last_hour + 1 - days * 24 if rolling else (last - days + 1) * 24
+    for day in range(min(last - 6, first_hour // 24), last + 1):
         data = state if day == state.get("day") else _day(base, day)
         for i in range(24):
             stamp = day * 24 + i
             if stamp > last_hour:
                 continue
             bucket = data["hours"].get(str(i), {})
-            if bucket and day >= last - days + 1:
+            if bucket and stamp >= first_hour:
                 # Retain only the aggregate columns for 30-day reports.
                 hours.append(dict(samples=bucket.get("samples", 0), profiles=bucket.get("profiles", {})))
             if stamp > last_hour - 24:
@@ -318,7 +333,7 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
     fresh = state.get("day") == today and 0 <= now - state.get("time", 0) <= 150
     current = state.get("values", {}) if fresh else {}
     checks_now = state.get("checks", {}) if fresh else {}
-    result = {"days": days, "from": (last - days + 1) * DAY, "until": min(now, (last + 1) * DAY),
+    result = {"days": days, "from": first_hour * 3600, "until": min(now, (last + 1) * DAY),
               "fresh": fresh, "samples": observed, "profiles": totals,
               "last_sample": state.get("time"), "host": current,
               "conntrack": state.get("conntrack") if fresh else None,
@@ -328,23 +343,56 @@ def report(days=7, base=config.BASE, runtime=config.RUN, *, end_day=None, now=No
     return result
 
 
-def channels(base=config.BASE, runtime=config.RUN, *, now=None):
-    """The current UTC hour and the preceding 23 hourly intervals, without network probes."""
+def channels(base=config.BASE, runtime=config.RUN, *, now=None, days=1, primary_hours=False):
+    """The last N x 24 UTC hours, including the current partial hour."""
+    if type(days) is not int or not 1 <= days <= 30:
+        raise ValueError("Выберите от 1 до 30 дней.")
     now = int(time.time()) if now is None else int(now)
     today = now // DAY
     current = _read(runtime / FILE)
     final = now // 3600
-    data = {day: current if current.get("day") == day else _day(base, day) for day in (today - 1, today)}
-    timeline = [data[t // 24]["hours"].get(str(t % 24), {}) for t in range(final - 23, final + 1)]
+    first = final + 1 - 24 * days
+    group = 1 if days == 1 or primary_hours else 24
+
+    def timeline():
+        for day in range(first // 24, today + 1):
+            data = current if current.get("day") == day else _day(base, day)
+            for hour in range(max(first, day * 24), min(final + 1, (day + 1) * 24)):
+                yield data["hours"].get(str(hour % 24))
+
     entries = {"primary": config.read(base / "config.json", {}), **profiles.read_registry(base)}
-    series = {}
-    for slot, entry in entries.items():
-        if not entry.get("main") or (slot != "primary" and entry.get("enabled") is not True):
-            continue
-        series[slot] = channel_history.profile(slot, entry, timeline)
+    entries = {k: e for k, e in entries.items()
+               if e.get("main") and (k == "primary" or k in profiles.IDS and e.get("enabled") is True)}
+    if primary_hours:
+        entries = {k:e for k,e in entries.items() if k=="primary"}
+    series = channel_history.series(entries, timeline(), group)
     stamp = current.get("time")
-    return dict(start=(final - 23) * 3600, until=now, step_seconds=3600, profiles=series,
+    return dict(start=first * 3600, until=now, days=days, step_seconds=3600 * group, profiles=series,
                 fresh=current.get("day") == today and type(stamp) is int and 0 <= now - stamp <= 150)
+
+
+def channel_csv(data):
+    """Only numeric fields and fixed identifiers, never editable labels or links."""
+    output = io.StringIO(newline="")
+    columns = ("minutes", "active_minutes", "up_pct", "probes", "failed", "deferred",
+               "loss_pct", "ms", "rx", "tx", "traffic_minutes")
+    writer = csv.writer(output)
+    writer.writerow(("start_utc", "until_utc", "profile", "role", *columns))
+
+    def utc(stamp):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+
+    for slot, profile in data["profiles"].items():
+        for role, channel in profile["channels"].items():
+            if slot not in chain.SLOTS or role not in chain.ROLES:
+                continue
+            for i, values in enumerate(channel["hours"]):
+                start = data["start"] + i * data["step_seconds"]
+                until = min(start + data["step_seconds"], data["until"])
+                row = values or {}
+                writer.writerow((utc(start), utc(until), slot, role,
+                                 *(row[k] if _number(row.get(k)) else None for k in columns)))
+    return output.getvalue()
 
 
 def speed_history(base, start, end):
@@ -356,7 +404,7 @@ def speed_history(base, start, end):
         return []
     out = []
     for row in values[-120:]:
-        if (isinstance(row, dict) and row.get("role") in chain.ROLES
+        if (isinstance(row, dict) and row.get("role") in (*chain.ROLES, "wan")
                 and row.get("profile") in ("primary", *profiles.IDS)
                 and type(row.get("time")) is int and start <= row["time"] <= end
                 and _number(row.get("download_mbps")) and type(row.get("streams")) is int
@@ -371,7 +419,7 @@ def record_speed(slot, role, result, base=config.BASE):
         now = int(time.time())
         sample = result["samples"][-1]
         if (not _number(sample["mbps"]) or type(sample["streams"]) is not int
-                or role not in chain.ROLES or slot not in ("primary", *profiles.IDS)):
+                or role not in (*chain.ROLES, "wan") or slot not in ("primary", *profiles.IDS)):
             return
         with (base / ".speed.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

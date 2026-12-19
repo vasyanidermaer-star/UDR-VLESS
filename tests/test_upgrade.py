@@ -1,7 +1,5 @@
 """Verify state preservation, password compatibility and failure recovery."""
 import fcntl
-import json
-import os
 from pathlib import Path
 import shutil
 import stat
@@ -131,6 +129,13 @@ class Upgrade(unittest.TestCase):
         self.assert_state()
         backup=next((self.base/"backups").iterdir())
         self.assertEqual(upgrade.signature(backup/"state"),self.before)
+
+    def test_invalid_display_alias_is_rejected_before_stopping_any_service(self):
+        path = self.base / "config.json"
+        config.save(path, dict(config.read(path), display={"primary": {"alias": "main"}}))
+        with self.assertRaisesRegex(ValueError, "ID"):
+            self.perform()
+        self.assertFalse(any(call[0] == "stop" for call in self.services.calls))
 
     def test_missing_auth_is_not_recreated(self):
         (self.base/"web.auth").unlink()

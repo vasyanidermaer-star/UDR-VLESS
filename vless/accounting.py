@@ -191,7 +191,7 @@ class Collector:
         _batch(batch)
         tunnels = list(chain.names("primary", config.read(self.base / "config.json", {})))
         for slot, profile in profiles.read_registry(self.base).items():
-            if profile.get("enabled"):
+            if profile.get("enabled") and "shared" not in profile:
                 tunnels.extend(chain.names(slot, profile))
         rules = []
         for name in tunnels:

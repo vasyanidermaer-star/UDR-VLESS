@@ -120,6 +120,37 @@ class OffsiteBackup(unittest.TestCase):
                 remote._send(path, plan, self.base / "unused")
             self.assertEqual((target / final).read_bytes(), b"existing file")
 
+    @unittest.skipUnless(Path("/usr/lib/openssh/sftp-server").is_file() and shutil.which("sftp")
+                         and shutil.which("prlimit"), "OpenSSH SFTP components required")
+    def test_scheduled_password_survives_sftp_verification_rotation_and_restore(self):
+        from vless import backup_password
+        if not backup_password.available():
+            self.skipTest("requires python3-cryptography")
+        password = "scheduled offsite sample"
+        schedule.configure_password(password, 1, 2, **self.options)
+        target = self.base / "incoming"
+        target.mkdir()
+        config.save(self.base / remote.PLAN, dict(self.plan, directory=str(target)))
+        args = ["sftp", "-q", "-f", "-D", "/usr/lib/openssh/sftp-server", "-b", "-"]
+        rotation.configure(1, True, self.base)
+        with patch.object(remote, "_command", return_value=args), \
+                patch.object(remote, "_identity", return_value=self.base / "unused"):
+            for _ in range(2):
+                source = schedule.run_now(**self.options)
+                name = remote.sync(**self.options)
+                self.assertEqual(name, "udr-" + hashlib.sha256(source.read_bytes()).hexdigest() + ".udrbak")
+                self.assertEqual((target / name).read_bytes(), source.read_bytes())
+            self.assertEqual(remote.list_archives(base=self.base), [name])
+            self.assertEqual(remote.status(**self.options)["rotation"]["managed"], 1)
+            with patch.object(backup, "restore", side_effect=backup.inspect):
+                summary = remote.restore(name, None, None, password, base=self.base)
+                self.assertEqual(summary["files"], 2)
+                with self.assertRaises(ValueError):
+                    remote.restore(name, None, None, "wrong passphrase", base=self.base)
+                (target / name).write_bytes(b"modified")
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    remote.restore(name, None, None, password, base=self.base)
+
     def test_retention_rejects_bad_limits_and_unconfirmed_changes(self):
         for limit in (True, -1, 91, "7"):
             with self.assertRaises(ValueError):

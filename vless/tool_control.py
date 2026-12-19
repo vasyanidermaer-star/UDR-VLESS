@@ -8,11 +8,16 @@ import struct
 import subprocess
 import time
 
-from . import bench, bulkcheck, chain, config, diagnostics, probes, profile_control, subscriptions
+from . import bench, bulkcheck, chain, config, diagnostics, path_tools, probes, profile_control, subscriptions
+
+from . import panel_checks, wan_panel
 
 SOCKET = "network-tools.sock"
 FIELDS = {
-    "selftest": set(), "dns-test": set(),
+    "wan-policy": wan_panel.FIELDS,
+    **{kind: set() for kind in panel_checks.CHECKS},
+    **{kind: path_tools.COMMON | fields for kind, fields in path_tools.FIELDS.items()},
+    "selftest": set(), "dns-test": set(), "app-version": set(), "core-version": {"force"},
     "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
     "ping": {"profile", "role"}, "bulk": set(),
@@ -24,6 +29,9 @@ FIELDS = {
     "verify-vps": {"link", "wan"}, "support": set(),
 }
 TIMEOUT = {"selftest": 720, "support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
+           "wan-policy": 1500, "app-version": 210, "core-version": 120,
+           **{kind: 120 for kind in panel_checks.CHECKS},
+           "path-speed": 120, "path-ip": 30, "path-ping": 100, "path-trace": 75,
            "subscription-set": 75, "subscription-refresh": 75, "subscription-check": 55}
 UNAVAILABLE = "Контроллер не подтвердил сетевую проверку. Проверьте службу udr-vless."
 
@@ -32,6 +40,12 @@ def validate(action, fields):
     if (not isinstance(action, str) or action not in FIELDS or not isinstance(fields, dict)
             or set(fields) != FIELDS[action]):
         raise ValueError("Неверная сетевая операция.")
+    if action == "wan-policy":
+        return wan_panel.validate(fields)
+    if action == "core-version" and type(fields["force"]) is not bool:
+        raise ValueError("Проверьте параметры сверки версии Xray.")
+    if action in path_tools.FIELDS:
+        return path_tools.validate(action, fields)
     if "role" in fields and (fields["role"] not in chain.ROLES or fields["profile"] not in chain.SLOTS):
         raise ValueError("Проверьте профиль и канал.")
     if action in ("switch-check", "switch-test") and fields["profile"] not in chain.SLOTS:
@@ -62,6 +76,15 @@ def validate(action, fields):
 
 def execute(action, fields, progress, base):
     validate(action, fields)
+    if action in ("app-version", "core-version"):
+        from . import rest_details
+        return rest_details.check_versions(action, fields, base)
+    if action == "wan-policy":
+        return wan_panel.execute(fields, base, config.RUN)
+    if action in path_tools.FIELDS:
+        return path_tools.run(action, fields, progress)
+    if action in panel_checks.CHECKS:
+        return panel_checks.run(action, base, config.RUN)
     if action in ("switch-check", "switch-test"):
         from . import switch_trial
         if action == "switch-check":

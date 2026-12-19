@@ -40,7 +40,8 @@ def _run(*cmd):
         if (cmd[:6] == ("ip", "-4", "-N", "route", "show", "table")
                 and "FIB table does not exist" in proc.stderr):
             return ""
-        if (cmd[:7] == ("ip", "-j", "-6", "-N", "route", "show", "table")
+        if (cmd[:7] in (("ip", "-j", "-4", "-N", "route", "show", "table"),
+                        ("ip", "-j", "-6", "-N", "route", "show", "table"))
                 and "FIB table does not exist" in proc.stderr):
             return "[]"
         raise RuntimeError("%s: %s" % (" ".join(cmd), proc.stderr.strip()[:200] or proc.returncode))
@@ -72,10 +73,19 @@ def _validate(cfg):
     return {"rail": rail, "table": table, "mark": _mark(cfg.get("mark")), "wan": wan}
 
 
-def detect(rail=None):
+def _named_rules():
+    return {m.groups() for line in _run("ip", "-4", "rule", "show").splitlines()
+            if (m := RULE.match(line))}
+
+
+def discover():
+    """Resolve several rails against one set of UniFi rules per pass."""
+    return _named_rules(), _run("ip", "-4", "route", "get", "1.1.1.1")
+
+
+def detect(rail=None, *, snapshot=None):
     """Ищем только именованные правила VPN Client из iproute2 на UniFi."""
-    rules = {m.groups() for line in _run("ip", "-4", "rule", "show").splitlines()
-             if (m := RULE.match(line))}
+    rules = snapshot[0] if snapshot is not None else _named_rules()
     matches = [r for r in rules if rail is None or r[2] == rail]
     if not matches:
         raise RuntimeError("Не найдено правило UniFi PBR для %s" % (rail or "wgcltN"))
@@ -85,7 +95,7 @@ def detect(rail=None):
     mark, table, name = matches[0]
     if any(n != name and (int(t) == int(table) or marks_overlap(m, mark)) for m, t, n in rules):
         raise RuntimeError("Метка или таблица используется другим профилем UniFi")
-    route = _run("ip", "-4", "route", "get", "1.1.1.1")
+    route = snapshot[1] if snapshot is not None else _run("ip", "-4", "route", "get", "1.1.1.1")
     wan = re.search(r"\bdev\s+(\S+)", route)
     return _validate({"rail": name, "table": int(table), "mark": mark,
                       "wan": wan.group(1) if wan else ""})
@@ -258,18 +268,38 @@ def lease_name(cfg):
     return "uvw_" + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
 
 
+def native_set(cfg, family):
+    return "uvn%d_" % family + hashlib.sha256(firewall_tag(cfg).encode("ascii")).hexdigest()[:16]
+
+
+def native(cfg):
+    # Only the running controller can supply a tuple. JSON on disk cannot enable this.
+    value = cfg.get("_native")
+    return value if isinstance(value, tuple) and value in ((4,), (6,), (4, 6)) else ()
+
+
 def startup_policy(cfg, pending):
     # Old installers compare the exact FORWARD chain after restarting us.
     # Until their transaction commits, keep the full original guard and
     # postpone only the new, optional UDP/443 acceleration.
     if pending:
-        return dict(_validate(cfg), ipv6=cfg.get("ipv6", "block"), enabled=cfg.get("enabled", True))
+        route = dict(_validate(cfg), ipv6=cfg.get("ipv6", "block"), enabled=cfg.get("enabled", True))
+        if "shared" in cfg:
+            route["shared"] = cfg["shared"]
+        return route
     return cfg
 
 
 def firewall_policy(cfg, active, tunnels=TUNNELS):
     """Keep only the verified binding and the selected channel's transport restriction."""
     route = _validate(cfg)
+    if active and active in tunnels and native(cfg):
+        route["_native"] = native(cfg)
+    if "shared" in cfg:
+        route["_shared"] = True
+        if active and active in tunnels and active in cfg.get("_shared_vision", ()):
+            route["_vision"] = active
+        return route
     if active and active != WAN and active in tunnels and cfg.get("main"):
         from . import chain
         try:
@@ -290,6 +320,18 @@ def vision_rules(cfg, active, tool):
              "-j REJECT --reject-with %s" % (active, cfg["mark"], netfilter.UNREACHABLE[tool]))]
 
 
+def _last_guard(cfg, family):
+    marked = "-m mark --mark " + cfg["mark"]
+    label = "block6" if family == 6 else "block"
+    if family not in native(cfg):
+        return [(label, marked + " -j DROP")]
+    # A short lease may defer the WAN decision to UniFi. No WAN ACCEPT or
+    # default route is added, and any other marked egress remains blocked.
+    return [("other%d" % family, "! -o %s %s -j DROP" % (cfg["wan"], marked)),
+            (label, "-o %s %s -m set ! --match-set %s dst -j DROP" %
+             (cfg["wan"], marked, native_set(cfg, family)))]
+
+
 def forward6(cfg, active=None):
     marked = "-m mark --mark " + cfg["mark"]
     rules = []
@@ -297,7 +339,7 @@ def forward6(cfg, active=None):
         rules += vision_rules(cfg, active, "ip6tables")
         rules += [("out6" + active, "-o %s %s -j ACCEPT" % (active, marked)),
                  ("in6" + active, "-i %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" % active)]
-    return rules + [("block6", marked + " -j DROP")]
+    return rules + _last_guard(cfg, 6)
 
 
 def firewall_rules(cfg, active, tunnels=TUNNELS, *, active6=None):
@@ -321,9 +363,11 @@ def firewall_rules(cfg, active, tunnels=TUNNELS, *, active6=None):
     # Последнее правило ставится первым. Срабатывает и при смене WAN, и
     # при пропавшей таблице PBR. Защита касается только метки этого профиля.
     if active != WAN:
-        forward.append(("block", marked + " -j DROP"))
+        forward.extend(_last_guard(cfg, 4))
     mss, nat = [], []
-    for dev in tunnels:
+    # A borrowed TUN already has exactly one set of MSS and NAT rules on
+    # the owner. Its forwarding guard and routing table remain per mark.
+    for dev in (() if cfg.get("_shared") else tunnels):
         nat.append((dev, "-o %s -j MASQUERADE" % dev))
         for direction in ("i", "o"):
             mss.append((direction + dev, "-%s %s -p tcp -m tcp --tcp-flags SYN,RST SYN "
@@ -376,6 +420,12 @@ def inspect_defaults(cfg, tunnels):
 
 
 def kill_switch(cfg, active, tunnels=TUNNELS, *, active6=None):
+    if active == WAN or active and native(cfg):
+        return False
+    return verified_forwarding(cfg, active, tunnels, active6=active6)
+
+
+def verified_forwarding(cfg, active, tunnels=TUNNELS, *, active6=None):
     """Inspect both FORWARD guards and the IPv4 defaults after reconciliation.
 
     Reuse the monitor's per-pass snapshots. A commit invalidates its family.
@@ -452,18 +502,18 @@ def reconcile(cfg, active, tunnels=TUNNELS, *, active6=None):
             raise RuntimeError("Изменились таблица, метка PBR или WAN. Повторите настройку.")
     except RuntimeError:
         # Не пишем маршруты в таблицу, которую UniFi мог отдать другому профилю.
-        _firewall(binding, None, tunnels=tunnels)
+        _firewall(firewall_policy(cfg, None, tunnels), None, tunnels=tunnels)
         raise
     _firewall(firewall_policy(cfg, active, tunnels), active, tunnels=tunnels, active6=active6)
     _routes(binding, active, tunnels=tunnels)
 
 
 def reconcile_wan(cfg, tunnels, gateway):
-    cfg = _validate(cfg)
-    if detect(cfg["rail"]) != cfg:
+    binding = _validate(cfg)
+    if detect(binding["rail"]) != binding:
         raise RuntimeError("Выбранный WAN или профиль PBR изменился.")
-    _firewall(cfg, WAN, tunnels=tunnels)
-    _routes(cfg, WAN, tunnels=tunnels, gateway=gateway)
+    _firewall(firewall_policy(cfg, WAN, tunnels), WAN, tunnels=tunnels)
+    _routes(binding, WAN, tunnels=tunnels, gateway=gateway)
 
 
 def effective_route(cfg, active, gateway=None):

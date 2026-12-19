@@ -69,6 +69,66 @@ def bundle(data, *, extra=None, prefix=None):
 
 
 class Selection(unittest.TestCase):
+    def test_only_confirmed_missing_latest_allows_release_branch_fallback(self):
+        for result, response, missing in ((22,b"404",True), (22,b"403",False), (28,b"000",False),
+                                          (22,b"503",False), (0,b"404",False)):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as root, \
+                    patch.object(core_release.subprocess, "run",
+                                 return_value=subprocess.CompletedProcess([],result,response)) as curl:
+                if missing:
+                    self.assertIsNone(app_release.published(Path(root), ["vlmain"]))
+                else:
+                    with self.assertRaises(ValueError):
+                        app_release.published(Path(root), ["vlmain"])
+                self.assertEqual(curl.call_args.args[0][-1], app_release.API + "releases/latest")
+
+    def test_stable_tags_are_resolved_by_commit_and_bound_to_upstream(self):
+        tag = "v1.6.0"
+        release = dict(draft=False, prerelease=False, tag_name=tag,
+                       html_url="https://github.com/" + app_release.REPO + "/releases/tag/" + tag)
+        obj = dict(type="commit", sha=HEAD)
+        ref = dict(ref="refs/tags/" + tag, object=obj)
+        annotated = dict(ref, object=dict(type="tag", sha="d"*40))
+        target = dict(sha="d"*40, tag=tag, object=obj)
+        def resolve(*responses, version=None):
+            with patch.object(app_release, "_json", side_effect=responses):
+                return app_release.published(Path("/unused"), ["vlmain"], version)
+        self.assertEqual(resolve(release, ref), ("1.6.0", HEAD, tag))
+        self.assertEqual(resolve(release, annotated, target), ("1.6.0", HEAD, tag))
+        self.assertIsNone(resolve(release, version=STABLE))
+        with self.assertRaises(ValueError):
+            resolve(release, version="1.7.0")
+        for bad in (dict(release, draft=True), dict(release, prerelease=True), dict(release, tag_name="../other"),
+                    dict(release, tag_name="v"+CURRENT, html_url=release["html_url"].replace(tag,"v"+CURRENT)),
+                    dict(release, html_url="https://example.net/release"), {}, []):
+            with self.assertRaises(ValueError):
+                resolve(bad)
+        for bad in (dict(ref, ref="refs/heads/main"), dict(ref, object=dict(type="tree",sha=HEAD)),
+                    dict(ref, object=dict(type="commit", sha="a"*39))):
+            with self.assertRaises(ValueError):
+                resolve(release, bad)
+        for bad in (dict(target, tag="v1.6.1"), dict(target, sha="a"*40), dict(target, object=annotated["object"])):
+            with self.assertRaises(ValueError):
+                resolve(release, annotated, bad)
+        for branch in ("main", "release-1.6.0", tag):
+            self.assertEqual(app_release.conclusion(runs(head_branch=branch), "1.6.0", HEAD, tag=tag), "success")
+        for args in (dict(head_branch="dev"), dict(head_branch="main", event="pull_request"),
+                     dict(head_branch=tag, head_repository={"full_name": "untrusted/fork"})):
+            self.assertEqual(app_release.conclusion(runs(**args), "1.6.0", HEAD, tag=tag), "unknown")
+
+    def test_explicit_project_branches_and_checks(self):
+        self.assertEqual(app_release.source("beta"), "main")
+        self.assertEqual(app_release.source("branch", "feature/compat-2.0"), "feature/compat-2.0")
+        for channel, branch in (("beta", "other"), ("candidate", "foo"), ("branch", ""), ("branch", []),
+                                *(("branch", x) for x in ("..", "a/.x", "a//b", "foo.lock", "foo..bar", "/root",
+                                                           "a?ref=x", "https://example", "a%2fb", "-x", "a"*97))):
+            with self.assertRaises(ValueError):
+                app_release.source(channel, branch)
+        data = runs(head_branch="dev/test", event="workflow_dispatch")
+        self.assertEqual(app_release.conclusion(data, None, HEAD, branch="dev/test"), "success")
+        self.assertEqual(app_release.conclusion(data, None, HEAD, branch="dev/other"), "unknown")
+        self.assertEqual(app_release.conclusion(runs(head_branch="main", event="pull_request"), None, HEAD, branch="main"), "unknown")
+
     def test_download_write_error_never_tries_another_interface(self):
         with tempfile.TemporaryDirectory() as root:
             for failure in (subprocess.CompletedProcess([], 23, b"000"), OSError(errno.ENOSPC, "private")):
@@ -135,7 +195,15 @@ class Upgrade(unittest.TestCase):
     def download(self, url, path, limit, devices, origins, project):
         self.assertEqual(devices, ["vlbackup"])
         self.assertEqual(project, "UDR-VLESS")
-        data = {"releases.json": json.dumps(refs(CURRENT)).encode(),
+        if path.name == "latest.json" and not getattr(self, "published", None):
+            raise core_release.MissingRelease()
+        data = {"releases.json": json.dumps(getattr(self, "refs", refs(CURRENT))).encode(),
+                "latest.json": json.dumps(getattr(self, "published", {})).encode(),
+                "tag-ref.json": json.dumps(dict(ref="refs/tags/v1.6.0",
+                        object=dict(type="commit", sha=getattr(self,"tag_head",HEAD)))).encode(),
+                "notes.md": ("## " + CURRENT + "0\nWrong\n## " + CURRENT + " · Title\nCurrent notes\n## 0.1.0\nOld").encode(),
+                "branch.json": json.dumps({"ref":"refs/heads/" + getattr(self, "branch", "main"),
+                                           "object":{"type":"commit", "sha":getattr(self, "head", HEAD)}}).encode(),
                 "ci.json": json.dumps(self.ci).encode(),
                 "installer.sh": self.payload["install.sh"], "kit.tar.gz": self.blob}
         self.assertTrue(url.startswith(origins))
@@ -185,11 +253,38 @@ class Upgrade(unittest.TestCase):
         self.assertIsNone(storage.message(ValueError("private")))
         self.assertEqual(storage.message(OSError(errno.EROFS, "private")), storage.WRITE)
 
+    def test_stable_checks_published_release_and_does_not_change_source_or_commit_on_verify(self):
+        self.payload = files("1.6.0")
+        self.blob = bundle(self.payload)
+        self.ci = runs(head_branch="main")
+        self.published = dict(tag_name="v1.6.0", draft=False, prerelease=False, body="Notes\u202e\n" + "a"*5000,
+                              html_url="https://github.com/" + app_release.REPO + "/releases/tag/v1.6.0")
+        info = self.command("check", selected="stable")["release"]
+        self.assertEqual((info["version"], info["commit"], info["ci"], info["ref"]),
+                         ("1.6.0", HEAD, "success", "refs/tags/v1.6.0"))
+        self.assertTrue(info["notes"].startswith("Notes\n"))
+        self.assertLessEqual(len(info["notes"]), 3000)
+        pin = dict(selected="stable", version="1.6.0", sha256=info["sha256"], commit=HEAD, expected_ref=info["ref"])
+        self.assertTrue(self.command("verify", **pin)["validated"])
+        self.tag_head = "b"*40
+        with self.assertRaisesRegex(ValueError, "коммит"):
+            self.command("apply", **pin)
+        self.published = None
+        self.ci = runs("1.6.0")
+        self.refs = refs("1.6.0")
+        with self.assertRaisesRegex(ValueError, "Источник"):
+            self.command("apply", **pin)
+        fallback = self.command("check", selected="stable")["release"]
+        self.assertEqual(fallback["ref"], "refs/heads/release-1.6.0")
+        self.assertEqual(fallback["notes"], "")
+        self.assertFalse(self.calls)
+
     def test_checks_then_roundtrip_using_same_settings(self):
         before = upgrade.signature(self.base)
         self.assertEqual(self.command()["channel"], "candidate")
         info = self.command("check")["release"]
         self.assertTrue(info["newer"])
+        self.assertEqual(info["notes"], CURRENT + " · Title\nCurrent notes")
         self.assertEqual(info["sha256"], self.sum)
         self.assertTrue(self.command("verify", sha256=self.sum)["validated"])
         self.assertFalse(self.calls)
@@ -206,6 +301,10 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(restored["version"], PREVIOUS)
         self.assertEqual(self.command()["previous"]["version"], CURRENT)
         self.assertEqual(upgrade.signature(self.base), before)
+        log = updates.update_log.text(self.base)
+        for event in ("check target " + CURRENT, "verify package", "apply snapshot", "apply replace",
+                      "apply remember", "apply ok", "rollback target " + PREVIOUS, "rollback ok"):
+            self.assertIn("app " + event, log)
 
     def test_app_health_uses_installed_rules_even_when_the_imported_validator_disagrees(self):
         module = self.base / "app/vless/selftest.py"
@@ -238,6 +337,60 @@ class Upgrade(unittest.TestCase):
             self.assertTrue(self.command("rollback", sha256=self.command()["previous"]["sha256"])["applied"])
         self.assertEqual(baseline.call_count, 2)
         self.assertEqual(installed.call_count, 2)
+
+    def test_nonrelease_branch_follows_exact_head_and_keeps_same_version_rollback(self):
+        self.branch = "feature/compat"
+        self.ci = runs(head_branch=self.branch)
+        write_kit(self.base, CURRENT)
+        before = self.command()["installed"]
+        self.payload["install.sh"] += b"\n# test branch build\n"
+        self.blob = bundle(self.payload)
+        selected = dict(selected="branch", branch=self.branch)
+        info = self.command("check", **selected)["release"]
+        self.assertTrue(info["newer"])
+        self.assertEqual(info["branch"], self.branch)
+        pin = dict(sha256=info["sha256"], commit=HEAD)
+        with self.assertRaises(ValueError):
+            self.command("apply", **selected, sha256=info["sha256"])
+        self.assertTrue(self.command("verify", **selected, **pin)["validated"])
+        self.head = "c"*40
+        with self.assertRaisesRegex(ValueError, "Ветка изменилась"):
+            self.command("apply", **selected, **pin)
+        self.assertFalse(self.calls)
+        self.head = HEAD
+        self.assertTrue(self.command("apply", **selected, **pin)["applied"])
+        self.assertEqual(self.command()["previous"], dict(version=CURRENT, sha256=before))
+        self.assertFalse(self.command("check", **selected)["release"]["newer"])
+        self.assertTrue(self.command("rollback", sha256=before)["applied"])
+        self.assertEqual(self.command()["installed"], before)
+
+    def test_explicit_branch_and_beta_persistence_and_validation(self):
+        self.ci = runs(head_branch="main")
+        self.command("channel", selected="beta")
+        self.assertEqual(self.command("check")["release"]["branch"], "main")
+        self.command("channel", selected="branch", branch="dev/testing")
+        self.assertEqual(self.command()["branch"], "dev/testing")
+        with self.assertRaisesRegex(ValueError, "коммит"):
+            self.command("check")
+        self.command("channel", selected="candidate")
+        self.assertNotIn("branch", self.command())
+
+    def test_job_verification_requires_the_reviewed_branch_and_commit(self):
+        self.branch = "feat/a"
+        self.ci = runs(head_branch=self.branch)
+        query = dict(operation="check", channel="branch", branch=self.branch, version=None, sha256=None,
+                     expected=self.command()["installed"])
+        def launch(fields):
+            with patch.object(app_jobs.subprocess, "run") as process:
+                app_jobs.launch(fields, self.base)
+            return process.call_args.args[0][-8:]
+        self.assertEqual(app_jobs.worker(*launch(query), base=self.base), 0)
+        verification = dict(query, operation="verify", version=CURRENT, sha256=self.sum, commit=HEAD)
+        for invalid in (dict(branch="other"), dict(commit="0"*40), dict(commit=None)):
+            with self.assertRaises(ValueError):
+                launch(dict(verification, **invalid))
+        self.assertEqual(app_jobs.worker(*launch(verification), base=self.base), 0)
+        self.assertEqual(app_jobs.last(self.base)["branch"], self.branch)
 
     def test_not_newer_and_channel_selection(self):
         self.assertEqual(self.command("channel", selected="stable")["channel"], "stable")
@@ -288,6 +441,10 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.command()["current"], PREVIOUS)
         self.assertEqual(self.states, {"udr-vless": "active", "udr-vless-web": "inactive"})
         self.assertIsNone(self.command()["previous"])
+        log = updates.update_log.text(self.base)
+        self.assertIn("app apply restored", log)
+        self.assertIn("app apply failed", log)
+        self.assertNotIn("kernel", log)
 
     def test_web_app_job_rechecks_release_and_requires_verification(self):
         state = self.command()
@@ -321,7 +478,7 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(app_jobs.worker(*args, base=self.base), 0)
             operation.assert_called_once_with("apply", selected="candidate", version=CURRENT,
                                               expected=state["installed"], sha256=self.sum,
-                                              via="tunnel", base=self.base)
+                                              via="tunnel", base=self.base, commit=HEAD, expected_ref=app_release.REF + CURRENT)
         self.assertTrue(app_jobs.last(self.base)["ok"])
 
     def test_rollback_checks_interface_binding_compatibility_before_any_restart(self):

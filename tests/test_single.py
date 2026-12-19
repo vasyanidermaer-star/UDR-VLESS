@@ -105,12 +105,45 @@ class Single(unittest.TestCase):
         self.assertEqual(ipv6.address("primary", "vlmain"), str(ipv6.SOURCES[1]))
         self.assertEqual(chain.render(cfg, cfg["ips"], names)["vlmain"]["outbounds"][0]["protocol"], "vless")
 
+    def test_guarded_pause_checks_consent_dependency_and_current_kernel_state(self):
+        cfg = self.first()
+        generation = (self.root / "config.json").stat().st_mtime_ns
+        state = dict(generation=generation, stamp=time.monotonic(), active="vlmain",
+                     latency={"vlmain": 200}, pbr_ok=True, kill_switch=True)
+        for changes in (dict(kill_switch=False),dict(kill_switch=None),dict(pbr_ok=False),dict(wan_until=1)):
+            config.save(self.run / "state.json", dict(state, **changes))
+            with self.assertRaises(ValueError):
+                restart.request("primary", cfg["rail"], "main", self.root, self.run, allow_pause=True)
+        config.save(self.run / "state.json", state)
+        with patch.object(profiles, "read_registry", return_value={"1": dict(shared=["main"], enabled=True)}):
+            with self.assertRaises(ValueError):
+                restart.request("primary", cfg["rail"], "main", self.root, self.run, allow_pause=True)
+        restart.request("primary", cfg["rail"], "main", self.root, self.run, allow_pause=True)
+        order, stamp = restart.take(self.run, generation, 0, time.monotonic(), detailed=True)
+        self.assertTrue(order["pause"])
+        policy = monitor.Failover(("vlmain",))
+        policy.active = "vlmain"
+        target = restart.prepare(policy, order["role"], state["latency"], allow_pause=order["pause"])
+        self.assertEqual(target, "vlmain")
+        self.assertIsNone(policy.active)
+        def allowed(guard=True, status="blocked", pause=True, ok=True):
+            return restart.confirmed(target, None, ok, state["latency"], pause=pause, guard=guard, status6=dict(status=status))
+        self.assertTrue(allowed())
+        self.assertTrue(allowed(status="no_channel"))
+        self.assertFalse(allowed(guard=None))
+        self.assertFalse(allowed(status="guard_error"))
+        self.assertFalse(allowed(ok=False))
+        self.assertFalse(allowed(pause=False))
+
     def test_status_omits_phantom_reserve_and_guards_controls(self):
         cfg = self.first()
         state = dict(generation=(self.root / "config.json").stat().st_mtime_ns, stamp=time.monotonic(),
                      active="vlmain", latency={"vlmain": 236}, mtu_actual={"vlmain": 1400}, pbr_ok=True)
         config.save(self.run / "state.json", state)
-        result = web._public(config.status(self.root, self.run))
+        raw = config.status(self.root, self.run)
+        self.assertIsNone(raw["backup"]["host"])
+        self.assertNotIn("same_ip", raw)
+        result = web._public(raw)
         self.assertTrue(result["single"])
         self.assertIsNone(result["backup"]["host"])
         self.assertNotIn(UUID, json.dumps(result))

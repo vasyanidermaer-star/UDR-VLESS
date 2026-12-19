@@ -23,6 +23,7 @@ TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2",
           **{"vlex" + str(i + 1): "198.18.253." + str(32 + i) for i in range(6)}}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
+    "mac_exempt": False,
     "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
     "secondary": "9.9.9.9", "secondary_host": "dns.quad9.net",
     "cloud": False, "cloud_domains": "ui.com", "cloud_ip": "9.9.9.9",
@@ -79,7 +80,7 @@ def normalize(value=None):
     if not isinstance(value, dict) or set(value) - set(DEFAULT):
         raise ValueError("DNS: неизвестные параметры.")
     d = dict(DEFAULT, **value)
-    for k in ("intercept", "router", "block_dot", "cloud"):
+    for k in ("intercept", "router", "block_dot", "cloud", "mac_exempt"):
         if type(d[k]) is not bool:
             raise ValueError("DNS: переключатели должны быть логическими.")
     if d["intercept_target"] not in ("proxy", "router"):
@@ -93,11 +94,19 @@ def normalize(value=None):
     d["clients"] = "\n".join(networks(d["clients"]))
     d["cloud_domains"] = "\n".join(dict.fromkeys(hostname(x) for x in words(d["cloud_domains"], 16)))
     d["encrypted_ips"] = "\n".join(dict.fromkeys(ipv4(x) for x in words(d["encrypted_ips"], 16)))
-    if d["cloud"] and (not d["router"] or not d["cloud_domains"]):
-        raise ValueError("DNS облака UniFi требует включённого DNS роутера и списка доменов.")
+    if d["cloud"] and not d["cloud_domains"]:
+        raise ValueError("Укажите домены облака UniFi.")
     if d["encrypted_ips"] and not d["router"]:
         raise ValueError("IP зашифрованных DNS роутера требуют включённого DNS роутера.")
     return d
+
+
+def stored(value):
+    """Keep inactive optional fields out of files read by previous releases."""
+    data = normalize(value)
+    if not data["mac_exempt"]:
+        data.pop("mac_exempt")
+    return data
 
 
 def scopes(d):

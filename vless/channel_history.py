@@ -92,29 +92,46 @@ def _entry(hour, section, slot):
     return row if isinstance(row, dict) else {}
 
 
+def series(entries, timeline, group=1):
+    """Consume the ring once. Add raw counters before calculating any percentages."""
+    keys = {slot: identities(slot, entry) for slot, entry in entries.items()}
+    routes = {slot: dict.fromkeys((*chain.ROLES, "blocked", "wan", "unknown"), 0) for slot in keys}
+    totals = {(slot, role): dict.fromkeys(FIELDS, 0) for slot in keys for role in keys[slot]}
+    points = {k: [] for k in totals}
+    for i, hour in enumerate(timeline):
+        if i % group == 0:
+            for values in points.values():
+                values.append(None)
+        for slot, roles in keys.items():
+            # Routing time belongs to the slot even when a server was replaced.
+            counts = routes[slot]
+            row = _entry(hour, "profiles", slot)
+            for key in counts:
+                value = row.get(key)
+                if type(value) is int and 0 <= value <= 60:
+                    counts[key] += value
+            channels = _entry(hour, "channels", slot)
+            for role, key in roles.items():
+                row = _values(channels.get(role), key)
+                if row is None:
+                    continue
+                values = points[slot, role]
+                if values[-1] is None:
+                    values[-1] = dict.fromkeys(FIELDS, 0)
+                total = totals[slot, role]
+                for name in FIELDS:
+                    values[-1][name] += row[name]
+                    total[name] += row[name]
+    output = {}
+    for slot, counts in routes.items():
+        known = sum(counts.values()) - counts["unknown"]
+        channels = {role: dict(total=_stats(totals[slot, role]),
+                               hours=[_stats(p) if p else None for p in points[slot, role]])
+                    for role in keys[slot]}
+        output[slot] = dict(channels=channels, main_pct=_ratio(counts["main"], known), route_minutes=known,
+                            blocked_minutes=counts["blocked"], wan_minutes=counts["wan"], unknown_minutes=counts["unknown"])
+    return output
+
+
 def profile(slot, entry, timeline):
-    channels = {}
-    for role, key in identities(slot, entry).items():
-        total = dict.fromkeys(FIELDS, 0)
-        series = []
-        for hour in timeline:
-            row = _values(_entry(hour, "channels", slot).get(role), key)
-            if row is None:
-                series.append(None)
-                continue
-            for name in FIELDS:
-                total[name] += row[name]
-            series.append(_stats(row))
-        channels[role] = dict(total=_stats(total), hours=series)
-    # Time spent on the primary role is a routing statistic. A user can
-    # replace its server without changing the historical choice of role.
-    counts = dict.fromkeys((*chain.ROLES, "blocked", "wan", "unknown"), 0)
-    for hour in timeline:
-        row = _entry(hour, "profiles", slot)
-        for key in counts:
-            value = row.get(key)
-            if type(value) is int and 0 <= value <= 60:
-                counts[key] += value
-    known = sum(counts.values()) - counts["unknown"]
-    return dict(channels=channels, main_pct=_ratio(counts["main"], known), route_minutes=known,
-                blocked_minutes=counts["blocked"], wan_minutes=counts["wan"], unknown_minutes=counts["unknown"])
+    return series({slot: entry}, timeline)[slot]

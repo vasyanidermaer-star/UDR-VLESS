@@ -17,7 +17,8 @@ USERS = "web-users.json"
 STEPS = "web-totp-steps.json"
 USERNAME = re.compile(r"[a-z][a-z0-9_-]{0,30}")
 SECRET = re.compile(r"[A-Z2-7]{32}")
-ROLES = ("viewer", "operator")
+ROLES = ("viewer", "operator", "admin")
+OWNER_ONLY = "Дополнительными администраторами управляет только основной admin."
 MAX_ACCOUNTS = 16
 
 
@@ -56,7 +57,8 @@ def records(directory=config.BASE):
         if name == "admin":
             if set(row) - {"totp"}:
                 raise ValueError("Неверная запись основного администратора.")
-        elif (set(row) - {"role", "record", "totp"} or row.get("role") not in ROLES
+        elif (set(row) - {"role", "record", "totp", "delegated"} or row.get("role") not in ROLES
+              or (row.get("delegated") is not True if row.get("role") == "admin" else "delegated" in row)
               or not isinstance(row.get("record"), str) or not re.fullmatch(r"[a-f0-9]{96}", row["record"])):
             raise ValueError("Неверная роль или запись пароля.")
     return users
@@ -75,26 +77,60 @@ def public(users):
     return [{"name": name, "role": row["role"], "totp": "totp" in row} for name, row in sorted(users.items())]
 
 
-def set_user(name, role, password, directory=config.BASE):
+def _authorize(directory, actor, name, role):
+    if actor is None:
+        return
+    user, expected = actor
+    accounts = identities(directory)
+    if accounts.get(user) != expected or expected.get("role") != "admin":
+        raise ValueError("Пользователь изменился. Войдите заново.")
+    if name == user or user != "admin" and ("admin" in (role, accounts.get(name, {}).get("role"))):
+        raise ValueError(OWNER_ONLY)
+
+
+def set_user(name, role, password, directory=config.BASE, *, actor=None):
     if _username(name) == "admin" or role not in ROLES:
-        raise ValueError("Укажите отдельное имя и роль viewer либо operator.")
+        raise ValueError("Укажите отдельное имя и роль viewer, operator или admin.")
     valid_password(password)
     salt = secrets.token_bytes(16)
     record = (salt + digest(password, salt)).hex()
     with _lock(directory):
+        _authorize(directory, actor, name, role)
         data = records(directory)
         if name not in data and len(set(data) - {"admin"}) >= MAX_ACCOUNTS:
             raise ValueError("Допускается до 16 дополнительных пользователей.")
         data[name] = dict(data.get(name, {}), record=record, role=role)
+        if role == "admin":
+            data[name]["delegated"] = True
+        else:
+            data[name].pop("delegated", None)
         config.save(directory / USERS, data)
 
 
-def remove_user(name, directory=config.BASE):
+def remove_user(name, directory=config.BASE, *, actor=None):
     with _lock(directory):
         data = records(directory)
         if _username(name) == "admin" or name not in data:
             raise ValueError("Выберите дополнительного пользователя.")
+        _authorize(directory, actor, name, None)
         del data[name]
+        config.save(directory / USERS, data)
+
+
+def change_password(directory, name, password, expected):
+    """Keep the original role, TOTP secret and replay counter. Revoke affected sessions."""
+    valid_password(password)
+    if name == "admin":
+        from .web import set_password
+        set_password(directory, password, expected=expected)
+        return
+    salt = secrets.token_bytes(16)
+    record = (salt + digest(password, salt)).hex()
+    with _lock(directory):
+        data = records(directory)
+        if name not in data or data[name] != expected:
+            raise ValueError("Пользователь изменился. Войдите заново.")
+        data[name]["record"] = record
         config.save(directory / USERS, data)
 
 
@@ -150,7 +186,7 @@ def permitted(role, post, path):
         return True
     if not post:
         return path in ("/api/status", "/api/access", "/api/profiles", "/api/vps/job", "/api/tools/job")
-    if path in ("/api/logout", "/api/session/touch", "/api/session/revoke",
+    if path in ("/api/logout", "/api/password", "/api/session/touch", "/api/session/revoke",
                 "/api/totp/begin", "/api/totp/finish", "/api/totp/disable"):
         return True
     return role == "operator" and path == "/api/profiles/priority"
@@ -207,7 +243,9 @@ class Auth:
             bucket = self.rates.setdefault(ip, [minute, 0, 0])
             bucket[1] += 1
             bucket[2] += int(post)
-            return bucket[1] <= 1200 and bucket[2] <= 240
+            limits = web_sessions.limits(self.settings)
+            return (bucket[1] <= limits["requests_per_minute"]
+                    and (not post or bucket[2] <= limits["posts_per_minute"]))
 
     def login(self, ip, user, password, code=None, *, check_only=False):
         with self.lock:
@@ -266,7 +304,8 @@ class Auth:
                         for key, row in self.sessions.items() if admin or row["user"] == user]
             return {"user": user, "role": current["role"], "totp": "totp" in self.users[user],
                     "users": public(self.users) if admin else [], "sessions": sessions,
-                    "policy": web_sessions.public(self.settings)}
+                    "policy": web_sessions.public(self.settings),
+                    **({"limits": web_sessions.limits(self.settings)} if admin else {})}
 
     def change(self, token, action, data):
         with self.lock:
@@ -299,6 +338,12 @@ class Auth:
             code, _ = self.login(session["ip"], user, data.get("password"), check_only=True)
             if code != 200 or digest not in self.sessions:
                 raise ValueError("Не удалось подтвердить пароль.")
+            if action == "password":
+                if set(data) != {"password","new_password"} or data["new_password"] == data["password"]:
+                    raise ValueError("Задайте новый пароль, отличный от текущего.")
+                change_password(self.directory, user, data["new_password"], self.users[user])
+                self.refresh()
+                return {"reauth":True}
             if action == "totp/begin" and "totp" not in self.users[user]:
                 key = new_secret()
                 session["pending"] = [key, time.monotonic() + 300, 0]
@@ -324,9 +369,17 @@ class Auth:
                 self.refresh()
                 return {"reauth": True}
             if action == "users/set":
-                set_user(data.get("name"), data.get("role"), data.get("new_password"), self.directory)
+                required = {"name","password","role","new_password"}
+                if data.get("role") == "admin":
+                    if user != "admin" or data.get("grant") is not True:
+                        raise ValueError(OWNER_ONLY)
+                    required.add("grant")
+                if set(data) != required:
+                    raise ValueError("Проверьте параметры пользователя.")
+                set_user(data["name"], data["role"], data["new_password"], self.directory,
+                         actor=(user, self.users[user]))
             elif action == "users/remove":
-                remove_user(data.get("name"), self.directory)
+                remove_user(data.get("name"), self.directory, actor=(user, self.users[user]))
             else:
                 raise ValueError("Проверьте параметры пользователя.")
             self.refresh()

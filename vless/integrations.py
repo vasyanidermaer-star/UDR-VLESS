@@ -26,23 +26,33 @@ def records(directory=config.BASE):
         raise ValueError("Повреждён список токенов API.")
     for name, row in rows.items():
         _check_name(name)
-        if (not isinstance(row, dict) or set(row) != {"sha256", "scope", "issued", "expires"}
+        if (not isinstance(row, dict) or set(row)-{"compat","permanent","extended"} != {"sha256", "scope", "issued", "expires"}
+                or "extended" in row and (row["extended"] is not True or row.get("compat") is not True)
+                or "compat" in row and row["compat"] is not True or "permanent" in row and row["permanent"] is not True
                 or row["scope"] not in SCOPES or not isinstance(row["sha256"], str)
                 or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"])
-                or type(row["issued"]) is not int or type(row["expires"]) is not int
-                or not 0 < row["issued"] < row["expires"] <= row["issued"] + 3650 * 86400):
+                or type(row["issued"]) is not int or row["issued"] <= 0):
+            raise ValueError("Проверьте запись токена API.")
+        if row.get("permanent"):
+            if row["expires"] is not None:
+                raise ValueError("Проверьте запись токена API.")
+        elif type(row["expires"]) is not int or not row["issued"] < row["expires"] <= row["issued"] + 3650 * 86400:
             raise ValueError("Проверьте запись токена API.")
     return rows
 
 
 def listing(directory=config.BASE):
-    return [dict(name=name, scope=row["scope"], issued=row["issued"], expires=row["expires"])
+    return [dict(name=name, scope=row["scope"], issued=row["issued"], expires=row["expires"],
+                 compat=row.get("compat", False), extended=row.get("extended", False))
             for name, row in sorted(records(directory).items())]
 
 
-def issue(name, scope, days=90, directory=config.BASE):
+def issue(name, scope, days=90, directory=config.BASE, *, compat=False, permanent=False, extended=False):
     _check_name(name)
-    if scope not in SCOPES or type(days) is not int or not 1 <= days <= 3650:
+    if type(extended) is not bool or extended and compat is not True:
+        raise ValueError("Для расширенного REST включите совместимые адреса.")
+    if (scope not in SCOPES or type(compat) is not bool or type(permanent) is not bool
+            or (days is not None if permanent else type(days) is not int or not 1 <= days <= 3650)):
         raise ValueError("Выберите доступ и срок действия от 1 до 3650 дней.")
     with (directory / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -52,7 +62,13 @@ def issue(name, scope, days=90, directory=config.BASE):
         secret = "udrv1_" + secrets.token_urlsafe(32)
         now = int(time.time())
         entries[name] = dict(sha256=hashlib.sha256(secret.encode("ascii")).hexdigest(),
-                             scope=scope, issued=now, expires=now + days * 86400)
+                             scope=scope, issued=now, expires=None if permanent else now + days * 86400)
+        if compat:
+            entries[name]["compat"]=True
+        if extended:
+            entries[name]["extended"] = True
+        if permanent:
+            entries[name]["permanent"]=True
         config.save(directory / FILE, entries)
         return secret
 
@@ -67,14 +83,16 @@ def revoke(name, directory=config.BASE):
         config.save(directory / FILE, entries)
 
 
-def scope(headers, directory=config.BASE):
+def scope(headers, directory=config.BASE, *, compat=False, extended=False):
     if len(headers) != 1 or not (match := AUTH.fullmatch(headers[0])):
         return None
     digest = hashlib.sha256(match[1].encode("ascii")).hexdigest()
     now = time.time()
     try:
         for row in records(directory).values():
-            if hmac.compare_digest(row["sha256"], digest) and row["issued"] <= now < row["expires"]:
+            if (hmac.compare_digest(row["sha256"], digest) and row["issued"] <= now
+                    and (row.get("permanent") or now < row["expires"]) and (not compat or row.get("compat"))
+                    and (not extended or row.get("extended"))):
                 return row["scope"]
     except (OSError, ValueError, RecursionError):
         return None

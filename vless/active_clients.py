@@ -2,7 +2,7 @@
 from collections import Counter
 import time
 
-from . import chain, clients, config, metrics, routecheck, router_reconnect
+from . import chain, clients, config, metrics, pbr, routecheck, router_reconnect
 
 MAX_GROUPS = 256
 
@@ -11,6 +11,9 @@ def _paths(base, runtime):
     sources = {}
     view = metrics.snapshot(base, runtime, sources=sources)
     routes, missing = {}, False
+    shared = {name for slot,(entry,_) in sources.items() if entry.get("enabled") and "shared" in entry
+              for name in chain.names(slot,entry)}
+    primary = sources["primary"][0]
     for slot, profile in view["profiles"].items():
         if not profile["enabled"]:
             continue
@@ -21,9 +24,17 @@ def _paths(base, runtime):
         role = profile["active"]
         if profile["emergency_wan"] or not role:
             continue
-        _, ips = chain.layout(slot, entry)
-        address = ips[chain.device(slot, role)]
-        routes[address] = (slot, role, state["generation"])
+        name = chain.names(slot,entry)[chain.ROLES.index(role)]
+        if name in shared:
+            address = chain.layout("primary", primary)[1].get(name)
+            if not address:
+                missing = True
+                continue
+            number, _, mask = pbr._mark(entry.get("mark")).partition("/")
+            routes.setdefault(address, []).append((slot,role,state["generation"],int(number,16),int(mask or "ffffffff",16)))
+        else:
+            address = chain.layout(slot, entry)[1][name]
+            routes[address] = (slot, role, state["generation"])
     return routes, missing
 
 
@@ -39,6 +50,7 @@ def _peers(devices):
 def _counts(text, peers, routes):
     """Match original source to a known LAN peer and reply destination to the translated TUN."""
     groups = {}
+    ambiguous = False
     for line in text.splitlines():
         terms = line.split()
         if terms[:1] == ["ipv4"]:
@@ -57,11 +69,22 @@ def _counts(text, peers, routes):
         route = routes.get(address)
         if src not in peers or not route or server != dst or sport != dport:
             continue
+        if isinstance(route,list):
+            marks = [t[5:] for t in terms if t.startswith("mark=")]
+            try:
+                mark = int(marks[0],0) if len(marks)==1 else None
+            except ValueError:
+                mark = None
+            options = [r[:3] for r in route if mark is not None and 0 <= mark < 2**32 and mark & r[4] == r[3]]
+            if len(options) != 1:
+                ambiguous = True
+                continue
+            route = options[0]
         slot, role, _ = route
         key = (peers[src], src, slot, role)
         groups.setdefault(key, Counter())[proto] += 1
     ordered = sorted(groups, key=lambda group: (-sum(groups[group].values()), group))
-    return [[*key, groups[key]["tcp"], groups[key]["udp"]] for key in ordered[:MAX_GROUPS]], len(ordered) > MAX_GROUPS
+    return [[*key, groups[key]["tcp"], groups[key]["udp"]] for key in ordered[:MAX_GROUPS]], ambiguous or len(ordered) > MAX_GROUPS
 
 
 def snapshot(base=config.BASE, runtime=config.RUN):
@@ -80,7 +103,7 @@ def snapshot(base=config.BASE, runtime=config.RUN):
     return dict(time=int(time.time()), groups=groups, limited=limited)
 
 
-def report(view, base=config.BASE):
+def report(view, base=config.BASE, *, include_ip=False):
     """Recheck neighbor ownership before attaching current labels. Return no remote addresses."""
     limited, result = view["limited"], []
     if view["groups"]:
@@ -92,5 +115,7 @@ def report(view, base=config.BASE):
                 limited = True
                 continue
             result.append(dict(mac=mac, name=names.get(mac, ""), profile=slot, role=role, tcp=tcp, udp=udp))
+            if include_ip:
+                result[-1]["ip"] = ip
     return dict(time=view["time"], limited=limited, clients=result, devices=len({r["mac"] for r in result}),
                 connections=sum(r["tcp"] + r["udp"] for r in result))

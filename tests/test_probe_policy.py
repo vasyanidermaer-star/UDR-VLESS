@@ -116,8 +116,9 @@ class Checks(unittest.TestCase):
         self.assertEqual(monitor.os.getpriority(monitor.os.PRIO_PROCESS, 0), initial)
 
     def test_validation_defaults_and_scope(self):
-        self.assertEqual(config.checks({}), dict(recover=60, min_dwell=0, check_rx_min=0, check_max_age=60))
-        for bad in (dict(check_rx_min=1), dict(check_rx_min=True), dict(check_max_age=61), dict(min_dwell=-1),
+        self.assertEqual(config.checks({}), config.CHECK_DEFAULTS)
+        self.assertEqual(config.checks({"check_max_age": 3600})["check_max_age"], 3600)
+        for bad in (dict(check_rx_min=1), dict(check_rx_min=True), dict(check_max_age=3601), dict(min_dwell=-1),
                     dict(recover=86401), dict(check_max_age=9), dict(min_dwell=1.5)):
             with self.assertRaises(ValueError):
                 profile_control.validate("quality", dict(id="1", rail="wgclt2", **bad))
@@ -126,5 +127,5 @@ class Checks(unittest.TestCase):
             options = dict(recover=120, min_dwell=60, check_rx_min=65536, check_max_age=45)
             profiles.set_quality("1", **options)
             rows = profiles.read_registry(Path(tmp))
-            self.assertEqual(config.checks(rows["1"]), options)
+            self.assertEqual(config.checks(rows["1"]), dict(config.CHECK_DEFAULTS, **options))
             self.assertEqual(rows["2"], {"enabled": False})

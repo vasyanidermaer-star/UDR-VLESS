@@ -1,4 +1,4 @@
-"""Ordered hot VLESS standbys. The first two channels keep their original role and interface names."""
+"""Hot VLESS standbys. Logical roles can move between stable, profile-local TUNs."""
 import hashlib
 import ipaddress
 import json
@@ -42,14 +42,52 @@ def layout(slot, cfg=None, *, count=None):
     config.integer(count, 0, LIMIT, "Количество резервов")
     pair, addresses = profiles.layout(slot) if index else (config.NAMES, config.TUN_IP)
     if cfg and len(config.base_roles(cfg)) == 1:
-        return pair[:1], {pair[0]: addresses[pair[0]]}
-    extra = tuple(("vlr" + slot + "e" if index else "vlex") + str(i + 1) for i in range(count))
+        count = 0
+    size = 1 if cfg and cfg.get("single") else len(pair) + count
+    # Limit the logical slots only after applying the permutation. A server
+    # promoted from extra6 can remain on its TUN even after removing a spare.
+    extra = tuple(("vlr" + slot + "e" if index else "vlex") + str(i + 1) for i in range(LIMIT))
     more = {name: "198.18.253." + str(32 + index * LIMIT + i) for i, name in enumerate(extra)}
-    return (*pair, *extra), {**addresses, **more}
+    pool = (*pair, *extra)
+    devices = tuple(pool[i] for i in tun_order(cfg or {})[:size])
+    return devices, {name: (addresses if name in addresses else more)[name] for name in devices}
 
 
-def names(slot, cfg):
+def tun_order(cfg):
+    value = cfg.get("tun_order", list(range(len(ROLES))))
+    if (not isinstance(value, list) or len(value) != len(ROLES)
+            or any(type(i) is not int for i in value) or sorted(value) != list(range(len(ROLES)))):
+        raise ValueError("Нарушена привязка ролей к интерфейсам VLESS.")
+    return value.copy()
+
+
+def _set_order(entry, order):
+    if order == list(range(len(ROLES))):
+        entry.pop("tun_order", None)
+    else:
+        entry["tun_order"] = order
+
+
+def names(slot, cfg, *, base=None):
+    if "shared" in cfg:
+        if slot not in profiles.IDS:
+            raise ValueError("Основной профиль не может ссылаться на сам себя.")
+        owner = config.read((base or config.BASE) / "config.json", {})
+        return shared_names(cfg["shared"], owner)
     return layout(slot, cfg)[0]
+
+
+def shared_names(selected, owner=None):
+    """Resolve references to physical owner roles, never to another alias."""
+    if (not isinstance(selected, list) or not 1 <= len(selected) <= len(ROLES)
+            or any(not isinstance(role, str) or role not in ROLES for role in selected)
+            or len(selected) != len(set(selected))):
+        raise ValueError("Выберите неповторяющиеся каналы основного профиля в порядке приоритета.")
+    if owner and "tun_order" in owner:
+        pool = layout("primary", count=LIMIT)[0]
+        order = tun_order(owner)
+        return tuple(pool[order[ROLES.index(role)]] for role in selected)
+    return tuple(device("primary", role) for role in selected)
 
 
 def roles(names):
@@ -60,10 +98,24 @@ def role_for(names, name):
     return ROLES[names.index(name)] if name in names else None
 
 
-def device(slot, role):
+def device(slot, role, cfg=None):
     if role not in ROLES:
         raise ValueError("Неизвестный канал VLESS.")
+    if cfg:
+        current = names(slot, cfg)
+        if role not in roles(current):
+            raise ValueError("В профиле нет такого канала.")
+        return current[ROLES.index(role)]
     return layout(slot, count=LIMIT)[0][ROLES.index(role)]
+
+
+def live_device(slot, role, base=None):
+    base = base or config.BASE
+    cfg = (config.read(base / "config.json", {}) if slot == "primary"
+           else profiles.read_registry(base).get(slot, {}))
+    if "shared" in cfg:
+        return names(slot, cfg, base=base)[ROLES.index(role)]
+    return device(slot, role, cfg)
 
 
 def allowed(name):
@@ -114,7 +166,11 @@ def addresses(cfg):
     return [*cfg.get("ips", []), *(row["ip"] for row in items(cfg))]
 
 
-def safe(ips):
+def safe(ips, *, same_ip=False):
+    if same_ip is True:
+        if len(ips) < 2 or ips[0] != ips[1]:
+            return False
+        ips = ips[1:]
     return (len(set(ips)) == len(ips) and all(ipaddress.IPv4Address(ip) not in EXTRA_NETWORK for ip in ips))
 
 
@@ -129,7 +185,8 @@ def validate_endpoints(cfg, ips):
     selected = list(ips)
     if len(selected) == 2:
         selected.extend(row["ip"] for row in rows)
-    if len(selected) != len(rows) + 2 or not safe(selected):
+    config.check_probe_endpoints(cfg, selected)
+    if len(selected) != len(rows) + 2 or not safe(selected, same_ip=cfg.get("same_ip")):
         raise ValueError("Для всех каналов профиля нужны разные IPv4 вне диапазона служебных интерфейсов.")
     for row, ip in zip(rows, selected[2:]):
         host = links.parse_vless(row["link"])["host"]
@@ -155,6 +212,43 @@ def with_mtu(cfg, role, mtu):
     i = EXTRAS.index(role)
     rows[i] = dict(rows[i], mtu=mtu)
     return dict(cfg, standbys=rows)
+
+
+def exchanged(cfg, role, target):
+    """Exchange two complete servers while keeping each running TUN intact."""
+    if role not in ROLES or target not in config.ROLES or role == target:
+        raise ValueError("Выберите другую роль канала.")
+    if "shared" in cfg:
+        rows = list(cfg["shared"])
+        a, b = ROLES.index(role), ROLES.index(target)
+        if max(a, b) >= len(rows):
+            raise ValueError("В профиле нет такого канала.")
+        rows[a], rows[b] = rows[b], rows[a]
+        return dict(cfg, shared=rows)
+    if cfg.get("single") or not cfg.get("backup"):
+        raise ValueError("Сначала настройте резерв VLESS.")
+    left, right = link_at(cfg, role), link_at(cfg, target)
+    if role in config.ROLES:
+        result = config.reversed_roles(cfg)
+    else:
+        if cfg.get("same_ip"):
+            raise ValueError("Нельзя разделить пару VLESS с одним IPv4.")
+        ips = addresses(cfg)
+        result = with_node(cfg, role, right, ips[ROLES.index(target)])
+        result = with_node(result, target, left, ips[ROLES.index(role)])
+        result = with_mtu(result, target, mtu_for(cfg, role))
+        result = with_mtu(result, role, mtu_for(cfg, target))
+        if result["mtu_" + target] == result.get("mtu", 1400):
+            result.pop("mtu_" + target)
+        result["preferred"] = "auto"
+        if cfg.get("follow"):
+            result["follow"] = {(target if k == role else role if k == target else k): rule
+                                for k, rule in cfg["follow"].items()}
+    order = tun_order(cfg)
+    i, j = ROLES.index(role), ROLES.index(target)
+    order[i], order[j] = order[j], order[i]
+    _set_order(result, order)
+    return result
 
 
 def render(cfg, ips, devices):
@@ -210,7 +304,10 @@ def edit(fields, base=config.BASE):
         if rows or old.get("single") or not old.get("backup"):
             raise ValueError("Сначала удалите дополнительные резервы или проверьте режим профиля.")
         updated = dict(old, single=True, backup="", preferred="auto")
+        updated.pop("same_ip", None)
         updated.pop("mtu_backup", None)
+        first = tun_order(old)[0]
+        _set_order(updated, [first, *(i for i in range(len(ROLES)) if i != first)])
         follow = old.get("follow", {})
         versions.replace(base, slot, old, updated, {"main": follow["main"]} if "main" in follow else None,
                          ips=old["ips"][:1])
@@ -247,7 +344,49 @@ def edit(fields, base=config.BASE):
     updated = dict(old, standbys=rows)
     if not rows:
         del updated["standbys"]
+    order = tun_order(old)
+    if action == "remove":
+        order.pop(index + 2)
+        live = order[:2 + len(rows)]
+        order = [*live, *(i for i in range(len(ROLES)) if i not in live)]
+    elif action in ("up", "down"):
+        i, j = index + 2, adjacent + 2
+        order[i], order[j] = order[j], order[i]
+    _set_order(updated, order)
     versions.replace(base, slot, old, updated, keep_following(old, updated), ips=old["ips"])
+
+
+def node_id(server):
+    """Opaque identity follows the server across moves, but never a replacement."""
+    return revision({k: v for k, v in server.items() if k != "remark"})[:32]
+
+
+def catalog(base):
+    """Admin-only selectors. Never serialize a URI, credential, path or subscription."""
+    primary = config.read(base / "config.json", {})
+    registry = profiles.read_registry(base)
+    entries = {"primary": primary, **registry}
+    reserved = profiles.route_only(registry)
+    result = {}
+    for slot, entry in entries.items():
+        if not entry.get("enabled", True) or not entry.get("rail"):
+            continue
+        try:
+            rows = {}
+            if "shared" in entry:
+                servers_here = [links.parse_vless(link_at(primary, role)) for role in entry["shared"]]
+            else:
+                if not config.configured(entry):
+                    continue
+                servers_here = servers(entry)
+            for role, server in zip(ROLES, servers_here):
+                rows[role] = dict(host=server["host"], port=server["port"], id=node_id(server),
+                                  reserved=slot == "primary" and role in reserved)
+            result[slot] = dict(current=revision(entry), rail=entry["rail"], channels=rows,
+                                shared="shared" in entry, same_ip=entry.get("same_ip") is True)
+        except (TypeError, ValueError, KeyError, IndexError):
+            continue
+    return result
 
 
 def listing(base=config.BASE, runtime=config.RUN):

@@ -1,4 +1,6 @@
 """Hourly channel statistics are based on non-overlapping measurements, never on a sliding mean."""
+import csv
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -6,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from vless import chain, channel_history, config, metrics, monitor, profiles, reports
+from vless import channel_history, config, metrics, monitor, profiles, reports
 
 NOW = 21345 * reports.DAY + 120
 CONFIG = dict(main="vless://private-primary", backup="vless://private-backup")
@@ -88,6 +90,66 @@ class ChannelDay(unittest.TestCase):
         self.assertNotIn(self.key, json.dumps(result))
         self.assertNotIn("private", json.dumps(result))
         self.assertNotIn(self.key, json.dumps(reports.report(1, self.root, self.runtime, now=NOW)))
+
+    def test_seven_and_thirty_day_rolling_window_csv_and_weighted_totals(self):
+        day = NOW // reports.DAY
+        ok, failed, old = {}, {}, {}
+        previous = reading(self.key, counters=[9, 0, 0, 0, 0])
+        for bucket, key, checks, bad in [(ok, self.key, 9, 0), (failed, self.key, 1, 1), (old, "other", 100, 0)]:
+            reports.accumulate(bucket, {}, record(reading(key, bad == 0,
+                               counters=[9, checks, bad, (checks - bad) * 50, 0])), record(previous))
+        reports.persist(self.root, dict(day=day-30, hours={"0":ok, "1":ok}))
+        reports.persist(self.root, dict(day=day-7, hours={"0":ok, "1":failed, "2":ok, "3":old}))
+        config.save(self.runtime / reports.FILE, dict(day=day, hours={"0":failed, "1":ok}, time=NOW))
+        for duration in (7, 30):
+            data = reports.channels(self.root, self.runtime, now=NOW, days=duration)
+            self.assertEqual(data["start"], (day-duration)*reports.DAY + 3600)
+            self.assertEqual(data["step_seconds"], 86400)
+            main = data["profiles"]["primary"]["channels"]["main"]
+            self.assertEqual(len(main["hours"]), duration)
+            self.assertIsNone(main["hours"][1])
+            self.assertEqual(main["total"]["probes"], 11 if duration == 7 else 29)
+            self.assertEqual(main["total"]["ms"], 50)
+            if duration == 7:
+                self.assertEqual(main["hours"][0]["loss_pct"], 10)
+                self.assertEqual(main["hours"][0]["up_pct"], 50)
+            content = reports.channel_csv(data)
+            self.assertNotIn(self.key, content)
+            self.assertNotIn("private", content)
+            rows = list(csv.DictReader(io.StringIO(content)))
+            self.assertEqual(len(rows), 2*duration)
+            self.assertEqual(rows[1]["ms"], "")
+            self.assertEqual(rows[duration-1]["failed"], "1")
+            self.assertTrue(rows[-1]["until_utc"].endswith("T00:02:00Z"))
+            summary = reports.report(duration, self.root, self.runtime, now=NOW, rolling=True)
+            self.assertEqual(summary["from"], data["start"])
+            self.assertEqual(summary["samples"], 4 if duration == 7 else 6)
+        for bad in (True, 31, 0, 7.0):
+            with self.assertRaises(ValueError):
+                reports.channels(self.root, self.runtime, days=bad)
+
+    def test_stats_cli_default_week_custom_days_and_csv(self):
+        import ctl
+        parser = ctl.argument_parser()
+        def run(*args):
+            with patch.object(ctl, "BASE", self.root), patch.object(config, "RUN", self.runtime), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                ctl.dispatch(parser.parse_args(["stats", *args]))
+                return out.getvalue()
+        self.assertEqual(json.loads(run())["days"], 7)
+        self.assertEqual(json.loads(run("5"))["days"], 5)
+        self.assertEqual(json.loads(run("--channels"))["days"], 1)
+        self.assertEqual(len(run("--channels", "--days", "30", "--csv").splitlines()), 61)
+
+    def test_shared_profiles_only_count_route_time(self):
+        snapshot = dict(profiles={"1": dict(enabled=True, active="backup", ready=True,
+                                            channels={"main": {}, "backup": {}})}, host={})
+        def fake(base, runtime, *, sources):
+            sources["1"] = ({"shared": ["backup", "main"]}, {})
+            return snapshot
+        with patch.object(metrics, "snapshot", side_effect=fake), patch.object(reports, "conntrack", return_value={"pct": 0}):
+            _, rows, _ = reports.observe(self.root, self.runtime)
+        self.assertEqual(rows["1"], dict(active="backup", channels={}))
 
     def test_no_delta_on_restart_reset_gap_or_endpoint_change(self):
         old = reading(self.key, counters=[1, 12, 4, 800, 2])

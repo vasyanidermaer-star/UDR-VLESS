@@ -162,6 +162,46 @@ class AccessTest(unittest.TestCase):
         self.assertIsNone(access.Auth(self.base).get(IP, new))
         self.assertIsNone(self.auth.get(IP, new))
 
+    def test_extended_sessions_require_consent_and_preserve_limits(self):
+        for extra in ({}, {"extended": 1}, {"extended": False}, {"extended": True, "lifetime_minutes": 43201}):
+            with self.assertRaises(ValueError):
+                web_sessions.change(self.base, dict({"idle_minutes": 120, "lifetime_minutes": 43200}, **extra))
+        values = dict(idle_minutes=43200, lifetime_minutes=43200, extended=True,
+                      requests_per_minute=60, posts_per_minute=10)
+        web_sessions.change(self.base, values)
+        with patch.object(access.time, "monotonic", return_value=0):
+            _, token = self.auth.login(IP, "admin", PWD)
+            self.assertTrue(token)
+            self.assertEqual(self.auth.access(token)["limits"]["posts_per_minute"], 10)
+            for _ in range(10):
+                self.assertTrue(self.auth.rate(IP, True))
+            self.assertFalse(self.auth.rate(IP, True))
+            for _ in range(49):
+                self.assertTrue(self.auth.rate(IP, False))
+            self.assertFalse(self.auth.rate(IP, False))
+            self.assertTrue(self.auth.rate("10.0.0.3", True))
+        with patch.object(access.time, "monotonic", return_value=43200*60-1):
+            self.assertTrue(access.Auth(self.base).get(IP, token))
+        with patch.object(access.time, "monotonic", return_value=43200*60):
+            self.assertIsNone(self.auth.get(IP, token))
+        web_sessions.change(self.base)
+        self.assertTrue(web_sessions.policy(self.base)["extended"])
+        web_sessions.change(self.base, dict(idle_minutes=10, lifetime_minutes=20))
+        updated = web_sessions.policy(self.base)
+        self.assertEqual(web_sessions.limits(updated), dict(requests_per_minute=60, posts_per_minute=10))
+        self.assertNotIn("extended", updated)
+        web_sessions.change(self.base, dict(idle_minutes=15, lifetime_minutes=30, **web_sessions.RATES))
+        self.assertEqual(set(web_sessions.policy(self.base)), set(web_sessions.DEFAULT))
+
+    def test_invalid_rate_fails_closed(self):
+        for total, posts in ((60, 61), (59, 10), (6001, 1200), (600, 0), (6000, 1201), (100, True), (100.0, 20)):
+            with self.assertRaises(ValueError):
+                web_sessions.change(self.base, dict(idle_minutes=2, lifetime_minutes=3,
+                                                     requests_per_minute=total, posts_per_minute=posts))
+        with self.assertRaises(ValueError):
+            web_sessions.change(self.base, dict(idle_minutes=2, lifetime_minutes=3, requests_per_minute=60))
+        self.assertEqual(web_sessions.policy(self.base), web_sessions.DEFAULT)
+
     def test_policy_limits_and_user_revocation(self):
         for idle, lifetime in [(0, 60), (True, 120), (10, 9), (15, 1441), (2.1, 120), ("2", 30)]:
             with self.assertRaises(ValueError):
@@ -180,6 +220,51 @@ class AccessTest(unittest.TestCase):
         self.assertIsNone(access.Auth(self.base).get(IP, guest))
         web.set_password(self.base, PWD)
         self.assertIsNone(access.Auth(self.base).get(IP, owner))
+
+    def test_delegated_administrator_has_own_password_but_cannot_replace_owner(self):
+        _, owner = self.auth.login(IP, "admin", PWD)
+        password = "new-admin-pass"
+        request = dict(password=PWD, name="second", role="admin", new_password=password)
+        with self.assertRaises(ValueError):
+            self.auth.change(owner,"users/set",request)
+        self.auth.change(owner,"users/set",dict(request,grant=True))
+        _, other = self.auth.login(IP,"second",password)
+        self.assertEqual(self.auth.get(IP,other)["role"],"admin")
+        for action, extra in (("users/set",dict(name="third",role="admin",grant=True,new_password=password)),
+                              ("users/remove",dict(name="admin")),
+                              ("users/set",dict(name="admin",role="operator",new_password=password))):
+            with self.assertRaises(ValueError):
+                self.auth.change(other,action,dict(extra,password=password))
+        self.auth.change(other,"users/set",dict(password=password,name="guest",role="operator",new_password=PWD))
+        self.assertEqual(access.identities(self.base)["guest"]["role"], "operator")
+        self.auth.change(owner,"users/set",dict(request,role="viewer"))
+        self.assertIsNone(self.auth.get(IP,other))
+        self.assertNotIn("delegated",access.records(self.base)["second"])
+
+    def test_users_can_change_only_their_own_password_keeping_totp_and_role(self):
+        _, owner = self.auth.login(IP, "admin", PWD)
+        access.set_user("guest","viewer",PWD,self.base)
+        _, guest = self.auth.login(IP,"guest",PWD)
+        _, guest2 = self.auth.login(IP,"guest",PWD)
+        data=dict(password=PWD,new_password="changed-password")
+        with self.assertRaises(ValueError):
+            self.auth.change(guest,"password",dict(data,name="admin"))
+        self.assertTrue(self.auth.change(guest,"password",data)["reauth"])
+        self.assertIsNone(self.auth.get(IP,guest))
+        self.assertIsNone(self.auth.get(IP,guest2))
+        self.assertIsNotNone(self.auth.get(IP,owner))
+        self.assertEqual(self.auth.login(IP,"guest",PWD)[0],401)
+        _, current = self.auth.login(IP,"guest",data["new_password"])
+        self.assertEqual(self.auth.get(IP,current)["role"],"viewer")
+        self.assertTrue(self.auth.change(owner,"password",data)["reauth"])
+        self.assertIsNone(self.auth.get(IP,owner))
+        self.assertIsNone(self.auth.get(IP,current))
+        self.assertTrue(web.verify_password(self.base,data["new_password"]))
+        accounts = access.records(self.base)
+        accounts["guest"]["totp"] = access.new_secret()
+        config.save(self.base / access.USERS, accounts)
+        access.change_password(self.base, "guest", PWD, accounts["guest"])
+        self.assertEqual(access.records(self.base)["guest"]["totp"], accounts["guest"]["totp"])
 
     def test_invalid_user_files_fail_closed(self):
         config.save(self.base / access.USERS, {"other": {"role": "admin", "record": "a" * 96}})

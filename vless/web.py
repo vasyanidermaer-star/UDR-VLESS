@@ -10,16 +10,21 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from . import display, path_tools, rest_compat, rest_jobs, system_info, traffic_mode, update_log, web_network
 
 from . import panel_port, transfer, chain, vps, config, diagnostics, bench, tool_control, routecheck, routing, subscriptions, metrics, pbr, profiles, profile_control, versions, clients, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
 
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/en": ("index.html", "text/html"), "/app-en.js": ("app.js", "text/javascript"),
+           "/theme.js": ("theme.js", "text/javascript"),
            "/portable.js": ("portable.js", "text/javascript"),
            "/totp.js": ("totp.js", "text/javascript"),
            "/link_editor.js": ("link_editor.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+_HISTORY = {"/channels/history": (1, False), **{
+    f"/channels/history/{days}{suffix}": (days, bool(suffix))
+    for days in (1, 7, 30) for suffix in ("", ".csv")}}
 _COOKIE = "__Host-udr-vless"
 
 
@@ -32,7 +37,7 @@ _digest = access.digest
 _Auth = access.Auth
 
 
-def set_password(directory, password):
+def set_password(directory, password, *, expected=None):
     """Смена пароля атомарно отзывает прежние сеансы, даже без перезапуска."""
     access.valid_password(password)
     salt = secrets.token_bytes(16)
@@ -43,7 +48,14 @@ def set_password(directory, password):
             stream.write(record)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, Path(directory) / "web.auth")
+        target = Path(directory) / "web.auth"
+        if expected is not None or target.exists():
+            with access._lock(Path(directory)):
+                if expected is not None and access.identities(Path(directory))["admin"] != expected:
+                    raise ValueError("Пользователь изменился. Войдите заново.")
+                os.replace(name, target)
+        else:
+            os.replace(name, target)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -63,9 +75,23 @@ def verify_password(directory, password):
 
 def _public(data):
     # Не выдавать ссылки, UUID и ключи, даже если status() в будущем станет их возвращать.
-    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "kill_switch", "single",
+    result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "kill_switch", "single", "same_ip",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
+    if type(data.get("custom_target_count")) is int and 1 <= data["custom_target_count"] <= 3:
+        result["custom_target_count"] = data["custom_target_count"]
+    if data.get("native_mode") in ("ipv4", "ipv6", "both"):
+        result["native_mode"] = data["native_mode"]
+    mode = data.get("traffic_mode")
+    if isinstance(mode, dict) and mode.get("phase") in ("pausing", "direct", "resuming", "failed", "expired"):
+        result["traffic_mode"] = dict(phase=mode["phase"], cloud_pending=mode.get("cloud_pending") is True)
+        if type(mode.get("count")) is int and 1 <= mode["count"] <= len(chain.SLOTS):
+            result["traffic_mode"]["count"] = mode["count"]
+    if isinstance(data.get("tun_devices"), dict):
+        result["tun_devices"] = {k: v for k, v in data["tun_devices"].items()
+                                 if k in chain.ROLES and chain.primary(v)}
+    if data.get("route_only"):
+        result["route_only"] = [key for key in chain.ROLES[1:] if key in data["route_only"]]
     for role in chain.ROLES:
         if role in chain.EXTRAS and role not in data:
             continue
@@ -101,7 +127,18 @@ class _Handler(BaseHTTPRequestHandler):
         # Finish the handler (including its finally blocks) before sending
         # any response bytes. An immediate follow-up may need the same lock.
         self.send_response(code)
-        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        binary = ctype in ("application/pkcs7-mime", "application/octet-stream")
+        self.send_header("Content-Type", ctype if binary else ctype + "; charset=utf-8")
+        if ctype == "application/pkcs7-mime":
+            self.send_header("Content-Disposition", 'attachment; filename="udr-vless.cms"')
+        elif ctype == "application/octet-stream" and self.path == "/api/backup":
+            self.send_header("Content-Disposition", 'attachment; filename="udr-vless.udrbak"')
+        elif ctype == "text/csv":
+            self.send_header("Content-Disposition", 'attachment; filename="udr-vless-channels.csv"')
+        elif ctype == "text/plain" and self.path == "/api/update/log":
+            self.send_header("Content-Disposition", 'attachment; filename="udr-vless-update.txt"')
+        elif ctype == "text/plain" and self.path.partition("?")[0] == "/api/report/file":
+            self.send_header("Content-Disposition", 'attachment; filename="udr-vless-report.txt"')
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         if code == 429:
@@ -160,11 +197,14 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
         except (ValueError, RecursionError):
             return self.reply(400, {"error": "Неверный запрос."})
+        authorities = self.headers.get_all("Host", [])
+        policy = server.network_policy
         if (self.connection.context is not server.tls or self.connection.getsockname()[1] != server.server_port
-                or self.headers.get_all("Host") != [server.host]):
+                or not web_network.allows(policy, ip) or len(authorities) != 1
+                or authorities[0].lower() not in web_network.authorities(policy, server.host, server.server_port)):
             return self.reply(421, {"error": "Используйте настроенный адрес панели."})
-        machine = self.path.startswith("/api/v1/")
-        if post and (not machine or "Origin" in self.headers) and self.headers.get_all("Origin") != ["https://" + server.host]:
+        machine = self.path.startswith("/api/v1/") or ("Authorization" in self.headers and rest_compat.handles(self.path))
+        if post and (not machine or "Origin" in self.headers) and self.headers.get_all("Origin") != ["https://" + authorities[0]]:
             return self.reply(403, {"error": "Неверный источник запроса."})
         if not post and self.path in _ASSETS:
             filename, mime = _ASSETS[self.path]
@@ -210,7 +250,10 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(503, {"error": "Не удалось получить состояние резервных копий."})
             if not post and self.path == "/api/status":
                 status = _public(server.status())
-                if role != "admin":
+                status["display"] = display.public(server.directory)
+                if role == "admin":
+                    status["channel_catalog"] = chain.catalog(server.directory)
+                else:
                     for key in ("dns", "routing", "dns_status", "routing_status"):
                         status.pop(key, None)
                     for key in chain.ROLES:
@@ -218,8 +261,8 @@ class _Handler(BaseHTTPRequestHandler):
                             status[key].update(host=None, port=None)
                 return self.reply(200, dict(status, csrf=csrf, user=identity["user"], role=role),
                                   etag=config.policy_etag(status) if role == "admin" else None)
-            if not post and self.path == "/api/channels/history":
-                return self.reply(200, reports.channels(server.directory))
+            if not post and self.path[4:] in _HISTORY:
+                return self.channel_report(*_HISTORY[self.path[4:]])
             if not post and self.path in ("/api/report/1", "/api/report/7", "/api/report/30"):
                 summary = reports.report(int(self.path.rsplit("/", 1)[1]), server.directory)
                 return self.reply(200, dict(summary, processes=reports.processes()))
@@ -233,6 +276,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/wan-fallback":
                 from . import wan
                 return self.reply(200, {"profiles": wan.listing(server.directory)})
+            if not post and self.path == "/api/traffic-mode":
+                return self.traffic_action(None, ip, identity["user"])
             if not post and self.path == "/api/security":
                 try:
                     return self.reply(200, profile_control.request("security", {}, timeout=12))
@@ -246,6 +291,13 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(200, result)
                 except (ValueError, OSError):
                     return self.reply(503, {"error": "Контроллер недоступен. Выполните udr-vless drift по SSH."})
+            if not post and self.path in ("/api/system", "/api/update/log"):
+                try:
+                    if self.path == "/api/system":
+                        return self.reply(200, system_info.summary(server.directory))
+                    return self.reply(200, update_log.text(server.directory).encode("utf-8"), "text/plain")
+                except (ValueError, RuntimeError, OSError):
+                    return self.reply(409, {"error": "Проверьте udr-vless update status по SSH."})
             if not post and self.path in ("/api/xray", "/api/update"):
                 from . import core_jobs, app_jobs
                 jobs = core_jobs if self.path == "/api/xray" else app_jobs
@@ -258,11 +310,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
             if not post and self.path == "/api/mqtt":
                 return self.reply(200, mqtt.public(server.directory))
+            if not post and self.path == "/api/exporter":
+                from . import exporter
+                return self.reply(200, exporter.panel(server.directory))
             if not post and self.path == "/api/access":
                 view = server.auth.access(token)
                 if role == "admin":
                     with server.auth.lock:
                         view["port"] = server.server_port
+                        view["network"] = web_network.view(server, ip)
                         view["certificate"] = server.certificate
                         view["certificate_status"] = dict(state=server.certificate_state, expires=server.tls.udr_expires,
                                                           selected=server.certificate_target)
@@ -316,7 +372,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/events":
                 return self.reply(200, {"events": events.recent(100, server.directory)})
             if not post and self.path == "/api/history":
-                return self.reply(200, {"versions": versions.listing(server.directory)})
+                return self.reply(200, versions.catalog(server.directory))
             if not post and self.path == "/api/subscriptions":
                 from . import subscription_tools
                 targets = subscription_tools.targets(server.directory)
@@ -324,6 +380,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if targets:
                     view["targets"] = targets
                 return self.reply(200, view)
+            if not post and self.path == "/api/display":
+                return self.reply(200, display.view(server.directory))
             if not post and self.path == "/api/profiles":
                 current = profiles.status(server.directory)
                 if role != "admin":
@@ -333,8 +391,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"profiles": current, "rails": [rail for rail in pbr.rails() if rail not in used]})
             if not post and self.path == "/api/tools/job":
                 targets = {slot: {k: row[k] for k in ("enabled", "active", "active_ok", "roles", "rail",
-                                                          "emergency_wan", "kill_switch", "latency_ms",
-                                                          "temporary_priority") if k in row}
+                                                          "emergency_wan", "kill_switch", "native_mode", "latency_ms",
+                                                          "temporary_priority", "shared") if k in row}
                            for slot, row in profiles.status(server.directory).items() if row["enabled"]}
                 job = dict(server.tool_job, targets=targets)
                 ready = server.switch_ready
@@ -347,8 +405,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "Обновите страницу и повторите попытку."})
             if post:
                 self.event = events.web_action(self.path)
+                if self.path == "/api/traffic-mode":
+                    return self.traffic_action(data, ip, identity["user"])
+                if (self.path not in ("/api/logout", "/api/session/touch", "/api/session/revoke",
+                                      "/api/session/revoke-all", "/api/password", "/api/totp/begin",
+                                      "/api/totp/finish", "/api/totp/disable") and traffic_mode.paused()):
+                    return self.reply(409, {"error": traffic_mode.PAUSED})
                 if self.path in transfer.PATHS:
-                    return self.transfer_action(csrf)
+                    return self.transfer_action(csrf, identity["user"])
                 slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
                 if slot in bot.SLOTS:
                     self.event_profile = slot
@@ -371,6 +435,33 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Проверьте старые соединения по SSH командой routing --router-reconnect."})
+            if post and self.path == "/api/security/policy":
+                fields = dict(data)
+                apply = fields.get("action") == "apply"
+                if apply:
+                    password = fields.pop("password", None)
+                    if fields.pop("confirm", None) is not True or not isinstance(password, str):
+                        return self.reply(400, {"error":"Подтвердите изменение защиты WAN."})
+                try:
+                    tool_control.validate("wan-policy", fields)
+                except ValueError as exc:
+                    return self.reply(400, {"error":str(exc)})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error":"Дождитесь завершения операции."})
+                try:
+                    if apply:
+                        code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                        if code != 200 or server.auth.get(ip, token) != identity:
+                            return self.reply(429 if code == 429 else 403, {"error":"Не удалось подтвердить пароль."})
+                        self.event = "security." + fields["operation"]
+                    result = tool_control.request("wan-policy", fields)
+                    return self.reply(200, result)
+                except ValueError as exc:
+                    return self.reply(409, {"error":str(exc)})
+                except OSError:
+                    return self.reply(503, {"error":"Проверьте защиту WAN по SSH."})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/security/unban":
                 from . import wan_guard
                 fields = dict(data)
@@ -388,7 +479,7 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path in ("/api/session/touch", "/api/session/revoke",
                                        "/api/session/policy", "/api/session/revoke-all",
                                        "/api/totp/begin", "/api/totp/finish", "/api/totp/disable",
-                                       "/api/users/set", "/api/users/remove"):
+                                       "/api/users/set", "/api/users/remove", "/api/password"):
                 try:
                     result = server.auth.change(token, self.path.removeprefix("/api/"), data)
                 except ValueError as exc:
@@ -433,32 +524,34 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(503, {"error": "Проверьте конфигурацию по SSH."})
             if post and self.path == "/api/backup":
                 return self.backup_action(data, ip, identity["user"])
-            if post and self.path in ("/api/wan-fallback", "/api/ipv6"):
-                from . import ipv6, wan
+            if post and self.path in ("/api/wan-fallback", "/api/ipv6", "/api/forwarding-guard"):
+                from . import guard_policy, ipv6, wan
                 is_ipv6 = self.path == "/api/ipv6"
                 fields = dict(data)
                 password = fields.pop("password", None)
                 try:
-                    (ipv6 if is_ipv6 else wan).validate(fields)
+                    action = self.path.split("/")[-1]
+                    {"ipv6":ipv6, "wan-fallback":wan, "forwarding-guard":guard_policy}[action].validate(fields)
                     code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
                     if code != 200:
                         return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                     if is_ipv6:
                         return self.reply(200, profile_control.request("ipv6", fields, timeout=20))
-                    profile_control.request("wan-fallback", fields, timeout=20)
+                    profile_control.request(action, fields, timeout=20)
                     return self.reply(200, {"profiles": wan.listing(server.directory)})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Проверьте состояние маршрутов по SSH."})
             if post and self.path == "/api/services/apply":
-                from . import service_jobs
+                from . import modules, service_jobs
                 if (set(data) != {"password", "confirm", "action", "expected"} or data["confirm"] is not True
                         or not isinstance(data["password"], str)):
                     return self.reply(400, {"error": "Подтвердите действие со службами."})
                 fields = dict(action=data["action"], expected=data["expected"])
+                optional = fields["action"] in modules.ACTIONS
                 try:
-                    service_jobs.validate(fields)
+                    (modules if optional else service_jobs).validate(fields)
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 if not server.updating.acquire(blocking=False):
@@ -467,7 +560,7 @@ class _Handler(BaseHTTPRequestHandler):
                     code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
                     if code != 200 or server.auth.get(ip, token) != identity:
                         return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
-                    result = profile_control.request("services", fields, timeout=30)
+                    result = profile_control.request("modules" if optional else "services", fields, timeout=30)
                     return self.reply(202, result)
                 except ValueError as exc:
                     return self.reply(409, {"error": str(exc)})
@@ -512,11 +605,20 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 except OSError:
                     return self.reply(503, {"error": "Не удалось подтвердить запуск. Проверьте состояние обновления."})
-            if post and self.path in ("/api/notify/set", "/api/notify/off", "/api/notify/test", "/api/notify/mute", "/api/notify/bot"):
+            if post and self.path in ("/api/notify/set", "/api/notify/off", "/api/notify/test", "/api/notify/mute",
+                                      "/api/notify/bot", "/api/notify/schedule"):
                 action = self.path.rsplit("/", 1)[1]
                 expected = {"password", "seconds"} if action == "mute" else {"password", "kind"}
                 if action == "bot":
                     expected = {"password", "mode", "viewers"}
+                    if "admins" in data:
+                        expected |= {"admins","extended","group_read"}
+                if action == "schedule":
+                    expected |= {"at","clock","daily","weekly"}
+                if action == "mute" and "index" in data:
+                    if type(data["index"]) is not int:
+                        return self.reply(400, {"error":"Выберите настроенный чат Telegram."})
+                    expected.add("index")
                 if action == "set":
                     expected.add("settings")
                 if (set(data) != expected or (action not in ("mute", "bot") and data.get("kind") not in notify.KINDS)
@@ -527,9 +629,13 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 try:
                     if action == "bot":
-                        bot.configure(data["mode"], data["viewers"], server.directory)
+                        bot.configure(data["mode"], data["viewers"], server.directory,
+                                      **{k:data[k] for k in ("admins","extended","group_read") if k in data})
+                    elif action == "schedule":
+                        notify.schedule(data["kind"],base=server.directory,
+                                        **{k:data[k] for k in ("at","clock","daily","weekly")})
                     elif action == "mute":
-                        notify.mute(data["seconds"], server.directory)
+                        notify.mute(data["seconds"], server.directory, **({"index":data["index"]} if "index" in data else {}))
                     elif action == "test":
                         if not notify.enqueue("info", "test", "Проверка уведомлений", base=server.directory,
                                               target=data["kind"]):
@@ -539,39 +645,59 @@ class _Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(200, dict(notify.status(server.directory), bot=bot.public(server.directory)))
-            if post and self.path in ("/api/mqtt/set", "/api/mqtt/off"):
-                expected = {"password", "settings"} if self.path.endswith("/set") else {"password"}
+            if post and self.path in ("/api/mqtt/set", "/api/mqtt/off", "/api/mqtt/test"):
+                expected = {"password"} if self.path.endswith("/off") else {"password", "settings"}
+                if self.path.endswith("/set") and "confirm_reboot" in data:
+                    expected.add("confirm_reboot")
+                    if data["confirm_reboot"] != "REBOOT":
+                        return self.reply(400,{"error":"Для разрешения перезагрузки через MQTT введите REBOOT."})
                 if set(data) != expected:
                     return self.reply(400, {"error": "Проверьте параметры MQTT."})
                 code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
-                if code != 200:
+                if code != 200 or server.auth.get(ip,token)!=identity:
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 settings = data.get("settings")
-                if self.path.endswith("/set"):
-                    if not isinstance(settings, dict) or set(settings) != mqtt.KEYS - {"reboot"}:
+                if not self.path.endswith("/off"):
+                    if not isinstance(settings, dict) or set(settings) not in (mqtt.KEYS-{"reboot"},mqtt.LEGACY-{"reboot"}):
                         return self.reply(400, {"error": "Проверьте поля настройки MQTT."})
-                    settings = dict(settings, reboot=False)
+                    settings = dict(settings, reboot="confirm_reboot" in data)
                 try:
-                    mqtt.configure(settings, server.directory)
+                    if self.path.endswith("/test"):
+                        return self.reply(200, mqtt.test(mqtt.panel_settings(settings, server.directory)))
+                    mqtt.configure(settings, server.directory, from_panel=True)
                     return self.reply(200, {"saved": True})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
             if post and self.path in ("/api/tokens/issue", "/api/tokens/revoke"):
                 issue = self.path.endswith("/issue")
                 required = {"password", "name", "scope", "days"} if issue else {"password", "name"}
-                if set(data) != required:
+                options = {"compat", "confirm_permanent", "extended"} if issue else set()
+                if (not required <= set(data) <= required | options
+                        or "confirm_permanent" in data and data["confirm_permanent"] != "PERMANENT"):
                     return self.reply(400, {"error": "Проверьте параметры токена."})
                 code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
                 if code != 200:
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 try:
                     if issue:
-                        key = integrations.issue(data["name"], data["scope"], data["days"], server.directory)
+                        key = integrations.issue(data["name"], data["scope"], data["days"], server.directory,
+                                                 compat=data.get("compat", False), extended=data.get("extended", False),
+                                                 permanent="confirm_permanent" in data)
                         return self.reply(201, {"token": key})
                     integrations.revoke(data["name"], server.directory)
                     return self.reply(200, {})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
+            if post and self.path == "/api/panel/network":
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error":"Дождитесь завершения операции."})
+                try:
+                    code, response = web_network.change(server, data, ip, token, identity, authorities[0])
+                    return self.reply(code, response, cookie="" if response.get("reauth") else None)
+                except ValueError as exc:
+                    return self.reply(409 if str(exc)==web_network.STALE else 400, {"error":str(exc)})
+                finally:
+                    server.updating.release()
             if post and self.path in ("/api/port/check", "/api/port/confirm", "/api/port/cancel"):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
@@ -600,6 +726,21 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
                 finally:
                     server.updating.release()
+            if post and self.path == "/api/exporter":
+                from . import exporter
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    policy = exporter.review(data)
+                    code, _ = server.auth.login(ip, identity["user"], data["password"], check_only=True)
+                    if code != 200:
+                        return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                    exporter.configure(policy, server.directory, confirm=data["confirm"], expected=data["expected"])
+                    return self.reply(200, exporter.panel(server.directory))
+                except ValueError as exc:
+                    return self.reply(409 if str(exc) == exporter.STALE else 400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/traffic/settings":
                 if set(data) != {"enabled"} or type(data["enabled"]) is not bool:
                     return self.reply(400, {"error": "Выберите режим учёта."})
@@ -609,7 +750,28 @@ class _Handler(BaseHTTPRequestHandler):
                 server.auth.logout(token)
                 return self.reply(200, {}, cookie="")
             if post and self.path in ("/api/history/export", "/api/history/restore"):
-                return self.history_action(data)
+                return self.history_action(data, identity["user"])
+            if post and self.path == "/api/display":
+                if set(data) != {"profile","changes","expected"} or not isinstance(data["expected"], str):
+                    return self.reply(400, {"error": display.INVALID})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    return self.reply(200, display.update(server.directory, data["profile"], data["changes"],
+                                                          expected=data["expected"]))
+                except ValueError as exc:
+                    return self.reply(409 if str(exc)==display.STALE else 400, {"error": str(exc)})
+                finally:
+                    server.updating.release()
+            if post and self.path == "/api/profiles/restart-pause":
+                fields = dict(data)
+                password = fields.pop("password", None)
+                if fields.pop("confirm", False) is not True:
+                    return self.reply(400, {"error": "Подтвердите временный перерыв связи."})
+                code, _ = server.auth.login(ip, identity["user"], password, check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+                return self.profile_action("restart-pause", fields)
             if post and self.path.startswith("/api/profiles/"):
                 return self.profile_action(self.path.removeprefix("/api/profiles/"), data)
             if post and self.path in ("/api/subscriptions/compare", "/api/subscriptions/confirm",
@@ -628,58 +790,13 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
                 try:
                     return self.reply(200, vps.scan(data.get("host"), data.get("ssh_port", 22),
-                                                    server.directory))
+                                                    server.directory, **({"via": data["via"]} if "via" in data else {})))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
                     server.scanning.release()
-            if post and self.path == "/api/vps/manage":
-                from . import fleet
-                code, _ = server.auth.login(ip, identity["user"], data.pop("password", None), check_only=True)
-                if code != 200:
-                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
-                if not server.updating.acquire(blocking=False):
-                    return self.reply(409, {"error": "Настройки уже применяются."})
-                if data.get("operation") in ("rotate", "update", "recover", "protect"):
-                    protect = data["operation"] == "protect"
-                    extra = "expected" if protect else "ssh_password"
-                    if (set(data) != {"operation", "id", extra, "confirm"} or data["confirm"] is not True
-                            or protect and not fleet.valid_digest(data["expected"])):
-                        server.updating.release()
-                        return self.reply(400, {"error": "Подтвердите обслуживание выбранного VPS."})
-                    server.job = dict(running=True, maintenance=True, ok=None, message="Проверяю состояние VPS…")
-                    try:
-                        threading.Thread(target=server.maintain, args=(data,), daemon=True).start()
-                    except RuntimeError:
-                        server.updating.release()
-                        server.job = dict(running=False, maintenance=True, ok=False, message="Не удалось начать обслуживание.")
-                        return self.reply(503, {"error": server.job["message"]})
-                    return self.reply(202, {"running": True})
-                try:
-                    return self.reply(200, fleet.run(data, server.directory))
-                except ValueError as exc:
-                    return self.reply(400, {"error": str(exc)})
-                except OSError:
-                    return self.reply(503, {"error": "Проверьте доступ к VPS и локальному реестру."})
-                finally:
-                    data.clear()
-                    server.updating.release()
-            if post and self.path == "/api/vps/setup":
-                if not any(isinstance(data.get(key), dict) for key in ("main", "backup")):
-                    return self.reply(400, {"error": "Выберите хотя бы один VPS."})
-                code, _ = server.auth.login(ip, identity["user"], data.pop("password", None), check_only=True)
-                if code != 200:
-                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
-                if not server.updating.acquire(blocking=False):
-                    return self.reply(409, {"error": "Настройки уже применяются."})
-                server.job = dict(running=True, ok=None, message="Проверяю параметры серверов…")
-                try:
-                    threading.Thread(target=server.setup, args=(data,), daemon=True).start()
-                except RuntimeError:
-                    server.updating.release()
-                    server.job = dict(running=False, ok=False, message="Не удалось запустить настройку VPS.")
-                    return self.reply(503, {"error": server.job["message"]})
-                return self.reply(202, {"running": True})
+            if post and self.path in ("/api/vps/manage", "/api/vps/setup"):
+                return self.vps_action(data, ip, identity["user"])
             if post and self.path == "/api/dns/test":
                 if data:
                     return self.reply(400, {"error": "Неверная сетевая операция."})
@@ -714,13 +831,17 @@ class _Handler(BaseHTTPRequestHandler):
                 finally:
                     server.updating.release()
                 return self.reply(200, result)
-            if post and self.path == "/api/routing/check":
-                if set(data) - {"domain", "mac", "source"} or not isinstance(data.get("domain"), str):
+            if post and self.path in ("/api/routing/check", "/api/routing/compare"):
+                compare = self.path.endswith("/compare")
+                if compare and (set(data) != {"domain", "direct"} or data.get("direct") is not True):
+                    return self.reply(400, {"error": "Подтвердите прямой запрос через WAN."})
+                if not compare and (set(data) - {"domain", "mac", "source"} or not isinstance(data.get("domain"), str)):
                     return self.reply(400, {"error": "Укажите домен, необязательно MAC и IPv4."})
                 if not self.route_slot.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения диагностики."})
                 try:
-                    return self.reply(200, routecheck.request_check(directory=server.directory, **data))
+                    handler = routecheck.request_compare if compare else routecheck.request_check
+                    return self.reply(200, handler(directory=server.directory, **data))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
@@ -731,7 +852,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not data:
                     return self.reply(400, {"error": "Нет настроек."})
                 try:
-                    config.checks(data)
+                    config.checks(data, partial=True)
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 for k, v in data.items():
@@ -755,7 +876,15 @@ class _Handler(BaseHTTPRequestHandler):
                 profile = data.get("profile", "primary")
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
                 ticket = None
-                if kind == "switch-check":
+                extra = None
+                if isinstance(kind, str) and kind in path_tools.FIELDS:
+                    extra = {key: value for key, value in data.items() if key != "kind"}
+                    try:
+                        tool_control.validate(kind, extra)
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                    valid = True
+                elif kind == "switch-check":
                     valid = set(data) == {"kind", "profile"} and profile in chain.SLOTS
                 elif kind == "switch-test":
                     valid = (set(data) == {"kind", "profile", "password", "confirm", "confirmation"}
@@ -769,7 +898,7 @@ class _Handler(BaseHTTPRequestHandler):
                 elif kind in ("trace", "translate", "ping"):
                     valid = (set(data) == {"kind", "profile", "role"} and role in chain.ROLES
                              and profile in ("primary", *profiles.IDS))
-                elif kind in ("bulk", "selftest"):
+                elif kind in ("bulk", "selftest", *tool_control.panel_checks.CHECKS):
                     valid = set(data) == {"kind"}
                 else:
                     valid = (kind in ("diagnose", "speed", "mtu") and role in chain.ROLES
@@ -792,7 +921,7 @@ class _Handler(BaseHTTPRequestHandler):
                 server.switch_ready = None
                 server.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message="Запускаю тест…")
                 try:
-                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile, csrf, ticket),
+                    threading.Thread(target=server.run_tool, args=(kind, role, streams, mib, mode, profile, csrf, ticket, extra),
                                      daemon=True).start()
                 except RuntimeError:
                     server.updating.release()
@@ -807,7 +936,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": str(exc)})
             if post and self.path == "/api/configure":
                 single = data.get("single", False)
-                if (set(data) - {"single", "main", "backup"} or type(single) is not bool or single and data.get("backup")):
+                if (set(data) - {"single", "main", "backup", "same_ip"} or type(single) is not bool or single and data.get("backup")
+                        or "same_ip" in data and (data["same_ip"] is not True or single)):
                     return self.reply(400, {"error": "Проверьте режим и ссылки VLESS."})
                 links = [data.get(role, "") for role in ("main", "backup")]
                 if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
@@ -815,7 +945,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
                 try:
-                    server.configure(*(link.strip() for link in links), **({"single": True} if single else {}))
+                    server.configure(*(link.strip() for link in links), **{k: True for k in ("single", "same_ip") if data.get(k)})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
@@ -825,17 +955,153 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.reply(500, {"error": "Не удалось выполнить запрос. Проверьте службу на роутере."})
 
+    def vps_action(self, data, ip, user):
+        server = self.server
+        # Reserve the slot before password verification. A duplicate request
+        # must not turn into a second installation if the first job finishes
+        # while another password hash is still being computed.
+        if not server.updating.acquire(blocking=False):
+            data.clear()
+            return self.reply(409, {"error": "Настройки уже применяются."})
+        handed_off = False
+        try:
+            setup = self.path == "/api/vps/setup"
+            if setup and not any(isinstance(data.get(key), dict) for key in ("main", "backup")):
+                return self.reply(400, {"error": "Выберите хотя бы один VPS."})
+            code, _ = server.auth.login(ip, user, data.pop("password", None), check_only=True)
+            if code != 200:
+                return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+            if setup:
+                target = server.setup
+                server.job = dict(running=True, ok=None, message="Проверяю параметры серверов…")
+                failure = "Не удалось запустить настройку VPS."
+            else:
+                from . import fleet
+                operation = data.get("operation")
+                if operation not in ("rotate", "update", "recover", "protect", "addkey", "key-only"):
+                    try:
+                        return self.reply(200, fleet.run(data, server.directory))
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                    except OSError:
+                        return self.reply(503, {"error": "Проверьте доступ к VPS и локальному реестру."})
+                protect = operation in ("protect", "key-only")
+                key_only = operation == "key-only"
+                install_key = operation == "addkey"
+                extras = {"expected"} if protect else {"ssh_password"}
+                if key_only:
+                    extras.add("console")
+                if install_key:
+                    extras.add("expected")
+                if operation == "update" and "version" in data:
+                    extras.update(("version", "sha256"))
+                if (set(data) != {"operation", "id", *extras, "confirm"} or data["confirm"] is not True
+                        or (protect or install_key) and not fleet.valid_digest(data["expected"])
+                        or key_only and data.get("console") is not True
+                        or install_key and not data.get("ssh_password")):
+                    return self.reply(400, {"error": "Подтвердите обслуживание выбранного VPS."})
+                target = server.maintain
+                server.job = dict(running=True, maintenance=True, ok=None, message="Проверяю состояние VPS…")
+                failure = "Не удалось начать обслуживание."
+            try:
+                threading.Thread(target=target, args=(data,), daemon=True).start()
+            except RuntimeError:
+                server.job = dict(server.job, running=False, ok=False, message=failure)
+                return self.reply(503, {"error": failure})
+            handed_off = True
+            return self.reply(202, {"running": True})
+        finally:
+            # From a successful start only the worker owns the data and lock.
+            if not handed_off:
+                data.clear()
+                server.updating.release()
+
+    def channel_report(self, days, csv):
+        data = reports.channels(self.server.directory, days=days)
+        if csv:
+            return self.reply(200, reports.channel_csv(data).encode(), "text/csv")
+        return self.reply(200, data)
+
+    def traffic_action(self, data, ip, user):
+        if "Authorization" in self.headers:
+            return self.reply(403, {"error": "Войдите в панель как администратор."})
+        try:
+            if data is None:
+                return self.reply(200, profile_control.request("traffic-mode", {}, timeout=15))
+            fields = dict(data)
+            direct = fields.get("mode") == "direct"
+            password = fields.pop("password", None) if direct else None
+            if not fields or direct and (not isinstance(password, str) or not password):
+                raise ValueError(traffic_mode.INVALID)
+            traffic_mode.validate(fields)
+            if direct:
+                code, _ = self.server.auth.login(ip, user, password, check_only=True)
+                if code != 200:
+                    return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
+            if not self.server.updating.acquire(blocking=False):
+                return self.reply(409, {"error": traffic_mode.BUSY})
+            try:
+                if direct and (self.server.job.get("running") or self.server.tool_job.get("running")):
+                    return self.reply(409, {"error": traffic_mode.BUSY})
+                result = profile_control.request("traffic-mode", fields, timeout=20)
+                return self.reply(202, result)
+            finally:
+                self.server.updating.release()
+        except ValueError as exc:
+            return self.reply(409 if str(exc) in (traffic_mode.CHANGED, traffic_mode.BUSY) else 400,
+                              {"error": str(exc)})
+        except OSError:
+            return self.reply(503, {"error": "Контроллер недоступен. Перечитайте состояние VPN."})
+
     def machine_request(self, post, data):
         directory = self.server.directory
-        scope = integrations.scope(self.headers.get_all("Authorization", ()), directory)
+        compat = not self.path.startswith("/api/v1/")
+        scope = integrations.scope(self.headers.get_all("Authorization", ()), directory, compat=compat,
+                                   extended=compat and rest_compat.extended(self.path))
         if not scope or "Cookie" in self.headers:
             return self.reply(401, {"error": "Требуется отдельный токен API без cookie."})
+        if post and traffic_mode.paused():
+            return self.reply(409, {"error": traffic_mode.PAUSED})
+        if compat:
+            if post and scope != "control":
+                return self.reply(403, {"error": "Требуется право управления."})
+            try:
+                if rest_compat.extended(self.path):
+                    if post and self.path == "/api/tool":
+                        job = self.server.compat_jobs.start(self.headers["Authorization"], data)
+                        if job is None:
+                            return self.reply(409, {"error": "Операция уже выполняется."})
+                        return self.reply(200, job)
+                    if not post and self.path.partition("?")[0] in ("/api/job", "/api/report/file"):
+                        result = self.server.compat_jobs.read(self.headers["Authorization"], self.path)
+                        if result is None:
+                            return self.reply(404, {"error": "Задача или файл не найдены."})
+                        return self.reply(200, result, "text/plain" if isinstance(result, bytes) else "application/json")
+                    if post:
+                        if not self.server.updating.acquire(blocking=False):
+                            return self.reply(409, {"error": "Операция уже выполняется."})
+                        try:
+                            return self.reply(200, rest_compat.operate(self.path, data, directory))
+                        finally:
+                            self.server.updating.release()
+                    result = rest_compat.read(self.path, directory)
+                    if isinstance(result, bytes):
+                        mime = "text/csv" if self.path.partition("?")[0] == "/api/history.csv" else "text/plain"
+                        return self.reply(200, result, mime)
+                    return self.reply(200, result)
+                if post:
+                    return self.reply(200, rest_compat.operate(self.path, data, directory))
+                return self.reply(200, rest_compat.read(self.path, directory))
+            except ValueError as exc:
+                return self.reply(400, {"error": rest_compat.INVALID if rest_compat.extended(self.path) else str(exc)})
+            except (OSError, RuntimeError, TypeError, KeyError, RecursionError):
+                return self.reply(503, {"error": "Нет свежих данных контроллера."})
         if not post and self.path == "/api/v1/status":
             return self.reply(200, integrations.snapshot(directory))
         if not post and self.path in ("/api/v1/report/1", "/api/v1/report/7", "/api/v1/report/30"):
             return self.reply(200, reports.report(int(self.path.rsplit("/", 1)[1]), directory))
-        if not post and self.path == "/api/v1/channels/history":
-            return self.reply(200, reports.channels(directory))
+        if not post and self.path[7:] in _HISTORY:
+            return self.channel_report(*_HISTORY[self.path[7:]])
         if not post and self.path == "/api/v1/events":
             return self.reply(200, {"events": events.recent(100, directory)})
         if post and self.path in ("/api/v1/priority", "/api/v1/restart"):
@@ -861,15 +1127,25 @@ class _Handler(BaseHTTPRequestHandler):
             if action not in backup_panel.ACTIONS:
                 raise ValueError(backup_panel.INVALID)
             self.event = "backup.schedule." + action
-            password = fields.pop("password", None) if action != "check" else None
+            password = fields.pop("password", None) if action not in backup_panel.READ else None
             backup_panel.validate(fields)
-            if action != "check":
+            if action not in backup_panel.READ:
                 if not isinstance(password, str):
                     raise ValueError(backup_panel.INVALID)
                 code, _ = self.server.auth.login(ip, user, password, check_only=True)
                 if code != 200:
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
-            return self.reply(200, profile_control.request("backup", fields))
+                if "passphrase" in fields and hmac.compare_digest(fields["passphrase"].strip().encode(), password.strip().encode()):
+                    raise ValueError("Пароль архива должен отличаться от пароля панели.")
+            result = (profile_control.request("backup", fields, timeout=360) if action.startswith("sftp-")
+                      else profile_control.request("backup", fields))
+            if action == "download":
+                from . import backup
+                content_type = backup.download_type(result)
+                if not content_type:
+                    raise ValueError(backup_panel.INVALID)
+                return self.reply(200, result, content_type)
+            return self.reply(200, result)
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
         except ConnectionError:
@@ -877,7 +1153,7 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self.server.updating.release()
 
-    def transfer_action(self, csrf):
+    def transfer_action(self, csrf, user):
         # Called only after checking Host, Origin, cookie, role and CSRF.
         action = self.path.rsplit("/", 1)[1]
         server, base = self.server, self.server.directory
@@ -892,6 +1168,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "Неверный запрос."})
             expected = {"export": {"target", "password"}, "preview": {"target", "bundle"},
                         "apply": {"target", "bundle", "password", "ticket", "confirm"}}
+            sources = fields.pop("include_sources", None) if action != "export" and "include_sources" in fields else False
+            if type(sources) is not bool or sources and fields.get("target") != "settings":
+                raise ValueError(transfer.INVALID)
             if set(fields) != expected[action] or not isinstance(fields.get("target"), str):
                 raise ValueError(transfer.INVALID)
             target = fields["target"]
@@ -900,14 +1179,15 @@ class _Handler(BaseHTTPRequestHandler):
             if action != "preview":
                 if not isinstance(fields.get("password"), str):
                     raise ValueError(transfer.INVALID)
-                code, _ = server.auth.login(self.client_address[0], "admin", fields.pop("password"), check_only=True)
+                code, _ = server.auth.login(self.client_address[0], user, fields.pop("password"), check_only=True)
                 if code != 200:
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
             if action == "export":
                 return self.reply(200, transfer.export(base, target))
             if action == "preview":
-                return self.reply(200, server.reviews.preview(base, csrf, target, fields["bundle"]))
-            changed = server.reviews.apply(base, csrf, target, fields["bundle"], fields["ticket"], fields["confirm"])
+                return self.reply(200, server.reviews.preview(base, csrf, target, fields["bundle"], include_sources=sources))
+            changed = server.reviews.apply(base, csrf, target, fields["bundle"], fields["ticket"], fields["confirm"],
+                                           include_sources=sources)
             return self.reply(200, {"changed": changed})
         except (UnicodeError, RecursionError, TypeError, KeyError, AttributeError):
             return self.reply(400, {"error": transfer.INVALID})
@@ -916,9 +1196,11 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             server.updating.release()
 
-    def history_action(self, data):
+    def history_action(self, data, user):
         export = self.path.endswith("/export")
         fields = {"profile", "version", "password" if export else "current"}
+        if not export and "role" in data:
+            fields.add("role")
         if set(data) != fields or not all(isinstance(v, str) for v in data.values()):
             return self.reply(400, {"error": "Выберите версию VLESS."})
         server = self.server
@@ -926,12 +1208,13 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(409, {"error": "Дождитесь завершения операции."})
         try:
             if export:
-                code, _ = server.auth.login(self.client_address[0], "admin", data["password"], check_only=True)
+                code, _ = server.auth.login(self.client_address[0], user, data["password"], check_only=True)
                 if code != 200:
                     return self.reply(429 if code == 429 else 403, {"error": "Не удалось подтвердить пароль."})
                 _, pair = versions.selection(server.directory, data["profile"], data["version"])
                 return self.reply(200, pair)
-            versions.restore(data["profile"], data["version"], data["current"], server.directory)
+            versions.restore(data["profile"], data["version"], data["current"], server.directory,
+                             **({"role": data["role"]} if "role" in data else {}))
             return self.reply(200, {})
         except ValueError as exc:
             return self.reply(400, {"error": str(exc)})
@@ -1038,15 +1321,17 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Panel(ThreadingHTTPServer):
-    def run_tool(self, kind, role, streams, mib, mode, profile, csrf=None, ticket=None):
+    def run_tool(self, kind, role, streams, mib, mode, profile, csrf=None, ticket=None, extra=None):
         def progress(message):
             self.tool_job = dict(running=True, ok=None, kind=kind, role=role, profile=profile, message=message)
         def measure(**options):
-            fields = {} if kind in ("bulk", "selftest") else dict(role=role, profile=profile, **options)
+            fields = {} if kind in ("bulk", "selftest", *tool_control.panel_checks.CHECKS) else dict(role=role, profile=profile, **options)
             return self.network(kind, fields, progress)
 
         try:
-            if kind == "switch-check":
+            if kind in path_tools.FIELDS:
+                result = self.network(kind, extra, progress)
+            elif kind == "switch-check":
                 progress("Проверяю маршрут и готовность резерва…")
                 result = self.network(kind, {"profile": profile}, progress).copy()
                 self.switch_ready = dict(profile=profile, csrf=csrf, ticket=result.pop("ticket"),
@@ -1061,7 +1346,7 @@ class _Panel(ThreadingHTTPServer):
                 progress("Трижды загружаю HTML Google Переводчика…" if kind == "translate" else
                          "Трижды проверяю задержку HTTPS…")
                 result = measure()
-            elif kind == "selftest":
+            elif kind in ("selftest", *tool_control.panel_checks.CHECKS):
                 progress("Проверяю службы, правила защиты и связь через каждый канал…")
                 result = measure()
             elif kind == "bulk":
@@ -1096,9 +1381,9 @@ class _Panel(ThreadingHTTPServer):
             if kind == "diagnose" and (result["https_ms"] is None or not all(result.get(field) for field in
                                          ("udp_dns", "doh", "external_ip", "mtu_ok"))):
                 ok, message = False, "Не все сетевые проверки прошли."
-            elif kind == "selftest" and not result["ok"]:
+            elif kind in ("selftest", *tool_control.panel_checks.CHECKS) and not result["ok"]:
                 ok, message = False, "Самопроверка выявила замечания."
-            elif kind in ("bulk", "translate", "ping") and not result["ok"]:
+            elif kind in ("bulk", "translate", "ping", *path_tools.FIELDS) and not result["ok"]:
                 ok, message = False, "Не все запросы завершились успешно."
             elif kind == "trace":
                 ok = result["reached"]
@@ -1130,7 +1415,15 @@ class _Panel(ThreadingHTTPServer):
         operation = data["operation"]
         try:
             result = fleet.run(data, self.directory, progress=progress, verify=self.verify_vps)
-            if operation == "protect":
+            if operation == "addkey":
+                if result.get("verified") is not True:
+                    raise ValueError("Проверьте вход на VPS по ключу UDR.")
+                message = "Ключ UDR добавлен. Вход подтверждён." if result["added"] else "Ключ уже установлен. Вход подтверждён."
+            elif operation == "key-only":
+                if result["ssh"]["key_only"] is not True:
+                    raise ValueError("Повторите проверку режима входа SSH.")
+                message = "Вход по ключу UDR подтверждён. На этом VPS разрешены только ключи SSH."
+            elif operation == "protect":
                 if not result["protection"]["ok"]:
                     raise ValueError("Повторите проверку защиты VPS.")
                 message = "Проверены вход по ключу, активный фильтр sshd и настройки автоматических обновлений VPS."
@@ -1176,8 +1469,10 @@ class _Panel(ThreadingHTTPServer):
         self.switch_ready = None
         self.speed_runs = {}
         self.network = tool_control.request
+        self.network_policy = web_network.read(self.directory)
         self.scanning = threading.BoundedSemaphore(2)
         self.updating = threading.Lock()
+        self.compat_jobs = rest_jobs.Jobs(self.directory, self.updating)
         self.reviews = transfer.Reviews()
         self.workers = threading.BoundedSemaphore(12)
         self.bind = bind
@@ -1290,7 +1585,7 @@ class _Panel(ThreadingHTTPServer):
         super().server_close()
 
     def verify_request(self, request, client_address):
-        return _local(client_address[0]) and self.workers.acquire(blocking=False)
+        return web_network.allows(self.network_policy, client_address[0]) and self.workers.acquire(blocking=False)
 
     def process_request_thread(self, request, client_address):
         # TLS в отдельном потоке, чтобы медленный клиент не останавливал приём новых.

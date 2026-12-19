@@ -8,20 +8,26 @@ import statistics
 import subprocess
 import time
 
-from . import bench, chain, config, diagnostics, pbr, profiles, wantrace
+from . import bench, chain, config, diagnostics, pbr, profiles, shared, wantrace
 
 SITE = "translate.google.com"
 MAX_PAGE = 2 * bench.MIB
 
 
-def selected(role, profile):
+def _selection(role, profile):
     """Resolve 'active' once. Never substitute WAN or another tunnel."""
+    if ref := shared.probe_ref(profile, role):
+        return ref.role, ref.device, ref
     if role == "active":
         cfg, state, _, _ = diagnostics.channel("main", profile)
         role = chain.role_for(chain.names(profile, cfg), state.get("active"))
         if not role or state.get("pbr_ok") is not True:
             raise ValueError("Нет подтверждённого активного канала VLESS.")
-    return role, chain.device(profile, role)
+    return role, chain.live_device(profile, role), None
+
+
+def selected(role, profile):
+    return _selection(role, profile)[:2]
 
 
 def _identity(name, previous):
@@ -30,29 +36,31 @@ def _identity(name, previous):
 
 
 def ip(role, profile, show=False):
-    role, name = selected(role, profile)
+    role, name, ref = _selection(role, profile)
     before, _ = bench.snapshot(name)
     address = diagnostics.safe(diagnostics.external_ip, name)
     _identity(name, before)
+    if ref:
+        ref.check()
     if address and not show:
         address = ".".join(address.split(".")[:2]) + ".x.x"
     return dict(ok=bool(address), profile=profile, role=role, external_ip=address)
 
 
-def _icmp(wan):
-    job = subprocess.run(["ping", "-n", "-4", "-I", wan, "-c", "1", "-W", "3", "1.1.1.1"],
+def _icmp(wan, address="1.1.1.1"):
+    job = subprocess.run(["ping", "-n", "-4", "-I", wan, "-c", "1", "-W", "3", address],
                          env={**os.environ, "LC_ALL": "C"}, timeout=5, capture_output=True)
     found = re.search(rb"\btime[=<]([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*ms\b", job.stdout)
     if not job.returncode and found:
         return max(.1, round(float(found[1]), 1))
 
 
-def _tcp(wan):
+def _tcp(wan, address="1.1.1.1"):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, wan.encode("ascii") + b"\0")
         sock.settimeout(4)
         start = time.monotonic()
-        sock.connect(("1.1.1.1", 443))
+        sock.connect((address, 443))
         return max(1, round(1000 * (time.monotonic() - start)))
 
 
@@ -72,7 +80,7 @@ def ping(role, profile, count=3):
         if first is not None:
             samples.append(first)
     else:
-        role, name = selected(role, profile)
+        role, name, ref = _selection(role, profile)
         before, _ = bench.snapshot(name)
         method = "https"
     for _ in range(count - len(samples)):
@@ -83,6 +91,8 @@ def ping(role, profile, count=3):
             attempts.append(details)
             samples.append(details["https_ms"])
             _identity(name, before)
+            if ref:
+                ref.check()
     good = [ms for ms in samples if ms is not None]
     detail = {}
     if attempts:
@@ -132,7 +142,7 @@ def _page(name, address):
 
 def translate(role, profile, count=3):
     config.integer(count, 1, 5, "Число загрузок")
-    role, name = selected(role, profile)
+    role, name, ref = _selection(role, profile)
     before, _ = bench.snapshot(name)
     start = time.monotonic()
     address = config.resolve(SITE)
@@ -143,6 +153,8 @@ def translate(role, profile, count=3):
     for _ in range(count):
         samples.append(_page(name, address))
         _identity(name, before)
+        if ref:
+            ref.check()
     good = [sample for sample in samples if sample["ok"]]
     median = {key: statistics.median(row[key] for row in good) if good else None
               for key in ("connect_ms", "tls_ms", "first_byte_ms", "total_ms")}

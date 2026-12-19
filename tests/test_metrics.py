@@ -96,6 +96,12 @@ class TestMetrics(unittest.TestCase):
             self.assertIn('udr_vless_kill_switch{profile="primary"} 1', metrics.prometheus(ok))
             self.assertIn("udr_vless_issues 0", metrics.prometheus(ok))
             self.assertEqual(read(kill_switch=False)["health"]["status"], "critical")
+            native = read(kill_switch=False, native_mode="ipv6", native_until=now + 20)
+            self.assertEqual(native["health"], dict(complete=True, healthy=False, issues=1, status="warning"))
+            self.assertIn('udr_vless_native_ipv6{profile="primary"} 1', metrics.prometheus(native))
+            self.assertIn('udr_vless_native_ipv4{profile="primary"} 0', metrics.prometheus(native))
+            self.assertIn('udr_vless_kill_switch{profile="primary"} 0', metrics.prometheus(native))
+            self.assertEqual(read(kill_switch=False, native_mode="ipv6", native_until=now - 1)["health"]["status"], "critical")
             for changes in (dict(stamp=now-26), dict(generation=1), dict(kill_switch="yes"),
                             dict(pbr_ok=False), dict(wan_until=now-5)):
                 state = read(**changes)

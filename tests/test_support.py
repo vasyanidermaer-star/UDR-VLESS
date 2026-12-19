@@ -88,6 +88,23 @@ class Diagnostics(unittest.TestCase):
             with self.assertRaises(ValueError):
                 support.select(result, **fields)
 
+    def test_grouped_logs_and_text_use_the_redacted_rows(self):
+        events.record("cli", SECRET, True, directory=self.root)
+        events.record("cli", "setup", True, directory=self.root)
+        events.record("installer", "update", False, directory=self.root)
+        events.record("monitor", "switch.main.manual", True, "primary", self.root)
+        journal = dict(available=True, events=[dict(time=NOW, profile=None, level="warning",
+                                                    origin="web", operation="systemd.entry")])
+        view = support.feed(self.root, journal)
+        for kind, code in zip(events.KINDS, ("systemd.entry", "setup", "update", "other", "switch.main.manual")):
+            data = support.select(view, kind=kind)
+            self.assertEqual([r["operation"] for r in data["events"]], [code])
+        with patch.object(ctl, "BASE", self.root), patch.object(support, "journal", return_value=journal), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            ctl.dispatch(ctl.argument_parser().parse_args(["events", "--text", "--kind", "update"]))
+            self.assertIn("Z\terror\tinstaller\t-\tupdate\n", out.getvalue())
+        self.assertNotIn(SECRET, support.log_text(view["events"]))
+
     def test_cli_preserves_plain_events_and_filters_before_limit(self):
         events.record("notify", "delivery.telegram", False, directory=self.root)
         events.record("notify", "delivery.webhook", False, directory=self.root)

@@ -45,7 +45,9 @@ delivery.telegram delivery.ntfy delivery.webhook poll reboot.request reboot.fail
 """.split())
 REASONS = ("available", "unavailable", "routing", "manual", "temporary", "quality",
            "loss", "preferred", "emergency")
-ACTIONS |= {"restart." + role for role in chain.ROLES}
+ACTIONS |= {"restart." + role for role in chain.ROLES} | {"drift.save", "profiles.label"}
+ACTIONS |= {"service." + phase + "." + name for phase in ("request", "result")
+            for name in ("dedup", "baseline", "repair", "udr-vless", "udr-vless-web")}
 ACTIONS |= {"switch." + role + "." + reason for role in (*chain.ROLES, "blocked", "wan") for reason in REASONS}
 VERSION = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-rc\.[0-9]{1,4})?")
 SYSTEM = ("private_state", "installation", "units", "service", "panel", "clock",
@@ -103,6 +105,18 @@ def journal():
     return dict(available=True, events=rows[::-1], partial=bool(skipped or len(lines) >= MAX_LOG))
 
 
+def _kind(row):
+    """Partition the local audit trail without collecting raw user or command text."""
+    action = row["operation"].split(".", 1)[0]
+    if action in ("update", "xray", "rollback", "firmware"):
+        return "update"
+    if row["origin"] == "installer" or action in ("setup", "rebind"):
+        return "install"
+    if row["origin"] in ("monitor", "notify"):
+        return "event"
+    return "audit"
+
+
 def feed(base, system):
     """Combine the two bounded views. A controller outage must not hide application events."""
     actions = events.recent(200, base)
@@ -110,24 +124,34 @@ def feed(base, system):
                  else row["origin"], profile=row["profile"],
                  operation=row["operation"] if row["operation"] in ACTIONS else "other",
                  level="ok" if row["ok"] else "error") for row in actions]
+    for row in rows:
+        row["kind"] = _kind(row)
     rows.extend(system["events"])
     rows.sort(key=lambda row: row["time"], reverse=True)
     return dict(time=int(time.time()), events=rows, journal=system["available"],
                 limited=bool(len(actions) == 200 or system.get("partial")))
 
 
-def select(view, *, source=None, level=None, profile=None, hours=None):
+def select(view, *, source=None, level=None, profile=None, hours=None, kind=None):
     if ((source is not None and source not in SOURCES) or (level is not None and level not in LEVELS)
+            or (kind is not None and kind not in events.KINDS)
             or (profile is not None and profile not in chain.SLOTS)
             or (hours is not None and hours not in (1, 24, 168))):
         raise ValueError("Проверьте фильтры журнала.")
     now = view["time"]
     result = [row for row in view["events"]
               if (not source or row["origin"] == source) and (not level or row["level"] == level)
+              and (not kind or row.get("kind", "service") == kind)
               and (not profile or row["profile"] == profile)
               and (not hours or 0 <= now - row["time"] <= hours * 3600)]
     counts = Counter(row["level"] for row in result)
     return dict(view, events=result, counts={k: counts[k] for k in LEVELS}, sampled=len(view["events"]))
+
+
+def log_text(rows):
+    return "".join("\t".join((time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row["time"])),
+                              row["level"], row["origin"], row["profile"] or "-", row["operation"])) + "\n"
+                   for row in rows)
 
 
 def _dict(value):

@@ -21,7 +21,7 @@ MAX_MEMBERS = 256
 MAGIC_NAME = "UDR-VLESS-BACKUP"
 MAGIC = b"UDR-VLESS backup 1\n"
 AUTH_ENVELOPED = bytes.fromhex("060b2a864886f70d0109100117")
-PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, maintenance.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE, wan_policy.FILE))
+PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, maintenance.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE, wan.GUARDS, wan_policy.FILE, "modules.json", "exporter.json", "update-channel.json", "ssh-login.json"))
 
 
 def _lock(path, mode):
@@ -119,19 +119,28 @@ def _tar(base):
         return output.getvalue()
 
 
-def export(destination, recipient, base=config.BASE, *, verify=False):
+def export(destination, recipient, base=config.BASE, *, verify=False, password=None, keybox=None):
     from . import backup_check
+    if (sum(x is not None for x in (recipient, password, keybox)) != 1
+            or verify and password is not None or not verify and keybox is not None):
+        raise ValueError("Выберите сертификат или отдельный пароль для ручного экспорта.")
 
     fd, temp = tempfile.mkstemp(prefix=".udr-backup-", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            if verify:
+            if keybox is not None:
+                backup_check.seal_password(stream, Path(temp), destination, keybox, _tar(base))
+            elif verify:
                 backup_check.seal(stream, Path(temp), destination, recipient, _tar(base))
             else:
-                cipher = _openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER", "-recip", str(recipient)],
-                                  _tar(base))
-                if not _auth_cms(cipher):
-                    raise ValueError("OpenSSL не сформировал аутентифицированный архив.")
+                if password is None:
+                    cipher = _openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER", "-recip", str(recipient)],
+                                      _tar(base))
+                    if not _auth_cms(cipher):
+                        raise ValueError("OpenSSL не сформировал аутентифицированный архив.")
+                else:
+                    from . import backup_password
+                    cipher = backup_password.seal(_tar(base), password)
                 stream.write(cipher)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -154,7 +163,12 @@ def _decrypt(source, recipient, key, passphrase):
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Для восстановления нужен обычный файл архива.")
         cipher = stream.read(MAX_ARCHIVE + 16385)
-    if len(cipher) > MAX_ARCHIVE + 16384 or not _auth_cms(cipher):
+    if recipient is None and key is None:
+        from . import backup_password
+        if not backup_password.bounded(cipher, MAX_ARCHIVE):
+            raise ValueError(backup_password.INVALID)
+        return backup_password.unseal(cipher, passphrase)
+    if recipient is None or key is None or len(cipher) > MAX_ARCHIVE + 16384 or not _auth_cms(cipher):
         raise ValueError("Нужен аутентифицированный архив UDR-VLESS.")
     args = ["-decrypt", "-binary", "-inform", "DER", "-recip", str(recipient), "-inkey", str(key)]
     if passphrase is None:
@@ -205,13 +219,37 @@ def _extract(blob, root):
             "profiles": len(profiles.read_registry(root)), "panel": "web.json" in paths}
 
 
-def _validated(source, recipient, key, passphrase, root, base):
+def _check_contents(blob, root, base):
     try:
-        summary = _extract(_decrypt(source, recipient, key, passphrase), root)
+        summary = _extract(blob, root)
         upgrade.validate(root, base)
     except (KeyError, TypeError, AttributeError, RecursionError):
         raise ValueError("Архив содержит некорректную конфигурацию UDR-VLESS.") from None
     return summary
+
+
+def _validated(source, recipient, key, passphrase, root, base):
+    return _check_contents(_decrypt(source, recipient, key, passphrase), root, base)
+
+
+def inspect_password(data, passphrase, base):
+    """Validate exactly the bytes whose digest was checked by the catalogue."""
+    from . import backup_password
+    if not backup_password.bounded(data, MAX_ARCHIVE):
+        raise ValueError(backup_password.INVALID)
+    with tempfile.TemporaryDirectory(prefix="udr-backup-check-", dir=config.RUN if config.RUN.exists() else None) as temp:
+        return _check_contents(backup_password.unseal(data, passphrase), Path(temp), base)
+
+
+def download_type(data):
+    """Both the web server and the local socket reject oversized or plaintext replies."""
+    from . import backup_password
+    if isinstance(data, bytes) and len(data) <= MAX_ARCHIVE + 16384:
+        if _auth_cms(data):
+            return "application/pkcs7-mime"
+        if backup_password.bounded(data, MAX_ARCHIVE):
+            return "application/octet-stream"
+    return None
 
 
 def inspect(source, recipient, key, passphrase=None, base=config.BASE):
@@ -247,11 +285,17 @@ def _bindings(root):
 
 
 def _check_destination(base, incoming):
+    from . import guard_policy
+    if guard_policy.records(base):
+        raise ValueError("Перед восстановлением верните строгую защиту трафика во всех профилях.")
     current = _bindings(base)
     if current != _bindings(incoming):
         raise ValueError("Привязки PBR отличаются. Распакуйте копию отдельно и проверьте настройки UniFi.")
     if config.read(base / "web.json", {}) != config.read(incoming / "web.json", {}):
         raise ValueError("Адрес или порт панели отличаются. Распакуйте копию отдельно.")
+    from . import web_network
+    if web_network.read(base) != web_network.read(incoming):
+        raise ValueError("Доступ к панели отличается. Распакуйте копию отдельно и проверьте разрешённые сети.")
     enabled = {"primary"} | {slot for slot, entry in profiles.read_registry(incoming).items()
                              if entry.get("enabled")}
     for slot, route in current.items():

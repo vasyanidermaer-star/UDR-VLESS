@@ -14,6 +14,8 @@ from . import config, pbr
 
 REGISTRY = "profiles.json"
 IDS = tuple(str(i) for i in range(1, 9))
+RESERVED = "Этот резерв выделен дополнительным маршрутам. Сначала снимите ограничение в общих профилях."
+INVALID_ONLY = "Выберите хотя бы один резерв для дополнительных маршрутов. Основной канал остаётся доступен владельцу."
 
 
 def layout(profile):
@@ -31,7 +33,37 @@ def read_registry(directory=config.BASE):
     if not isinstance(value, dict) or set(value) - set(IDS) or not all(
             isinstance(entry, dict) for entry in value.values()):
         raise ValueError("Некорректный список PBR-профилей.")
+    for entry in value.values():
+        if "shared" in entry:
+            from . import chain
+            chain.shared_names(entry["shared"])
+            if any(k in entry for k in ("main", "backup", "standbys", "single", "same_ip", "ips", "follow", "compat_targets")):
+                raise ValueError("У общего маршрута не должно быть собственных ссылок VLESS.")
+        if "only" in entry and (entry["only"] is not True or not any(
+                role != "main" for role in entry.get("shared", []))):
+            raise ValueError(INVALID_ONLY)
     return value
+
+
+def route_only(registry):
+    """Reservations follow owner roles and survive a temporary pause of a borrower."""
+    return {role for entry in registry.values() if entry.get("only")
+            for role in entry["shared"] if role != "main"}
+
+
+def eligible(latency, reserved, devices=None):
+    """Keep probes and processes alive. Filter only the primary route's candidates."""
+    if not reserved:
+        return latency
+    from . import chain
+    devices = devices or chain.layout("primary", count=chain.LIMIT)[0]
+    blocked = {dev for role, dev in zip(chain.ROLES, devices) if role in reserved}
+    return {name: None if name in blocked else ms for name, ms in latency.items()}
+
+
+def require_available_role(directory, role):
+    if role not in ("main", "auto") and role in route_only(read_registry(directory)):
+        raise ValueError(RESERVED)
 
 
 def overlaps(first, second):
@@ -59,7 +91,7 @@ def worker_lock(profile):
         yield
 
 
-def set_profile(profile, route, main, backup, *, existing=None, single=False):
+def set_profile(profile, route, main, backup, *, existing=None, single=False, same_ip=False):
     from . import versions
 
     names, _ = layout(profile)
@@ -68,6 +100,8 @@ def set_profile(profile, route, main, backup, *, existing=None, single=False):
         fcntl.flock(lock, fcntl.LOCK_EX)
         registry = read_registry(base)
         previous = registry.get(profile, {})
+        if "shared" in previous:
+            raise ValueError("У этого профиля общие каналы. Измените их выбор или создайте отдельный профиль.")
         if existing is not None and (profile in registry) != existing:
             raise ValueError("Список профилей изменился. Обновите его.")
         primary = config.read(base / "config.json")
@@ -85,6 +119,7 @@ def set_profile(profile, route, main, backup, *, existing=None, single=False):
                    "main": main.strip() or previous.get("main", ""),
                    "backup": backup.strip() or previous.get("backup", "")}
         config.select_mode(current, single)
+        config.select_address_mode(current, same_ip, bool(main.strip() or backup.strip()))
         current.setdefault("mtu", 1400)
         current.setdefault("recover", 60)
         current["ips"] = [config.link_ip(role, current[role], server["host"], previous)
@@ -115,6 +150,68 @@ def _entry(registry, profile, rail):
     if rail is not None and rail != entry["rail"]:
         raise ValueError("Профиль изменился. Обновите список.")
     return entry
+
+
+def set_shared(profile, route, selected, *, existing=None, only=None):
+    """Bind another UniFi table to a priority list of primary Xray TUNs."""
+    from . import chain, priority
+
+    layout(profile)
+    chain.shared_names(selected)
+    if only is not None and type(only) is not bool:
+        raise ValueError(INVALID_ONLY)
+    base = config.BASE
+    with (base / ".config.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        registry = read_registry(base)
+        old = registry.get(profile)
+        if existing is not None and (old is not None) != existing:
+            raise ValueError("Список профилей изменился. Обновите его.")
+        primary = config.read(base / "config.json")
+        names = chain.shared_names(selected, primary)
+        if not config.configured(primary) or not set(names) <= set(chain.names("primary", primary)):
+            raise ValueError("Выбранный канал отсутствует в основном профиле.")
+        binding = pbr._validate(route)
+        if pbr.detect(binding["rail"]) != binding:
+            raise ValueError("Настройка UniFi изменилась во время ввода.")
+        pbr.require_dedicated(binding)
+        if binding["wan"] != primary["wan"] or overlaps(binding, primary):
+            raise ValueError("Нужен отдельный профиль UniFi с тем же WAN.")
+        require_available(binding, registry, profile)
+        if old is not None and ("shared" not in old or pbr._validate(old) != binding):
+            raise ValueError("Для другого режима или правила UniFi выберите отдельный ID.")
+        current = dict(old or {}, **binding, enabled=True, shared=list(selected))
+        if only is not None:
+            if only:
+                current["only"] = True
+            else:
+                current.pop("only", None)
+        if current.get("only") and not any(role != "main" for role in selected):
+            raise ValueError(INVALID_ONLY)
+        current.setdefault("recover", 60)
+        physical = chain.layout("primary", count=chain.LIMIT)[0]
+        pbr.check_routes(binding, physical)
+        if current == old:
+            return
+        reserved = route_only({**registry, profile: current})
+        if reserved != route_only(registry):
+            from . import roles, wan
+            if config.preference(primary) in reserved:
+                raise ValueError("Сначала верните автоматический приоритет в основном профиле.")
+            if roles.pending(config.RUN, (base / "config.json").stat().st_mtime_ns, time.monotonic()):
+                raise ValueError("Дождитесь окончания смены ролей VLESS.")
+            wan.forget(base, "primary", primary)
+            priority.clear(base, "primary")
+        if not old or not old.get("enabled"):
+            registry[profile] = dict(current, enabled=False)
+            config.save(base / REGISTRY, registry)
+            pbr.reconcile(current, None, physical)
+        if old:
+            from . import wan
+            wan.forget(base, profile, old)
+            priority.clear(base, profile)
+        registry[profile] = current
+        config.save(base / REGISTRY, registry)
 
 
 def disable(profile, *, rail=None):
@@ -188,7 +285,15 @@ def remove(profile, *, rail=None):
         wan.forget(base, profile, route)
         from . import chain
         pbr.cleanup(route, chain.names(profile, route))
+        from . import guard_policy
+        guard_policy.cleanup(base, route)
         versions.forget(base, profile)
+        primary = config.read(base / "config.json", {})
+        if route.get("only"):
+            wan.forget(base, "primary", primary)
+        if profile in primary.get("display", {}):
+            del primary["display"][profile]
+            config.save(base / "config.json", primary)
         del registry[profile]
         config.save(base / REGISTRY, registry)
 
@@ -206,11 +311,16 @@ def status(directory=None, runtime=None):
     for profile, entry in sorted(read_registry(directory).items()):
         worker = runtime / ("profile-" + profile)
         state = config.read(worker / "state.json", {})
-        names = chain.names(profile, entry)
+        names = chain.names(profile, entry, base=directory)
         active = state.get("active")
         fresh = (state.get("generation") == generation
                  and 0 <= time.monotonic() - state.get("stamp", -1e9) <= 25)
         result[profile] = {key: entry[key] for key in ("rail", "table", "mark", "enabled")}
+        if "shared" in entry:
+            result[profile]["shared"] = list(entry["shared"])
+            result[profile]["only"] = entry.get("only", False)
+        if entry.get("same_ip"):
+            result[profile]["same_ip"] = True
         result[profile]["active"] = (chain.ROLES[names.index(active)]
                                      if fresh and entry["enabled"] and active in names else None)
         latency = state.get("latency", {}) if fresh and entry["enabled"] else {}
@@ -220,11 +330,16 @@ def status(directory=None, runtime=None):
             timings[role] = ms if type(ms) in (int, float) and 0 <= ms < float("inf") else None
         result[profile]["latency_ms"] = timings
         result[profile]["kill_switch"] = wan.protection(state) if fresh and entry["enabled"] else None
+        from . import guard_policy
+        if fresh and entry["enabled"] and (mode := guard_policy.live_mode(state)):
+            result[profile]["native_mode"] = mode
         result[profile]["active_ok"] = bool(state.get("pbr_ok") is True
                                             and timings.get(result[profile]["active"]) is not None)
         if fresh and entry["enabled"] and wan.leased(state):
             result[profile]["emergency_wan"] = True
         result[profile].update(config.checks(entry))
+        if "compat_targets" in entry:
+            result[profile]["custom_target_count"] = len(config.probe_addresses(entry["compat_targets"]))
         result[profile]["latency_limit_ms"] = config.latency_limit(entry)
         result[profile]["loss_limit_pct"] = config.loss_limit(entry)
         result[profile]["following"] = bool(entry.get("follow"))

@@ -20,8 +20,8 @@ RECEIPTS = ".offsite.json"
 ERROR = "backup-remote-error.json"
 INTERVAL = 60
 MAX_LISTING = 4 * 1024 * 1024
-ARCHIVE = re.compile(r"udr-[0-9a-f]{64}-\d{8}T\d{6}Z-[0-9a-f]{12}\.cms")
-REMOTE_ARCHIVE = re.compile(r"udr-([0-9a-f]{64})\.cms")
+ARCHIVE = re.compile(r"udr-[0-9a-f]{64}-\d{8}T\d{6}Z-[0-9a-f]{12}\.(?:cms|udrbak)")
+REMOTE_ARCHIVE = re.compile(r"udr-([0-9a-f]{64})\.(?:cms|udrbak)")
 
 
 def _target(data):
@@ -84,11 +84,17 @@ def public_key(base=config.BASE):
         return public.decode("ascii").strip()
 
 
-def configure(ip, port, user, directory, fingerprint, *, base=config.BASE):
+def unchanged(base, expected):
+    if expected is not None and (settings(base) or {}).get("identity", "off") != expected:
+        raise ValueError("Цель SFTP изменилась. Обновите список копий.")
+
+
+def configure(ip, port, user, directory, fingerprint, *, base=config.BASE, expected=None):
     from . import backup_schedule
 
     plan = _target(dict(ip=ip, port=port, user=user, directory=directory, fingerprint=fingerprint, record=""))
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), backup_schedule._schedule_lock(base), _lock(base):
+        unchanged(base, expected)
         identity = _identity(base)
         with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as temp:
             work = Path(temp)
@@ -106,10 +112,11 @@ def configure(ip, port, user, directory, fingerprint, *, base=config.BASE):
             upgrade._sync_dir(base)
 
 
-def disable(*, base=config.BASE, runtime=config.RUN):
+def disable(*, base=config.BASE, runtime=config.RUN, expected=None):
     from . import backup_schedule
 
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), backup_schedule._schedule_lock(base), _lock(base):
+        unchanged(base, expected)
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
             targets.revoke(_directory(base), targets.SFTP)
             (base / PLAN).unlink(missing_ok=True)
@@ -135,8 +142,9 @@ def _sftp_quote(path):
     return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _read_remote(base, work, lines, *, limit=None, **options):
+def _read_remote(base, work, lines, *, limit=None, expected=None, **options):
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _lock(base):
+        unchanged(base, expected)
         plan = settings(base)
         if not plan:
             raise ValueError("Сначала настройте внешний VPS.")
@@ -151,9 +159,9 @@ def _read_remote(base, work, lines, *, limit=None, **options):
     return output
 
 
-def list_archives(*, base=config.BASE):
+def list_archives(*, base=config.BASE, expected=None):
     with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as temp:
-        output = _read_remote(base, Path(temp), ["ls -1"], max_output=MAX_LISTING)
+        output = _read_remote(base, Path(temp), ["ls -1"], max_output=MAX_LISTING, expected=expected)
     return sorted({name for name in output.decode("ascii", errors="replace").split("\n")
                    if REMOTE_ARCHIVE.fullmatch(name)})
 
@@ -162,9 +170,11 @@ def restore(archive, recipient, key, passphrase=None, *, base=config.BASE):
     match = REMOTE_ARCHIVE.fullmatch(archive)
     if not match:
         raise ValueError("Укажите имя архива из команды backup remote list.")
+    if archive.endswith(".udrbak") != (recipient is None and key is None):
+        raise ValueError("Для .udrbak укажите --password, для CMS укажите сертификат и ключ.")
     with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as temp:
         work = Path(temp)
-        downloaded = work / "incoming.cms"
+        downloaded = work / ("incoming.udrbak" if archive.endswith(".udrbak") else "incoming.cms")
         _read_remote(base, work, [f"get {archive} {_sftp_quote(downloaded)}"], limit=backup.MAX_ARCHIVE + 16384)
         if not downloaded.is_file() or upgrade._hash(downloaded) != match[1]:
             raise ValueError("SHA-256 скачанной копии не совпадает с именем файла.")
@@ -174,7 +184,7 @@ def restore(archive, recipient, key, passphrase=None, *, base=config.BASE):
 
 def _send(source, plan, identity, *, on_create=None):
     data, digest = backup_check.checked_data(source, require_receipt=False)
-    final = "udr-" + digest + ".cms"
+    final = "udr-" + digest + (".udrbak" if source.suffix == ".udrbak" else ".cms")
     partial = "." + final + "-" + secrets.token_hex(8) + ".part"
     with tempfile.TemporaryDirectory(prefix="udr-backup-sftp-") as tmp:
         work = Path(tmp)
@@ -264,10 +274,11 @@ def status(*, base=config.BASE, runtime=config.RUN):
             "rotation": backup_rotation.info(directory, plan)}
 
 
-def sync(*, base=config.BASE, runtime=config.RUN, background=False):
+def sync(*, base=config.BASE, runtime=config.RUN, background=False, expected=None):
     from . import backup_rotation as rotation
 
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _lock(base):
+        unchanged(base, expected)
         plan = settings(base)
         if not plan:
             if background:
@@ -293,7 +304,7 @@ def sync(*, base=config.BASE, runtime=config.RUN, background=False):
             expected = targets.selected(pending, targets.SFTP, auth)
             if expected:
                 def published(name):
-                    if name != "udr-" + expected + ".cms" or rotation.current(directory, plan) != auth:
+                    if name != "udr-" + expected + pending.suffix or rotation.current(directory, plan) != auth:
                         raise ValueError(rotation.INVALID)
                     rotation.added(directory, auth, name)
 

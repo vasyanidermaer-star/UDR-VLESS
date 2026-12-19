@@ -11,11 +11,13 @@ INVALID = "Не удалось подтвердить список собств�
 DAMAGED = "Содержимое удалённого файла изменилось. Ротация SFTP остановлена."
 
 
-def configure(keep, confirm, base=config.BASE):
+def configure(keep, confirm, base=config.BASE, *, expected=None, revision=None):
     config.integer(keep, 0, 90, "Количество копий")
     if keep and confirm is not True:
         raise ValueError("Для удаления старых копий на VPS требуется --confirm.")
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), schedule._schedule_lock(base), remote._lock(base):
+        remote.unchanged(base, expected)
+        schedule._unchanged(base, revision)
         if not keep:
             targets.revoke(schedule._directory(base), targets.SFTP)
             return

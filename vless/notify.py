@@ -1,11 +1,13 @@
 """Opt-in notifications. Persist small, target-bound jobs, never credentials in the queue."""
 from contextlib import contextmanager, nullcontext
+import calendar
 import fcntl
+import hashlib
 import re
 import secrets
 import time
 
-from . import chain, config, delivery, events, integrations, profiles, reports, routeconfig
+from . import chain, config, delivery, events, integrations, notification_target, reports
 
 FILE = "notifications.json"
 QUEUE = "notification-queue.json"
@@ -13,6 +15,8 @@ KINDS = ("telegram", "ntfy", "webhook")
 MAX_JOBS = 150
 MAX_AGE = 7 * 86400
 COMMON = {"wan", "daily", "weekly"}
+TIMING = {"at", "clock"}
+CHAT = re.compile(r"-?[1-9][0-9]{0,17}")
 PARAMS = {"telegram": {"token", "chat"}, "ntfy": {"url", "token"}, "webhook": {"url", "header", "value"}}
 TAG = re.compile("[0-9a-f]{24}")
 ALERTS = {"cpu_pct": "Высокая загрузка CPU", "memory_pct": "Мало оперативной памяти",
@@ -26,20 +30,41 @@ ALERTS = {"cpu_pct": "Высокая загрузка CPU", "memory_pct": "Ма�
           "io": "В журнале ядра есть ошибки ввода-вывода", "stale": "Устарели показатели UDR"}
 
 
+def timing(at, clock):
+    if (not isinstance(at, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", at)
+            or clock not in ("utc", "router")):
+        raise ValueError("Укажите время ЧЧ:ММ и часы роутера или UTC.")
+    return dict(at=at, clock=clock)
+
+
 def validate(kind, fields):
-    if (kind not in KINDS or not isinstance(fields, dict) or set(fields) != COMMON | PARAMS[kind]
+    if (kind not in KINDS or not isinstance(fields, dict)
+            or set(fields) - ({"recipients"} if kind == "telegram" else {"lan_ip", "lan_http", "lan_spki"}) not in
+            (COMMON | PARAMS[kind], COMMON | PARAMS[kind] | TIMING)
             or any(type(fields[k]) is not bool for k in COMMON)
             or any(not isinstance(fields[k], str) for k in PARAMS[kind])):
         raise ValueError("Проверьте параметры уведомлений.")
+    if "at" in fields:
+        timing(fields["at"], fields["clock"])
     if kind == "telegram":
         if (not re.fullmatch(r"[0-9]{5,16}:[a-zA-Z0-9_-]{30,100}", fields["token"])
-                or not re.fullmatch(r"-?[1-9][0-9]{0,17}", fields["chat"])):
+                or not CHAT.fullmatch(fields["chat"])):
             raise ValueError("Проверьте токен Telegram и числовой ID чата.")
+        extra = fields.get("recipients", [])
+        if (not isinstance(extra, list) or len(extra) > 9
+                or any(not isinstance(chat,str) or not CHAT.fullmatch(chat) for chat in extra)
+                or len(set([fields["chat"], *extra])) != len(extra) + 1):
+            raise ValueError("Допустимы до девяти дополнительных ID чатов без повторов.")
     else:
-        try:
-            routeconfig.source_url(fields["url"])
-        except ValueError:
-            raise ValueError("Нужен публичный HTTPS-адрес получателя на порту 443.") from None
+        if "lan_ip" in fields and (not isinstance(fields["lan_ip"], str) or fields["wan"]):
+            raise ValueError("Для локального получателя отключите резервную отправку через WAN и укажите IPv4.")
+        if "lan_http" in fields and (fields["lan_http"] is not True
+                                     or any(fields.get(k) for k in ("value", "token", "header"))):
+            raise ValueError(notification_target.BAD_HTTP)
+        if "lan_spki" in fields and not fields["lan_spki"]:
+            raise ValueError(notification_target.BAD_PIN)
+        notification_target.endpoint(fields["url"], fields.get("lan_ip"), lan_http=fields.get("lan_http", False),
+                                     lan_spki=fields.get("lan_spki"))
         if kind == "ntfy":
             if fields["token"] and not re.fullmatch(r"[a-zA-Z0-9\-_.~+/=]{1,512}", fields["token"]):
                 raise ValueError("Неверный формат токена ntfy.")
@@ -60,6 +85,25 @@ def settings(base=config.BASE):
             raise ValueError("Неверная запись уведомлений.")
         validate(kind, {k: v for k, v in row.items() if k not in ("tag", "since")})
     return rows
+
+
+def _channels(rows):
+    """Fan out with opaque per-recipient tags. Chat IDs stay in settings only."""
+    channels = dict(rows)
+    target = rows.get("telegram", {})
+    for index, chat in enumerate(target.get("recipients", []), 2):
+        key = "telegram-" + str(index)
+        tag = hashlib.sha256((target["tag"] + key).encode()).hexdigest()[:24]
+        channels[key] = dict(target, tag=tag, chat=chat)
+    return channels
+
+
+def _kind(channel):
+    return channel.split("-", 1)[0]
+
+
+def _muted(state, cfg, now):
+    return max(state["mute"], state.get("silence", {}).get(cfg["tag"], 0)) > now
 
 
 @contextmanager
@@ -91,6 +135,8 @@ def _state(base, rows, now):
     state.setdefault("reports", {})
     alerts = state.get("alerts", {})
     tags = {row["tag"] for row in rows.values()}
+    state["silence"] = {tag:until for tag,until in state.get("silence", {}).items()
+                        if tag in tags and type(until) is int and until > now}
     if isinstance(alerts, list):  # old shared list
         alerts = {tag: alerts for tag in tags if alerts}
     state["alerts"] = {}
@@ -112,38 +158,76 @@ def configure(kind, fields, base=config.BASE):
         if fields is None:
             rows.pop(kind, None)
         else:
-            rows[kind] = dict(validate(kind, fields), tag=secrets.token_hex(12), since=now)
+            validated = validate(kind, fields)
+            if "lan_ip" in validated:
+                notification_target.adjacent(validated["lan_ip"], config.read(base / "config.json", {}).get("wan"))
+            rows[kind] = dict(validated, tag=secrets.token_hex(12), since=now)
         # New recipients never inherit pending events or command rights from old ones.
         config.save(base / FILE, rows)
-        state = _state(base, rows, now)
-        state["results"].pop(kind, None)
-        state["reports"].pop(kind, None)
+        state = _state(base, _channels(rows), now)
+        for field in ("reports", "results"):
+            state[field] = {key:value for key,value in state[field].items() if _kind(key) != kind}
         if kind in rows:
             state["alerts"].pop(rows[kind]["tag"], None)
         config.save(base / QUEUE, state if rows else {})
 
 
+def schedule(kind, *, at, clock, daily, weekly, base=config.BASE):
+    if kind not in KINDS or type(daily) is not bool or type(weekly) is not bool:
+        raise ValueError("Проверьте параметры уведомлений.")
+    with _locked(base):
+        rows = settings(base)
+        if kind not in rows:
+            raise ValueError("Сначала настройте получателя уведомлений.")
+        rows[kind].update(timing(at, clock), daily=daily, weekly=weekly)
+        config.save(base / FILE, rows)
+
+
 def status(base=config.BASE):
-    rows = settings(base)
+    saved = settings(base)
+    rows = _channels(saved)
     now = int(time.time())
     state = _state(base, rows, now)
     targets = {}
-    for kind, cfg in rows.items():
-        jobs = [job for job in state["jobs"] if job["kind"] == kind]
+    for kind, cfg in saved.items():
+        jobs = [job for job in state["jobs"] if _kind(job["kind"]) == kind]
         result = state["results"].get(kind, {})
         targets[kind] = {key: cfg[key] for key in COMMON}
+        if "lan_ip" in cfg:
+            targets[kind]["local"] = True
+            if cfg.get("lan_http"):
+                targets[kind]["http"] = True
+            if cfg.get("lan_spki"):
+                targets[kind]["pinned"] = True
+        targets[kind].update(at=cfg.get("at","08:00"), clock=cfg.get("clock","utc"))
+        if kind == "telegram":
+            targets[kind]["chats"] = [
+                dict(index=index, muted_until=state["silence"].get(row["tag"]),
+                     pending=sum(job["kind"] == key for job in jobs),
+                     outcome=state["results"].get(key,{}).get("outcome"))
+                for index,(key,row) in enumerate(((k,r) for k,r in rows.items() if _kind(k)==kind),1)]
         targets[kind].update(pending=len(jobs), retry=max(result.get("blocked_until", 0), min(job["due"] for job in jobs)) if jobs else None,
                              last=result.get("time"), outcome=result.get("outcome"))
     return {"targets": targets, "dropped": state["dropped"], "muted_until": max(0, state["mute"])
             if state["mute"] > now else None}
 
 
-def mute(seconds, base=config.BASE):
+def mute(seconds, base=config.BASE, *, index=None, chat=None):
     config.integer(seconds, 0, 86400, "Время тишины")
     with _locked(base):
         now = int(time.time())
-        state = _state(base, settings(base), now)
-        state["mute"] = now + seconds if seconds else 0
+        rows = _channels(settings(base))
+        state = _state(base, rows, now)
+        until = now + seconds if seconds else 0
+        if index is None and chat is None:
+            state["mute"] = until
+        else:
+            chats = [row for key,row in rows.items() if _kind(key) == "telegram"]
+            if chat is not None:
+                index = next((i for i,row in enumerate(chats,1) if row["chat"] == chat),None)
+            if type(index) is not int or not 1 <= index <= len(chats):
+                raise ValueError("Выберите настроенный чат Telegram.")
+            state["silence"][chats[index-1]["tag"]] = until
         config.save(base / QUEUE, state)
 
 
@@ -154,6 +238,8 @@ def _append(state, rows, now, level, title, text, slot=None):
         raise ValueError("Неверная категория уведомления.")
     event = dict(id=secrets.token_hex(12), time=now, level=level, event=title, text=text[:3000], profile=slot)
     for kind, cfg in rows.items():
+        if level != "critical" and _muted(state, cfg, now):
+            continue
         state["jobs"].append(dict(kind=kind, tag=cfg["tag"], due=now, tries=0, event=event))
         if len(state["jobs"]) > MAX_JOBS:
             discard = next((i for i, job in enumerate(state["jobs"]) if job["event"]["level"] != "critical"), 0)
@@ -166,14 +252,16 @@ def enqueue(level, name, text, slot=None, base=config.BASE, target=None):
         return False
     with _locked(base):
         now = int(time.time())
-        rows = settings(base)
+        rows = _channels(settings(base))
         if not rows or (target is not None and target not in rows):
             return False
         state = _state(base, rows, now)
         if state["mute"] > now and level != "critical":
             return False
         if target:
-            rows = {target: rows[target]}
+            rows = {k:v for k,v in rows.items() if _kind(k) == target}
+        if level != "critical" and all(_muted(state,cfg,now) for cfg in rows.values()):
+            return False
         _append(state, rows, now, level, name, text, slot)
         config.save(base / QUEUE, state)
         return True
@@ -191,13 +279,13 @@ def on_event(item, base):
             text = "дополнительный резерв " + channel[5:]
         if not text:
             return
-        reason_text = {"loss": "ошибки HTTPS", "quality": "задержка", "routing": "проверка PBR",
+        reason_text = {"loss": "ошибки HTTPS", "network": "серии TLS", "quality": "задержка", "routing": "проверка PBR",
                        "preferred": "возврат на приоритетный", "available": "канал доступен",
                        "temporary": "временный приоритет", "manual": "ручной выбор", "restart": "перезапуск",
                        "test": "проверка переключения",
                        "emergency": "все туннели недоступны", "unavailable": "отказ канала"}.get(reason, "переключение")
         level = ("critical" if channel in ("blocked", "wan") else "info" if reason in ("temporary", "restart", "test")
-                 else "warning" if reason in ("quality", "loss", "unavailable", "routing") else "ok")
+                 else "warning" if reason in ("quality", "network", "loss", "unavailable", "routing") else "ok")
         enqueue(level, operation, label + " · " + text + " · " + reason_text, slot, base)
     elif item["origin"] == "monitor" and operation.startswith("restart."):
         text = "Перезапуск принят" if item["ok"] else "Перезапуск отменён"
@@ -242,23 +330,37 @@ def report_text(data):
     return "\n".join(lines)
 
 
+def _due(cfg, field, now):
+    """Keep local calendar days stable across DST, including a repeated report minute."""
+    local = cfg.get("clock", "utc") == "router"
+    today = time.localtime(now) if local else time.gmtime(now)
+    day = calendar.timegm(today) // reports.DAY
+    hour, minute = map(int,cfg.get("at","08:00").split(":"))
+    due = day if field == "daily" else day - today.tm_wday
+    stamp = due * reports.DAY + hour * 3600 + minute * 60
+    if local:
+        stamp = int(time.mktime((*time.gmtime(stamp)[:8], -1)))
+    return due, stamp
+
+
 def scheduled(base, runtime, now):
-    """Report completed days at 08:00 UTC. Keep one due report per target and period."""
-    day = now // reports.DAY
-    if now % reports.DAY < 8 * 3600:
-        return
+    """One report per recipient and scheduled calendar day, for completed UTC days."""
     with _locked(base):
-        rows = settings(base)
+        rows = _channels(settings(base))
         state = _state(base, rows, now)
         changed = False
+        cache = {}
         for kind, cfg in rows.items():
             for field, interval in (("daily", 1), ("weekly", 7)):
-                due = day if field == "daily" else day - (day + 3) % 7
+                due, scheduled_time = _due(cfg, field, now)
                 stamps = state["reports"].setdefault(kind, {})
-                if (not cfg[field] or due <= stamps.get(field, -1) or due * reports.DAY + 28800 < cfg["since"]):
+                if (not cfg[field] or due <= stamps.get(field, -1) or not cfg["since"] <= scheduled_time <= now):
                     continue
+                end = scheduled_time // reports.DAY - 1
                 try:
-                    data = reports.report(interval, base, runtime, end_day=due - 1, now=now)
+                    if (interval, end) not in cache:
+                        cache[interval, end] = reports.report(interval, base, runtime, end_day=end, now=now)
+                    data = cache[interval, end]
                 except ValueError:
                     continue
                 _append(state, {kind: cfg}, now, "info", "report." + field, report_text(data))
@@ -270,11 +372,11 @@ def scheduled(base, runtime, now):
 
 def send_one(base, runtime, now, *, deliver=delivery.send):
     with _locked(base):
-        rows = settings(base)
+        rows = _channels(settings(base))
         state = _state(base, rows, now)
         due = [j for j in state["jobs"] if j["due"] <= now
                and state["results"].get(j["kind"], {}).get("blocked_until", 0) <= now and
-               (state["mute"] <= now or j["event"]["level"] == "critical")]
+               (not _muted(state, rows[j["kind"]], now) or j["event"]["level"] == "critical")]
         if not due:
             if config.read(base / QUEUE, {}) != state:
                 config.save(base / QUEUE, state)
@@ -284,14 +386,18 @@ def send_one(base, runtime, now, *, deliver=delivery.send):
         cfg = rows[kind]
     outcome, retry = "ok", 0
     try:
-        devices = delivery.paths(cfg["wan"], base, runtime)
-        deliver(kind, cfg, job["event"], devices)
+        if "lan_ip" in cfg:
+            wan = config.read(base / "config.json", {}).get("wan")
+            devices = [notification_target.adjacent(cfg["lan_ip"], wan)]
+        else:
+            devices = delivery.paths(cfg["wan"], base, runtime)
+        deliver(_kind(kind), cfg, job["event"], devices)
     except delivery.Failure as exc:
         outcome, retry = exc.code, exc.retry
     except (ValueError, KeyError, TypeError, OSError):
         outcome = "unavailable"
     with _locked(base):
-        rows = settings(base)
+        rows = _channels(settings(base))
         state = _state(base, rows, now)
         if job not in state["jobs"]:
             return True
@@ -303,7 +409,7 @@ def send_one(base, runtime, now, *, deliver=delivery.send):
             state["jobs"].append(job)
         config.save(base / QUEUE, state)
     # This origin is never routed back into the delivery queue.
-    events.record("notify", "delivery." + kind, outcome == "ok", directory=base)
+    events.record("notify", "delivery." + _kind(kind), outcome == "ok", directory=base)
     return True
 
 
@@ -368,7 +474,7 @@ def health(base, runtime, now):
     summary = reports.report(1, base, runtime)
     observed = _observations(summary, integrations.snapshot(base, runtime), now)
     with _locked(base):
-        rows = settings(base)
+        rows = _channels(settings(base))
         state = _state(base, rows, now)
         # Keep alert edges per recipient. A new endpoint must neither miss an
         # active outage nor inherit a recovery from the previous recipient.
@@ -383,7 +489,7 @@ def health(base, runtime, now):
                     continue
                 critical = key in ("io", "space", "oom")
                 if failing:
-                    if state["mute"] > now and not critical and key not in previous:
+                    if _muted(state, cfg, now) and not critical and key not in previous:
                         continue
                     current.add(key)
                 if failing != (key in previous):

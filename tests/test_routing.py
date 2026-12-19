@@ -16,11 +16,11 @@ def query(domain="www.example.com", qtype=1):
             + b"\0" + struct.pack("!HH", qtype, 1))
 
 
-def answer(msg, address):
+def answer(msg, address, *, ttl=90):
     _, end = dnswire.question(msg)
     ip = ipaddress.ip_address(address)
     return (msg[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + msg[12:end]
-            + b"\xc0\x0c" + struct.pack("!HHIH", 1 if ip.version == 4 else 28, 1, 90, len(ip.packed))
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1 if ip.version == 4 else 28, 1, ttl, len(ip.packed))
             + ip.packed)
 
 
@@ -44,6 +44,7 @@ class Policy(unittest.TestCase):
                 patch.object(routing.socket, "if_nameindex", return_value=[(1, "br0")]), \
                 patch.object(routing.pbr, "_run", return_value=json.dumps(routes)):
             self.assertEqual(routing.discover_vpn_subnets(Path("/unused")), [
+                {"cidr": "10.5.0.0/24", "interface": "tun9", "configured": False, "kind": "tunnel"},
                 {"cidr": "10.8.0.0/24", "interface": "wgsrv1", "configured": True, "kind": "wireguard"},
                 {"cidr": "10.9.0.2/32", "interface": "tlprt0", "configured": False, "kind": "teleport"},
             ])

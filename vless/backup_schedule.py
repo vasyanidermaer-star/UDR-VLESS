@@ -32,10 +32,14 @@ def settings(base=config.BASE):
     data = config.read(base / SCHEDULE, {})
     if data == {}:
         return None
-    if not isinstance(data, dict) or set(data) != {"hours", "keep", "recipient"}:
+    if not isinstance(data, dict) or set(data) not in ({"hours", "keep", "recipient"}, {"hours", "keep", "keybox", "fingerprint"}):
         raise ValueError("Некорректно расписание резервного копирования.")
     config.integer(data["hours"], 1, 720, "Интервал, ч")
     config.integer(data["keep"], 1, 90, "Количество копий")
+    if "keybox" in data:
+        from . import backup_password
+        backup_password.decode_box(data)
+        return data
     pem = data["recipient"]
     if not isinstance(pem, str) or len(pem) > CERT_LIMIT or not pem.startswith("-----BEGIN CERTIFICATE-----\n"):
         raise ValueError("Некорректен сертификат резервного копирования.")
@@ -99,16 +103,42 @@ def configure(recipient, hours, keep, *, base=config.BASE, runtime=config.RUN, e
             "keep": config.integer(keep, 1, 90, "Количество копий"), "recipient": _recipient(recipient)}
     if fingerprint is not None and _fingerprint(data["recipient"]) != fingerprint:
         raise ValueError("Отпечаток сертификата изменился. Повторите проверку.")
+    _save(base, runtime, expected, data, _fingerprint(data["recipient"]))
+
+
+def configure_password(passphrase, hours, keep, *, base=config.BASE, runtime=config.RUN, expected=None):
+    from . import backup_password
+    data = dict(hours=config.integer(hours, 1, 720, "Интервал, ч"),
+                keep=config.integer(keep, 1, 90, "Количество копий"))
+    data.update(backup_password.recipient(passphrase))
+    _save(base, runtime, expected, data, data["fingerprint"])
+
+
+def _save(base, runtime, expected, data, fingerprint):
     with backup._lock(base / "install.lock", fcntl.LOCK_SH), _schedule_lock(base):
         with backup._lock(base / ".config.lock", fcntl.LOCK_EX):
             _unchanged(base, expected)
             old = settings(base)
-            if not old or old["fingerprint"] != _fingerprint(data["recipient"]):
+            if not old or old["fingerprint"] != fingerprint:
                 with backup_remote._lock(base):
                     targets.reset(_directory(base))
             config.save(base / SCHEDULE, data)
             upgrade._sync_dir(base)
         _clear_error(runtime)
+
+
+def retime(hours, keep, *, base=config.BASE, runtime=config.RUN, expected=None):
+    """Keep the original encryption identity and its delivery authorizations."""
+    plan = settings(base)
+    if not plan:
+        raise ValueError("Сначала настройте расписание резервного копирования.")
+    if expected is not None and revision(plan) != expected:
+        raise ValueError("Расписание изменилось. Обновите сведения о копиях.")
+    data = dict(plan, hours=config.integer(hours, 1, 720, "Интервал, ч"),
+                keep=config.integer(keep, 1, 90, "Количество копий"))
+    if "keybox" not in data:
+        data.pop("fingerprint")
+    _save(base, runtime, revision(plan), data, plan["fingerprint"])
 
 
 def disable(*, base=config.BASE, runtime=config.RUN, expected=None):
@@ -141,7 +171,7 @@ def _directory(base, create=False):
 
 
 def _archives(directory, fingerprint):
-    pattern = re.compile(r"udr-" + fingerprint + r"-\d{8}T\d{6}Z-[0-9a-f]{12}\.cms")
+    pattern = re.compile(r"udr-" + re.escape(fingerprint) + r"-\d{8}T\d{6}Z-[0-9a-f]{12}\.(?:cms|udrbak)")
     items = []
     try:
         candidates = list(directory.iterdir())
@@ -153,9 +183,14 @@ def _archives(directory, fingerprint):
                 item = path.lstat()
             except FileNotFoundError:
                 continue
-            if stat.S_ISREG(item.st_mode):
+            if stat.S_ISREG(item.st_mode) and item.st_nlink == 1:
                 items.append((item.st_mtime_ns, path))
     return sorted(items, reverse=True)
+
+
+def _planned(directory, plan):
+    suffix = ".udrbak" if "keybox" in plan else ".cms"
+    return [(stamp, path) for stamp, path in _archives(directory, plan["fingerprint"]) if path.suffix == suffix]
 
 
 def status(*, base=config.BASE, runtime=config.RUN):
@@ -163,13 +198,14 @@ def status(*, base=config.BASE, runtime=config.RUN):
     if not plan:
         return {"enabled": False}
     directory = _directory(base)
-    archives = _archives(directory, plan["fingerprint"])
+    archives = _planned(directory, plan)
     last = archives[0][0] / 1e9 if archives else None
     try:
         checked = bool(archives and backup_check.expected(archives[0][1]))
     except (OSError, ValueError):
         checked = False
     return {"enabled": True, "hours": plan["hours"], "keep": plan["keep"],
+            "password_format": "keybox" in plan,
             "revision": revision(plan), "verified_at_creation": checked,
             "recipient_sha256": plan["fingerprint"], "directory": str(directory),
             "copies": len(archives), "latest": int(last) if last is not None else None,
@@ -179,7 +215,13 @@ def status(*, base=config.BASE, runtime=config.RUN):
 
 def _create(base, directory, plan):
     date = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    destination = directory / f"udr-{plan['fingerprint']}-{date}-{secrets.token_hex(6)}.cms"
+    stem = f"udr-{plan['fingerprint']}-{date}-{secrets.token_hex(6)}"
+    if "keybox" in plan:
+        from . import backup_password
+        destination = directory / (stem + ".udrbak")
+        backup.export(destination, None, base, verify=True, keybox=backup_password.decode_box(plan))
+        return destination
+    destination = directory / (stem + ".cms")
     with tempfile.TemporaryDirectory(prefix="udr-backup-recipient-") as work:
         cert = Path(work) / "recipient.pem"
         cert.write_text(plan["recipient"], encoding="ascii")
@@ -193,13 +235,20 @@ def _pending(base, directory):
 
 
 def _rotate(base, directory, plan, newest):
-    older = [path for _, path in _archives(directory, plan["fingerprint"]) if path != newest]
+    from . import archives
+    older = [path for _, path in _planned(directory, plan) if path != newest]
     pending = set.union(*_pending(base, directory))
     for path in older[plan["keep"] - 1:]:
         if path.name not in pending:
-            path.unlink(missing_ok=True)
-            backup_check.receipt(path).unlink(missing_ok=True)
-            targets.marker(path).unlink(missing_ok=True)
+            # Never age out foreign data, unverified legacy files or tampered copies.
+            try:
+                members = archives.managed_members(path)
+            except (OSError, ValueError, RecursionError):
+                continue
+            for member, sig in members.items():
+                if archives.identity(member) != sig:
+                    raise ValueError(archives.STALE)
+                member.unlink()
     upgrade._sync_dir(directory)
 
 
@@ -213,7 +262,7 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True, expected=None):
             return None
         try:
             directory = _directory(base)
-            archives = _archives(directory, plan["fingerprint"])
+            archives = _planned(directory, plan)
             if not force:
                 if archives and time.time() < archives[0][0] / 1e9 + plan["hours"] * 3600:
                     return None
@@ -248,7 +297,7 @@ def verify(*, base=config.BASE, runtime=config.RUN, expected=None):
     with _schedule_lock(base):
         _unchanged(base, expected)
         plan = settings(base)
-        archives = _archives(_directory(base), plan["fingerprint"]) if plan else []
+        archives = _planned(_directory(base), plan) if plan else []
         if not archives:
             raise ValueError("Сначала создайте резервную копию.")
         timestamp, archive = archives[0]

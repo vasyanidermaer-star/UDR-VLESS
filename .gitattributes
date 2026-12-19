@@ -8,5 +8,7 @@ VERSION text eol=lf
 SHA256SUMS text eol=lf
 install.sh.sha256 text eol=lf
 *.md text eol=lf
+*.html text eol=lf
+index.html linguist-generated=true
 *.mjs text eol=lf
 *.yml text eol=lf

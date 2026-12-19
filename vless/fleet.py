@@ -7,15 +7,17 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import tempfile
 
-from . import chain, config, profiles, ssh, versions, vps
+from . import chain, config, profiles, ssh, versions, vps, vps_release
 
 FILE = "managed-vps.json"
 FIELDS = ("ip", "port", "ssh_port", "user", "sni", "fingerprint")
 CHECKS = ("unit", "active", "enabled", "listening", "config", "bbr", "logs", "fail2ban", "auto_updates")
-ACTIONS = ("list", "key", "register", "audit", "rename", "forget", "protect-check", "protect")
+ACTIONS = ("list", "key", "register", "audit", "rename", "forget", "protect-check", "protect",
+           "key-preview", "addkey", "route", "versions", "key-only-check", "key-only")
 MAX = 64
 IDENTITY = "id_ed25519"
 
@@ -43,24 +45,33 @@ def _name(value):
 
 
 def _spec(record, password=""):
-    if not isinstance(record, dict) or set(record) != {*FIELDS, "name"}:
+    if not isinstance(record, dict) or set(record) - {"via", "build"} != {*FIELDS, "name"}:
         raise ValueError("Проверьте поля реестра VPS.")
     # Never resolve a hostname or take a new endpoint from a remote response.
     ip = config._validate_ip(record["ip"])
     if type(record["port"]) is not int or type(record["ssh_port"]) is not int:
         raise ValueError("Проверьте порты в реестре VPS.")
     _name(record["name"])
-    return vps.normalize(dict(record, host=ip, password=password))
+    result = vps.normalize(dict(record, host=ip, password=password))
+    if "via" in record:
+        result["via"] = ssh.via(record["via"])
+    if "build" in record:
+        result["build"] = vps_release.validate(record["build"])
+    return result
 
 
 def records(base=config.BASE):
     rows = config.read(base / FILE, {})
     if not isinstance(rows, dict) or len(rows) > MAX:
         raise ValueError("Проверьте реестр управляемых VPS.")
+    paths = {}
     for key, row in rows.items():
         spec = _spec(row)
         if key != _identifier(spec) or any(row[k] != spec[k] for k in FIELDS):
             raise ValueError("Некорректная запись VPS.")
+        address = (row["ip"], row["ssh_port"])
+        if paths.setdefault(address, row.get("via")) != row.get("via"):
+            raise ValueError("У этого узла SSH разные маршруты. Проверьте записи VPS.")
     return rows
 
 
@@ -112,11 +123,13 @@ def bindings(record, base, credential=None):
 
 def listing(base=config.BASE):
     rows = records(base)
-    channels = []
+    channels, paths = [], []
     for slot, entry in _sources(base).items():
         if not config.configured(entry):
             continue
         for role, _ in zip(chain.ROLES, chain.addresses(entry)):
+            if slot == "primary" or entry.get("enabled") is True:
+                paths.append(dict(profile=slot, role=role, value=slot + "/" + role))
             try:
                 target, _ = endpoint(entry, role)
             except ValueError:
@@ -124,8 +137,37 @@ def listing(base=config.BASE):
             channels.append(dict(target, profile=slot, role=role))
     from . import maintenance
     return {"pending": maintenance.public(base),
-            "servers": [dict(row, id=key, bindings=bindings(row, base)) for key, row in sorted(rows.items())],
-            "channels": channels}
+            "servers": [dict(row, id=key, bindings=bindings(row, base), route_revision=_route_revision(rows, row))
+                        for key, row in sorted(rows.items())],
+            "channels": channels, "paths": paths}
+
+
+def _same_ssh(rows, record):
+    return {key:row for key, row in rows.items()
+            if (row["ip"], row["ssh_port"]) == (record["ip"], record["ssh_port"])}
+
+
+def _route_revision(rows, record):
+    return chain.revision(_same_ssh(rows, record))
+
+
+def _route(fields, rows, record, base):
+    if (set(fields) != {"operation", "id", "via", "confirm", "expected"} or fields["confirm"] is not True
+            or fields["expected"] != _route_revision(rows, record)):
+        raise ValueError("Обновите список серверов и подтвердите маршрут SSH.")
+    channel = fields["via"]
+    if channel != "system":
+        ssh.via(channel)
+        info = ssh.scan(record["ip"], record["ssh_port"], base, selected=channel)
+        if not hmac.compare_digest(info["fingerprint"], record["fingerprint"]):
+            raise ValueError("Ключ SSH не совпадает. Маршрут не изменён.")
+    for item in _same_ssh(rows, record).values():
+        if channel == "system":
+            item.pop("via", None)
+        else:
+            item["via"] = channel
+    config.save(base / FILE, rows)
+    return listing(base)
 
 
 def add(rows, spec, name=None):
@@ -137,6 +179,15 @@ def add(rows, spec, name=None):
         raise ValueError("Конфликт идентификаторов VPS.")
     record = {field: spec[field] for field in FIELDS}
     record["name"] = old.get("name", "") if name is None else _name(name)
+    saved = next((row["via"] for row in _same_ssh(rows, record).values() if row.get("via")), None)
+    if old.get("via") and old["ssh_port"] != record["ssh_port"]:
+        raise ValueError("Сначала проверьте маршрут SSH для зарегистрированного порта.")
+    if spec.get("via") and any(row.get("via") != spec["via"] for row in _same_ssh(rows, record).values()):
+        raise ValueError("Измените маршрут SSH в реестре VPS.")
+    if saved or "via" in spec:
+        record["via"] = ssh.via(saved or spec["via"])
+    if "build" in old:
+        record["build"] = vps_release.validate(old["build"])
     _spec(record)
     rows[key] = record
     return key
@@ -169,13 +220,18 @@ def audit(spec, base):
     if isinstance(result, dict) and isinstance(result.get("error"), str):
         raise ValueError(vps.ERRORS.get(result["error"], "Не удалось проверить управляемый VPS."))
     row = result.get("audit") if isinstance(result, dict) else None
-    if (not isinstance(row, dict) or set(row) != {*CHECKS, "version", "credential", "free_mib"}
+    if (not isinstance(row, dict) or set(row) - {"arch"} != {*CHECKS, "version", "credential", "free_mib"}
             or any(type(row[k]) is not bool for k in CHECKS)
-            or row["version"] not in ("26.11.9", "26.10.31")
+            or "arch" in row and row["arch"] not in ("amd64", "arm64")
+            or not isinstance(row["version"], str) or row["version"] not in vps_release.accepted(spec)
             or type(row["free_mib"]) is not int or not 0 <= row["free_mib"] <= 2**48
             or not isinstance(row["credential"], str) or not re.fullmatch("[a-f0-9]{64}", row["credential"])):
         raise ValueError("Некорректный отчёт VPS.")
     report = {k: row[k] for k in (*CHECKS, "version", "free_mib")}
+    if "arch" in row:
+        report["arch"] = row["arch"]
+    if "build" in spec and (report.get("arch"), report["version"]) != (spec["build"]["arch"], spec["build"]["version"]):
+        raise ValueError("Версия или архитектура VPS расходится с подтверждённой записью UDR.")
     report["bindings"] = bindings(spec, base, row["credential"])
     report["healthy"] = (all(report[k] for k in ("active", "enabled", "unit", "config", "listening"))
                          and bool(report["bindings"]) and all(b["matches"] for b in report["bindings"]))
@@ -240,6 +296,97 @@ def protect(fields, record, base, progress):
     return dict(id=fields["id"], protection=state)
 
 
+def _policy(spec, base, action, nonce="", ticket=""):
+    script = Path(__file__).with_name("ssh_policy.py").read_bytes()
+    reply = ssh.deploy(spec, base, script, action=action, transaction=nonce, expected=ticket)
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise ValueError(vps.ERRORS.get(reply["error"], vps.ERRORS["SSH_POLICY"]))
+    row = reply.get("ssh") if isinstance(reply, dict) else None
+    flags = ("key_only", "password", "interactive")
+    if (not isinstance(row, dict) or set(row) != {"ticket", "ssh_port", *flags}
+            or type(row["ssh_port"]) is not int or row["ssh_port"] != spec["ssh_port"]
+            or not valid_digest(row["ticket"]) or any(type(row[k]) is not bool for k in flags)
+            or row["key_only"] and (row["password"] or row["interactive"])
+            or ticket and (not row["key_only"] or not hmac.compare_digest(ticket, row["ticket"]))):
+        raise ValueError("Некорректный отчёт VPS.")
+    return {k: row[k] for k in (*flags, "ssh_port")}, row["ticket"]
+
+
+def key_only(fields, record, base, progress):
+    from . import maintenance
+    if maintenance.pending(base):
+        raise ValueError(maintenance.PENDING)
+    apply = fields["operation"] == "key-only"
+    required = {"operation", "id"}
+    if apply:
+        required.update(("expected", "confirm", "console"))
+    if (set(fields) != required or apply and (fields["confirm"] is not True
+            or fields["console"] is not True or not valid_digest(fields["expected"]))):
+        raise ValueError("Подтвердите доступ к консоли VPS и проверьте режим SSH ещё раз.")
+    spec = _spec(record)
+    linked = bindings(spec, base)
+    if not linked:
+        raise ValueError(vps.ERRORS["BINDING"])
+    progress("Проверяю вход по ключу UDR, привязку Xray и режим SSH…")
+    if not audit(spec, base)["healthy"]:
+        raise ValueError(vps.ERRORS["BINDING"])
+    status, ticket = _policy(spec, base, "ssh-check")
+    expected = chain.revision(["key-only", record, linked, status, ticket])
+    if not apply:
+        return dict(id=fields["id"], ssh=status, expected=expected)
+    if (not hmac.compare_digest(expected, fields["expected"]) or status["key_only"]
+            or linked != bindings(spec, base)):
+        raise ValueError(vps.ERRORS["SSH_CHANGED"])
+    nonce = secrets.token_hex(16)
+    progress("Запускаю пробный режим SSH с таймером возврата…")
+    _policy(spec, base, "ssh-begin", nonce, ticket)
+    try:
+        # deploy opens a separate pinned connection, with neither a password
+        # nor an SSH agent available. Only this connection may commit.
+        progress("Проверяю новое соединение по ключу UDR…")
+        if linked != bindings(spec, base):
+            raise ValueError(vps.ERRORS["BINDING"])
+        status, _ = _policy(spec, base, "ssh-confirm", nonce, ticket)
+    except (OSError, ValueError):
+        raise ValueError("Нет подтверждения SSH. Через 3 минуты проверьте режим входа из консоли VPS.") from None
+    return dict(id=fields["id"], ssh=status)
+
+
+
+def authorize(fields, record, base, progress):
+    preview = fields["operation"] == "key-preview"
+    required = {"id", "operation"} if preview else {"id", "operation", "expected", "confirm", "ssh_password"}
+    if (set(fields) != required or not preview and
+            (fields["confirm"] is not True or not valid_digest(fields["expected"]) or not fields["ssh_password"])):
+        raise ValueError("Подтвердите установку ключа и введите пароль SSH.")
+    spec = _spec(record, fields.get("ssh_password", ""))
+    linked = bindings(spec, base)
+    if not linked:
+        raise ValueError(vps.ERRORS["BINDING"])
+    public = key(base)["public_key"]
+    expected = chain.revision([record, linked, public])
+    if preview:
+        return dict(id=fields["id"], target=f'{spec["user"]}@{spec["ip"]}:{spec["ssh_port"]}',
+                    fingerprint=spec["fingerprint"], public_key=public, expected=expected)
+    if not hmac.compare_digest(fields["expected"], expected):
+        raise ValueError("Изменились ключ или данные VPS. Повторите проверку.")
+    progress("Сверяю ключ сервера и добавляю открытый ключ UDR…")
+    script = Path(__file__).with_name("ssh_authorize.py").read_bytes()
+    try:
+        result = ssh.deploy(spec, base, script, action="addkey", expected=public.split()[1])
+        if not isinstance(result, dict) or type(result.get("added")) is not bool:
+            raise ValueError("Проверьте права на домашний каталог и файл authorized_keys пользователя SSH.")
+        progress("Проверяю вход по ключу UDR без пароля…")
+        status = audit(_spec(record), base)
+        if not status["bindings"] or not all(item["matches"] for item in status["bindings"]):
+            raise ValueError(vps.ERRORS["BINDING"])
+    except (OSError, ValueError):
+        raise ValueError("Вход по ключу и привязка VLESS не подтверждены. Ключ мог сохраниться. Проверьте authorized_keys и повторите аудит.") from None
+    finally:
+        spec["password"] = ""
+    return dict(id=fields["id"], added=result["added"], verified=True)
+
+
 def _register(fields, rows, base):
     slot, role = fields["profile"], fields["role"]
     if slot not in chain.SLOTS:
@@ -250,8 +397,21 @@ def _register(fields, rows, base):
         raise ValueError("Адрес изменился. Снова проверьте отпечаток.")
     spec = vps.normalize(dict(target, host=target["ip"], user=fields["user"], ssh_port=fields["ssh_port"],
                               password=fields["ssh_password"], fingerprint=fields["fingerprint"]))
+    if "via" in fields:
+        spec["via"] = ssh.via(fields["via"])
     server_id = add(rows, spec, fields["name"])
+    release = {"version", "arch", "sha256"}
+    if release.intersection(fields):
+        if not release.issubset(fields):
+            raise ValueError(vps_release.INVALID)
+        approved = vps_release.reattach(base, config.RUN, **{k: fields[k] for k in release})
+        if rows[server_id].get("build", approved) != approved:
+            raise ValueError(vps_release.STALE)
+        rows[server_id]["build"] = approved
+    spec = _spec(rows[server_id], fields["ssh_password"])
     report = audit(spec, base)
+    if "build" in spec and not report["healthy"]:
+        raise ValueError(vps.ERRORS["BINDING"])
     if not any(row["profile"] == slot and row["role"] == role and row["matches"] for row in report["bindings"]):
         raise ValueError("Данные доступа VLESS на VPS отличаются от выбранного канала.")
     if versions.current(base, slot) != entry:
@@ -271,18 +431,26 @@ def run(fields, base=config.BASE, *, progress=lambda message: None, verify=None)
         if operation in maintenance.ACTIONS:
             record = _get(records(base), fields.get("id"))
             return maintenance.execute(fields, record, base, progress=progress, verify=verify)
-        if operation in ("register", "forget") and maintenance.pending(base):
+        if operation in ("register", "forget", "key-preview", "addkey", "route") and maintenance.pending(base):
             raise ValueError(maintenance.PENDING)
         if operation == "key" and set(fields) == {"operation"}:
             return key(base)
         rows = records(base)
-        if operation == "register" and set(fields) == {
+        if operation == "register" and set(fields) - {"via", "version", "arch", "sha256"} == {
                 "operation", "profile", "role", "ip", "name", "ssh_port", "user", "ssh_password", "fingerprint"}:
             return _register(fields, rows, base)
         server_id = fields.get("id")
         row = _get(rows, server_id)
+        if operation == "versions":
+            return vps_release.check(fields, row, base)
+        if operation == "route":
+            return _route(fields, rows, row, base)
+        if operation in ("key-preview", "addkey"):
+            return authorize(fields, row, base, progress)
         if operation in ("protect-check", "protect"):
             return protect(fields, row, base, progress)
+        if operation in ("key-only-check", "key-only"):
+            return key_only(fields, row, base, progress)
         if operation == "audit" and set(fields) == {"operation", "id", "ssh_password"}:
             return {"id": server_id, "audit": audit(_spec(row, fields["ssh_password"]), base)}
         if operation == "forget" and set(fields) == {"operation", "id"}:

@@ -21,6 +21,7 @@ _SSH = frozenset(("id_ed25519", "id_ed25519.pub", "known_hosts", config.BACKUP_S
                   config.BACKUP_SFTP_KEY + ".pub"))
 _FILES = _PRIVATE | frozenset("""
     app-previous.json app-release-job.json service-job.json xray-job.json xray-previous.json xray-selected.json update-channel.json
+    update-operations.log
     install.lock firmware.json events.jsonl events.jsonl.1 client-traffic.json notification-queue.json speed-history.json
     telegram-offset.json mqtt-components.json web-totp-steps.json .app-job.lock .backup-remote.lock .backup-schedule.lock
     .config.lock .events.lock .node-check.lock .notifications.lock .priority.lock .route-check.lock .speed.lock
@@ -43,13 +44,13 @@ def _regular(path, owner):
 
 
 def _identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 class Inventory:
     """Collect paths only from explicit package, state and snapshot layouts."""
 
-    def __init__(self, base, *, purge=True):
+    def __init__(self, base, *, purge=True, include_archives=False):
         self.base = Path(base)
         self.owner = os.geteuid()
         self.device = self.base.lstat().st_dev
@@ -59,6 +60,9 @@ class Inventory:
         self.file_device = _regular(self.base / "udr-vless", self.owner).st_dev
         self.files = {}
         self.dirs = {}
+        self.include_archives = include_archives
+        self.archive_paths = set()
+        self.selected_archives = self.archive_bytes = 0
         self.unknown = self.archives = self.snapshots = self.size = 0
         self._directory(self.base)
         for path in self.base.iterdir():
@@ -109,18 +113,42 @@ class Inventory:
         for name in ("", "systemd", "vless", "vless/static"):
             self.unknown += sum(child not in self.files and child not in self.dirs for child in (root / name).iterdir())
 
+    def _encrypted(self, folder):
+        from . import archives
+        self._directory(folder)
+        items = set(folder.iterdir())
+        remaining = items.copy()
+        for item in items:
+            if folder.name == "scheduled" and item.name in _SCHEDULE:
+                self._file(item)
+                remaining.discard(item)
+            elif item.suffix in (".cms", ".udrbak"):
+                self.archives += 1
+                remaining.discard(item)
+                if not self.include_archives:
+                    continue
+                try:
+                    members = archives.managed_members(item)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if not members.keys() <= items:
+                    raise ValueError(_STALE)
+                for member, sig in members.items():
+                    self._file(member)
+                    if self.files[member] != sig:
+                        raise ValueError(_STALE)
+                    self.archive_paths.add(member)
+                    remaining.discard(member)
+                self.archives -= 1
+                self.selected_archives += 1
+                self.archive_bytes += members[item][2]
+        self.unknown += len(remaining)
+
     def _backups(self, directory):
         self._directory(directory)
         for folder in directory.iterdir():
-            if folder.name == "scheduled":
-                self._directory(folder)
-                for item in folder.iterdir():
-                    if item.name in _SCHEDULE:
-                        self._file(item)
-                    elif item.name.endswith(".cms"):
-                        self.archives += 1
-                    else:
-                        self.unknown += 1
+            if folder.name in ("scheduled", "manual"):
+                self._encrypted(folder)
                 continue
             if not app_restore.FOLDER.fullmatch(folder.name):
                 self.unknown += 1
@@ -149,14 +177,15 @@ class Inventory:
 
     def view(self):
         return dict(files=len(self.files), bytes=self.size, snapshots=self.snapshots,
+                    delete_archives=self.selected_archives, archive_bytes=self.archive_bytes,
                     kept_archives=self.archives, other_entries=self.unknown)
 
     def proof(self):
         # Record exact names and identity for secrets. Do not bind a confirmation
         # to sizes of active journals or a report sampled in the meantime.
-        secrets = _PRIVATE - {"route-lists.json", "geo-url-cn.json", "routes-refresh.json"}
+        secrets = _PRIVATE - {"route-lists.json", "route-exits.json", "geo-url-cn.json", "routes-refresh.json"}
         return sorted((str(path.relative_to(self.base)), sig if path.name in secrets or path.parent.name == "ssh"
-                       or path.name in ("install.sh", "xray", "udr-vless") else None)
+                       or path in self.archive_paths or path.name in ("install.sh", "xray", "udr-vless") else None)
                       for path, sig in self.files.items())
 
     def _checked_dir(self, path):
@@ -260,11 +289,13 @@ def _cleanup(base):
 
 def _code(base, view, inventory, window):
     data = (str(base), base.lstat().st_ino, view["version"], view["services"], view["cli"], view["hook"],
-            inventory.proof(), window)
+            inventory.include_archives, inventory.proof(), window)
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:20]
 
 
-def execute(base, units, hook, link, *, purge=False, preview=True, code="", service=None, clean=None):
+def execute(base, units, hook, link, *, purge=False, preview=True, code="", include_archives=False, service=None, clean=None):
+    if type(include_archives) is not bool or include_archives and not purge:
+        raise ValueError("Для удаления архивов нужен отдельный просмотр с --purge --include-archives.")
     if service is None or clean is None:
         if (base, units, hook, link) != (Path("/data/udr-vless"), boot.UNITS, boot.HOOK, boot.LINK):
             raise ValueError(_UNSAFE)
@@ -277,8 +308,12 @@ def execute(base, units, hook, link, *, purge=False, preview=True, code="", serv
     files = {name: _unit(base, units, name, service) for name in upgrade.SERVICES}
     public = dict(version=info["version"], services=files, **boot.status(base, hook, link),
                   purge=purge, preview=preview)
-    inventory = Inventory(base, purge=purge)
+    if base == Path("/data/udr-vless") and (base / "ssh-login.json").is_file():
+        from vless import login_screen
+        public["ssh_login"] = login_screen.status(base)
+    inventory = Inventory(base, purge=purge, include_archives=include_archives)
     if purge:
+        public["include_archives"] = include_archives
         public["data"] = inventory.view()
         window = int(time.monotonic()) // 300
         if preview:
@@ -303,11 +338,12 @@ def execute(base, units, hook, link, *, purge=False, preview=True, code="", serv
         clean(base)
         if purge:
             _check_path(base, units)
-            fresh = Inventory(base)
+            fresh = Inventory(base, include_archives=include_archives)
             # Cleanup may retire generated files or close an audit journal.
             # Do not silently include new secrets or unrelated state.
             stable = dict(inventory.proof())
-            if any(sig is not None and stable.get(name) != sig for name, sig in fresh.proof()):
+            if (inventory.archive_paths != fresh.archive_paths
+                    or any(sig is not None and stable.get(name) != sig for name, sig in fresh.proof())):
                 raise ValueError(_STALE)
             inventory = fresh
     except Exception:
@@ -318,6 +354,8 @@ def execute(base, units, hook, link, *, purge=False, preview=True, code="", serv
             except (OSError, ValueError, RuntimeError):
                 print("Проверьте состояние службы " + name, file=sys.stderr)
         raise
+    if "ssh_login" in public:
+        login_screen.detach(base)
     if public["hook"] in ("enabled", "inactive"):
         boot.configure(False, base, hook)
     boot.cli(base, link, remove=True)
@@ -341,21 +379,28 @@ def execute(base, units, hook, link, *, purge=False, preview=True, code="", serv
 def main(args):
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
+    archives = args[:2] == ["--purge", "--include-archives"]
+    if archives:
+        args = ["--purge", *args[2:]]
     if args in (["--uninstall"], ["--uninstall", "--dry-run"]):
         options = dict(preview=len(args) == 2, purge=False)
     elif args in (["--purge"], ["--purge", "--dry-run"]):
-        options = dict(preview=True, purge=True)
+        options = dict(preview=True, purge=True, include_archives=archives)
     elif len(args) == 3 and args[:2] == ["--purge", "--confirm"]:
-        options = dict(preview=False, purge=True, code=args[2])
+        options = dict(preview=False, purge=True, code=args[2], include_archives=archives)
     else:
-        raise ValueError("Используйте --uninstall [--dry-run] или --purge [--dry-run | --confirm КОД].")
+        raise ValueError("Используйте --uninstall [--dry-run] или --purge [--include-archives] [--dry-run | --confirm КОД].")
     result = execute(config.BASE, boot.UNITS, boot.HOOK, boot.LINK, **options)
     print(json.dumps(result, indent=2))
     if result["preview"]:
         print("Предварительная проверка завершена. Ничего не изменено.")
         if result["purge"]:
             print("Полное удаление затронет ключи, настройки и штатные незашифрованные снимки.")
-            print("Для подтверждения используйте --purge --confirm и код из поля code.")
+            if archives:
+                print("Локальные архивы из delete_archives будут удалены безвозвратно, даже если доставка не завершена.")
+                print("Сохраните нужные копии вне роутера. Для подтверждения используйте --purge --include-archives --confirm и код из поля code.")
+            else:
+                print("Для подтверждения используйте --purge --confirm и код из поля code.")
     elif result["purge"]:
         print("Штатные файлы UDR-VLESS удалены. Проверьте оставшиеся пользовательские файлы и архивы.")
     else:

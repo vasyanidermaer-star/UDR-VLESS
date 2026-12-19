@@ -9,7 +9,7 @@ import secrets
 import time
 import threading
 
-from . import config, events, wan_policy as policy
+from . import config, events, wan_policy as policy, wan_geo
 from .wan_filter import Firewall
 
 STATUS = "wan-security-status.json"
@@ -42,16 +42,23 @@ def _log_change(base, old, rows):
     return keys
 
 
+def _effective(base, item):
+    cfg = item["policy"]
+    if cfg and cfg.get("geo_tunnels") and wan_geo.valid(base, item.get("derived")):
+        return wan_geo.merge(cfg, item["derived"])
+    return cfg
+
+
 def _reconcile(base, runtime, item, geo=None):
     fw = Firewall(item["owner"])
-    cfg = item["policy"]
+    cfg = _effective(base, item)
     if cfg is None:
         fw.remove()
         (runtime / STATUS).unlink(missing_ok=True)
         return
     wan = policy.interface(base)
     safe = policy.closed(cfg, wan)
-    if cfg["countries"] and geo is None:
+    if cfg["countries"] and (geo is None or geo["countries"] != cfg["countries"]):
         geo = policy.load_geo(base, cfg["countries"])
         if not geo:
             raise ValueError("Нет проверенного списка стран для защиты WAN.")
@@ -60,7 +67,7 @@ def _reconcile(base, runtime, item, geo=None):
     previous = _status(runtime)
     state = fw.sync(wan, cfg, safe, exemptions, active, geo, previous)
     rows = fw.bans(_tag())
-    state.update(time=int(time.time()), owner=item["owner"], closed=safe, ok=True,
+    state.update(time=int(time.time()), owner=item["owner"], closed=safe, ok=True, countries=cfg["countries"],
                  members=_log_change(base, previous, rows), geo_time=geo["time"] if geo else None,
                  geo_count=len(geo["networks"]) if geo else 0)
     config.save(runtime / STATUS, state)
@@ -80,33 +87,71 @@ def _recover(base, runtime):
     marker.unlink()
 
 
-def _drop_caches(base, keep):
+def _drop_caches(base, *keep):
+    retained = {policy._geo_path(base, row) for row in keep if row}
     for path in base.glob("wan-geo-*.json"):
         if (re.fullmatch(r"wan-geo-[a-f0-9]{16}\.json", path.name) and not path.is_symlink()
-                and (not keep or path != policy._geo_path(base, keep))):
+                and path not in retained):
             path.unlink(missing_ok=True)
 
 
-def change(base, runtime, requested):
+def prepare(base, runtime, cfg, *, force=False):
+    """Fetch before acquiring any policy lock or confirming a web preview."""
+    manual = cfg["countries"] if cfg else []
+    derived = None
+    countries = manual
+    if cfg and cfg.get("geo_tunnels"):
+        derived = wan_geo.derive(base, runtime, force=force)
+        countries = wan_geo.merge(cfg, derived)["countries"]
+    prepared = []
+    for selected in ([manual, countries] if manual != countries else [manual]):
+        if selected:
+            data = None if force else policy.load_geo(base, selected)
+            if policy.expired(data):
+                data = policy.fetch_geo(runtime, selected)
+            prepared.append(data)
+    return derived, prepared
+
+
+def change(base, runtime, requested, *, verify=None, force=False, prior=None, preview=None):
     from . import backup
     cfg = policy.validate(requested) if requested is not None else None
     original = policy.settings(base)
+    if prior is not None and prior != original:
+        raise ValueError("Правила изменились. Повторите предварительный просмотр.")
     if cfg and cfg["closed"] and not policy.closed(cfg, policy.interface(base)):
         raise ValueError("Нет подтверждённых закрытых портов. Проверьте предварительный просмотр.")
-    countries = cfg["countries"] if cfg else []
-    geo = policy.load_geo(base, countries)
-    if countries and policy.expired(geo):
-        geo = policy.fetch_geo(runtime, countries)
+    derived, prepared = prepare(base, runtime, cfg, force=force) if preview is None else preview
+    manual = cfg["countries"] if cfg else []
+    countries = manual
+    if cfg and cfg.get("geo_tunnels"):
+        if not derived:
+            raise ValueError(wan_geo.STALE)
+        countries = wan_geo.merge(cfg, derived)["countries"]
+    elif derived is not None:
+        raise ValueError(wan_geo.STALE)
+    # Keep a separate manual cache so a new endpoint never inherits another
+    # country's broad exception while awaiting a successful background refresh.
+    desired = [manual, countries] if manual != countries else ([manual] if manual else [])
+    if [row["countries"] for row in prepared] != desired or any(policy.expired(row) for row in prepared):
+        raise ValueError(wan_geo.STALE)
+    geo = prepared[-1] if prepared else None
     with backup._lock(base / ".config.lock", fcntl.LOCK_SH), _lock(base):
         _recover(base, runtime)
         if original != policy.settings(base):
             raise ValueError("Правила изменились. Повторите предварительный просмотр.")
+        if derived and not wan_geo.valid(base, derived):
+            raise ValueError(wan_geo.STALE)
+        if verify:
+            verify()
         if not cfg and not original:
             return
         owner = original["owner"] if original else secrets.token_hex(6)
         next_item = {"owner": owner, "policy": cfg}
-        if geo:
-            policy.store_geo(base, geo)
+        if derived:
+            next_item["derived"] = derived
+        for data in prepared:
+            policy.store_geo(base, data)
         config.save(base / _PENDING, {"owner": owner})
         try:
             _reconcile(base, runtime, next_item, geo)
@@ -118,7 +163,7 @@ def change(base, runtime, requested):
             _recover(base, runtime)
             raise
         (base / _PENDING).unlink(missing_ok=True)
-        _drop_caches(base, countries)
+        _drop_caches(base, manual, countries)
 
 
 def cleanup(base, runtime, *, preserve=False):
@@ -138,12 +183,7 @@ def refresh(base, runtime):
     old = policy.settings(base)
     if not old or not old["policy"] or not old["policy"]["countries"]:
         raise ValueError("Ограничение по странам не включено.")
-    geo = policy.fetch_geo(runtime, old["policy"]["countries"])
-    with _lock(base):
-        if old != policy.settings(base) or (base / _PENDING).exists():
-            raise ValueError("Правила изменились. Повторите предварительный просмотр.")
-        policy.store_geo(base, geo)
-        _reconcile(base, runtime, old, geo)
+    change(base, runtime, old["policy"], force=True, prior=old)
 
 
 def tick(base, runtime, cache):
@@ -156,7 +196,8 @@ def tick(base, runtime, cache):
         if not item or not item["policy"]:
             cache.clear()
             return False
-        countries = item["policy"]["countries"]
+        countries = _effective(base, item)["countries"]
+        stale = item["policy"].get("geo_tunnels") and not wan_geo.valid(base, item.get("derived"))
         geo = None
         if countries:
             path = policy._geo_path(base, countries)
@@ -167,7 +208,7 @@ def tick(base, runtime, cache):
             if not geo:
                 return True
         _reconcile(base, runtime, item, geo)
-        return bool(countries and policy.expired(geo))
+        return bool(stale or (countries and policy.expired(geo)))
 
 
 def _refresh_later(base, runtime):
@@ -233,7 +274,10 @@ def summary(base, runtime):
         rows = fw.bans(_tag())
         return {"enabled": True, "current": recent, "time": state.get("time"),
                 "closed": state.get("closed", []), "skipped": sorted(set(cfg["closed"]) - set(state.get("closed", []))),
-                "countries": cfg["countries"], "ports": cfg["ports"], "rate": cfg["rate"], "hours": cfg["hours"],
+                "countries": state.get("countries", cfg["countries"]), "ports": cfg["ports"], "rate": cfg["rate"],
+                "geo_tunnels": cfg.get("geo_tunnels", False), "manual_countries": cfg["countries"],
+                **({"hours":cfg["hours"]} if "hours" in cfg else {}),
+                "closed_hours":policy.modern(cfg)["closed_hours"], "rate_hours":policy.modern(cfg)["rate_hours"],
                 "peers": state.get("peers", 0), "allow_count": len(cfg["allow"]), "skip": cfg["skip"],
                 "geo_count": state.get("geo_count", 0), "geo_time": state.get("geo_time"),
                 "total": len(rows), "bans": [{k: v for k, v in row.items() if k != "ip"} for row in rows[:16]]}
@@ -290,7 +334,10 @@ def add_commands(parser):
             cmd.add_argument("--countries", default="", help="Разрешённые страны через запятую")
             cmd.add_argument("--skip-ports", default="25,80", help="Исключения из подсчёта частоты")
             cmd.add_argument("--rate", type=int, default=0, help="Порог TCP SYN к DNAT за 60 секунд, 2–20 или 0")
-            cmd.add_argument("--hours", type=int, default=1, help="Блокировка от 1 до 24 часов")
+            cmd.add_argument("--hours", type=int, help="Общий срок 1–24 часа для совместимости")
+            cmd.add_argument("--closed-hours", type=int, help="Закрытые порты, 1–720 ч, обычно 24")
+            cmd.add_argument("--rate-hours", type=int, help="Частые подключения, 1–168 ч, обычно 1")
+            cmd.add_argument("--geo-tunnels", action="store_true", help="Добавлять страны адресов VLESS к GeoIP")
 
 
 def cli(args, base, runtime):
@@ -308,7 +355,10 @@ def cli(args, base, runtime):
             return
         result = dict(report, protection=view)
     elif action == "preview":
-        result = policy.preview(base, policy.parse(args))
+        cfg = policy.parse(args)
+        result = policy.preview(base, cfg)
+        if cfg.get("geo_tunnels"):
+            result["with_vless"] = wan_geo.merge(cfg, wan_geo.derive(base, runtime))["countries"]
     elif action == "bans":
         result = bans(base)
     elif action == "unban":

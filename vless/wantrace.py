@@ -62,6 +62,14 @@ def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=
         entry = profiles.read_registry(directory).get(profile, {})
         if not entry.get("enabled"):
             raise ValueError("Выбранный профиль VLESS не включён.")
+        if "shared" in entry:
+            from . import shared
+            ref = shared.probe_ref(profile, role, directory)
+            if not ref:
+                raise ValueError(shared.STALE)
+            result = trace(ref.owner_role, "primary", max_hops, show_addresses, directory)
+            ref.check(directory)
+            return dict(result, profile=profile, role=role)
     if not isinstance(entry, dict) or not config.configured(entry):
         raise ValueError("Сначала настройте VLESS.")
     index = chain.ROLES.index(role)
@@ -81,9 +89,13 @@ def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=
               "max_hops": max_hops, "reached": False, "hops": []}
     if show_addresses:
         result.update(target=address, port=server["port"], interface=wan)
+    return bound(result, wan, address, server["port"], max_hops, show_addresses)
+
+
+def bound(result, wan, address, port, max_hops, show_addresses):
     if not _route_uses_wan(address, wan):
         return dict(result, error="wan_route_unavailable")
-    cmd = ["traceroute", "-4", "-n", "-T", "-i", wan, "-p", str(server["port"]),
+    cmd = ["traceroute", "-4", "-n", "-T", "-i", wan, "-p", str(port),
            "-q", "1", "-N", "1", "-w", "1", "-m", str(max_hops), address]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace",

@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from vless import (backup, backup_check, backup_panel, backup_schedule as schedule, backup_targets as targets,
-                   backup_telegram as tg, config, delivery, events, notify)
+                   backup_telegram as tg, bot, config, delivery, events, notify)
 
 TOKEN = "1234567:" + "f" * 36
 OWNER = "8675309"
@@ -90,6 +90,65 @@ class TelegramBackup(unittest.TestCase):
         self.assertFalse(tg.status(self.base)["enabled"])
         schedule.configure(self.cert, 24, 2, **self.opts)
         self.assertFalse(tg.status(self.base)["enabled"])
+
+    def test_multi_chat_is_opt_in_bound_to_exact_private_admins_and_each_receipt(self):
+        admins = ["77331111", "77332222"]
+        reader = "99551111"
+        notify.configure("telegram", dict(SETTINGS, recipients=[*admins, reader, "-1234"]), self.base)
+        bot.configure("read", reader, self.base, admins=" ".join(admins))
+        with self.assertRaises(ValueError):
+            tg.enable(OWNER, True, base=self.base, admins=",".join(admins))
+        bot.configure("control", reader, self.base, admins=" ".join(admins))
+        for bad in (None, [], " ", "-1234", admins[0], reader, OWNER, " ".join(admins * 2), "1 " * 120):
+            with self.assertRaises(ValueError):
+                tg.enable(OWNER, True, base=self.base, admins=bad)
+        self.enable()
+        with self.assertRaises(ValueError):
+            tg.enable(OWNER, True, base=self.base, admins=" ".join(admins))
+        old = schedule.run_now(**self.opts)
+        tg.disable(base=self.base)
+        fields = dict(action="telegram-on", expected=schedule.revision(schedule.settings(self.base)), chat=OWNER,
+                      admins=",".join(reversed(admins)), confirm=True)
+        backup_panel.validate(fields)
+        backup_panel.apply(fields, self.base, self.runtime)
+        self.assertFalse(tg.pending_names(self.base, old.parent))
+        new = schedule.run_now(**self.opts)
+        attempts = []
+        now = int(time.time())
+
+        def send(cfg, path, digest, device):
+            self.assertEqual((path, device), (new, "vlmain"))
+            attempts.append(cfg["chat"])
+            with self.assertRaises(ValueError):
+                bot.configure("off", "", self.base)
+            if len(attempts) == 2:
+                raise delivery.Failure("rate", 120)
+
+        with patch.object(delivery, "paths", return_value=["vlmain"]), \
+                patch.object(delivery, "telegram_backup", side_effect=send), patch("time.time", return_value=now):
+            self.assertTrue(tg.sync(**self.opts))
+            self.assertEqual(tg.status(self.base)["delivered"], 1)
+            with self.assertRaisesRegex(ValueError, "Telegram"):
+                tg.sync(**self.opts)
+            self.assertFalse(tg.sync(**self.opts))
+            self.assertEqual(tg.pending_names(self.base, old.parent), {new.name})
+            with patch("time.time", return_value=now + 121):
+                self.assertTrue(tg.sync(**self.opts))
+                self.assertEqual(tg.status(self.base)["sent"], 0)
+                self.assertTrue(tg.sync(**self.opts))
+                self.assertFalse(tg.sync(**self.opts))
+        self.assertEqual(attempts, [OWNER, admins[0], admins[1], admins[0]])
+        self.assertEqual(tg.status(self.base)["sent"], 1)
+        self.assertEqual(tg.status(self.base)["recipients"], 3)
+        for secret in (OWNER, TOKEN, *admins):
+            for path in (targets.CHAT, tg.STATE):
+                self.assertNotIn(secret, (new.parent / path).read_text())
+            self.assertNotIn(secret, str(tg.status(self.base)))
+        bot.configure("control", reader, self.base, admins=admins[0])
+        self.assertTrue(tg.status(self.base)["paused"])
+        self.assertFalse(tg.sync(**self.opts, background=True))
+        bot.configure("control", reader, self.base, admins=" ".join(admins))
+        self.assertTrue(tg.status(self.base)["paused"])
 
     def test_pending_keeps_copies_rate_limit_survives_restart_and_owner_is_locked(self):
         self.enable()
@@ -233,3 +292,23 @@ class TelegramBackup(unittest.TestCase):
         self.assertEqual(received, [{"chat_id": OWNER}, ("sendDocument", OWNER, "UDR-VLESS SHA-256 " + digest,
                                                         filename, cipher)])
         self.assertEqual(tg.status(self.base)["pending"], 0)
+        from vless import backup_password
+        if backup_password.available():
+            schedule.configure_password("owner-only password", 24, 2, **self.opts)
+            self.assertFalse(tg.status(self.base)["enabled"])
+            self.enable()
+            schedule.retime(4, 3, **self.opts)
+            self.assertTrue(tg.status(self.base)["enabled"])
+            path = schedule.run_now(**self.opts)
+            cipher = path.read_bytes()
+            digest = hashlib.sha256(cipher).hexdigest()
+            filename = "udr-" + digest + ".udrbak"
+            received.clear()
+            with patch.object(delivery, "paths", return_value=["vlmain"]), \
+                    patch.object(delivery.routelists, "resolve_public", return_value="1.1.1.1"), \
+                    patch.object(subprocess, "run", side_effect=local):
+                self.assertTrue(tg.sync(**self.opts))
+            self.assertEqual(received, [{"chat_id": OWNER}, ("sendDocument", OWNER,
+                              "UDR-VLESS SHA-256 " + digest, filename, cipher)])
+            self.assertNotIn(b"owner-only password", cipher)
+            self.assertEqual(tg.status(self.base)["pending"], 0)

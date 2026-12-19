@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from vless import app_restore, boot, core, package, uninstall, upgrade
+from vless import app_restore, archives, backup_check, backup_password, backup_schedule, boot, config, core, package, uninstall, upgrade
 
 
 def kit(root):
@@ -142,6 +142,80 @@ class Removal(unittest.TestCase):
         self.assertEqual(nested.read_text(), "extra")
         self.assertEqual((manual / "config.json").read_text(), "custom")
         self.assertEqual(sorted(p.name for p in scheduled.iterdir()), [".saved.cms.sha256", "saved.cms"])
+
+    def manual_copy(self):
+        config.save(self.secret, dict(rail="wgclt1", table=178, mark="0x21640000/0x3ffe0000", wan="eth3"))
+        row = archives._password_once(self.base, "private test pass")
+        return self.base / "backups/manual" / row["name"]
+
+    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    def test_purge_archives_has_distinct_explicit_consent_and_no_remote_effect(self):
+        manual = self.manual_copy()
+        options = dict(base=self.base, runtime=self.root)
+        backup_schedule.configure_password("test passphrase", 1, 2, **options)
+        auto = backup_schedule.run_now(**options)
+        outside = self.root / "not-installed.udrbak"
+        outside.write_bytes(auto.read_bytes())
+        foreign = manual.parent / "custom.udrbak"
+        foreign.write_bytes(b"keep")
+        linked = manual.with_name("udr-manual-20261214T010203Z-ffeeddccbbaa.udrbak")
+        linked.symlink_to(outside)
+        orphan = manual.with_name("udr-manual-20261214T010203Z-112233445566.udrbak")
+        orphan.write_bytes(manual.read_bytes())
+        orphan.chmod(0o600)
+        dry = self.remove(purge=True)
+        extra = self.remove(purge=True, include_archives=True)
+        self.assertNotEqual(dry["code"], extra["code"])
+        self.assertEqual(dry["data"]["delete_archives"], 0)
+        self.assertEqual(dry["data"]["kept_archives"], 5)
+        self.assertEqual(extra["data"]["kept_archives"], 3)
+        self.assertEqual(extra["data"]["delete_archives"], 2)
+        self.assertEqual(extra["data"]["archive_bytes"], auto.stat().st_size + manual.stat().st_size)
+        self.assertNotIn(auto.name, str(extra))
+        with self.assertRaises(ValueError):
+            self.remove(preview=False, include_archives=True)
+        for flag, code in ((True, dry["code"]), (False, extra["code"])):
+            with self.assertRaises(ValueError):
+                self.remove(purge=True, preview=False, include_archives=flag, code=code)
+        self.assertFalse(self.calls)
+        self.remove(purge=True, preview=False, include_archives=True, code=extra["code"])
+        for path in (auto, manual, backup_check.receipt(auto), backup_check.receipt(manual), archives._seen(manual)):
+            self.assertFalse(path.exists())
+        self.assertEqual(foreign.read_bytes(), b"keep")
+        self.assertTrue(orphan.exists() and linked.is_symlink() and outside.is_file())
+
+    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    def test_changed_archive_or_receipt_invalidates_purge_before_stopping_services(self):
+        path = self.manual_copy()
+        receipt = backup_check.receipt(path)
+        preview = self.remove(purge=True, include_archives=True)
+        self.assertEqual(preview["data"]["delete_archives"], 1)
+        info = receipt.stat()
+        receipt.write_bytes(b"e"*64 + b"\n")
+        os.utime(receipt, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            self.remove(purge=True, preview=False, include_archives=True, code=preview["code"])
+        self.assertFalse(self.calls)
+        retry = self.remove(purge=True, include_archives=True)
+        self.assertEqual(retry["data"]["delete_archives"], 0)
+        self.assertEqual(retry["data"]["kept_archives"], 1)
+        self.remove(purge=True, preview=False, include_archives=True, code=retry["code"])
+        self.assertTrue(path.exists() and receipt.exists())
+
+    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    def test_archive_replaced_during_cleanup_aborts_and_restarts(self):
+        path = self.manual_copy()
+        view = self.remove(purge=True, include_archives=True)
+        clean = self.cleanup
+        def mutate(base):
+            clean(base)
+            path.write_bytes(b"unrelated")
+        self.cleanup = mutate
+        with self.assertRaises(ValueError):
+            self.remove(purge=True, preview=False, include_archives=True, code=view["code"])
+        self.assertTrue(self.secret.exists())
+        self.assertEqual(self.active, set(upgrade.SERVICES))
+        self.assertEqual(path.read_bytes(), b"unrelated")
 
     @unittest.skipUnless(os.environ.get("XRAY_BIN"), "needs the pinned Xray release")
     def test_exact_release_and_binary(self):
@@ -292,13 +366,18 @@ class Removal(unittest.TestCase):
     def test_argument_validation_does_not_ignore_dry_run(self):
         with patch.object(uninstall.os, "geteuid", return_value=0), patch.object(uninstall, "execute") as run:
             for args in (["--purge", "--dry-run", "--confirm", "t"], ["--uninstall", "--purge"], [],
+                         ["--uninstall", "--include-archives"], ["--purge", "--include-archives", "--confirm"],
+                         ["--purge", "--include-archives", "--dry-run", "--confirm", "t"],
+                         ["--purge", "--confirm", "x", "--include-archives"],
                          ["--purge", "--confirm"], ["--uninstall", "--confirm", "x"]):
                 with self.assertRaises(ValueError):
                     uninstall.main(args)
             run.assert_not_called()
             with patch("builtins.print"):
-                for args in (["--purge"], ["--purge", "--dry-run"], ["--uninstall", "--dry-run"]):
+                for args in (["--purge"], ["--purge", "--dry-run"], ["--uninstall", "--dry-run"],
+                             ["--purge", "--include-archives"], ["--purge", "--include-archives", "--dry-run"]):
                     run.return_value = {"purge": args[0] == "--purge", "preview": True}
                     uninstall.main(args)
                     self.assertTrue(run.call_args.kwargs["preview"])
                     self.assertEqual(run.call_args.kwargs["purge"], args[0] == "--purge")
+                    self.assertEqual(run.call_args.kwargs.get("include_archives", False), "--include-archives" in args)

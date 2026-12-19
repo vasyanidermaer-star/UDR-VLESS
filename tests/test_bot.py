@@ -53,6 +53,31 @@ class BotTest(unittest.TestCase):
         bot.configure("control", VIEWER, self.root)
         self.bot = bot.Bot(bot.access(self.root), self.root, self.root)
 
+    def test_delegated_chats_are_explicit_and_groups_are_read_only(self):
+        admin, group="666777888","-100111222"
+        notify.configure("telegram", dict(telegram(), recipients=[admin, group]),self.root)
+        bot.configure("control", VIEWER,self.root)
+        private=event(admin)["message"]
+        self.assertIsNone(bot._authority(private,private["from"],bot.access(self.root)))
+        with self.assertRaises(ValueError):
+            bot.configure("control",VIEWER,self.root,admins=group)
+        bot.configure("control",VIEWER,self.root,admins=admin,group_read=True)
+        target=bot.access(self.root)
+        worker=bot.Bot(target,self.root,self.root)
+        self.assertEqual(bot._authority(private,private["from"],target),(admin,"control"))
+        team=dict(private,chat=dict(type="supergroup",id=int(group)))
+        self.assertEqual(bot._authority(team,private["from"],target),(group,"group"))
+        self.assertIsNone(bot._authority(team,dict(private["from"],id=42),target))
+        self.assertIsNone(worker.reply(group,"group","/restart main"))
+        self.assertIsNone(worker.reply(group,"group","/ip"))
+        code=worker.reply(admin,"control","/mute 60")["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        worker.reply(OWNER,"control",code,callback=True)
+        worker.reply(admin,"control",code,callback=True)
+        chats=notify.status(self.root)["targets"]["telegram"]["chats"]
+        self.assertIsNone(chats[0]["muted_until"])
+        self.assertTrue(chats[1]["muted_until"])
+        self.assertIsNone(chats[2]["muted_until"])
+
     def test_owner_viewer_rotation_and_off(self):
         self.assertEqual(bot.public(self.root), {"mode": "control", "viewers": 1})
         self.assertNotIn(TOKEN, (self.root / bot.FILE).read_text())
@@ -164,6 +189,96 @@ class BotTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 roles.swap("primary", roles.revision(self.cfg), self.root, self.root)
         self.assertEqual(config.read(self.path), concurrent)
+
+    def test_route_priority_durations_and_per_chat_grants(self):
+        for command in ("/switch main","/route primary backup","/temp main","/hold main"):
+            self.bot.reply(OWNER,"control",command)
+            fields = self.bot.pending[OWNER]["fields"]
+            if command.startswith("/temp"):
+                self.assertEqual(fields["seconds"],300)
+            else:
+                self.assertTrue(fields["until_failure"])
+                self.assertEqual(fields["seconds"],0)
+        bot.configure("control",VIEWER,self.root,extended=True)
+        worker=bot.Bot(bot.access(self.root),self.root,self.root)
+        self.assertIn("/service",str(worker.reply(OWNER,"control","/services")))
+        for command in ("/restart","/services","/report","/speed"):
+            self.assertNotIn("reply_markup",worker.reply(VIEWER,"read",command))
+        with patch("vless.bot_tools.service_fields",return_value=dict(action="udr-vless",expected="a"*64)), \
+                patch("vless.bot_tools.service") as run:
+            worker.reply(OWNER,"control","/restart")
+            code=worker.pending[OWNER]["key"]
+            worker.reply(OWNER,"control","yes:"+code,True)
+            worker.reply(OWNER,"control","yes:"+code,True)
+            run.assert_called_once_with(dict(action="udr-vless",expected="a"*64),self.root)
+        for command in ("/service ssh","/service pause.bot","/service repair","/service stop.monitor"):
+            with self.assertRaises(ValueError):
+                worker.reply(OWNER,"control",command)
+
+    def test_private_diagnostic_commands_use_only_fixed_checks(self):
+        from vless import active_clients, diagnostics, routecheck, tool_control
+        data={"profiles":{"primary":{"ready":True,"enabled":True,"active":"backup","channels":{"backup":{},"main":{}}}}}
+        with patch.object(integrations,"snapshot",return_value=data), \
+                patch.object(diagnostics,"external_ip",return_value="8.8.8.8") as external, \
+                patch.object(tool_control,"request",return_value=dict(https_ms=35,doh=True,udp_dns=True,mtu_ok=True)) as req:
+            self.assertIn("8.8.8.x", self.bot.reply(VIEWER,"read","/ip")["text"])
+            external.assert_called_with("vlbackup")
+            self.assertIn("8.8.8.8",self.bot.reply(OWNER,"control","/ip main")["text"])
+            for command in ("/diag backup","/diagnose primary backup"):
+                self.assertIn("35 мс",self.bot.reply(VIEWER,"read",command)["text"])
+                req.assert_called_with("diagnose",dict(profile="primary",role="backup"),runtime=self.root)
+            with self.assertRaises(ValueError):
+                self.bot.reply(VIEWER,"read","/ip wan")
+            bot.configure("control",VIEWER,self.root,extended=True)
+            worker=bot.Bot(bot.access(self.root),self.root,self.root)
+            req.return_value=dict(samples=[dict(mbps=42,streams=2)],upload_mbps=35)
+            worker.reply(OWNER,"control","/speed main")
+            key=worker.pending[OWNER]["key"]
+            self.assertIn("42",worker.reply(OWNER,"control","yes:"+key,True)["text"])
+            req.assert_called_with("speed",dict(profile="primary",role="main",streams=2,mib=4),runtime=self.root)
+        with patch.object(routecheck,"check",return_value=dict(rows=[dict(effective="vpn",reason="PBR",ip="8.8.8.8")])) as check:
+            self.bot.reply(OWNER,"control","/domain")
+            self.assertIn("VLESS",self.bot.reply(OWNER,"control","example.org")["text"])
+            self.assertNotIn("8.8.",self.bot.reply(VIEWER,"read","/check example.org")["text"])
+            self.assertEqual(check.call_count,2)
+        item=dict(ip="192.168.3.111",profile="1",role="main",tcp=3,udp=4,mac="hidden",name="secret")
+        with patch.object(active_clients,"snapshot",return_value={}), \
+                patch.object(active_clients,"report",return_value=dict(clients=[item],devices=1,connections=7,limited=True)):
+            text=self.bot.reply(VIEWER,"read","/clients")["text"]
+            self.assertIn("TCP 3",text)
+            self.assertNotIn("111",text)
+            self.assertNotIn("hidden",text)
+            self.assertIn("192.168.3.111",worker.reply(OWNER,"control","/clients")["text"])
+
+    def test_periods_and_privacy_of_confirmed_report(self):
+        import os
+        from vless import support
+        text=self.bot.reply(OWNER,"control","/stats")["text"]
+        for days in (1,7,30):
+            self.assertIn(f"{days} дн.",text)
+        self.assertIn("30 дн.",self.bot.reply(VIEWER,"read","/week 30")["text"])
+        bot.configure("control",VIEWER,self.root,extended=True)
+        worker=bot.Bot(bot.access(self.root),self.root,self.root)
+        chat=dict(type="private",id=int(OWNER))
+        def send(url,form,devices,timeout,fds):
+            self.assertEqual(devices,["vlbackup"])
+            data=os.pread(fds[0],262144,0)
+            self.assertEqual(json.loads(data),{"schema":1,"logs":{}})
+            return dict(ok=True,result=dict(chat=chat,document=dict(file_name="udr-vless-support.json",file_size=len(data))))
+        with patch.object(support,"cached",return_value=dict(schema=1,logs={})), \
+                patch.object(delivery,"paths",return_value=["eth0","vlbackup"]) as paths, \
+                patch.object(delivery,"telegram",return_value=chat), patch.object(delivery,"_submit",side_effect=send) as submit:
+            worker.reply(OWNER,"control","/report")
+            self.assertFalse(submit.called)
+            code="yes:"+worker.pending[OWNER]["key"]
+            worker.reply(OWNER,"control",code,True)
+            worker.reply(OWNER,"control",code,True)
+            submit.assert_called_once()
+            paths.assert_called_once_with(False,self.root,self.root)
+            worker.reply(OWNER,"control","/report")
+            bot.configure("off","",self.root)
+            worker.reply(OWNER,"control","yes:"+worker.pending[OWNER]["key"],True)
+            submit.assert_called_once()
 
     def test_status_and_menu_hide_secrets_and_unsafe_input(self):
         public = json.dumps(self.bot.reply(OWNER, "control", "/status"))

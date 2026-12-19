@@ -18,11 +18,14 @@ ZIP=Path(os.environ["XRAY_ZIP"]).resolve()
 XRAY=Path(os.environ["XRAY_BIN"]).resolve()
 OLD_VERSION=(OLD/"VERSION").read_text().strip()
 NEW_VERSION=(ROOT/"VERSION").read_text().strip()
-MULTI_PROFILE = OLD_VERSION in ("1.6.0-rc.65", "1.6.0-rc.67", "1.6.0-rc.68", "1.6.0-rc.69", "1.6.0-rc.70", "1.6.0-rc.71")
 sys.path.insert(0,str(ROOT))
-from vless import config, upgrade, core, profiles, updates
+from vless import config, upgrade, core, integrations, package, profiles, updates
 from test_config import CFG, MAIN, BACKUP
 from test_upgrade import PASSWORD
+
+MULTI_PROFILE = OLD_VERSION == "1.6.0-rc.65" or package.number(OLD_VERSION) >= package.number("1.6.0-rc.67")
+RECOVERY = package.number(OLD_VERSION) >= package.number("1.6.0-rc.69")
+SHARED = package.number(OLD_VERSION) >= package.number("1.6.0-rc.73")
 
 
 def command(args, **kw):
@@ -77,7 +80,17 @@ def run():
                              enabled=True, main=MAIN, backup=BACKUP, ips=["192.0.2.10","192.0.2.20"],
                              mtu=1400, recover=60, standbys=[dict(ip="192.0.2.30", mtu=1390,
                              link=MAIN.replace("192.0.2.10", "192.0.2.30"))])
-            config.save(base / profiles.REGISTRY, {"1": secondary})
+            saved_profiles = {"1": secondary}
+            if SHARED:
+                saved_profiles["2"] = dict(rail="wgclt3", table=180, mark="0x21680000/0x3ffe0000", wan="eth3",
+                                           shared=["backup","main"], enabled=True)
+                # Issue with the old software. The upgrade must never broaden an existing grant.
+                output = command([sys.executable, "-IB", "-c",
+                    "import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+                    "from vless import integrations as api;"
+                    "print(api.issue('preexisting','read',1,Path(sys.argv[2]),compat=True))",base/"app",base])
+                prior = ["Bearer " + output.stdout.strip()]
+            config.save(base / profiles.REGISTRY, saved_profiles)
         shutil.copyfile(base/"config.json",base/"previous.json")
         config.save(base/"web.json",dict(bind="192.168.84.1",port=4444))
         command(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
@@ -169,6 +182,11 @@ p.write_text(json.dumps(s))
         if session:
             verify_browser_session(base/"app", base, session)
             print("Prior login, same IP and CSRF verified across upgrade")
+        if SHARED:
+            assert integrations.scope(prior,base,compat=True)=="read"
+            assert integrations.scope(prior,base,compat=True,extended=True) is None
+            assert profiles.read_registry(base)["2"]["shared"] == ["backup","main"]
+            print("Reversed shared channels and previous read-only token kept without extended API access")
         backups=list((base/"backups").glob("pre-update-*"))
         assert len(backups)==2
         assert all(upgrade.signature(p/"state")==before for p in backups)
@@ -216,7 +234,7 @@ p.write_text(json.dumps(s))
             from unittest.mock import patch
             def service(*args,check=True):
                 return subprocess.run([mock,*args],env=env,capture_output=True,check=check,timeout=10)
-            if OLD_VERSION in ("1.6.0-rc.69", "1.6.0-rc.70", "1.6.0-rc.71"):
+            if RECOVERY:
                 # Simulate the complete loss of /etc registrations and PATH,
                 # with the real kit, client, TLS and both PBR profiles in /data.
                 from vless import firmware, selftest
@@ -230,7 +248,7 @@ p.write_text(json.dumps(s))
                 new_os = dict(old_os, os="6.1.8")
                 health = {"ok": True, "panel_active": True, "profiles": {
                     n: {"enabled": True, "active": "main", "diagnosis": {
-                        "causes": [], "channels": {"main": {"status": "up"}}}} for n in ("primary", "1")}}
+                        "causes": [], "channels": {"main": {"status": "up"}}}} for n in ("primary", *saved_profiles)}}
                 with patch.object(upgrade, "service", side_effect=service), \
                         patch.object(selftest, "report", return_value=health), \
                         patch.object(firmware, "versions", return_value=new_os), \
@@ -279,12 +297,43 @@ p.write_text(json.dumps(s))
                     assert (base / "app/VERSION").read_text().strip() == NEW_VERSION
                     path.write_bytes(raw)
                     print("Incompatible binding stopped rollback before any service call")
+                if OLD_VERSION == "1.6.0-rc.73":
+                    def blocked_before_service(message):
+                        signature = upgrade.signature(base)
+                        calls_before = log.read_bytes()
+                        try:
+                            updates.run("rollback",sha256=old["sha256"],base=base,units=units)
+                        except ValueError as exc:
+                            assert message in str(exc), exc
+                        else:
+                            raise AssertionError("Incompatible rc.73 rollback allowed")
+                        assert log.read_bytes() == calls_before
+                        assert upgrade.signature(base) == signature
+                        assert (base / "app/VERSION").read_text().strip() == NEW_VERSION
+                    path = base / "config.json"
+                    raw = path.read_bytes()
+                    config.save(path, dict(config.read(path), compat_targets=["1.1.1.1"], check_target=4))
+                    blocked_before_service("HTTPS")
+                    path.write_bytes(raw)
+                    credentials = base / integrations.FILE
+                    raw = credentials.read_bytes()
+                    integrations.issue("temporary", "control", 1, base, compat=True, extended=True)
+                    blocked_before_service("REST")
+                    credentials.write_bytes(raw)
+                    assert upgrade.signature(base) == before
+                    print("Unsupported HTTPS targets and extended REST grants stopped rollback before service changes")
                 restored=updates.run("rollback",sha256=old["sha256"],base=base,units=units)
             assert restored["version"]==OLD_VERSION
             verify_units(OLD)
             assert upgrade.signature(base)==before
             assert json.loads(state.read_text())=={"udr-vless":False,"udr-vless-web":False}
             password_login(base/"app",base)
+            if SHARED:
+                command([sys.executable, "-IB", "-c",
+                    "import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+                    "from vless import integrations as api;"
+                    "assert api.scope([sys.stdin.read()],Path(sys.argv[2]),compat=True)=='read'",
+                    base/"app",base], input=prior[0])
             if session:
                 verify_browser_session(base/"app", base, session)
                 print("Prior login verified across rollback")

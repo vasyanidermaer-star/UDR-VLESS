@@ -130,6 +130,24 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(live["job"]["ok"])
         self.assertNotIn("id", live["job"])
 
+    def test_maintenance_workers_do_not_restart_services_for_baseline_or_dedup(self):
+        from vless import baseline, config, selftest
+        self._service_env()
+        config.save(self.base / "config.json", {"main":"private"})
+        report = {"ok":True, "profiles":{"primary":{"issues":[]}}}
+        with patch.object(boot.selftest, "report", return_value=report), \
+                patch.object(baseline, "capture", return_value=dict.fromkeys(baseline.SECTIONS, "a"*64)), \
+                patch.object(selftest, "dedup", return_value={"ok":True}) as repair:
+            for action in ("baseline","dedup"):
+                view = jobs.view(self.base, self.root, self.units, self.link)
+                self.assertIn(action, view["allowed"])
+                with patch.object(jobs.subprocess, "run") as call:
+                    jobs.launch(dict(action=action, expected=view["expected"]), *self.args)
+                    self.assertTrue(jobs.worker(*call.call_args.args[0][-3:], *self.args))
+            self.assertTrue((self.base / baseline.FILE).exists())
+            repair.assert_called_once()
+            self.assertFalse(self.changes)
+
     def test_service_repair_recovers_missing_files_but_not_modified_or_foreign_ones(self):
         self._service_env()
         path = self.units / "udr-vless-web.service"
@@ -205,6 +223,27 @@ class Maintenance(unittest.TestCase):
             wrapper.write_bytes(script.split(b"<<'CMD'\n", 1)[1].split(b"\nCMD\n", 1)[0] + b"\n")
             boot.validate_install(self.base)
             binary.assert_called_once()
+
+    def test_repair_rechecks_after_unlock_and_never_resets_baseline(self):
+        fixed = {"files": ["udr-vless"], "services": ["udr-vless"]}
+        report = {"ok": False, "application": [], "unifi": ["primary.binding"],
+                  "baseline": {"application": [], "unifi": ["bindings"]}}
+        def verify_unlocked(seconds):
+            self.assertEqual(seconds, 15)
+            with core._lock(self.base / "install.lock"):
+                pass
+        with patch.object(boot, "restore", return_value=fixed) as restore, \
+                patch.object(boot.time, "sleep", side_effect=verify_unlocked) as wait, \
+                patch.object(boot, "drift", return_value=report) as drift:
+            result = boot.repair(self.base, self.root, self.units, self.link, self.hook)
+            restore.assert_called_once_with(self.base, self.units, "repair", self.link)
+            wait.assert_called_once()
+            drift.assert_called_once_with(self.base, self.root, self.units, self.link, self.hook)
+            self.assertEqual(result, dict(report, repair=fixed))
+            restore.side_effect = ValueError("foreign")
+            with self.assertRaises(ValueError):
+                boot.repair(self.base, self.root, self.units, self.link, self.hook)
+            drift.assert_called_once()
 
     def test_drift_separates_project_and_unifi_changes(self):
         self.restore()

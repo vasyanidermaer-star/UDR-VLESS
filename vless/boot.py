@@ -227,14 +227,33 @@ def restore(base=config.BASE, units=UNITS, mode="manual", link=LINK, *, prefligh
             for name in started:
                 if upgrade.service_state(name) != "active":
                     raise RuntimeError("Не удалось восстановить службу " + name)
+        if base == Path("/data/udr-vless") and (base / "ssh-login.json").is_file():
+            from vless import login_screen, events
+            try:
+                login_screen.restore(base)
+            except (OSError, ValueError, RecursionError):
+                events.record("installer", "ssh-login.restore", False, directory=base)
         return dict(files=changed, services=started)
 
 
-def drift(base=config.BASE, runtime=config.RUN, units=UNITS, link=LINK, hook=HOOK):
+def repair(base=config.BASE, runtime=config.RUN, units=UNITS, link=LINK, hook=HOOK):
+    """Re-register our units, then compare the running system with the original baseline."""
+    with core._lock(base / "install.lock"):
+        changed = restore(base, units, "repair", link)
+    # Let the restarted monitors observe fresh probes and install their routes
+    # without holding an installer/config lock. Never rebase after a repair.
+    time.sleep(15)
+    return dict(drift(base, runtime, units, link, hook), repair=changed)
+
+
+def drift(base=config.BASE, runtime=config.RUN, units=UNITS, link=LINK, hook=HOOK, *, save=False, show=False):
+    from vless import baseline
     result = dict(boot=status(base, hook, link), services={}, unifi=[], application=[])
     try:
-        validate_install(base)
+        verified = validate_install(base)
     except (OSError, ValueError, RuntimeError, RecursionError):
+        if save or show:
+            raise ValueError(baseline.UNHEALTHY) from None
         result["application"].append("installation")
         result["ok"] = False
         return result
@@ -255,6 +274,8 @@ def drift(base=config.BASE, runtime=config.RUN, units=UNITS, link=LINK, hook=HOO
             target = "unifi" if issue in ("binding", "effective_route") else "application"
             result[target].append(slot + "." + issue)
     result["ok"] = not result["unifi"] and not result["application"]
+    result["current_ok"] = result["ok"] and inspection.get("ok") is True
+    baseline.compare(base, verified, result, inspection, save=save, show=show)
     return result
 
 

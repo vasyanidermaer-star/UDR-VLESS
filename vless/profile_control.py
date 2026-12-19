@@ -14,10 +14,13 @@ SOCKET = "profiles.sock"
 LIMIT = 32768
 ACTIONS = {
     "set": {"id", "rail", "main", "backup", "existing"},
+    "share": {"id", "rail", "shared", "existing"},
     "quality": {"id", "rail", "latency_limit_ms", "loss_limit_pct", *config.CHECK_BOUNDS},
     "priority": {"id", "rail", "role", "seconds"},
     "restart": {"id", "rail", "role"},
+    "restart-pause": {"id", "rail", "role"},
     "swap": {"id", "rail", "current"},
+    "assign": {"id", "rail", "current", "role", "target"},
     "disable": {"id", "rail"},
     "remove": {"id", "rail"},
 }
@@ -26,6 +29,9 @@ ACTIONS = {
 def validate(action, fields):
     if not isinstance(action, str) or not isinstance(fields, dict):
         raise ValueError("Неверные параметры профиля.")
+    if action == "traffic-mode":
+        from . import traffic_mode
+        return traffic_mode.validate(fields)
     if action == "backup":
         from . import backup_panel
         return backup_panel.validate(fields)
@@ -35,6 +41,14 @@ def validate(action, fields):
     if action == "wan-fallback":
         from . import wan
         return wan.validate(fields)
+    if action == "forwarding-guard":
+        from . import guard_policy
+        return guard_policy.validate(fields)
+    if action == "modules":
+        from . import modules
+        if fields:
+            return modules.validate(fields)
+        return
     if action == "services":
         from . import service_jobs
         return service_jobs.validate(fields)
@@ -60,12 +74,18 @@ def validate(action, fields):
     elif action == "priority" and "until_failure" in fields:
         if set(fields) != ACTIONS[action] | {"until_failure"}:
             raise ValueError("Проверьте параметры ручного выбора.")
+    elif action == "share" and "only" in fields:
+        if set(fields) != ACTIONS[action] | {"only"} or type(fields["only"]) is not bool:
+            raise ValueError(profiles.INVALID_ONLY)
     elif action == "set" and "single" in fields:
         if set(fields) != ACTIONS[action] | {"single"} or type(fields["single"]) is not bool:
             raise ValueError("Проверьте режим профиля.")
+    elif action == "set" and "same_ip" in fields:
+        if set(fields) != ACTIONS[action] | {"same_ip"} or fields["same_ip"] is not True:
+            raise ValueError("Проверьте режим профиля.")
     elif set(fields) != ACTIONS.get(action):
         raise ValueError("Неверные параметры профиля.")
-    allowed = (*profiles.IDS, "primary") if action in ("priority", "restart", "swap") else profiles.IDS
+    allowed = (*profiles.IDS, "primary") if action in ("priority", "restart", "restart-pause", "swap", "assign") else profiles.IDS
     if fields["id"] not in allowed:
         raise ValueError("Выберите ID профиля от 1 до 8.")
     if not isinstance(fields["rail"], str) or not pbr.RAIL.fullmatch(fields["rail"]):
@@ -79,21 +99,30 @@ def validate(action, fields):
             raise ValueError("Вставьте ссылки для всех выбранных каналов VLESS.")
         if fields.get("single") and fields["backup"]:
             raise ValueError("Резервный канал в одиночном режиме не используется.")
+    elif action == "share":
+        if type(fields["existing"]) is not bool:
+            raise ValueError("Обновите список профилей.")
+        chain.shared_names(fields["shared"])
     elif action == "quality":
         config.latency_limit(fields)
         config.loss_limit(fields)
-        config.checks(fields)
+        config.checks(fields, partial=True)
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"], fields.get("until_failure", False))
-    elif action == "swap":
+    elif action in ("swap", "assign"):
+        if action == "assign" and (fields["role"] not in chain.ROLES or fields["target"] not in config.ROLES
+                                   or fields["role"] == fields["target"]):
+            raise ValueError("Выберите другую роль канала.")
         if not isinstance(fields["current"], str) or not chain.HASH.fullmatch(fields["current"]):
             raise ValueError("Обновите список каналов.")
-    elif action == "restart" and fields["role"] not in chain.ROLES:
+    elif action in ("restart", "restart-pause") and fields["role"] not in chain.ROLES:
         raise ValueError("Выберите канал.")
 
 
 def _apply(action, fields):
     validate(action, fields)
+    if action == "traffic-mode":
+        raise ValueError("Переключение доступно только на основном контроллере.")
     if action == "backup":
         from . import backup_panel
         try:
@@ -108,6 +137,9 @@ def _apply(action, fields):
     if action == "wan-fallback":
         from . import wan
         return wan.configure(fields, config.BASE)
+    if action == "forwarding-guard":
+        from . import guard_policy
+        return guard_policy.configure(fields, config.BASE)
     if action == "app-update":
         from . import app_jobs
         return app_jobs.launch(fields)
@@ -135,6 +167,9 @@ def _apply(action, fields):
     if action == "security":
         from . import security, wan_guard
         return dict(security.cached(), protection=wan_guard.summary(config.BASE, config.RUN))
+    if action == "modules":
+        from . import modules
+        return modules.change(fields, config.BASE) if fields else modules.view(config.BASE)
     if action in ("drift", "services"):
         from . import service_jobs
         return service_jobs.view() if action == "drift" else service_jobs.launch(fields)
@@ -144,15 +179,22 @@ def _apply(action, fields):
     slot, rail = fields["id"], fields["rail"]
     if action == "set":
         profiles.set_profile(slot, pbr.detect(rail), fields["main"], fields["backup"],
-                             existing=fields["existing"], **({"single": True} if fields.get("single") else {}))
+                             existing=fields["existing"], **{k: True for k in ("single", "same_ip") if fields.get(k)})
+    elif action == "share":
+        profiles.set_shared(slot, pbr.detect(rail), fields["shared"], existing=fields["existing"],
+                            only=fields.get("only"))
     elif action == "quality":
         profiles.set_quality(slot, fields.get("latency_limit_ms"), fields.get("loss_limit_pct"), rail=rail,
                              **{k: fields[k] for k in config.CHECK_BOUNDS if k in fields})
     elif action == "priority":
         priority.set_priority(slot, rail, fields["role"], fields["seconds"],
                               **({"until_failure": True} if fields.get("until_failure") else {}))
-    elif action == "restart":
-        restart.request(slot, rail, fields["role"], config.BASE, config.RUN)
+    elif action in ("restart", "restart-pause"):
+        restart.request(slot, rail, fields["role"], config.BASE, config.RUN, allow_pause=action == "restart-pause")
+    elif action == "assign":
+        from . import roles
+        roles.swap(slot, fields["current"], config.BASE, config.RUN,
+                   assignment=(fields["role"], fields["target"]), rail=rail)
     elif action == "swap":
         if slot == "primary":
             config.swap_roles(rail=rail, expected=fields["current"])
@@ -186,6 +228,16 @@ def request(action, fields, runtime=config.RUN, timeout=75):
             sock.sendall(data)
             with sock.makefile("rb") as stream:
                 reply = _read(stream)
+                if (action == "backup" and fields.get("action") == "download"
+                        and isinstance(reply, dict) and reply.get("ok") is True):
+                    from . import backup
+                    import hashlib
+                    count = config.integer(reply.get("bytes"), 1, backup.MAX_ARCHIVE + 16384, "CMS")
+                    payload = stream.read(count)
+                    if (len(payload) != count or not backup.download_type(payload)
+                            or hashlib.sha256(payload).hexdigest() != reply.get("sha256")):
+                        raise ValueError("CMS")
+                    return payload
     except (OSError, ValueError, RecursionError):
         raise ConnectionError("Контроллер не подтвердил операцию. Перечитайте список профилей.") from None
     if isinstance(reply, dict) and isinstance(reply.get("error"), str):
@@ -209,7 +261,21 @@ class _Handler(StreamRequestHandler):
                 raise ValueError("Неверная команда профиля.")
             if not config.request_current(job["created"], time.monotonic(), 5):
                 raise ValueError("Команда устарела. Обновите список и повторите.")
-            result = _apply(job["action"], job["fields"])
+            control = getattr(self.server, "traffic", None)
+            if job["action"] == "traffic-mode" and control is not None:
+                result = control.request(job["fields"])
+            elif control is not None and control.plan is not None:
+                from . import traffic_mode
+                raise ValueError(traffic_mode.PAUSED)
+            else:
+                result = _apply(job["action"], job["fields"])
+            if (job["action"] == "backup" and job["fields"].get("action") == "download"
+                    and isinstance(result, bytes)):
+                import hashlib
+                self.connection.settimeout(30)
+                self.wfile.write(_line(dict(ok=True, bytes=len(result), sha256=hashlib.sha256(result).hexdigest())))
+                self.wfile.write(result)
+                return
             reply = {"ok": True}
             if result is not None:
                 reply["result"] = result
@@ -228,11 +294,11 @@ class _Handler(StreamRequestHandler):
             pass
 
 
-def serve(stop, runtime=config.RUN):
-    serve_local(stop, runtime, SOCKET, _Handler)
+def serve(stop, runtime=config.RUN, control=None):
+    serve_local(stop, runtime, SOCKET, _Handler, control=control)
 
 
-def serve_local(stop, runtime, filename, handler):
+def serve_local(stop, runtime, filename, handler, *, control=None):
     """Single-consumer private socket. Never replace a foreign file or live server."""
     path = runtime / filename
     try:
@@ -251,6 +317,7 @@ def serve_local(stop, runtime, filename, handler):
             else:
                 return
     with UnixStreamServer(str(path), handler) as server:
+        server.traffic = control
         try:
             path.chmod(0o600)
             server.timeout = .2

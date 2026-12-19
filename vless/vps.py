@@ -22,6 +22,10 @@ ERRORS = {
     "PROTECT_REBOOT": "В APT включена автоматическая перезагрузка. Проверьте политику VPS перед настройкой обновлений.",
     "PROTECT_FIREWALL": "Для нового фильтра Fail2ban на VPS нужен iptables или nft. Проверьте межсетевой экран сервера.",
     "PROTECT_PORT": "Порт SSH на сервере отличается от порта подключения. Проверьте настройки VPS.",
+    "SSH_UNSUPPORTED": "Нужна стандартная настройка ssh.service с Include, без Match, дополнительных параметров и многофакторного входа.",
+    "SSH_CONFLICT": "Файл настройки SSH уже занят. Дождитесь автоматического возврата или проверьте его из консоли VPS.",
+    "SSH_CHANGED": "Настройки SSH изменились или время подтверждения истекло. Повторите проверку.",
+    "SSH_POLICY": "Не удалось проверить режим входа SSH. Проверьте настройки из консоли VPS.",
     "PROTECTION": "Не удалось подтвердить защиту VPS. Пакеты и службы могли измениться. Проверьте APT и Fail2ban на сервере.",
     "CURRENT": "На VPS уже установлена закреплённая версия Xray.",
     "BINDING": "Параметры VPS изменились. Проверьте привязки через аудит.",
@@ -60,9 +64,9 @@ def endpoint(host):
     return host, config.resolve(host)
 
 
-def scan(host, ssh_port, directory=config.BASE):
+def scan(host, ssh_port, directory=config.BASE, *, via=None):
     _, ip = endpoint(host)
-    result = ssh.scan(ip, port_number(ssh_port), directory)
+    result = ssh.scan(ip, port_number(ssh_port), directory, **({"selected": ssh.via(via)} if via is not None else {}))
     return {"ip": ip, "fingerprint": result["fingerprint"], "known": result["known"]}
 
 
@@ -223,7 +227,10 @@ def provision(data, directory=config.BASE, progress=lambda message: None, *, ver
         managed = fleet.records(directory)
         for spec in items.values():
             if isinstance(spec, dict):
-                fleet.add(managed, spec)
+                identifier = fleet.add(managed, spec)
+                for field in ("build", "via"):
+                    if field in managed[identifier]:
+                        spec[field] = managed[identifier][field]
         script = Path(__file__).with_name("remote.py").read_bytes()
         done = []
         for role, spec in items.items():

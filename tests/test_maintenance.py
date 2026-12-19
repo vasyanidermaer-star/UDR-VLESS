@@ -58,7 +58,7 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(spec["fingerprint"], SPEC["fingerprint"])
         self.calls.append(action)
         if action == "audit":
-            return response(self.current, version=self.version)
+            return response(self.current, version=self.version, arch="amd64")
         self.assertEqual(len(args["transaction"]), 32)
         if action in ("rotate", "update"):
             self.assertEqual(args["expected"], remote.credential_hash(self.current))
@@ -67,7 +67,7 @@ class Maintenance(unittest.TestCase):
         if action == "confirm":
             self.assertEqual(args["expected"], remote.credential_hash(self.candidate))
             self.current = self.candidate
-            self.version = m.PIN
+            self.version = spec.get("candidate", {}).get("version", self.version if action == "rotate" else m.PIN)
             if self.lost:
                 raise OSError("link interrupted")
         elif action == "cancel":
@@ -108,6 +108,28 @@ class Maintenance(unittest.TestCase):
         self.assertTrue(self.run_op("update")["applied"])
         self.verify_bindings(ORIGINAL)
         self.assertEqual((self.root / "config.json").stat().st_mtime_ns, before)
+
+    def test_versioned_update_recovers_after_lost_reply_and_rejects_downgrade(self):
+        target = dict(arch="amd64", version="28.3.2", sha256="d"*64, binary="9"*64)
+        self.lost = True
+        with patch.object(m.vps_release, "inspect", return_value=target):
+            self.assertTrue(self.run_op("update", version=target["version"], sha256=target["sha256"])["applied"])
+        self.assertEqual(self.calls, ["audit", "update", "confirm", "cancel"])
+        self.assertEqual(fleet.records(self.root)[self.server]["build"], target)
+        self.verify_bindings(ORIGINAL)
+        self.assertFalse(m.pending(self.root))
+        with self.assertRaises(ValueError):
+            self.run_op("update")
+        self.assertEqual(self.calls[-1], "audit")
+
+    def test_versioned_update_keeps_old_trust_on_rollback(self):
+        target = dict(arch="amd64", version="28.3.2", sha256="d"*64, binary="9"*64)
+        self.wait.side_effect = ValueError("PBR")
+        with patch.object(m.vps_release, "inspect", return_value=target), self.assertRaisesRegex(ValueError, "отменены"):
+            self.run_op("update", version=target["version"], sha256=target["sha256"])
+        self.assertNotIn("build", fleet.records(self.root)[self.server])
+        self.assertFalse(m.pending(self.root))
+        self.verify_bindings(ORIGINAL)
 
     def test_failed_probe_or_route_confirmation_cancels_both_sides(self):
         self.verify.side_effect = [1, ValueError("unavailable")]

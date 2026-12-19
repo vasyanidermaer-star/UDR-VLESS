@@ -46,6 +46,84 @@ class NotificationsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 notify.configure(key, fields(key, **changed), self.root)
 
+    def test_private_hooks_require_pinned_adjacent_peer_and_no_wan(self):
+        for changed in (dict(lan_ip="127.0.0.1"), dict(lan_ip="8.8.8.8"), dict(lan_ip="169.254.1.1"),
+                        dict(lan_ip="192.168.10.3", wan=True), dict(lan_ip="10.0.0.1", url="https://10.0.0.2/"),
+                        dict(url="https://10.0.0.2/"), dict(url="https://notify.example:0/"),
+                        dict(url="https://notify.example:65536/"), dict(url="https://0177.0.0.1/"),
+                        dict(url="https://notify.example:80/#secret"), dict(lan_ip=None)):
+            with self.assertRaises(ValueError):
+                notify.validate("webhook", fields("webhook", **changed))
+        target = notify.notification_target
+        peer = "192.168.10.3"
+        route = dict(dst=peer, dev="br9", prefsrc="192.168.10.1")
+        info = dict(ifname="br9", flags=["UP"],
+                    addr_info=[dict(family="inet", local="192.168.10.1", prefixlen=24)])
+        for changes in (dict(dev="eth0"),dict(dev="lo"),dict(dev="vlmain"),dict(type="local"),
+                        dict(gateway="192.168.10.2"),dict(prefsrc="192.168.0.1")):
+            with patch.object(target.pbr, "_run", side_effect=[json.dumps([dict(route, **changes)]), json.dumps([info])]):
+                with self.assertRaises(ValueError):
+                    target.adjacent(peer, "eth0")
+        with patch.object(target.pbr, "_run", side_effect=[json.dumps([route]), json.dumps([info])]):
+            self.assertEqual(target.adjacent(peer, "eth0"), "br9")
+
+    def test_local_http_requires_explicit_consent_and_no_credentials(self):
+        opts = dict(lan_ip="192.168.10.8", url="http://notify.example:8080/receive", lan_http=True)
+        hook = fields("webhook", header="", value="", **opts)
+        topic = fields("ntfy", token="", **opts)
+        for kind, good in (("webhook", hook), ("ntfy", topic)):
+            self.assertEqual(notify.validate(kind, good), good)
+            for change in (dict(lan_ip=None), dict(wan=True), dict(lan_http=1), dict(lan_http=False),
+                           dict(lan_spki="A"*43+"="), dict(url=opts["url"]+"?token=hidden"),
+                           dict(url="http://127.0.0.1/"), dict(url="http://user@notify.example/"),
+                           dict(url="https://notify.example/"), dict(url="http://10.0.1.1:8080/")):
+                with self.assertRaises(ValueError):
+                    notify.validate(kind, dict(good, **change))
+            for bad in (fields(kind, **opts), {k:v for k,v in good.items() if k != "lan_http"},
+                        {k:v for k,v in good.items() if k != "lan_ip"}):
+                with self.assertRaises(ValueError):
+                    notify.validate(kind, bad)
+        with patch.object(subprocess, "run") as call, self.assertRaises(delivery.Failure):
+            delivery.send("ntfy", dict(topic, token="hidden"), dict(id="test", level="info", text="test"), ["br0"])
+        call.assert_not_called()
+
+    def test_pinned_key_is_local_only_and_cannot_be_a_path_or_curl_option(self):
+        good = fields("ntfy", lan_ip="10.0.0.5", lan_spki="A"*43+"=")
+        self.assertEqual(notify.validate("ntfy", good), good)
+        for pin in (None, "", "A"*44, "A"*42+"B=", "A"*43+"=\n", "/tmp/file", "sha256//x", True, ["pin"]):
+            with self.assertRaises(ValueError):
+                notify.validate("ntfy", dict(good, lan_spki=pin))
+        with self.assertRaises(ValueError):
+            notify.validate("ntfy", fields("ntfy", lan_spki=good["lan_spki"]))
+
+    def test_old_worker_cannot_be_restored_with_new_delivery_modes(self):
+        from vless import app_restore
+        for mode in (dict(lan_http=True, url="http://notify.example/topic"), dict(lan_spki="A"*43+"=")):
+            with patch.object(notify.notification_target, "adjacent", return_value="br1"):
+                notify.configure("ntfy", fields("ntfy", lan_ip="10.0.0.5", token="", **mode), self.root)
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                app_restore.compatible(self.root, "1.6.0-rc.73")
+            app_restore.compatible(self.root, "1.6.0-rc.74")
+            notify.configure("ntfy", None, self.root)
+            app_restore.compatible(self.root, "1.6.0-rc.73")
+
+    def test_custom_public_port_and_private_dns_separation(self):
+        event = dict(id="fixture", level="info", text="test")
+        data = fields("ntfy", url="https://notify.example:9443/topic")
+        with patch.object(delivery.routelists, "resolve_public", return_value="1.1.1.1") as dns, \
+                patch.object(subprocess, "run") as call:
+            call.return_value = subprocess.CompletedProcess([], 0, stdout=b"ok\n200")
+            delivery.send("ntfy", data, event, ["vlmain"])
+            self.assertIn(b"notify.example:9443:1.1.1.1", call.call_args.kwargs["input"])
+            lan = dict(data, lan_ip="10.0.0.5")
+            delivery.send("ntfy", lan, event, ["br1"])
+            self.assertIn(b"notify.example:9443:10.0.0.5", call.call_args.kwargs["input"])
+            self.assertIn("if!br1", call.call_args.args[0])
+            self.assertNotIn("10.0.0.5", repr(call.call_args.args))
+            with self.assertRaises(delivery.Failure):
+                delivery.send("ntfy", lan, event, ["br1", "eth0"])
+            dns.assert_called_once_with("notify.example")
+
     def test_backup_failure_alerts_contain_no_paths_or_credentials(self):
         notify.configure("telegram", fields("telegram"), self.root)
         for action in ("backup.local", "backup.sftp", "backup.integrity"):
@@ -112,6 +190,60 @@ class NotificationsTest(unittest.TestCase):
         self.assertFalse(notify.send_one(self.root, self.root, now + notify.MAX_AGE + 30))
         self.assertEqual(notify.status(self.root)["dropped"], 3)
         self.assertEqual(notify.status(self.root)["targets"]["ntfy"]["pending"], 0)
+
+    def test_independent_telegram_retries_mutes_and_rotation(self):
+        extra = ["-1001234567", "888888888"]
+        row = fields("telegram", recipients=extra)
+        notify.configure("telegram",row,self.root)
+        notify.mute(3600,self.root,index=2)
+        notify.enqueue("warning","test","example",base=self.root)
+        now = int(time.time())
+        sent = []
+        def send(kind,cfg,event,devices):
+            self.assertEqual(kind,"telegram")
+            sent.append(cfg["chat"])
+            if cfg["chat"]==row["chat"]:
+                raise delivery.Failure("rate",90)
+        with patch.object(delivery,"paths",return_value=["vlmain"]):
+            self.assertTrue(notify.send_one(self.root,self.root,now,deliver=send))
+            self.assertTrue(notify.send_one(self.root,self.root,now,deliver=send))
+            self.assertEqual(sent,[row["chat"],extra[1]])
+            notify.enqueue("critical","test","urgent",base=self.root)
+            self.assertTrue(notify.send_one(self.root,self.root,now+1,deliver=send))
+            self.assertEqual(sent[-1],extra[0])
+        report=notify.status(self.root)
+        self.assertTrue(report["targets"]["telegram"]["chats"][1]["muted_until"])
+        for value in [row["chat"],*extra,TOKEN]:
+            self.assertNotIn(value,json.dumps(report))
+            self.assertNotIn(value,(self.root/notify.QUEUE).read_text())
+        notify.configure("telegram",dict(row,recipients=["23232323"]),self.root)
+        self.assertFalse(config.read(self.root/notify.QUEUE)["jobs"])
+        self.assertFalse(config.read(self.root/notify.QUEUE)["silence"])
+        for recipients in (None, [row["chat"]], extra*2, ["+1"], [str(i+1) for i in range(10)]):
+            with self.assertRaises(ValueError):
+                notify.validate("telegram",dict(row,recipients=recipients))
+
+    def test_timing_by_recipient_and_schedule_update_without_grant_rotation(self):
+        monday = (21000 + (4 - 21000) % 7) * reports.DAY
+        with patch.object(time,"time",return_value=monday-1000):
+            notify.configure("telegram",fields("telegram",recipients=["77777777"]),self.root)
+            original=notify.settings(self.root)["telegram"]
+            notify.schedule("telegram",at="09:35",clock="utc",weekly=True,daily=True,base=self.root)
+            self.assertEqual(notify.settings(self.root)["telegram"]["tag"],original["tag"])
+        due=monday+9*3600+35*60
+        notify.scheduled(self.root,self.root,due-1)
+        self.assertFalse(config.read(self.root/notify.QUEUE)["jobs"])
+        notify.scheduled(self.root,self.root,due)
+        notify.scheduled(self.root,self.root,due+60)
+        self.assertEqual(len(config.read(self.root/notify.QUEUE)["jobs"]),4)
+        for at in ("24:01","09:60","9:11",None):
+            with self.assertRaises(ValueError):
+                notify.timing(at,"utc")
+        with patch.object(time,"localtime",return_value=time.gmtime(due+3*3600)), \
+                patch.object(time,"mktime",return_value=due) as convert:
+            day,stamp=notify._due(dict(at="12:35",clock="router"),"daily",due)
+            self.assertEqual(stamp,due)
+            self.assertEqual(convert.call_args.args[0][3:5],(12,35))
 
     def test_daily_weekly_once_including_delayed_start(self):
         # 21004 is a Monday since 1970-01-01 was a Thursday.
@@ -249,6 +381,9 @@ class NotificationsTest(unittest.TestCase):
             call.return_value = subprocess.CompletedProcess([], 0, stdout=b"ok\n200")
             delivery.send("ntfy", fields("ntfy"), data, ["vlmain"])
             self.assertIn(b"Priority: 5", call.call_args.kwargs["input"])
+            self.assertIn(b"Title: UDR-VLESS - CRITICAL", call.call_args.kwargs["input"])
+            self.assertIn(b"Tags: critical", call.call_args.kwargs["input"])
+            self.assertNotIn("--insecure", call.call_args.args[0])
             self.assertIn(b"Authorization: Bearer not-real", call.call_args.kwargs["input"])
             call.return_value = subprocess.CompletedProcess([], 0, stdout=b"\n302")
             with self.assertRaises(delivery.Failure):

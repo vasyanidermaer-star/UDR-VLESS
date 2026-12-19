@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {once} from "node:events";
+import {createHash} from "node:crypto";
 import * as fs from "node:fs/promises";
 import {createServer} from "node:http";
 import {wait, withChrome} from "../tools/chrome_session.mjs";
@@ -17,6 +18,7 @@ const assets = new Map([
   ["/en", ["text/html", english("index.html")]],
   ["/app.js", ["text/javascript", await fs.readFile("vless/static/app.js")]],
   ["/app-en.js", ["text/javascript", english("app.js")]],
+  ["/theme.js", ["text/javascript", await fs.readFile("vless/static/theme.js")]],
   ["/portable.js", ["text/javascript", await fs.readFile("vless/static/portable.js")]],
   ["/totp.js", ["text/javascript", await fs.readFile("vless/static/totp.js")]],
   ["/link_editor.js", ["text/javascript", await fs.readFile("vless/static/link_editor.js")]],
@@ -38,7 +40,10 @@ const fixtureFeeds = {
   }]))
 };
 const priorityPosts = [], primary = {};
-let rejectHold = false;
+let modeFixture = null, trafficPosts = 0;
+const directVersion = "1".repeat(64), vpnVersion = "2".repeat(64);
+let rejectHold = false, assignmentDemo = null, rejectAssignment = false, holdAssignment = false, replyAssignment;
+const assignmentsPosted = [];
 const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:true, kill_switch:false,
                          latency_ms:{main:312, backup:351}},
                   "2": {rail:"wgclt3", enabled:false}};
@@ -53,8 +58,8 @@ const dayView = {start:1799917200, until:1800000000, step_seconds:3600, fresh:tr
   primary:{main_pct:80, blocked_minutes:1, channels:{main:channelDay(124, 99.5), backup:channelDay(200, 90)}},
   "1":{main_pct:60, wan_minutes:5, channels:{main:channelDay(800, 70), backup:channelDay(900, 85), extra1:channelDay(956, 96)}}}};
 const logView = {time:1800000000, journal:true, limited:true, events:[
-  {time:1799999997, origin:"monitor", level:"error", operation:"switch.extra6.loss", profile:"1"},
-  {time:1799999991, origin:"panel", level:"ok", operation:"update.verify", profile:"primary"},
+  {time:1799999997, kind:"event", origin:"monitor", level:"error", operation:"switch.extra6.loss", profile:"1"},
+  {time:1799999991, kind:"update", origin:"panel", level:"ok", operation:"update.verify", profile:"primary"},
   {time:1799996000, origin:"web", level:"info", operation:"systemd.started", profile:null}]};
 const supportReport = {schema:1, audit:{version:"1.6.0-rc.59", xray:"26.11.9", ok:false,
   checks:{installation:true, space:false, clock:null}, counts:{passed:3, failed:1, unknown:1},
@@ -62,11 +67,25 @@ const supportReport = {schema:1, audit:{version:"1.6.0-rc.59", xray:"26.11.9", o
   profiles:{primary:{ready:true, kill_switch:true, active:"main", channels:{main:{ms:728, loss_pct:0}}}},
   logs:{journal:false, limited:false, sources:{}}};
 const writes = [], touches = [], previews = [];
+const cmsData = Buffer.from("encrypted-cms-fixture");
+const cmsRow = {id:"f".repeat(64), manual:true, name:"udr-"+"a".repeat(64)+"-20261214T100000Z-123456abcdef.cms",
+  time:1800000000, bytes:cmsData.length, sha256:createHash("sha256").update(cmsData).digest("hex")};
+const lockedRow = {...cmsRow, id:"d".repeat(64), password_format:true, name:"udr-manual-20261214T110000Z-abcdef123456.udrbak"};
+let passwordBackups=0;
+const guardSample = {primary:{rail:"wgclt1", enabled:true, allowed:false, current:"b".repeat(64),
+    guard:{current:"a".repeat(64),mode:"strict",ipv6_route:false,active:false,draft:{mode:"ipv6",ipv6:"block"}}},
+  "1":{rail:"wgclt2",enabled:true,allowed:true,current:"d".repeat(64),shared:["backup","main"],
+    guard:{current:"c".repeat(64),mode:"strict",ipv6_route:true,active:false}}};
+let siteComparisons = 0;
+const updateFixture = {current:"1.6.0-rc.72", installed:"a".repeat(64), channel:"candidate", previous:null, job:null};
 let delayPreview = false, pendingPreview;
 let readiness = null;
 function api(path) {
   const hidden = setup || role !== "admin";
+  if (path === "/api/display") return displayState;
+  if (path === "/api/wan-fallback") return {profiles:guardSample};
   if (path === "/api/status") return {
+    display:displayState.names, traffic_mode:modeFixture,
     csrf:"test-session", role, user:"example", running:!setup, kill_switch:!setup, active:setup ? null : "vlmain",
     rail:"wgclt1", wan:"eth3", recover:60,
     main:{host:hidden ? null : "edge-1.example.net", port:443, ok:!setup, mtu:1400, ms:268},
@@ -74,24 +93,52 @@ function api(path) {
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:0,
-      doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary
+      doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
-  if (path === "/api/routing/vpn-subnets") return {subnets:[
+  if (path === "/api/routing/vpn-subnets") return assignmentDemo?.noVpns ? {subnets:[]} : {subnets:[
     {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
-    {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"}
+    {cidr:"10.9.0.2/32",interface:"tlprt0",kind:"teleport"},
+    ...(assignmentDemo ? [
+      {cidr:"10.80.1.0/24",interface:"vti64",kind:"ipsec"},
+      {cidr:"10.80.2.0/24",interface:"wgsts1000",kind:"site"},
+      {cidr:"10.80.3.0/24",interface:"wgsts1000",kind:"site"}
+    ] : [])
   ]};
+  if (path === "/api/chain" && assignmentDemo) return {profiles:Object.fromEntries(
+    Object.entries(assignmentDemo.channel_catalog).map(([id,row])=>[id,{...row,enabled:true,
+      channels:Object.entries(row.channels).map(([role,c])=>({...c,role,mtu:1400}))}]))};
   if (path === "/api/chain") return {profiles:Object.fromEntries(Object.entries(fixtureFeeds.targets)
     .map(([id,row]) => [id, {...row, enabled:true, channels:row.channels.slice(0,2).map(c => ({...c, mtu:1400}))}]))};
-  if (path === "/api/profiles") return {profiles, rails:[]};
+  if (path === "/api/profiles") return {profiles, rails:["wgclt4"]};
   if (path === "/api/vps") return {servers:[{id:"vps-synthetic", name:"Server", ip:"192.0.2.1",
-    port:443, ssh_port:22, user:"example", fingerprint:"test-pin", bindings:[{role:"main",profile:"primary"}]}], channels:[]};
+    port:443, ssh_port:22, user:"example", fingerprint:"test-pin", route_revision:"a".repeat(64),
+    bindings:[{role:"main",profile:"primary"}]}], channels:[], paths:[{role:"backup",profile:"primary",value:"primary/backup"}]};
   if (path === "/api/port/check") return {host:"127.0.0.1:19443", seconds:120};
-  if (path === "/api/access") return {role, user:"example", users:[], sessions:[], port:4443,
+  if (path === "/api/access") return {role, user:"example", users:hidden?[]:[{name:"guest",role:"operator"}], sessions:[], port:4443,
+    policy:{idle_minutes:15,lifetime_minutes:30},limits:hidden?undefined:{requests_per_minute:900,posts_per_minute:100},
+    network:hidden?undefined:{peer:"192.168.1.3",canonical:"router.example:4443",allow:["192.168.1.0/24"],hosts:["r.home"],expected:"a".repeat(64)},
     certificate_status:{state:"active",expires:1893456000,selected:{mode:"unifi-direct",hostname:"router.example"}}};
   if (path === "/api/tools/job") return {running:false, targets:hidden ? {} : profiles, ...(!hidden && readiness)};
   if (path === "/api/events") return {events:[]};
+  if (path === "/api/exporter") return {expected:"7".repeat(64),fresh:true,listening:false,settings:{compat:false},
+    draft:{metrics_port:9121,metrics_compat:true,traffic:true,emergency_wan:false}};
+  if (path === "/api/history") {
+    const base={profile:"primary",rail:"wgclt1",time:null,version:"current-pair"};
+    const main={host:"edge-1.example.net",port:443},backup={host:"edge-2.example.net",port:443};
+    const last={host:"old.example.net",port:443};
+    return {versions:[{...base,main,backup},{...base,main,backup:last,time:1799999998,version:"older-pair"}],
+      channels:[{...base,...main,role:"main",mtu:1400},{...base,...backup,role:"backup",mtu:1380},
+        {...base,...last,time:1799999998,role:"backup",mtu:1321,version:"channel-older"}]};
+  }
+  if (path === "/api/backup") return {enabled:false,revision:"off",remote:{enabled:false},telegram:{enabled:false},can_schedule_udrbak:true};
   if (path === "/api/logs") return logView;
   if (path === "/api/channels/history") return dayView;
+  if (["/api/channels/history/7","/api/channels/history/30"].includes(path)) {
+    const data=structuredClone(dayView), days=Number(path.split("/").pop());
+    for (const profile of Object.values(data.profiles)) for (const role of Object.values(profile.channels))
+      role.hours=Array(days-1).fill(null).concat(role.total);
+    return {...data,days,step_seconds:86400,start:data.until-days*86400};
+  }
   if (path === "/api/clients/active") return {time:1800000000, devices:1, connections:5, limited:false,
     clients:[{name:"Laptop <b>One</b>", mac:"aa:bb:cc:dd:ee:11", profile:"1", role:"backup", tcp:3, udp:2}]};
   if (path === "/api/routing/devices") return {devices:[{mac:"aa:bb:cc:dd:ee:11", name:"Laptop", ip:"192.0.2.1"}]};
@@ -102,15 +149,197 @@ function api(path) {
     hours:Array.from({length:24}, (_,i) => ({hour:1799917200+3600*i, samples:i===8 ? 0 : 10,
       cpu_pct:i, memory_pct:61, disk_free_bytes:i===8 ? null : 5e9-i, temperature_c:56+i,conntrack_pct:3})),
     checks:{clock:true},processes:[],speeds:[]};
+  if (path === "/api/mqtt") return {enabled:true,state:"online",settings:{address:"broker.test",node:"router",
+    port:8883,hostname:"",fingerprint:"",username:"tester",control:true,reboot:false,tls:true,prefix:"home/lab",interval:45}};
+  if (path === "/api/notify") return {targets:{telegram:{daily:true,weekly:false,wan:false,at:"09:45",clock:"router",pending:3,
+    chats:[{index:1,pending:1},{index:2,pending:2,muted_until:1959999997}]}},bot:{mode:"control",viewers:2,admins:1,group_read:true,extended:false}};
+  if (path === "/api/security") return {time:1799999997,score:87,counts:{crit:0,warn:1},findings:[],
+    processes:{},conntrack:{},review_ports:[], protection:{enabled:false}};
   if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off",
     firmware:{phase:"ready",observed:{os:"6.1.7",network:"11.1.61-1"}}},
     services:{"udr-vless":{state:"active",file:"match",enabled:true},
               "udr-vless-web":{state:"active",file:"match",enabled:true}}, expected:"b".repeat(64),
-    allowed:["udr-vless","udr-vless-web","repair"]};
+    baseline:{time:1799999997,application:[],unifi:["bindings"]},
+    modules:{items:{bot:{enabled:false,state:"paused"},mqtt:{enabled:true,state:"running"}},expected:"c".repeat(64),
+      allowed:["resume.bot","restart.mqtt","pause.mqtt"]},
+    allowed:["udr-vless","udr-vless-web","repair","baseline","dedup"]};
   return {running:false};
 }
+const displayState={roles:{primary:["main","backup"],"1":["main","backup"]}, names:{}, expected:"a".repeat(64)};
 const server = createServer((req, res) => {
   const path = req.url;
+  if (assignmentDemo && req.method==="POST" && path!=="/api/session/touch") {
+    assert.ok(["/api/profiles/assign","/api/routing"].includes(path), "unexpected write: " + path);
+    assert.equal(role,"admin");
+    assert.equal(req.headers["x-csrf"],"test-session");
+    let payload = "";
+    req.on("data",chunk => payload+=chunk);
+    req.on("end",()=>{
+      const fields=JSON.parse(payload);
+      assignmentsPosted.push(fields);
+      if (path.endsWith("assign")) {
+        const profile = assignmentDemo.channel_catalog[fields.id];
+        assert.equal(fields.current,profile.current);
+        assert.deepEqual(Object.keys(fields).sort(), ["current","id","rail","role","target"]);
+        if (rejectAssignment) {
+          res.writeHead(400,{"Content-Type":"application/json"});
+          res.end(JSON.stringify({error:"Fixture refused stale role"}));
+          return;
+        }
+        profile.current = (profile.current[0] === "c" ? "d" : "c").repeat(64);
+        const {channels}=profile, {role:from,target:to}=fields;
+        [channels[from],channels[to]]=[channels[to],channels[from]];
+        if (fields.id !== "primary") {
+          profile.current="e".repeat(64);
+          res.end("{}");
+          return;
+        }
+        const devices={1:"vlmain",2:"vlbackup",3:"vlex1"};
+        assignmentDemo.tun_devices={};
+        for (const [key,node] of Object.entries(channels)) {
+          assignmentDemo[key]={...node,ok:true,ms:105,mtu:1400};
+          assignmentDemo.tun_devices[key]=devices[node.id[0]];
+        }
+        assignmentDemo.active=assignmentDemo.tun_devices.main;
+        if (holdAssignment) {
+          replyAssignment=()=>res.end("{}");
+          return;
+        }
+      } else {
+        assert.equal(req.headers["if-match"],'"example"');
+        assignmentDemo.routing=fields;
+      }
+      res.end("{}");
+    });
+    return;
+  }
+  if (path==="/api/forwarding-guard" && req.method==="POST") {
+    writes.push(path);
+    assert.equal(role,"admin");assert.equal(req.headers["x-csrf"],"test-session");
+    let payload="";
+    req.on("data",chunk=>payload+=chunk);
+    req.on("end",()=>{
+      const current = guardSample.primary.guard, direct = current.mode === "strict";
+      const mode = direct ? "ipv6" : "strict";
+      assert.deepEqual(JSON.parse(payload),{profile:"primary", current:current.current,
+        mode,confirm_native:direct,password:"fixture"});
+      guardSample.primary.guard={...current,current:(direct?"e":"a").repeat(64),mode,active:direct};
+      res.end(JSON.stringify({profiles:guardSample}));
+    });
+    return;
+  }
+  if (path==="/api/exporter" && req.method==="POST") {
+    writes.push(path);
+    assert.equal(role,"admin");assert.equal(req.headers["x-csrf"],"test-session");
+    let payload="";
+    req.on("data",chunk=>payload+=chunk);
+    req.on("end",()=>{
+      const settings={bind:"192.168.10.1",port:9121,compat:true,allow:["192.168.10.4/32"]};
+      assert.deepEqual(JSON.parse(payload),{settings,expected:"7".repeat(64),confirm:"HTTP",password:"fixture"});
+      res.end(JSON.stringify({expected:"8".repeat(64),settings,fresh:true,listening:true}));
+    });
+    return;
+  }
+  if (path==="/api/history/restore" && req.method==="POST") {
+    writes.push(path);
+    assert.equal(role,"admin");assert.equal(req.headers["x-csrf"],"test-session");
+    let payload="";
+    req.on("data",chunk=>payload+=chunk);
+    req.on("end",()=>{
+      assert.deepEqual(JSON.parse(payload),{profile:"primary",current:"current-pair",version:"channel-older",role:"backup"});
+      res.end("{}");
+    });
+    return;
+  }
+  if (path==="/api/display" && req.method==="POST") {
+    writes.push(path);
+    assert.equal(role,"admin");assert.equal(req.headers["x-csrf"],"test-session");
+    let payload="";
+    req.on("data",chunk=>payload+=chunk);
+    req.on("end",()=>{
+      const {profile,changes,expected}=JSON.parse(payload);
+      assert.equal(profile,"primary");assert.equal(expected,displayState.expected);
+      assert.deepEqual(changes,{alias:"office",label:"Офис",channels:{main:"Центр",backup:"Запас"}});
+      displayState.names[profile]=changes;
+      displayState.expected="b".repeat(64);
+      res.end(JSON.stringify(displayState));
+    });
+    return;
+  }
+  if (path==="/api/channels/history/30.csv") {
+    assert.equal(role,"admin");
+    res.writeHead(200,{"Content-Type":"text/csv"});
+    return res.end("start_utc,until_utc,profile,role");
+  }
+  if (["/api/backup","/api/routing/compare","/api/transfer/export","/api/transfer/preview"].includes(path) && req.method==="POST") {
+    assert.equal(role,"admin"); assert.equal(req.headers["x-csrf"],"test-session");
+    let payload="";
+    req.on("data", c=>payload+=c);
+    req.on("end",()=>{
+      const body=JSON.parse(payload);
+      if (path==="/api/transfer/export") {
+        assert.deepEqual(body,{target:"settings",password:"fixture"});
+        return res.end(JSON.stringify({format:"UDR-VLESS-settings-1",quality:{recover:321}}));
+      }
+      if (path==="/api/transfer/preview") {
+        const source = body.include_sources === true;
+        assert.deepEqual(body,{target:"settings",...(source?{include_sources:true}:{}),bundle:{format:"udr-amnezia-settings",
+          settings:{RECOVER_SEC:"330",LIST_URLS:source?"https://example.org/private":""},labels:{awgmain:"Demo"}}});
+        return res.end(JSON.stringify({target:"settings",counts:{},quality:{recover:330},
+          forwarding:{mode:"both",ipv6:"block"},imported:{source_count:source?1:0,inbound_enabled:false,
+          source:body.bundle.format,keys:["RECOVER_SEC"],skipped:source?[]:["LIST_URLS"],labels:{awgmain:"main"},other_labels:0}}));
+      }
+      if (path==="/api/routing/compare") {
+        assert.deepEqual(body,{domain:"probe.example",direct:true});
+        siteComparisons++;
+        return res.end(JSON.stringify({domain:body.domain,ip:"8.8.4.4",active:"vlmain",
+          tunnel:{status:204,ms:82},wan:{status:302,ms:122}}));
+      }
+      if (body.action==="catalog") {
+        assert.deepEqual(body,{action:"catalog",page:0,expected:"off"});
+        return res.end(JSON.stringify({items:[cmsRow,lockedRow],page:0,total:2,more:false,remote_revision:"off",password_available:true}));
+      }
+      if (body.action==="set-password" || body.action==="retime") {
+        const fresh=body.action==="set-password";
+        const request={action:body.action,expected:fresh ? "off" : "c".repeat(64),password:"panel-test",confirm:true,
+          hours:fresh ? 24 : 48,keep:7};
+        if(fresh) request.passphrase="schedule-test-only";
+        assert.deepEqual(body,request);
+        return res.end(JSON.stringify({enabled:true,revision:(fresh?"c":"d").repeat(64),remote:{enabled:false},
+          telegram:{enabled:false},can_schedule_udrbak:true,format:"udrbak",hours:request.hours,keep:7,
+          recipient_sha256:"a".repeat(64),copies:0}));
+      }
+      if (["once-password","inspect-password"].includes(body.action)) {
+        const request={action:body.action,expected:"off",password:"panel-test",passphrase:"archive-test-pass",confirm:true};
+        if(body.action==="inspect-password") request.id=lockedRow.id;
+        assert.deepEqual(body,request);
+        passwordBackups++;
+        return res.end(JSON.stringify({name:lockedRow.name,sha256:lockedRow.sha256,
+          inspected:{time:1800000000,files:5,profiles:2}}));
+      }
+      assert.equal(body.id,cmsRow.id);
+      if (body.action==="verify-file") return res.end(JSON.stringify({verified:true,sha256:cmsRow.sha256}));
+      assert.deepEqual(body,{action:"download",expected:"off",id:cmsRow.id,password:"panel-test",confirm:true});
+      res.writeHead(200,{"Content-Type":"application/pkcs7-mime"});
+      res.end(cmsData);
+    });
+    return;
+  }
+  if (path === "/api/profiles/share" && req.method === "POST") {
+    assert.equal(role, "admin");
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let payload = "";
+    req.on("data", chunk => {payload += chunk;});
+    req.on("end", () => {
+      assert.deepEqual(JSON.parse(payload), {id:"3",rail:"wgclt4",existing:false,shared:["backup","main"],only:true});
+      profiles["3"] = {rail:"wgclt4",shared:["backup","main"],enabled:true,active:"main",only:true};
+      primary.route_only = ["backup"];
+      writes.push(path);
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end("{}");
+    });
+    return;
+  }
   if (["/api/channels/swap","/api/profiles/swap"].includes(path) && req.method === "POST") {
     assert.equal(role, "admin");
     assert.equal(req.headers["x-csrf"], "test-session");
@@ -128,6 +357,84 @@ const server = createServer((req, res) => {
   if (path === "/api/subscriptions") {
     res.writeHead(200, {"Content-Type":"application/json"});
     res.end(JSON.stringify(fixtureFeeds)); return;
+  }
+  if (path === "/api/system") {
+    res.writeHead(200, {"Content-Type":"application/json"});
+    return res.end(JSON.stringify({app:updateFixture.current, installer:updateFixture.current,
+      panel:updateFixture.current, verified:true, os:"6.1.7",network:"10.5.0", kernel:"5.15.182",arch:"aarch64",
+      xray:"26.11.9",pinned:"26.11.9",python:"3.13.4",openssl:"3.5.1"}));
+  }
+  if (path === "/api/update/log") {
+    res.writeHead(200, {"Content-Type":"text/plain; charset=utf-8"});
+    return res.end("UDR-VLESS UTC\n");
+  }
+  if (path === "/api/update") {
+    res.writeHead(200, {"Content-Type":"application/json"});
+    if (req.method === "GET") return res.end(JSON.stringify(updateFixture));
+    let payload = "";
+    req.on("data", chunk=>{ payload+=chunk; });
+    req.on("end",()=>{
+      const body = JSON.parse(payload);
+      assert.equal(req.headers["x-csrf"], "test-session");
+      assert.equal(body.channel,"branch");
+      assert.equal(body.branch,"feat/test");
+      assert.equal(body.expected,updateFixture.installed);
+      assert.ok(["check","verify"].includes(body.operation) && !("password" in body));
+      if (body.operation === "verify") assert.equal(body.commit,"c".repeat(40));
+      updateFixture.job = {...body, version:"1.6.0-rc.74", sha256:"b".repeat(64), commit:"c".repeat(40), ci:"success", ready:true, ok:true,
+        ref:"refs/heads/feat/test", notes:"<i>Notes</i>"};
+      res.end(JSON.stringify({running:true}));
+    });
+    return;
+  }
+  if (path === "/api/tokens/issue" && req.method === "POST") {
+    let payload = "";
+    req.on("data", chunk=>{ payload+=chunk; });
+    req.on("end",()=>{
+      assert.equal(role,"admin");
+      assert.equal(req.headers["x-csrf"], "test-session");
+      assert.deepEqual(JSON.parse(payload), {name:"synthetic",scope:"read",compat:true,extended:true,days:null,
+        confirm_permanent:"PERMANENT",password:"fixture"});
+      res.writeHead(201, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({token:"example-only"}));
+    });
+    return;
+  }
+  if (path === "/api/mqtt/test" && req.method === "POST") {
+    let payload = "";
+    req.on("data", chunk=>{ payload+=chunk; });
+    req.on("end",()=>{
+      const body=JSON.parse(payload);
+      assert.equal(role,"admin");
+      assert.equal(req.headers["x-csrf"], "test-session");
+      assert.equal(body.settings.prefix,"home/lab");
+      assert.equal(body.settings.interval,45);
+      assert.equal(body.settings.password,"synthetic-only");
+      assert.ok(!("confirm_reboot" in body) && !("reboot" in body.settings));
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify({ok:true,tls:true}));
+    });
+    return;
+  }
+  if (path === "/api/security/policy" && req.method === "POST") {
+    let payload = "";
+    req.on("data", chunk=>{ payload+=chunk; });
+    req.on("end",()=>{
+      const body = JSON.parse(payload);
+      assert.equal(role,"admin");
+      assert.equal(req.headers["x-csrf"], "test-session");
+      res.writeHead(200, {"Content-Type":"application/json"});
+      if (body.action==="edit") return res.end(JSON.stringify({expected:"d".repeat(64),enabled:false,recommended:[135,445],
+        policy:{closed:[],rate:0,skip:[25,80],countries:[],ports:[],allow:[],rate_hours:1,closed_hours:24,geo_tunnels:false}}));
+      assert.equal(body.action,"preview");
+      assert.equal(body.expected,"d".repeat(64));
+      assert.equal(body.operation,"set");
+      assert.ok(!("password" in body));
+      assert.deepEqual(body.policy.closed,[135,445]);
+      return res.end(JSON.stringify({operation:"set",wan:"wan1",closed:[135],skipped:[445],closed_hours:24,rate:0,
+        countries:[],added:[],recent_peers:1,allow_count:0,expected:"e".repeat(64)}));
+    });
+    return;
   }
   if (path === "/api/dns/test" && req.method === "POST") {
     assert.equal(role, "admin");
@@ -204,6 +511,36 @@ const server = createServer((req, res) => {
     });
     return;
   }
+  if (path === "/api/traffic-mode") {
+    assert.equal(role, "admin");
+    const reply = (code, data) => {
+      res.writeHead(code, {"Content-Type":"application/json","Cache-Control":"no-store"});
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET") return reply(200, modeFixture ?
+      {mode:modeFixture.phase, expected:vpnVersion} :
+      {mode:"vpn", expected:directVersion, rails:["wgclt1", "wgclt2", "wgclt3"], disabled:["wgclt3"], wan:"eth3"});
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let payload = "";
+    req.on("data", chunk => payload += chunk);
+    req.on("end", () => {
+      const body = JSON.parse(payload);
+      trafficPosts++;
+      if (modeFixture) {
+        assert.deepEqual(body, {mode:"vpn", expected:vpnVersion});
+        modeFixture = {phase:"resuming"};
+      } else {
+        assert.deepEqual(body, {mode:"direct", expected:directVersion, password:body.password, confirm_direct:true});
+        if (body.password === "wrong") return reply(403,{error:"wrong password"});
+        if (body.password === "stale") return reply(409,{error:"changed"});
+        assert.equal(body.password,"fixture");
+        modeFixture = {phase:"pausing"};
+      }
+      reply(202, {mode:modeFixture.phase});
+    });
+    return;
+  }
   if (path === "/api/profiles/priority" && req.method === "POST") {
     assert.equal(req.headers["x-csrf"], "test-session");
     assert.ok(role === "admin" || role === "operator");
@@ -231,6 +568,24 @@ const server = createServer((req, res) => {
     let body = "";
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
+      if (JSON.parse(body).operation === "key-only-check") {
+        assert.deepEqual(JSON.parse(body), {operation:"key-only-check",id:"vps-synthetic",password:"synthetic"});
+        res.writeHead(200, {"Content-Type":"application/json"});
+        return res.end(JSON.stringify({id:"vps-synthetic",expected:"f".repeat(64),
+          ssh:{ssh_port:22,password:true,interactive:false,key_only:false}}));
+      }
+      if (JSON.parse(body).operation === "key-preview") {
+        assert.deepEqual(JSON.parse(body), {operation:"key-preview",id:"vps-synthetic",password:"synthetic"});
+        res.writeHead(200, {"Content-Type":"application/json"});
+        return res.end(JSON.stringify({id:"vps-synthetic",expected:"a".repeat(64),target:"example@192.0.2.1:22",
+          fingerprint:"test-pin",public_key:"ssh-ed25519 " + "a".repeat(68) + " udr-vless"}));
+      }
+      if (JSON.parse(body).operation === "versions") {
+        assert.deepEqual(JSON.parse(body), {operation:"versions",id:"vps-synthetic",password:"synthetic",ssh_password:"",verify:true});
+        res.writeHead(200, {"Content-Type":"application/json"});
+        return res.end(JSON.stringify({id:"vps-synthetic",release:{available:true,arch:"amd64",current:"26.10.31",
+          version:"26.11.9",file:"Xray-linux-64.zip",sha256:"b".repeat(64),binary:"e".repeat(64)}}));
+      }
       assert.deepEqual(JSON.parse(body), {operation:"protect-check",id:"vps-synthetic",password:"synthetic"});
       res.writeHead(200, {"Content-Type":"application/json"});
       res.end(JSON.stringify({id:"vps-synthetic",expected:"e".repeat(64),protection:{ok:false,ssh_port:22,
@@ -243,11 +598,15 @@ const server = createServer((req, res) => {
     let body = "";
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
-      if (JSON.parse(body).kind === "selftest") {
+      if (JSON.parse(body).kind === "path-ip") {
+        assert.deepEqual(JSON.parse(body),{kind:"path-ip",profile:"primary",role:"all",direct:true});
+        readiness={ok:true,kind:"path-ip",profile:"primary",role:"all",result:{ok:true,results:{
+          main:{ok:true,external_ip:"1.2.x.x"},backup:{ok:true,external_ip:"3.4.x.x"},wan:{ok:true,external_ip:"8.9.x.x"}}}};
+      } else if (JSON.parse(body).kind === "selftest") {
         assert.deepEqual(JSON.parse(body), {kind:"selftest"});
         readiness = {ok:false, kind:"selftest", result:{passed:10, unknown:1, count:1,
           findings:[{profile:"1",role:"backup",reason:"<img>",command:"udr-vless probe backup --profile 1"}],
-          profiles:{"1":{binding:true, route:true, blackhole:true, guard_ipv4:true, guard_ipv6:true,
+          profiles:{"1":{binding:true, route:true, blackhole:true, guard_ipv4:true, guard_ipv6:false, native_mode:"ipv6",
             channels:{backup:{https_ms:123, https_total_ms:2123, failed_stages:["tls_certificate"],
                               udp_dns:true, doh:false, external_ip:true, mtu_ok:true}}}}}};
       } else {
@@ -347,16 +706,332 @@ async function verify({call, ev, errors}) {
     profile.active = first ? "vlmain" : "main";
     await ev("refresh()");
   }
+  async function checkAssignments(lang) {
+    const saved = [];
+    const primaryCatalog = assignmentDemo.channel_catalog.primary;
+    const standby = primaryCatalog.channels.backup;
+    const assign = "#channels [data-activate=backup] + [data-assign=main]";
+    const demote = "#channels [data-activate=main] + [data-assign=backup]";
+    assert.equal(await ev("document.querySelector(" + JSON.stringify(assign) + ").textContent"),
+                 lang === "ru" ? "Назначить основным" : "Make primary");
+    assert.equal(await ev("document.querySelector(" + JSON.stringify(demote) + ").textContent"),
+                 lang === "ru" ? "Назначить резервным" : "Make backup");
+    assert.equal(await ev("document.querySelectorAll('#channels .assign-role').length"), 4);
+    assert.ok(await ev("document.querySelector('#other-routes .assign-role').disabled"));
+    // Overview changes the saved pair, even with a password manager fill,
+    // a VPS form, an MTU draft and a new standby in unrelated editors.
+    const writesBefore = writes.length, priorityBefore = priorityPosts.length;
+    await ev(`
+      window.confirm=()=>{throw Error("Overview never prompts")};
+      el("chain-panel").open=true;
+      sources.main.link.value="unfinished VLESS edit";
+      el("backup-editor").querySelector(".vps-mode").click();
+      sources.backup.fields.host.value="draft.example.org";
+      el("mtu_main").value=1357;
+      el("mtu_main").dispatchEvent(new Event("input",{bubbles:true}));
+    `);
+    await wait(()=>ev("!!chainView && !chainBusy && el('chain-profile').value==='primary'"), "standby form");
+    await ev("el('chain-link').value='unfinished standby';el('chain-mtu').value=1391");
+    const drafts = () => ev(`[sources.main.link.value,sources.backup.isVps(),sources.backup.fields.host.value,
+       el('mtu_main').value,tuningDirty.has('mtu_main'),el('chain-link').value,el('chain-mtu').value]`);
+    const original = ["unfinished VLESS edit",true,"draft.example.org","1357",true,"unfinished standby","1391"];
+    assert.deepEqual(await drafts(),original);
+    rejectAssignment=true;
+    try {
+      await click(assign);
+      await wait(()=>ev("!busy && overviewSeen && el('primary-choice').textContent.includes('Fixture refused stale role')"),"failed promotion");
+      assert.deepEqual(assignmentsPosted.splice(0),[{id:"primary",rail:"wgclt1",current:"c".repeat(64),role:"backup",target:"main"}]);
+      assert.equal(await ev("latest.main.host"),"edge-1.example.net");
+      assert.deepEqual(await drafts(), original);
+    } finally { rejectAssignment=false; }
+    holdAssignment=true;
+    try {
+      await click(assign);
+      await wait(()=>!!replyAssignment, "role request in flight");
+      assert.ok(await ev("busy && [...document.querySelectorAll('.assign-role')].every(b=>b.disabled)"));
+      await click(assign);
+      assert.equal(assignmentsPosted.length,1);
+    } finally { holdAssignment=false; replyAssignment?.(); replyAssignment=null; }
+    await wait(()=>ev("latest.main.host==='edge-2.example.net' && !busy && roleByDevice(latest.active)==='main'"),"live promotion");
+    assert.deepEqual(assignmentsPosted.shift(),{id:"primary",rail:"wgclt1",current:"c".repeat(64),role:"backup",target:"main"});
+    assert.deepEqual(await drafts(),original);
+    await click(demote);
+    await wait(()=>ev("latest.main.host==='edge-1.example.net' && !busy && roleByDevice(latest.active)==='main'"),"live demotion");
+    assert.deepEqual(assignmentsPosted.shift(),{id:"primary",rail:"wgclt1",current:"d".repeat(64),role:"main",target:"backup"});
+    for (const target of ["main","backup"]) {
+      // Promote and restore the extra standby with a populated editor.
+      for (const current of ["c","d"]) {
+        const toMain = target==="main" && current==="c";
+        const expected = (current==="c" ? "d" : "c").repeat(64);
+        const nextMain = toMain ? "vlex1" : "vlmain";
+        await click("#channels [data-activate=extra1] ~ [data-assign="+target+"]");
+        await wait(()=>ev("!busy && overviewSeen && latest.channel_catalog.primary.current==="+JSON.stringify(expected)+
+          " && chainView.profiles.primary.current===latest.channel_catalog.primary.current"),"extra "+target);
+        assert.equal(await ev("latest.active"),nextMain);
+        assert.deepEqual(assignmentsPosted.splice(0),[{id:"primary",rail:"wgclt1",current:current.repeat(64),role:"extra1",target}]);
+        assert.deepEqual(await drafts(),original);
+      }
+    }
+    profiles["1"].kill_switch=true;
+    try {
+      await ev("loadProfiles()");
+      await ev("refresh()");
+      const secondary = "#other-routes [data-activate=backup] + [data-assign=main]";
+      await wait(()=>ev("!document.querySelector("+JSON.stringify(secondary)+").disabled"),"secondary route proof");
+      await ev(`
+        el("profile-main").value="unfinished edit";
+        el("profile-latency").value=523;
+        el("profile-latency").dispatchEvent(new Event("input",{bubbles:true}));
+      `);
+      await click(secondary);
+      await wait(()=>ev("!busy && latest.channel_catalog['1'].current.startsWith('e')"),"secondary promotion");
+      assert.deepEqual(assignmentsPosted.shift(),{id:"1",rail:"wgclt2",current:"b".repeat(64),role:"backup",target:"main"});
+      assert.ok(await ev("document.querySelector('#other-routes [data-role=main]').textContent.includes('edge-2.example.net')"));
+      assert.equal(await ev("latest.main.host"),"edge-1.example.net");
+      assert.deepEqual(await ev("[el('profile-main').value,el('profile-latency').value]"),["unfinished edit","523"]);
+      assert.deepEqual(await drafts(),original);
+      assert.equal(writes.length,writesBefore);
+      assert.equal(priorityPosts.length,priorityBefore);
+      assert.deepEqual(assignmentsPosted,[]);
+    } finally { profiles["1"].kill_switch=false; }
+    await ev("delete window.confirm;resetEditors();resetChain();tuningDirty.clear();showProfileSelection();buttons()");
+    for (const width of [320,375,720,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll('.assign-role')].every(b=>b.scrollWidth<=b.clientWidth)"),"roles "+width);
+    }
+    await ev("selectPage('routing',{push:true});el('domain-policy').open=true");
+    await loaded("routing");
+    const choose = async value => ev("el('exit-target').value="+JSON.stringify(value)+";el('exit-target').dispatchEvent(new Event('change'))");
+    const type = (id,text) => ev("el("+JSON.stringify(id)+").value="+JSON.stringify(text)+";el("+JSON.stringify(id)+").dispatchEvent(new Event('input',{bubbles:true}))");
+    const pin = "vless:primary:wgclt1:" + standby.id;
+    for (const bad of ["https://bad.example/path","127.0.0.1","*.example.org","bad_domain.test"]) {
+      await type("exit-values",bad);
+      await click("#exit-assign");
+      assert.ok(await ev("!exitEditor.value().length && el('exit-result').dataset.ok==='false'"));
+    }
+    await type("exit-values","video.example.net\nchat.example.net");
+    await choose(pin);
+    await click("#exit-assign");
+    assert.equal(await ev("exitEditor.value().length"),2);
+    for(const value of ["video.example.net","chat.example.net"]) saved.push({kind:"domain",value,target:pin});
+    await click("[data-kind=country]");
+    await type("exit-search","Germany");
+    await click("#exit-items input[value=de]");
+    await choose("channel:1:wgclt2");
+    await click("#exit-assign");
+    saved.push({kind:"country",value:"de",target:"channel:1:wgclt2"});
+    await click("[data-kind=list]");
+    await click("#exit-items input");
+    await click("#exit-wan");
+    saved.push({kind:"list",value:"https://example.net/list",target:"wan"});
+    await ev("refresh()");
+    assert.deepEqual(await ev("rtValue().assignments"),saved);
+    assert.ok(await ev("rtDirty && !el('exit-save').disabled && rtTag==='\\\"example\\\"'"));
+    for (const width of [320,375,540,720,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('exit-editor').scrollWidth<=el('exit-editor').clientWidth"),"assignment editor "+width);
+    }
+    await ev("window.confirm=()=>true");
+    await click("#exit-save");
+    await wait(()=>ev("!busy && !rtDirty && rtSaved?.assignments?.length===4"),"saved exits");
+    assert.deepEqual(assignmentsPosted.shift().assignments,saved);
+    await click("#open-vpn-exits");
+    await wait(()=>ev("el('exit-ingress').options.length===5 && !el('exit-scan').disabled"), "VPN discovery");
+    const via = async dev => ev("el('exit-ingress').value="+JSON.stringify(dev)+";el('exit-ingress').dispatchEvent(new Event('change'))");
+    await via("wgsts1000");
+    assert.ok(await ev("el('exit-items').children.length===2 && el('exit-items').textContent.includes('Site-to-Site')"));
+    assert.ok(await ev("el('exit-scan-status').textContent.endsWith(' · 2') && el('exit-add').hidden"));
+    await click("#exit-select");
+    await via("vti64");
+    assert.ok(await ev("el('exit-assign').disabled && el('exit-items').children.length===1"));
+    await click("#exit-items input");
+    await choose(pin);
+    await click("#exit-assign");
+    saved.push({kind:"vpn",value:"10.80.1.0/24@vti64",target:pin});
+    await via("wgsts1000");
+    await click("#exit-select");
+    await choose("channel:1:wgclt2");
+    await click("#exit-assign");
+    for (const net of ["10.80.2.0/24","10.80.3.0/24"])
+      saved.push({kind:"vpn",value:net+"@wgsts1000",target:"channel:1:wgclt2"});
+    await click("#exit-manual");
+    assert.ok(await ev("!el('exit-add').hidden && document.activeElement===el('exit-values')"));
+    for (const invalid of ["0.0.0.0/0","10.10.1.99@vti64","10.0.3.500","10.0.0.7/33","127.0.0.1@wgclt1"]) {
+      await type("exit-values",invalid);
+      await click("#exit-assign");
+      assert.ok(await ev("el('exit-result').dataset.ok==='false' && exitEditor.value().length===7"));
+    }
+    await via("");
+    await type("exit-values","10.80.2.4");
+    await click("#exit-wan");
+    saved.push({kind:"vpn",value:"10.80.2.4/32@wgsts1000",target:"wan"});
+    assert.ok(await ev("!el('exit-vpn-warning').hidden && !el('exit-vpn-rules').hidden"));
+    await via("wgsts1000");
+    assert.deepEqual(await ev("[...el('exit-items').querySelectorAll('input')].map(e=>e.value)"),
+      ["10.80.2.0/24@wgsts1000","10.80.2.4/32@wgsts1000","10.80.3.0/24@wgsts1000"]);
+    await via("");
+    await type("exit-values","10.81.0.1/24");
+    await choose("role:1:wgclt2:backup");
+    await click("#exit-assign");
+    saved.push({kind:"vpn",value:"10.81.0.0/24",target:"role:1:wgclt2:backup"});
+    await ev("refresh()");
+    assert.deepEqual(await ev("rtValue().assignments"),saved);
+    for (const width of [320,375,600,720,1280]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('exit-editor').scrollWidth<=el('exit-editor').clientWidth && el('exit-vpn').scrollWidth<=el('exit-vpn').clientWidth"),"Site-to-site width "+width);
+    }
+    await click("#exit-save");
+    await wait(()=>ev("!busy && !rtDirty && rtSaved?.assignments?.length===9"),"saved VPN exits");
+    assert.deepEqual(assignmentsPosted.shift().assignments,saved);
+    assignmentDemo.routing_status = {ready:true,exits:{rows:saved.map((row,i)=>i===4 ?
+      {state:"ready",device:"vlbackup",ingress:"vti64"} : i===5 ? {state:"blocked"} : {state:"missing"})}};
+    await ev("refresh()");
+    assert.ok(await ev("el('exit-routes').innerText.includes('vti64 → vlbackup')"));
+    assert.ok(await ev("el('exit-routes').children[1].querySelector('small').dataset.ok==='false'"));
+    await click("#exit-routes .exit-row:nth-child(1) .exit-pick");
+    assert.equal(await ev("el('exit-target').value"),pin);
+    await click("#exit-unset");
+    for (let i=0;i<4;i++) await click("#exit-routes .exit-row:nth-child(1) button:last-child");
+    assert.deepEqual(await ev("rtValue().assignments"),saved.slice(0,4));
+    await click("#exit-save");
+    await wait(()=>ev("!busy && !rtDirty && rtSaved?.assignments?.length===4"),"removed VPN exits");
+    assert.deepEqual(assignmentsPosted.shift().assignments,saved.slice(0,4));
+    delete assignmentDemo.routing_status;
+    await click("[data-kind=domain]");
+    await click("#exit-routes .exit-pick");
+    await click("#exit-unset");
+    assert.equal(await ev("rtValue().assignments.length"),3);
+    await type("rt-mode","geoip");
+    await ev("countryInputs.get('fr').click()");
+    await click("#rt-country-exit");
+    assert.ok(await ev("document.querySelector('#exit-items input[value=fr]').checked && document.activeElement===el('exit-target')"));
+    await choose("role:primary:wgclt1:main");
+    await click("#exit-assign");
+    assert.deepEqual(await ev("rtValue().assignments.at(-1)"),{kind:"country",value:"fr",target:"role:primary:wgclt1:main"});
+    await type("rt-mode","blocked");
+    await click("#rt-list-exit");
+    assert.ok(await ev("el('exit-items').querySelector('input').checked"));
+    await click("#exit-unset");
+    assert.ok(await ev("!rtValue().assignments.some(row=>row.kind==='list')"));
+    for (const mode of ["direct","tunnel"]) {
+      await type("rt-"+mode+"_domains",mode+".example.org");
+      await click("#rt-"+mode+"-exit");
+      await click("#exit-wan");
+      assert.deepEqual(await ev("rtValue().assignments.at(-1)"),{kind:"domain",value:mode+".example.org",target:"wan"});
+    }
+    await ev("delete window.confirm");
+    assignmentDemo.noVpns=true;
+    await visit((lang==="ru"?"/":"/en")+"#/routing/vpn","routing");
+    await wait(()=>ev("!el('exit-vpn').hidden && !el('exit-scan').disabled && el('exit-scan-status').textContent.includes('10.42.0.0/24@vti64')"), "VPN deep link");
+    assert.ok(await ev("!el('exit-add').hidden && el('exit-ingress').options.length===1"));
+    await type("exit-values","10.55.6.1@vti90");
+    await choose(pin);
+    await click("#exit-assign");
+    assert.deepEqual(await ev("rtValue().assignments.at(-1)"),{kind:"vpn",value:"10.55.6.1/32@vti90",target:pin});
+    await type("exit-values","10.80.1.0/24");
+    await click("#exit-assign");
+    delete assignmentDemo.noVpns;
+    await click("#exit-scan");
+    await wait(()=>ev("el('exit-ingress').options.length===5 && !el('exit-scan').disabled"), "VPN rescan");
+    assert.ok(await ev("rtDirty && rtValue().assignments.length===6 && el('exit-routes').children.length===2"));
+    assert.deepEqual(await ev("[...el('exit-items').querySelectorAll('input')].filter(e=>e.value.startsWith('10.80.1.0/')).map(e=>e.value)"),["10.80.1.0/24"]);
+    await via("vti64");
+    await click("#exit-select");
+    await click("#exit-wan");
+    assert.deepEqual(await ev("rtValue().assignments.filter(r=>r.kind==='vpn' && r.value.startsWith('10.80.1.0/'))"),
+                     [{kind:"vpn",value:"10.80.1.0/24@vti64",target:"wan"}]);
+  }
+  async function checkTraffic(path, lang) {
+    const start = trafficPosts;
+    const toggle = id => wait(() => ev("!el('" + id + "').disabled && el('" + id + "').offsetWidth"), id);
+    async function review() {
+      await toggle("direct-open");
+      await click("#direct-open");
+      await wait(() => ev("el('direct-dialog').open && !el('direct-submit').disabled"), "WAN review");
+    }
+    async function confirm(value) {
+      await ev("el('direct-password').value=" + JSON.stringify(value));
+      await click("#direct-submit");
+      await wait(() => ev("!trafficRequest && !el('direct-password').value"), "traffic change");
+    }
+    assert.equal(await ev("el('direct-open').textContent.trim()"), lang === "ru" ? "Весь трафик напрямую" : "Route all traffic directly");
+    assert.ok(await ev("el('traffic-banner').hidden && el('vpn-resume').hidden"));
+    await review();
+    assert.equal(await ev("el('direct-rails').textContent"), "wgclt1, wgclt2, wgclt3");
+    assert.ok(await ev("el('direct-wan').textContent==='eth3' && !el('direct-disabled').hidden && el('direct-disabled-rails').textContent==='wgclt3'"));
+    for (const width of [320,375,720,721,1004,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('direct-dialog').scrollWidth<=el('direct-dialog').clientWidth"), "WAN review width " + width);
+    }
+    await ev("el('direct-password').value='clear me'");
+    await click("#direct-cancel");
+    assert.ok(await ev("!el('direct-dialog').open && !el('direct-password').value && !directPlan"));
+    assert.equal(trafficPosts, start);
+    await review();
+    await confirm("wrong");
+    assert.ok(await ev("el('direct-dialog').open && el('direct-result').textContent==='wrong password'"));
+    await confirm("stale");
+    assert.ok(await ev("!el('direct-dialog').open && !directPlan && el('traffic-error').textContent==='changed'"));
+    await review();
+    await confirm("fixture");
+    assert.ok(await ev("el('dashboard').hasAttribute('data-paused') && !el('traffic-banner').hidden && el('path-card').hidden"));
+    modeFixture = {phase:"direct", cloud_pending:true, count:3};
+    await ev("refresh()");
+    assert.ok(await ev("!el('traffic-pending').hidden && el('active').textContent.includes('WAN')"));
+    await visit(path + "#/tools", "overview");
+    await toggle("vpn-resume");
+    assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","logs","settings"]);
+    assert.ok(await ev("el('direct-open').hidden && el('path-test').hidden && el('path-flow').dataset.status==='direct'"));
+    assert.ok(await ev("['channels','other-profiles','metrics','reboot-overview'].every(id=>!el(id).offsetWidth)"));
+    for (const width of [1250,721,375,320]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('vpn-resume').offsetWidth>0"), "direct width " + width);
+    }
+    await click("#vpn-resume");
+    await wait(() => ev("!trafficRequest && el('vpn-resume').hidden && el('path-card').hidden"), "resuming");
+    assert.equal(trafficPosts, start + 4);
+    modeFixture = {phase:"failed"};
+    await ev("refresh()");
+    assert.ok(await ev("!el('traffic-banner').hidden && !el('dashboard').hasAttribute('data-paused')"));
+    modeFixture = null;
+    await viewport(1250);
+    await ev("refresh()");
+    await toggle("direct-open");
+    assert.ok(await ev("el('traffic-banner').hidden && el('path-flow').dataset.status==='vless' && el('channels').offsetWidth"));
+  }
   await call("Runtime.enable");
   for (const [path, lang] of [["/", "ru"], ["/en","en"]]) {
+    displayState.names={};
+    displayState.expected="a".repeat(64);
     await viewport(1250);
+    assignmentDemo = {extra1:{host:"standby.example.org",port:443,mtu:1400,ms:150,ok:true},
+      routing:{mode:"all", countries:"", list_path:"auto",list_urls:"https://example.net/list"},
+      channel_catalog:Object.fromEntries(["primary","1"].map((id,i)=>[id,{rail:"wgclt"+(i+1),
+        current:(i?"b":"c").repeat(64),shared:false,same_ip:false,channels:Object.fromEntries(
+          ["main","backup","extra1"].slice(0,i?2:3).map((role,n)=>[role,
+           {host:"edge-"+(n+1)+".example.net",port:443,id:String(1+n+3*i).repeat(32)}]))}]))};
+    await visit(path, "overview");
+    await checkAssignments(lang);
+    assignmentDemo=null;
     await visit(path, "overview");
     assert.equal(await ev("document.documentElement.lang"), lang);
     await wait(() => ev("document.querySelectorAll('#other-routes [data-role]').length===2"), "other routes");
     assert.equal(await ev("document.querySelector('#other-routes').innerText.includes('wgclt3')"),false);
     assert.deepEqual(await ev("[el('primary-guard').dataset.ok,document.querySelector('#other-routes .guard').dataset.ok]"), ["true","false"]);
     assert.equal(await ev("el('primary-guard').textContent"), lang === "ru" ? "Kill Switch · проверен" : "Kill Switch · verified");
+    const customLabel = lang === "ru" ? "Адреса из CLI" : "Custom CLI targets";
+    assert.deepEqual(await ev(`(() => {
+      showTuning({...latest,check_target:4,custom_target_count:2}, false);
+      targetGroup("profile-",{custom_target_count:1});
+      const read=prefix=>el(prefix+"check-target").options[4].text;
+      const selected=[el("check-target").value,read(""),read("profile-")];
+      showTuning(latest, false);
+      targetGroup("profile-",null);
+      return [...selected,read(""),read("profile-"),compatibleChecks.network_samples];
+    })()`), ["4", customLabel+" · 2", customLabel+" · 1",
+        "1.1.1.1 → 8.8.8.8 → 9.9.9.9", "1.1.1.1 → 8.8.8.8 → 9.9.9.9", 3]);
     await wait(() => ev("el('path-flow').dataset.status==='vless'"),"VLESS diagram");
+    await checkTraffic(path, lang);
     assert.equal(await ev("el('path-profile').options.length"), 2);
     assert.ok(await ev("el('path-latency').textContent.includes('268')"));
     assert.deepEqual(await ev(`(()=> {
@@ -403,10 +1078,18 @@ async function verify({call, ev, errors}) {
         if (!backup.disabled) return false;
       }
       display({...current, single:true});
+      tuningButtons();
+      if (!el("primary-priority-restart").disabled || el("primary-priority-pause").disabled) return false;
+      el("primary-priority-pause").click();
+      if (!el("restart-dialog").open) return false;
+      el("restart-password").value="fixture";
+      el("restart-cancel").click();
+      if (el("restart-dialog").open || el("restart-password").value) return false;
       if (![...document.querySelectorAll('#channels .activate')].every(b=>b.hidden)) return false;
       display({...current, extra1:{...current.backup}});
       if (document.querySelector('#channels [data-activate=extra1]').disabled) return false;
       display(current);
+      tuningButtons();
       overviewSeen=0;
       quickButtons();
       return backup.disabled;
@@ -441,6 +1124,19 @@ async function verify({call, ev, errors}) {
     await wait(() => ev("!el('quality-reload').disabled"),"hourly data refreshed");
     assert.deepEqual(await ev("[el('quality-profile').value,el('quality-role').value]"), ["1","extra1"]);
     assert.ok(await ev("el('quality-reading').textContent.includes('956')"));
+    for (const days of [7,30,1]) {
+      await chooseDay("days",String(days));
+      await wait(()=>ev("!el('quality-days').disabled && Number(el('quality-hour').max)==="+(days===1 ? 23 : days-1)), "selected channel period");
+      assert.equal(await ev("el('quality-hour').max===el('quality-hour').value"),true);
+      assert.ok(await ev("el('quality-reading').textContent.includes('956')"));
+      if (days===30) {
+        await ev("window.captureSave=saveFile;saveFile=(name,blob)=>window.historyCsv=[name,blob.text()]");
+        await click("#quality-csv");
+        await wait(()=>ev("!!window.historyCsv"),"download history CSV");
+        assert.deepEqual(await ev("Promise.all(window.historyCsv)"),["udr-vless-channels-30d.csv","start_utc,until_utc,profile,role"]);
+        await ev("saveFile=window.captureSave");
+      }
+    }
     await click("#client-activity");
     await loaded("clients");
     await wait(() => ev("el('active-clients-list').childElementCount===1"),"live clients");
@@ -451,16 +1147,57 @@ async function verify({call, ev, errors}) {
     await wait(() => ev("el('rt-device').childElementCount===1"),"linked device rule");
     assert.equal(await ev("el('rt-device-search').value"), "aa:bb:cc:dd:ee:11");
     assert.equal(await ev("el('rt-device').querySelector('input').checked"), false);
+    await viewport(320);
+    await click("#wan-panel summary");
+    await wait(()=>ev("el('wan-profile').options.length===2 && !el('guard-settings').hidden"),"profile protection");
+    assert.equal(await ev("el('guard-mode').value"), "strict");
+    const selectGuard = (id,value)=>ev("el('"+id+"').value='"+value+"';el('"+id+"').dispatchEvent(new Event('change'))");
+    await click("#guard-draft");
+    assert.ok(await ev("el('guard-mode').value==='ipv6' && el('guard-apply').disabled && !el('guard-ack').checked"));
+    await click("#wan-ack");
+    assert.ok(await ev("el('guard-apply').disabled && !el('wan-enable').disabled"));
+    await click("#guard-ack");
+    await ev("el('wan-password').value='fixture'");
+    await selectGuard("wan-profile","1");
+    assert.ok(await ev("!el('guard-ack').checked && !el('wan-password').value && !el('guard-conflict').hidden && "+
+      "el('guard-mode').options[2].disabled && el('guard-mode').options[3].disabled && !el('guard-mode').options[1].disabled"));
+    await selectGuard("wan-profile","primary");
+    await selectGuard("guard-mode","ipv6");
+    await click("#guard-ack");
+    await ev("el('wan-password').value='fixture';window.confirm=()=>false");
+    await click("#guard-apply");
+    assert.ok(await ev("!el('wan-password').value && !wanBusy && !el('wan-ack').checked"));
+    assert.deepEqual(writes,[]);
+    await ev("el('wan-password').value='fixture';window.confirm=()=>true");
+    await click("#guard-apply");
+    await wait(()=>ev("!wanBusy && wanRows.primary.guard.active"),"native IPv6");
+    assert.ok(await ev("el('guard-status').innerText.includes('IPv6') && !wanRows.primary.allowed && document.documentElement.scrollWidth<=320"));
+    assert.match(await ev("el('guard-status').innerText"),lang==="ru" ? /действует/ : /active/);
+    await selectGuard("guard-mode","strict");
+    assert.ok(await ev("!el('guard-apply').disabled && el('guard-warning').hidden"));
+    await ev("el('wan-password').value='fixture';window.confirm=()=>{throw Error('Strict mode does not require consent')}");
+    await click("#guard-apply");
+    await wait(()=>ev("!wanBusy && wanRows.primary.guard.mode==='strict'"),"restore blocking");
+    assert.deepEqual(writes.splice(0),["/api/forwarding-guard","/api/forwarding-guard"]);
+    await ev("delete window.confirm");
+    await click("#wan-panel summary");
+    await viewport(1250);
     await click("[data-page=overview]");
     await loaded("overview");
     await click("[data-page=router]");
     await loaded("router");
     await click("#drift-check");
-    await wait(() => ev("el('service-list').childElementCount===2"),"service inventory");
+    await wait(() => ev("el('service-list').childElementCount===4"),"service inventory");
+    assert.ok(await ev("el('service-list').textContent.includes('mqtt') && !el('service-action').querySelector('[value=\"pause.bot\"]')"));
     assert.ok(await ev("el('drift-status').textContent.includes('UniFi OS 6.1.7 · Network 11.1.61-1')"));
     assert.ok(await ev("firmwareSummary({phase:'retry',problem:'selftest',confirmed:{os:'6.1.7'}," +
                        "observed:{os:'6.1.9'}}).includes('6.1.7 → 6.1.9')"));
     assert.ok(await ev("el('service-apply').disabled && el('service-password').disabled"));
+    assert.ok(await ev("el('drift-status').textContent.includes('PBR')"));
+    for (const action of ["baseline","dedup","resume.bot","pause.mqtt","restart.mqtt"]) {
+      await ev("el('service-action').value='"+action+"';el('service-action').dispatchEvent(new Event('change'))");
+      assert.ok(await ev("el('service-note').textContent && !el('service-password').disabled && el('service-apply').disabled"));
+    }
     await ev("el('service-action').value='repair';el('service-action').dispatchEvent(new Event('change'))");
     await ev("el('service-password').value='synthetic';serviceButtons();window.confirm=()=>false");
     assert.ok(await ev("!el('service-apply').disabled && el('service-note').textContent.includes('PATH')"));
@@ -472,6 +1209,24 @@ async function verify({call, ev, errors}) {
     await viewport(320);
     assert.ok(await ev("document.documentElement.scrollWidth<=320"));
     await viewport(1250);
+    await ev("el('security-panel').open=true");
+    await wait(()=>ev("!el('security-results').hidden"),"incoming rules");
+    await ev("el('ingress-editor').open=true");
+    await wait(()=>ev("!el('ingress-fields').disabled"),"WAN editor");
+    assert.ok(await ev("el('ingress-off').hidden && el('ingress-geo').hidden && !el('ingress-geo_tunnels').checked"));
+    await click("#ingress-suggest");
+    await click("#ingress-preview");
+    await wait(()=>ev("!el('ingress-confirm').hidden && el('ingress-result').textContent.includes('445')"),"WAN review");
+    await ev("el('ingress-password').value='fixture';el('ingress-password').dispatchEvent(new Event('input'));window.confirm=()=>false");
+    await click("#ingress-apply");
+    assert.ok(await ev("!el('ingress-password').value && el('ingress-apply').disabled"));
+    await ev("delete window.confirm;el('ingress-rate').value='9';el('ingress-rate').dispatchEvent(new Event('input',{bubbles:true}))");
+    assert.ok(await ev("el('ingress-confirm').hidden && !ingressPlan"));
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth<=320"));
+    await viewport(1250);
+    await ev("el('security-panel').open=false");
+    await wait(()=>ev("!ingressView && !el('ingress-editor').open"),"clear WAN draft");
     await wait(() => ev("el('host-meters').childElementCount===5"),"host resources");
     assert.equal(await ev("document.querySelectorAll('#host-meters .fill').length"), 5);
     for (const key of ["disk_free_bytes", "temperature_c", "conntrack_pct", "cpu_pct", "memory_pct"]) {
@@ -513,6 +1268,15 @@ async function verify({call, ev, errors}) {
     await wait(() => ev("el('tool-result').textContent.includes('udr-vless probe backup --profile 1')"), "first issue");
     assert.ok(await ev("el('tool-result').textContent.includes('DoH ×') && !el('tool-result').querySelector('img')"));
     assert.ok(await ev("el('tool-result').textContent.includes('2123') && el('tool-result').textContent.includes('TLS')"));
+    const exception = (lang === "ru" ? "Исключение UniFi" : "UniFi exception") + " · IPv6";
+    const detail = await ev("el('tool-result').textContent");
+    assert.ok(detail.includes("Kill Switch IPv4 OK · IPv6 ×") && detail.includes(exception), detail);
+    const guard = await ev(`(() => {
+      showTool({ok:false, kind:"guard-check", result:{checks:{configuration:true}, profiles:{
+        primary:{checks:{guard_ipv4:true,guard_ipv6:false},channels:{},native_mode:"ipv6"}}}});
+      return el("tool-result").textContent;
+    })()`);
+    assert.ok(guard.includes("× Kill Switch IPv6") && guard.includes(exception), guard);
     assert.ok(await ev("probeSummary({samples:20,failed:0,loss_pct:0,fallback_stages:{tls_handshake:2}," +
       "fallbacks:2,last_fallback:true,last_total_ms:2312}).includes('TLS × 2')"));
     assert.ok(await ev("timingDetail({https_ms:null,failed_stages:['tcp_connect','http_status']," +
@@ -520,6 +1284,21 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("timingDetail({https_ms:123})"),"");
     readiness = null;
     assert.deepEqual(writes.splice(0), ["/api/tools/start","/api/tools/start"]);
+    await ev("el('tool-profile').value='primary';el('tool-kind').value='path-ping';toolButtons();el('tool-role').value='backup';toolButtons()");
+    assert.ok(await ev("!el('tool-target-row').hidden && el('tool-method').lastElementChild.disabled"));
+    await ev("el('tool-role').value='wan';toolButtons()");
+    assert.ok(await ev("!el('tool-method').lastElementChild.disabled"));
+    await ev("el('tool-kind').value='path-speed';toolButtons();el('tool-role').value='all';el('tool-mib').value='64';toolButtons()");
+    assert.equal(await ev("el('tool-mib').value"), "16");
+    await ev("el('tool-kind').value='path-ip';toolButtons();el('tool-wan').checked=true;window.confirm=()=>false");
+    await click("#tool-start");
+    assert.deepEqual(writes,[]);
+    await ev("window.confirm=()=>true");
+    await click("#tool-start");
+    await wait(()=>ev("el('tool-result').textContent.includes('8.9.x.x')"), "WAN plus VLESS comparison");
+    assert.ok(await ev("!el('tool-wan').checked && el('tool-result').textContent.includes('1.2.x.x')"));
+    readiness=null;
+    assert.deepEqual(writes.splice(0), ["/api/tools/start"]);
     await click("#domain-routes");
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);
@@ -576,8 +1355,157 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("el('rt-direct_domains').value"), "example.net");
     await click("[data-page=settings]");
     await loaded("settings");
+    updateFixture.job=null;
+    await ev("el('update-panel').open=true");
+    await wait(()=>ev("!updateBusy && updateState?.current"),"app update state");
+    await wait(()=>ev("el('version-items').querySelectorAll('dd').length===11"), "system component versions");
+    assert.ok(await ev("el('version-items').textContent.includes('3.13.4')"));
+    await ev("window.captureSave=saveFile;saveFile=(name,blob)=>window.updateTxt=[name,blob.text()]");
+    await click("#update-log");
+    await wait(()=>ev("!!window.updateTxt"),"download update log");
+    assert.deepEqual(await ev("Promise.all(window.updateTxt)"),["udr-vless-update.txt","UDR-VLESS UTC\n"]);
+    await ev("saveFile=window.captureSave");
+    await ev("el('update-select').value='branch';el('update-select').onchange()");
+    assert.ok(await ev("!el('update-branch-box').hidden && el('update-check').disabled"));
+    await ev("el('update-branch').value='feat/test';el('update-branch').oninput()");
+    await click("#update-check");
+    await wait(()=>ev("!updateBusy && !el('update-verify').disabled && el('update-kit').textContent.includes('c'.repeat(40))"), "branch CI commit");
+    assert.ok(await ev("!el('update-notes').hidden && el('update-kit').textContent.includes('refs/heads/feat/test')" +
+      " && el('update-notes-text').textContent==='<i>Notes</i>' && !el('update-notes-text').childElementCount"));
+    await click("#update-verify");
+    await wait(()=>ev("!updateBusy && !el('update-apply').disabled"),"branch verification");
+    await ev("el('update-password').value='fixture';el('update-branch').value='feat/new';el('update-branch').oninput()");
+    assert.ok(await ev("el('update-verify').disabled && el('update-apply').disabled && !el('update-password').value"));
+    assert.ok(await ev("el('update-notes').hidden && !el('update-notes-text').textContent"));
+    await ev("el('update-panel').open=false");
+    await ev("el('transfer-panel').open=true;el('transfer-target').value='settings';el('transfer-target').onchange()");
+    await wait(()=>ev("!occupied() && !el('transfer-format-label').hidden"),"settings file type");
+    assert.ok(await ev("el('transfer-format').value==='sealed' && el('transfer-pass').required"));
+    await ev("el('transfer-format').value='json';el('transfer-format').onchange();el('transfer-admin').value='fixture';" +
+      "saveFile=(name,blob)=>window.jsonSave=[name,blob.type,blob.text()]");
+    assert.ok(await ev("!el('transfer-json').hidden && el('transfer-pass').disabled && el('transfer-repeat').disabled"));
+    await click("#transfer-submit");
+    await wait(()=>ev("!busy && !!window.jsonSave"),"JSON export");
+    const [jsonName,jsonType,jsonData]=await ev("Promise.all(window.jsonSave)");
+    assert.match(jsonName,/^udr-vless-settings-.*\.json$/);
+    assert.equal(jsonType,"application/json");
+    assert.equal(JSON.parse(jsonData).quality.recover,321);
+    await ev("saveFile=window.captureSave;el('transfer-action').value='preview';el('transfer-action').onchange()");
+    assert.ok(await ev("el('transfer-source').accept==='.json' && el('transfer-admin').disabled && !el('transfer-admin').value"));
+    await ev("(()=>{const dt=new DataTransfer();dt.items.add(new File([JSON.stringify({format:'udr-amnezia-settings'," +
+      "settings:{RECOVER_SEC:'330',LIST_URLS:'https://example.org/private'},labels:{awgmain:'Demo'}})],'old.json'));" +
+      "el('transfer-source').files=dt.files;})()");
+    await click("#transfer-submit");
+    await wait(()=>ev("!busy && el('transfer-result').textContent.includes('awgmain → main')"),"JSON label mapping");
+    assert.ok(await ev("el('transfer-result').textContent.includes('LIST_URLS') && !el('transfer-result').textContent.includes('private')"));
+    assert.ok(await ev("!el('transfer-sources').checked && el('transfer-result').textContent.includes('IPv4 + IPv6')"));
+    await click("#transfer-sources");
+    await click("#transfer-submit");
+    await wait(()=>ev("!busy && el('transfer-result').textContent.includes('awgmain → main')"),"explicit source import");
+    assert.ok(await ev("!el('transfer-sources').checked && !el('transfer-result').textContent.includes('LIST_URLS') && !el('transfer-result').textContent.includes('private')"));
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/json");
+    await viewport(1280);
+    await ev("el('transfer-target').value='primary';el('transfer-target').onchange()");
+    assert.ok(await ev("el('transfer-format').value==='sealed' && el('transfer-format').disabled && el('transfer-pass').required" +
+      " && !el('transfer-source').files.length && el('transfer-source').accept==='.udrvless'"));
+    await ev("el('transfer-panel').open=false");
+    await ev("el('notify-panel').open=true");
+    await wait(()=>ev("!notificationBusy && el('notify-scope').options.length===3"),"notification targets");
+    assert.ok(await ev("el('notify-at').value==='09:45' && el('notify-clock').value==='router' && el('notify-daily').checked"));
+    await ev("el('notify-kind').value='webhook';el('notify-kind').onchange();el('notify-wan').checked=true;" +
+      "el('notify-lan').value='192.168.10.8';el('notify-lan').oninput()");
+    assert.ok(await ev("!el('notify-lan-label').hidden && el('notify-wan').disabled && !el('notify-wan').checked"));
+    assert.ok(await ev("!el('notify-spki-label').hidden && !el('notify-http-label').hidden && !el('notify-http').checked"));
+    await ev("el('notify-spki').value='fixture';el('notify-value').value='secret';el('notify-http').click()");
+    assert.ok(await ev("el('notify-spki-label').hidden && !el('notify-spki').value && !el('notify-value').value && el('notify-value').disabled"));
+    await ev("el('notify-lan').value='192.168.10.9';el('notify-lan').oninput()");
+    assert.ok(await ev("!el('notify-http').checked && !el('notify-value').disabled"));
+    await ev("el('notify-kind').value='telegram';el('notify-kind').onchange()");
+    assert.ok(await ev("el('notify-lan-label').hidden && !el('notify-wan').disabled && !el('notify-lan').value"));
+    assert.ok(await ev("el('notify-http-label').hidden && el('notify-spki-label').hidden"));
+    await ev("el('notify-scope').value='2';el('notify-scope').dispatchEvent(new Event('change'));el('bot-panel').open=true");
+    assert.ok(await ev("notificationPause() && el('bot-group-read').checked && !el('bot-extended').checked"));
+    await ev("el('bot-admins').value='555555';el('notify-recipients').value='555555';el('notify-confirm').value='fixture';window.confirm=()=>false");
+    await click("#notify-bot");
+    assert.ok(await ev("!el('bot-admins').value && !el('notify-recipients').value && !el('notify-confirm').value"));
+    await ev("delete window.confirm;el('notify-panel').open=false");
+    await ev("el('mqtt-panel').open=true");
+    await wait(()=>ev("!mqttBusy && el('mqtt-prefix').value==='home/lab'"),"MQTT Discovery");
+    assert.ok(await ev("el('mqtt-interval').value==='45' && !el('mqtt-reboot').disabled && !el('mqtt-reboot').checked"));
+    await click("#mqtt-reboot");
+    assert.ok(await ev("!el('mqtt-reboot-label').hidden"));
+    await ev("el('mqtt-confirm').value='fixture';el('mqtt-password').value='synthetic-only';window.confirm=()=>true");
+    await click("#mqtt-test");
+    await wait(()=>ev("!mqttBusy && !el('mqtt-password').value && !el('mqtt-confirm').value"),"MQTT test");
+    await click("#mqtt-tls");
+    assert.ok(await ev("!el('mqtt-reboot').checked && el('mqtt-reboot').disabled && !el('mqtt-control').checked"));
+    await ev("delete window.confirm;el('mqtt-panel').open=false");
+    await click("#exporter-panel summary");
+    await wait(()=>ev("!busy && !el('exporter-draft').hidden"),"Prometheus draft");
+    assert.ok(await ev("el('exporter-mode').value==='file' && el('exporter-http').hidden"));
+    await click("#exporter-copy");
+    assert.ok(await ev("el('exporter-port').value==='9121' && el('exporter-compat').checked && !el('exporter-bind').value && !el('exporter-allow').value"));
+    await ev("el('exporter-bind').value='192.168.10.1';el('exporter-allow').value='192.168.10.4/32';el('exporter-password').value='fixture';exporterButtons()");
+    assert.ok(await ev("el('exporter-save').disabled"));
+    await click("#exporter-confirm");
+    assert.ok(await ev("!el('exporter-save').disabled"));
+    await ev("el('exporter-allow').dispatchEvent(new Event('input',{bubbles:true}))");
+    assert.ok(await ev("!el('exporter-confirm').checked && el('exporter-save').disabled"));
+    await click("#exporter-confirm");
+    const written = writes.length;
+    await click("#exporter-save");
+    await wait(()=>ev("!busy && el('exporter-state').textContent.includes('9121/metrics')"),"Prometheus settings");
+    assert.deepEqual(writes.splice(written), ["/api/exporter"]);
+    assert.ok(await ev("!el('exporter-password').value && !el('exporter-confirm').checked"));
+    for (const width of [320,375,721,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/metrics/" + width);
+    }
+    await click("#exporter-panel summary");
     await ev("el('access-panel').open=true");
     await wait(() => ev("!accessBusy && el('account-status').textContent.includes('example')"),"account");
+    assert.ok(await ev("el('access-role').lastElementChild.disabled && !el('panel-network').hidden"));
+    assert.ok(await ev("el('session-total').value==='900' && el('session-posts').value==='100' && el('session-long-box').hidden"));
+    await ev("el('session-lifetime').value='43200';el('session-lifetime').oninput()");
+    await click("#session-save");
+    assert.ok(await ev("!el('session-long-box').hidden && !el('session-long').checked"));
+    assert.match(await ev("el('access-result').textContent"), lang==="ru" ? /подтверждение/ : /Confirm sessions/);
+    await click("#session-long");
+    await ev("el('session-lifetime').value='30';el('session-lifetime').oninput()");
+    assert.ok(await ev("el('session-long-box').hidden && !el('session-long').checked"));
+    await ev("el('api-token-name').value='synthetic';el('access-password').value='fixture'");
+    await click("#api-token-compat");
+    assert.ok(await ev("!el('api-token-extended-wrap').hidden && !el('api-token-extended').checked"));
+    await click("#api-token-extended");
+    await click("#api-token-compat");
+    assert.ok(await ev("el('api-token-extended-wrap').hidden && !el('api-token-extended').checked"));
+    await click("#api-token-compat");
+    await click("#api-token-extended");
+    await click("#api-token-forever");
+    await click("#api-token-issue");
+    assert.ok(await ev("el('api-token-days').disabled && el('access-result').textContent.includes('PERMANENT')"));
+    await ev("el('api-token-ack').value='PERMANENT'");
+    await click("#api-token-issue");
+    await wait(()=>ev("!accessBusy && el('api-token-secret').textContent==='example-only'"), "REST token issued");
+    assert.ok(await ev("!el('access-password').value && !el('api-token-ack').value && !el('api-token-days').disabled && !el('api-token-compat').checked"));
+    assert.ok(await ev("el('api-token-extended-wrap').hidden && !el('api-token-extended').checked"));
+    await click("#api-token-hide");
+    assert.ok(await ev("!el('api-token-secret').textContent"));
+    await click("#user-list button:last-of-type");
+    assert.ok(await ev("el('access-name').value==='guest' && el('access-role').value==='operator'"));
+    await ev("el('panel-network').open=true;window.confirm=()=>false");
+    assert.ok(await ev("el('panel-source').textContent.includes('192.168.1.3') && el('panel-hosts').value==='r.home'"));
+    await click("#panel-network-save");
+    await ev("el('panel-network').open=false;el('password-panel').open=true");
+    const edit = (id, value) => ev("el('" + id + "').value=" + JSON.stringify(value) +
+      ";el('" + id + "').dispatchEvent(new Event('input',{bubbles:true}))");
+    await edit("own-password","synthetic-example");
+    await edit("own-repeat","synthetic-example");
+    await click("#own-save");
+    await ev("el('password-panel').open=false;delete window.confirm");
+    await wait(()=>ev("!el('own-password').value && !el('own-repeat').value"), "erased password fields");
+    assert.deepEqual(writes,[]);
     assert.ok(await ev("el('cert-status').textContent.includes('UniFi') && el('cert-mode').value === 'unifi-direct' && el('cert-host').value === 'router.example'"));
     await ev("el('panel-port').value='19443';el('access-password').value='fixture'");
     await click("#port-check");
@@ -628,8 +1556,6 @@ async function verify({call, ev, errors}) {
     const drop = (id, value) => ev("(() => {const dt=new DataTransfer();" +
       "dt.items.add(new File([" + JSON.stringify(value) + "],'draft.txt',{type:'text/plain'}));" +
       "return !el('" + id + "').dispatchEvent(new DragEvent('drop',{dataTransfer:dt,cancelable:true,bubbles:true}));})()");
-    const edit = (id, value) => ev("el('" + id + "').value=" + JSON.stringify(value) +
-      ";el('" + id + "').dispatchEvent(new Event('input',{bubbles:true}))");
     const approved = () => wait(() => ev("!el('link-use').disabled"),"draft checked");
     const erasedDraft = () => ev("!el('link-dialog').open && !el('draft-raw').value && !el('draft-uuid').value && " +
       "!el('draft-path').value && !el('link-review').childElementCount && el('link-use').disabled");
@@ -709,6 +1635,15 @@ async function verify({call, ev, errors}) {
     await ev("navigate('routing')");
     await loaded("routing");
     assert.ok(await erasedDraft());
+    const comparisonsBefore = siteComparisons;
+    await ev("el('domain-policy').open=true;el('rt-check-domain').value='probe.example';window.confirm=()=>false");
+    await click("#rt-compare");
+    assert.equal(siteComparisons, comparisonsBefore);
+    await ev("window.confirm=()=>true");
+    await click("#rt-compare");
+    await wait(()=>ev("el('rt-check-result').textContent.includes('HTTP 302')"), "explicit HTTPS comparison");
+    assert.equal(siteComparisons, comparisonsBefore + 1);
+    await ev("delete window.confirm");
     await click("[data-page=dns]");
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
@@ -732,6 +1667,34 @@ async function verify({call, ev, errors}) {
     await ev("showDNS(latest)");
     await click("[data-page=tunnels]");
     await loaded("tunnels");
+    await click("#history-panel summary");
+    await wait(()=>ev("!busy && el('history-scope').options.length===3"),"individual versions");
+    await ev("el('history-list').selectedIndex=1;historyButtons()");
+    assert.ok(await ev("el('history-role').options.length===3 && !el('history-export').disabled"));
+    await ev("el('history-password').value='fixture';el('history-scope').value='backup';el('history-scope').onchange()");
+    assert.ok(await ev("!el('history-password').value && el('history-form').hidden && el('history-restore').disabled"));
+    await ev("el('history-list').selectedIndex=1;historyButtons();window.confirm=()=>false");
+    assert.ok(await ev("el('history-list').selectedOptions[0].text.includes('MTU 1321') && !el('history-restore').disabled"));
+    await click("#history-restore");
+    assert.deepEqual(writes, []);
+    await ev("window.confirm=()=>true");
+    await click("#history-restore");
+    await wait(()=>ev("!busy && el('history-list').selectedIndex===0 && el('history-scope').value==='backup'"),"restore one backup");
+    assert.deepEqual(writes.splice(0), ["/api/history/restore"]);
+    await click("#history-panel summary");
+    await click("#tuning .probe-settings summary");
+    await click("#checks-compat");
+    assert.ok(await ev("tuningValue('network_interval')===30 && tuningValue('network_samples')===3 && tuningValue('check_target')===4 && tuningValue('recover')===600 && tuningValue('doh_check')===1 && !el('tuning-apply').disabled"));
+    await edit("network-interval","5");
+    assert.ok(await ev("el('tuning-apply').disabled"));
+    await click("#checks-classic");
+    assert.ok(await ev("el('tuning-apply').disabled && !tuningDirty.size"));
+    assert.ok(await ev("probeSummary({network:{valid:true,samples:5,failed:2,loss_pct:40,median_ms:132},doh:{ok:false,ms:98,age_seconds:3}}).includes('40%')"));
+    for (const width of [320,750,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/quality/" + width);
+    }
+    await click("#tuning .probe-settings summary");
     await ev("window.confirm=msg=>{window.roleQuestion=msg;return false}");
     await click("#tuning-swap");
     await wait(() => ev("!busy && window.roleQuestion?.includes('edge-1.example.net:443')"), "role swap cancelled");
@@ -834,6 +1797,17 @@ async function verify({call, ev, errors}) {
     compareHistory.length = 0;
     await click("[data-page=tunnels]");
     await loaded("tunnels");
+    await click("#display-panel summary");
+    await wait(()=>ev("!!el('display-role-main')"),"channel labels");
+    await edit("display-alias","office");
+    await edit("display-label","Офис");
+    await edit("display-role-main","Центр");
+    await edit("display-role-backup","Запас");
+    await click("#display-save");
+    await wait(()=>ev("el('rail').textContent.includes('Офис') && el('channels').textContent.includes('Центр')"), "separate display labels");
+    assert.deepEqual(writes.splice(0),["/api/display"]);
+    assert.ok(await ev("el('display-slot').selectedOptions[0].textContent.includes('office')"));
+    await click("#display-panel summary");
     await click("#chain-panel summary");
     await wait(() => ev("!el('chain-link-draft').disabled && el('chain-role').value==='new'"),"standby ready");
     assert.ok(await drop("chain-link",sample));
@@ -866,10 +1840,87 @@ async function verify({call, ev, errors}) {
     await wait(() => ev("!busy && el('profile-result').textContent.includes('Kill Switch')"), "additional role swap");
     assert.deepEqual(writes.splice(0), ["/api/profiles/swap"]);
     await ev("delete window.confirm");
+    await ev("el('profile-id').value='3';el('profile-id').dispatchEvent(new Event('change'))");
+    await click("#profile-share");
+    assert.ok(await ev("el('profile-main').disabled && el('profile-main-draft').closest('[hidden]') !== null"));
+    await click("#profile-shared-order>div:first-child button:nth-of-type(2)");
+    assert.deepEqual(await ev("sharedOrder"), ["backup","main"]);
+    await click("#profile-only");
+    await ev("window.confirm=()=>false");
+    await click("#profile-save");
+    assert.deepEqual(writes, []);
+    await ev("window.confirm=()=>true");
+    await click("#profile-save");
+    await wait(() => ev("!busy && selectedProfile()?.shared?.[0]==='backup'"), "shared route");
+    await ev("delete window.confirm");
+    await wait(() => ev("latest.route_only?.includes('backup') && !el('reserved-channels').hidden"), "route-only note");
+    assert.ok(await ev("el('profile-only').checked && el('tuning-swap').disabled && el('primary-priority-role').options.length===1"));
+    assert.deepEqual(writes.splice(0), ["/api/profiles/share"]);
+    assert.ok(await ev("el('profile-save').disabled && el('profile-priority-restart').disabled && el('profile-swap').disabled"));
+    assert.ok(await ev("el('profile-priority-pause').disabled"));
+    assert.ok(await ev("!Array.from(el('transfer-target').options).some(o=>o.value==='3')"));
+    await ev("el('tool-kind').value='path-ping';el('tool-profile').value='3';toolButtons();el('tool-role').value='main';toolButtons()");
+    assert.ok(await ev("el('tool-profile').value==='3' && el('tool-hint').textContent.includes(channelName('3','main')+' → '+channelName('primary','backup')) && !el('tool-start').disabled"));
+    for (const kind of ["switch-check","mtu"]) {
+      await ev("el('tool-kind').value='"+kind+"';toolButtons()");
+      assert.ok(await ev("el('tool-start').disabled && el('switch-preview').hidden"));
+    }
+    await ev("el('tool-profile').value='primary';el('tool-kind').value='diagnose';toolButtons()");
+    await ev("el('profile-id').value='1';el('profile-id').dispatchEvent(new Event('change'))");
+    delete profiles["3"];
+    delete primary.route_only;
     await click("[data-page=tunnels]");
     await loaded("tunnels");
     await click("#fleet-panel summary");
     await wait(() => ev("!fleetBusy && el('fleet-id').value==='vps-synthetic'"), "fleet ready");
+    await ev("el('fleet-action').value='register';el('fleet-action').dispatchEvent(new Event('change'))");
+    assert.deepEqual(await ev("serverBuild()"), {});
+    await ev("el('fleet-built').open=true;el('fleet-built-version').value='28.1.1'");
+    assert.equal(await ev("serverBuild()"), null);
+    await ev("el('fleet-built-arch').value='arm64';el('fleet-built-sha').value='F'.repeat(64)");
+    assert.deepEqual(await ev("serverBuild()"), {arch:"arm64",version:"28.1.1",sha256:"f".repeat(64)});
+    await ev("el('fleet-action').value='versions';el('fleet-action').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("!el('fleet-verify-box').hidden && !el('fleet-verify').checked"));
+    await click("#fleet-verify");
+    await ev("el('fleet-password').value='synthetic';fleetSelect()");
+    assert.ok(await ev("!el('fleet-built').open && !Object.keys(serverBuild()).length"));
+    await click("#fleet-execute");
+    await wait(()=>ev("!fleetBusy && serverReleasePlan && el('fleet-result').textContent.includes('SHA-256')"), "VPS stable release");
+    assert.ok(await ev("el('fleet-result').textContent.includes('ELF · amd64') && el('fleet-result').textContent.includes('e'.repeat(64))"));
+    assert.ok(await ev("el('fleet-execute').disabled && !el('fleet-password').value && !el('fleet-maintenance').hidden"));
+    await ev("el('fleet-password').value='synthetic';el('fleet-confirm').checked=true;fleetSelect();window.confirm=()=>false");
+    await click("#fleet-execute");
+    await ev("delete window.confirm");
+    assert.ok(await ev("!serverReleasePlan && !el('fleet-password').value && !el('fleet-confirm').checked"));
+    assert.deepEqual(writes.splice(0), ["/api/vps/manage"]);
+    await ev("el('fleet-action').value='route';el('fleet-action').dispatchEvent(new Event('change'))");
+    await ev("el('fleet-path').value='primary/backup';el('fleet-path').dispatchEvent(new Event('change'));el('fleet-password').value='synthetic';fleetSelect();window.confirm=()=>false");
+    assert.ok(await ev("!el('fleet-execute').disabled && el('fleet-login-box').hidden"));
+    await click("#fleet-execute");
+    await ev("delete window.confirm");
+    assert.ok(await ev("el('fleet-execute').disabled && !el('fleet-password').value"));
+    await ev("el('fleet-action').value='key-preview';el('fleet-action').dispatchEvent(new Event('change'));el('fleet-password').value='synthetic';fleetSelect()");
+    assert.ok(await ev("el('fleet-login-box').hidden"));
+    await click("#fleet-execute");
+    await wait(()=>ev("!fleetBusy && keyPlan && !el('fleet-login-box').hidden && el('fleet-result').textContent.includes('ssh-ed25519')"), "SSH install preview");
+    assert.ok(await ev("el('fleet-execute').disabled && !el('fleet-password').value"));
+    await ev("el('fleet-password').value='synthetic';el('fleet-login').value='once';el('fleet-confirm').checked=true;fleetSelect();window.confirm=()=>false");
+    await click("#fleet-execute");
+    await ev("delete window.confirm");
+    assert.ok(await ev("!keyPlan && !el('fleet-password').value && !el('fleet-login').value && !el('fleet-confirm').checked"));
+    assert.deepEqual(writes.splice(0), ["/api/vps/manage"]);
+    await ev("el('fleet-action').value='key-only-check';el('fleet-action').dispatchEvent(new Event('change'));el('fleet-password').value='synthetic';fleetSelect()");
+    assert.ok(await ev("el('fleet-login-box').hidden && el('fleet-console-box').hidden"));
+    await click("#fleet-execute");
+    await wait(()=>ev("!fleetBusy && keyOnlyPlan && !el('fleet-console-box').hidden && el('fleet-result').textContent.includes('PasswordAuthentication')"), "SSH policy preview");
+    await ev("el('fleet-password').value='synthetic';el('fleet-confirm').checked=true;fleetSelect()");
+    assert.ok(await ev("el('fleet-execute').disabled"));
+    await ev("el('fleet-console').checked=true;fleetSelect();window.confirm=()=>false");
+    assert.ok(await ev("!el('fleet-execute').disabled && el('fleet-login-box').hidden"));
+    await click("#fleet-execute");
+    await ev("delete window.confirm");
+    assert.ok(await ev("!keyOnlyPlan && !el('fleet-console').checked && !el('fleet-password').value && !el('fleet-confirm').checked"));
+    assert.deepEqual(writes.splice(0), ["/api/vps/manage"]);
     await ev("el('fleet-action').value='protect-check';el('fleet-action').dispatchEvent(new Event('change'))");
     assert.ok(await ev("el('fleet-login-box').hidden && el('fleet-protect').hidden"));
     await ev("el('fleet-password').value='synthetic';fleetSelect()");
@@ -908,6 +1959,12 @@ async function verify({call, ev, errors}) {
     await click("#events-download");
     assert.equal(await ev("files[0].name"), "udr-vless-events.json");
     assert.deepEqual(JSON.parse(await ev("files[0].text")), [logView.events[0]]);
+    await setFilter("kind","update");
+    assert.equal(await ev("el('events-text').disabled"),true);
+    await setFilter("kind","event");
+    await click("#events-text");
+    assert.equal(await ev("files[1].name"), "udr-vless-events.txt");
+    assert.match(await ev("files.pop().text"), /Z\terror\tmonitor\t1\tswitch.extra6.loss\n$/);
     await setFilter("source", "web");
     assert.equal(await ev("el('events-download').disabled"), true);
     await click("#events-reset");
@@ -933,13 +1990,95 @@ async function verify({call, ev, errors}) {
     await click("#support-panel summary");
     pendingSupport();
     delaySupport = false;
+    await click("[data-page=settings]");
+    await loaded("settings");
+    await click("#copies-panel summary");
+    await wait(()=>ev("!!copiesView"), "backup status");
+    await click("#archives-panel summary");
+    await wait(()=>ev("!!archiveSelected()"), "encrypted archive list");
+    await click("#archives-submit");
+    await wait(()=>ev("!busy && el('archives-result').dataset.ok==='true'"), "selected SHA-256");
+    assert.ok(await ev("el('archives-command').textContent.includes('backup inspect /data/udr-vless/backups/manual/')"));
+    await ev("el('archives-action').value='download';el('archives-action').onchange();window.confirm=()=>true");
+    await edit("archives-password","panel-test");
+    await click("#archives-submit");
+    await wait(()=>ev("files.length===3 && !busy"), "verified CMS download");
+    assert.equal(await ev("files[2].name"),cmsRow.name);
+    assert.equal(await ev("files[2].text"),cmsData.toString());
+    assert.ok(await ev("!el('archives-password').value"));
+    const callsBefore = passwordBackups;
+    await ev("el('archives-action').value='once-password';el('archives-action').onchange()");
+    assert.ok(await ev("!el('archives-secret').hidden && el('archive-repeat').required && el('archives-recipient').disabled"));
+    await edit("archives-password","panel-test");
+    await edit("archive-key","archive-test-pass");
+    await edit("archive-repeat","other-test-pass");
+    await click("#archives-submit");
+    assert.ok(await ev("!busy && el('archives-result').dataset.ok==='false' && !el('archive-key').value && !el('archive-repeat').value"));
+    assert.equal(passwordBackups,callsBefore);
+    await edit("archives-password","panel-test");
+    await edit("archive-key","archive-test-pass");
+    await edit("archive-repeat","archive-test-pass");
+    await click("#archives-submit");
+    await wait(()=>ev("!busy && archiveSelected() && el('copies-result').textContent.endsWith('.udrbak')"),"create password backup");
+    assert.equal(passwordBackups,callsBefore+1);
+    await ev("el('archives-file').selectedIndex=1;el('archives-file').onchange();el('archives-action').value='inspect-password';el('archives-action').onchange()");
+    assert.ok(await ev("el('archive-repeat').disabled && el('archives-command').textContent.endsWith('--password')"));
+    await edit("archives-password","panel-test");
+    await edit("archive-key","archive-test-pass");
+    await click("#archives-submit");
+    await wait(()=>ev("!busy && archiveSelected()?.inspected?.files===5"),"verify password backup");
+    assert.equal(passwordBackups,callsBefore+2);
+    assert.ok(await ev("!el('archives-password').value && !el('archive-key').value && !document.body.innerText.includes('archive-test-pass')"));
+    await ev("el('archives-action').value='sftp-set';el('archives-action').onchange();delete window.confirm");
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth <= 320"),lang+"/archives");
+    await viewport(1280);
+    await click("#archives-panel summary");
+    await wait(()=>ev("!archiveView"), "clear archive for Telegram grant");
+    await ev("el('copies-action').value='set-password';el('copies-action').onchange();window.confirm=()=>true");
+    assert.ok(await ev("!el('copies-key-box').hidden && el('copies-recipient').disabled && !el('copies-key').disabled"));
+    await edit("copies-key","schedule-test-only");
+    await edit("copies-repeat","schedule-test-other");
+    await edit("copies-password","panel-test");
+    await click("#copies-submit");
+    await wait(()=>ev("!busy && el('copies-result').dataset.ok==='false'"),"schedule rejects mismatched passphrases");
+    assert.ok(await ev("!el('copies-password').value && !el('copies-key').value && !el('copies-repeat').value && !copiesView.enabled"));
+    for (const id of ["copies-key","copies-repeat"]) await edit(id,"schedule-test-only");
+    await edit("copies-password","panel-test");
+    await click("#copies-submit");
+    await wait(()=>ev("!busy && copiesView?.format==='udrbak' && el('copies-info').textContent.includes('.udrbak')"),"scheduled password backup");
+    assert.ok(await ev("!el('copies-password').value && !el('copies-key').value && !el('copies-repeat').value && !document.body.innerText.includes('schedule-test-only')"));
+    await ev("el('copies-action').value='retime';el('copies-action').onchange()");
+    assert.ok(await ev("el('copies-key').disabled && el('copies-recipient').disabled && !el('copies-hours').disabled"));
+    await edit("copies-hours","48");
+    await edit("copies-password","panel-test");
+    await click("#copies-submit");
+    await wait(()=>ev("!busy && copiesView?.hours===48"),"retime without changing key");
+    await ev("showCopies({...copiesView,enabled:true,recipient_sha256:'a'.repeat(64),telegram:{enabled:false,ready:true}});el('copies-action').value='telegram-on';el('copies-action').onchange()");
+    await edit("copies-chat","123456");
+    await edit("copies-admins","354645,747855");
+    await edit("copies-password","panel-test");
+    await ev("window.confirm=text=>{window.lastConfirm=text;return false}");
+    await click("#copies-submit");
+    await wait(()=>ev("!busy && window.lastConfirm?.includes('354645,747855')"), "explicit Telegram recipients");
+    assert.ok(await ev("window.lastConfirm.includes('123456') && window.lastConfirm.includes('a'.repeat(64)) && !el('copies-admins').value && !el('copies-password').value"));
+    await ev("delete window.confirm;delete window.lastConfirm");
+    await click("#copies-panel summary");
+    await wait(()=>ev("!archiveView && !el('archives-command').textContent"), "cleared archive metadata");
     await click("[data-page=logs]");
     await loaded("logs");
     await wait(() => ev("!el('support-json').textContent && !supportData && el('support-download').disabled"),
                "diagnostic results cleared on close");
+    await ev("el('theme').value='dark';el('theme').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("getComputedStyle(document.documentElement).colorScheme==='dark' && localStorage.getItem('udr-vless-theme')==='dark'"));
     await click("#language");
     await wait(() => ev("document.documentElement.lang!=='" + lang + "'"), "change language");
     await loaded("logs");
+    assert.ok(await ev("el('theme').value==='dark' && getComputedStyle(document.body).backgroundColor==='rgb(16, 21, 29)'"));
+    await ev("el('theme').value='light';el('theme').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("getComputedStyle(document.documentElement).colorScheme==='light'"));
+    await ev("el('theme').value='system';el('theme').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("!localStorage.getItem('udr-vless-theme') && document.documentElement.dataset.theme===(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')"));
   }
   for (const user of ["viewer", "operator"]) {
     role = user;
@@ -947,6 +2086,12 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("location.hash"),"#/overview");
     assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","settings"]);
     assert.equal(await ev("el('operator-controls').hidden"),role !== "operator");
+    assert.ok(await ev("el('direct-open').hidden && el('vpn-resume').hidden"));
+    modeFixture = {phase:"direct", count:3};
+    await ev("refresh()");
+    assert.ok(await ev("!el('traffic-banner').hidden && el('vpn-resume').hidden && el('direct-open').hidden"));
+    modeFixture = null;
+    await ev("refresh()");
     await wait(() => ev("el('other-profiles').hidden===" + (role === "viewer")), "limited profiles");
     assert.ok(await ev("el('main-draft').click();!el('link-dialog').open"));
     await wait(() => ev("el('path-profile').options.length===2 && el('path-test').hidden"),"limited path");
@@ -969,11 +2114,14 @@ async function verify({call, ev, errors}) {
   setup = true;
   role = "admin";
   await visit("/en","tunnels");
+  assert.ok(await ev("el('direct-open').hidden && el('traffic-banner').hidden"));
   assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","settings"]);
   assert.equal(await ev("el('config').getClientRects().length"),1);
   assert.ok(await ev("['chain-panel','history-panel','tuning','path-card'].every(id=>el(id).hidden)"));
   assert.ok(await ev("el('single-mode').offsetWidth <= 24"));
+  await click("#same-ip");
   await click("#single-mode");
+  assert.ok(await ev("el('same-ip-label').hidden && !el('same-ip').checked"));
   assert.ok(await ev("el('backup-editor').hidden && el('backup-editor').disabled"));
   assert.ok(await ev("el('hint').textContent.includes('one VLESS')"));
   assert.equal(await ev("el('main-editor').offsetWidth"), await ev("el('sources').clientWidth"));
@@ -993,7 +2141,7 @@ async function verify({call, ev, errors}) {
   assert.equal(await ev("el('dashboard').hidden"),true);
   assert.ok(await ev("!el('path-profile').childElementCount && !el('path-rail').textContent"));
   assert.deepEqual(errors, []);
-  console.log("Chrome passed: 9 sections, RU/EN, subscriptions, verified role swaps, VLESS file drops, fields, redacted comparisons, stale drafts, profiles, history, roles, first run, sign out");
+  console.log("Chrome passed: 9 sections, RU/EN, direct WAN & VPN, site exits, subscriptions, verified role swaps, VLESS file drops, fields, redacted comparisons, stale drafts, profiles, history, roles, first run, sign out");
 }
 try {
   server.listen(0, "127.0.0.1");

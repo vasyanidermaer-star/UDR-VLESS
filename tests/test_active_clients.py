@@ -88,6 +88,25 @@ class ActiveClients(unittest.TestCase):
         self.assertEqual((result["devices"], result["connections"]), (1, 2))
         self.assertIn((slot, role), [(r["profile"],r["role"]) for r in result["clients"]])
 
+    def test_shared_tun_needs_distinct_confirmed_marks(self):
+        from vless import delivery
+        config.save(self.path,dict(main="a",backup="b",mark="0x100/0xf00"))
+        config.save(self.root/"state.json",dict(self.state,generation=self.path.stat().st_mtime_ns))
+        shared=dict(enabled=True,shared=["backup","main"],mark="0x200/0xf00")
+        config.save(self.root/profiles.REGISTRY,{"1":shared})
+        worker=self.root/"profile-1"
+        worker.mkdir()
+        config.save(worker/"state.json",dict(self.state,generation=(self.root/profiles.REGISTRY).stat().st_mtime_ns))
+        text="\n".join(session().replace("mark=123","mark="+value) for value in ("257","514","0","bad"))
+        with patch.object(active.router_reconnect,"table_snapshot",return_value=text), \
+                patch.object(routecheck,"devices",return_value=[PEER]):
+            view=active.snapshot(self.root,self.root)
+            result=active.report(view,self.root,include_ip=True)
+        self.assertTrue(result["limited"])
+        self.assertEqual({(r["profile"],r["role"],r["ip"]) for r in result["clients"]},
+                         {("primary","main",IP),("1","backup",IP)})
+        self.assertEqual(delivery.paths(False,self.root,self.root),["vlmain"])
+
     def test_fixed_target_and_size_budget(self):
         profile_control.validate("active-clients", {})
         with self.assertRaises(ValueError):

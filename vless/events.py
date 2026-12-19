@@ -13,14 +13,16 @@ MAX_BYTES = 192 * 1024
 ORIGINS = ("cli", "panel", "monitor", "api", "bot", "mqtt", "installer", "notify")
 OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
 WEB = frozenset("""
-login logout configure tuning channels/swap routing routing/refresh dns vps/setup vps/manage
-profiles/set profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove
+login logout configure tuning display channels/swap routing routing/refresh dns vps/setup vps/manage
+panel/network password
+profiles/set profiles/share profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove profiles/restart-pause
 subscriptions/apply subscriptions/assign subscriptions/pair subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove
 transfer/export transfer/preview transfer/apply
-history/export history/restore router/reboot services/apply routing/router-reconnect tools/start routing/check traffic/settings routing/label routing/controller
+history/export history/restore router/reboot services/apply routing/router-reconnect tools/start routing/check routing/compare traffic/settings routing/label routing/controller exporter
 users/set users/remove totp/begin totp/finish totp/disable session/revoke session/policy session/revoke-all certificate port/check port/confirm port/cancel tokens/issue tokens/revoke profiles/restart mqtt/set mqtt/off
-xray update wan-fallback ipv6 chain security/unban notify/set notify/off notify/test notify/mute notify/bot
+xray update wan-fallback forwarding-guard traffic-mode ipv6 chain security/unban notify/set notify/off notify/test notify/mute notify/bot notify/schedule mqtt/test
 """.split())
+KINDS = ("service", "install", "update", "audit", "event")
 
 
 def _valid(item):
@@ -93,7 +95,11 @@ def web_action(path):
 
 def cli_action(args):
     command = args.cmd
-    if command in ("run", "run-profile", "panel", "status", "selftest", "report", "metrics",
+    if command == "ssh-login" and args.action in ("status", "show"):
+        return None
+    if command == "profiles" and args.action == "names":
+        return None
+    if command in ("run", "run-profile", "panel", "menu", "versions", "status", "selftest", "report", "metrics",
                    "domain", "trace", "bench", "bulk-check", "dashboard", "audit", "support", "events", "router",
                    "ping", "probe", "ip", "stats", "diagnose", "translate"):
         return None
@@ -103,13 +109,13 @@ def cli_action(args):
         return None
     if command == "failover-test" and not args.switch:
         return None
-    if command == "vps" and args.action == "protect" and not args.confirm:
+    if command == "vps" and args.action in ("protect", "key-only") and not args.confirm:
         return None
     if command == "mtu" and not args.test:
         return None
     if command == "subscriptions" and args.action in ("check", "compare"):
         return None
-    if command == "update" and args.action in ("check", "verify"):
+    if command == "update" and args.action in ("check", "verify", "log"):
         return None
     if command == "xray" and args.action in ("version", "latest", "check"):
         return None

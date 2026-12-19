@@ -1,4 +1,4 @@
-"""Scoped DNS interception and TUN-bound resolver. No dnsmasq file edits."""
+"""Scoped DNS interception, selective UniFi DNS and a TUN-bound resolver."""
 import hashlib
 import http.client
 import ipaddress
@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 
-from . import chain, dnswire as wire, pbr
+from . import chain, cloud_dns, dnswire as wire, pbr, routeconfig
 
 TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
@@ -59,9 +59,11 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
     nat = rules[("iptables", "nat", "PREROUTING")]
     local = rules[("iptables", "nat", "OUTPUT")]
     proxy_clients = d["intercept"] and d["intercept_target"] == "proxy"
-    if d["router"]:
+    if d["router"] or d["cloud"]:
         for proto in ("udp", "tcp"):
             inp.append("-i lo -p %s --dport %d -j ACCEPT" % (proto, PORT))
+            if not d["router"]:
+                continue
             local.append("! -s %s -p %s --dport 53 -m addrtype ! --dst-type LOCAL "
                          "-j REDIRECT --to-ports %d" % (TUN_SOURCE, proto, PORT))
             # If a NAT hook disappears but our filter remains, don't fall through to WAN.
@@ -69,6 +71,12 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
             rules[("ip6tables", "filter", "OUTPUT")].append(
                 "-p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % proto)
     if d["intercept"] or d["block_dot"]:
+        # These hooks share built-in chains with UniFi. A broad RETURN here
+        # would skip unrelated rules. Exclude the MACs on our two rules only.
+        omit = ""
+        if d["intercept"] and d["mac_exempt"]:
+            devices = routeconfig.device_map((cfg.get("routing") or {}).get("devices", ""))
+            omit = "".join(" -m mac ! --mac-source " + mac.upper() for mac in sorted(devices))
         for iface in bridges:
             for net in wire.scopes(d):
                 src = "-i %s -s %s" % (iface, net)
@@ -77,10 +85,10 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
                         if proxy_clients:
                             inp.append("%s -p %s --dport %d -m conntrack --ctstate DNAT "
                                        "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT))
-                        nat.append("%s -p %s --dport 53 -m addrtype ! --dst-type LOCAL "
-                                   "-j REDIRECT --to-ports %d" % (src, proto, PORT if proxy_clients else 53))
+                        nat.append("%s -p %s --dport 53%s -m addrtype ! --dst-type LOCAL "
+                                   "-j REDIRECT --to-ports %d" % (src, proto, omit, PORT if proxy_clients else 53))
                         # NAT-ed DNS is local INPUT, never forwarded.
-                        fwd.append("%s -p %s --dport 53 -j DROP" % (src, proto))
+                        fwd.append("%s -p %s --dport 53%s -j DROP" % (src, proto, omit))
                     if d["block_dot"]:
                         pre.append("%s -p %s --dport 853 -m addrtype ! --dst-type LOCAL -j DROP" % (src, proto))
             if d["block_dot"] and not d["clients"]:
@@ -89,7 +97,7 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
                         "-i %s -p %s --dport 853 -m addrtype ! --dst-type LOCAL -j DROP" % (iface, proto),
                         "-i %s -p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % (iface, proto),
                     ])
-    if d["router"] or proxy_clients:
+    if d["router"] or d["cloud"] or proxy_clients:
         for proto in ("udp", "tcp"):
             inp.append("-p %s --dport %d -j DROP" % (proto, PORT))
     # Route only explicitly selected encrypted resolvers, and the A records
@@ -134,9 +142,11 @@ def _destroy_set():
 
 
 def cleanup():
+    pending = cloud_dns.sync()
     for key in reversed(CHAINS):
         _sync(key, [])
     _destroy_set()
+    return pending
 
 
 def bridge_names(wan):
@@ -248,6 +258,7 @@ class Manager:
         self.doh = wire.DoHPool()
         self.doh_changed = threading.Event()
         self.error = None
+        self.cloud_wait = None
         self.initialized = False
 
     def allowed(self, iface, source):
@@ -257,7 +268,7 @@ class Manager:
                 if iface == "lo":
                     # OUTPUT REDIRECT can retain the original local WAN source.
                     # The listener is bound to lo; external ingress cannot reach it.
-                    return self.settings["router"]
+                    return self.settings["router"] or (self.settings["cloud"] and ip.is_loopback)
                 return (self.settings["intercept"] and self.settings["intercept_target"] == "proxy"
                         and iface in self.bridges
                         and any(ip in net for net in wire.scopes(self.settings)))
@@ -287,6 +298,8 @@ class Manager:
             self.requests += 1
             d, active, wan, doh = self.settings, self.active, self.wan, self.doh
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
+        if iface == "lo" and not d["router"] and not special:
+            return wire.error_reply(msg, code=5)
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
             endpoints.insert(0, (d["cloud_ip"], d["cloud_host"]))
@@ -341,13 +354,13 @@ class Manager:
 
     def reconcile(self, cfg, active, ips):
         d = wire.normalize(cfg.get("dns"))
-        enabled = d["router"] or d["intercept"] or d["block_dot"]
+        enabled = d["router"] or d["cloud"] or d["intercept"] or d["block_dot"]
         if not enabled and not self.initialized:
             # Remove stale tagged DNS rules from earlier runs, but a DNS
             # cleanup failure must not stop existing PBR or Xray.
             try:
-                cleanup()
-            except (OSError, RuntimeError) as exc:
+                self.cloud_wait = cleanup()
+            except (OSError, RuntimeError, ValueError) as exc:
                 self.error = "DNS cleanup failed: " + str(exc)[:180]
                 return
             self.initialized = True
@@ -355,7 +368,7 @@ class Manager:
             self.settings = d
             return
         if not enabled and self.initialized and not self.servers and not any(
-                self.settings[x] for x in ("router", "intercept", "block_dot")) and not self.error:
+                self.settings[x] for x in ("router", "cloud", "intercept", "block_dot")) and not self.error and not self.cloud_wait:
             self.settings = d
             return
         needs_lan = d["intercept"] or d["block_dot"]
@@ -414,9 +427,13 @@ class Manager:
                     pbr._run("ipset", "destroy", name)
             wanted = {(name, proto) for name in (bridges if d["intercept"] and d["intercept_target"] == "proxy" else [])
                       for proto in ("udp", "tcp")}
-            if d["router"]:
+            if d["router"] or d["cloud"]:
                 wanted.update({("lo", "udp"), ("lo", "tcp")})
             self.listeners(wanted)
+            try:
+                self.cloud_wait = cloud_dns.sync(d["cloud_domains"] if d["cloud"] and not d["router"] else "")
+            except (OSError, ValueError, RuntimeError):
+                self.cloud_wait = "Не удалось применить отдельное правило DNS облака UniFi в dnsmasq."
             if not d["cloud"]:
                 _destroy_set()
             with self.lock:
@@ -456,4 +473,4 @@ class Manager:
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
                     "requests": self.requests, "failed": self.failed,
-                    "error": self.error, **self.doh.status()}
+                    "error": self.error or self.cloud_wait, **self.doh.status()}

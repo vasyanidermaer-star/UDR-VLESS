@@ -1,4 +1,4 @@
-"""Read back and decrypt scheduled CMS archives without the owner's private key."""
+"""Read back scheduled encrypted archives without the owner's password or private key."""
 import hashlib
 import hmac
 import os
@@ -37,12 +37,23 @@ def expected(archive):
     return raw[:-1].decode("ascii")
 
 
-def checked_data(archive, *, require_receipt=True):
+def checked_data(archive, *, require_receipt=True, password_format=None):
+    from . import backup_password
     digest = expected(archive)
     if require_receipt and not digest:
         raise ValueError(MISSING)
     data = _read(archive, backup.MAX_ARCHIVE + 16384)
-    if len(data) > backup.MAX_ARCHIVE + 16384 or not backup._auth_cms(data):
+    if password_format is None:
+        password_format = archive.suffix == ".udrbak"
+        # Only the scheduled format may enter the automatic delivery path.
+        if password_format and (not digest or not data.startswith(backup_password.AUTO)
+                                or not archive.name.startswith("udr-" + hashlib.sha256(data[:backup_password.BOX]).hexdigest() + "-")):
+            raise ValueError(MISMATCH)
+    if password_format:
+        ok = backup_password.bounded(data, backup.MAX_ARCHIVE)
+    else:
+        ok = len(data) <= backup.MAX_ARCHIVE + 16384 and backup._auth_cms(data)
+    if not ok:
         raise ValueError("Локальная копия повреждена или не зашифрована.")
     actual = hashlib.sha256(data).hexdigest()
     if digest and not hmac.compare_digest(digest, actual):
@@ -89,6 +100,25 @@ def seal(stream, temporary, destination, recipient, plain):
             digest = _seal(stream, temporary, recipient, plain, key, Path(work) / "check.pem")
         finally:
             os.close(key)
+    record(destination, digest)
+
+
+def seal_password(stream, temporary, destination, keybox, plain):
+    from . import backup_password
+    cipher, key = backup_password.scheduled(plain, keybox)
+    stream.write(cipher)
+    stream.flush()
+    os.fsync(stream.fileno())
+    digest = hashlib.sha256(cipher).digest()
+    del cipher
+    written = _read(temporary, backup.MAX_ARCHIVE + 16384)
+    if (not hmac.compare_digest(digest, hashlib.sha256(written).digest())
+            or not hmac.compare_digest(plain, backup_password.check_scheduled(written, key))):
+        raise ValueError(INVALID)
+    record(destination, digest.hex())
+
+
+def record(destination, digest):
     # Make the record durable before the corresponding archive becomes visible.
     marker = receipt(destination)
     fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

@@ -34,6 +34,87 @@ class MqttTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_prefix_interval_dns_and_legacy_settings(self):
+        first=settings()
+        legacy={key:first[key] for key in mqtt.LEGACY}
+        mqtt.configure(legacy,self.root)
+        self.assertEqual(mqtt.public(self.root,self.root)["settings"]["interval"],15)
+        self.assertEqual(mqtt._binding(first), mqtt._binding(legacy))
+        cfg=settings(prefix="home/lab",interval=600,address="mqtt.lan")
+        mqtt.configure(cfg,self.root)
+        self.assertEqual(mqtt.Discovery(self.root,cfg).topic,"home/lab/device/udrvless/config")
+        self.assertNotEqual(mqtt._binding(first),mqtt._binding(dict(first,prefix="home/lab")))
+        for invalid in (dict(prefix="home/#"),dict(prefix="/bad"),dict(prefix="home//lab"),
+                        dict(interval=9),dict(interval=True),dict(interval=601),dict(address="example.net",tls=False)):
+            with self.assertRaises(ValueError):
+                mqtt.validate(dict(cfg,**invalid))
+        with patch("vless.routecheck.resolve",return_value=["192.168.10.5"]) as resolve:
+            self.assertEqual(mqtt.resolve(cfg),"192.168.10.5")
+            resolve.return_value=["169.254.169.254"]
+            with self.assertRaises(ValueError):
+                mqtt.resolve(cfg)
+
+    def test_anonymous_dns_telemetry_rechecks_every_answer_on_reconnect(self):
+        from vless import app_restore
+        fields = settings(address="mqtt.lan", username="", password="", control=False, tls=False, port=1883)
+        with patch("vless.routecheck.resolve", return_value=["10.0.0.5"]) as resolve:
+            mqtt.configure(fields, self.root)
+            self.assertEqual(mqtt.resolve(mqtt.settings(self.root)), "10.0.0.5")
+            with self.assertRaisesRegex(ValueError, "MQTT"):
+                app_restore.compatible(self.root, "1.6.0-rc.73")
+            for bad in ([], ["8.8.8.8"], ["10.0.0.5", "1.1.1.1"], ["127.0.0.1"], ["169.254.169.254"]):
+                resolve.return_value = bad
+                with patch("socket.create_connection") as connect, self.assertRaises(ValueError):
+                    wire.connect(fields, "test")
+                connect.assert_not_called()
+                with self.assertRaises(ValueError):
+                    mqtt.configure(fields, self.root)
+        for change in (dict(control=True), dict(password="secret", username="mqtt-user"), dict(reboot=True)):
+            with self.assertRaises(ValueError):
+                mqtt.validate(dict(fields, **change))
+
+    def test_empty_password_is_confined_to_original_tls_broker_and_username(self):
+        original = settings(address="mqtt.lan", hostname="broker.example", fingerprint="ab"*32)
+        request = dict(original, password="", interval=70)
+        with self.assertRaises(ValueError):
+            mqtt.configure(request, self.root, from_panel=True)
+        mqtt.configure(original, self.root)
+        for change in (dict(address="other.lan"), dict(port=8884), dict(fingerprint=""),
+                       dict(hostname="example.com"), dict(username="reader"), dict(tls=False), dict(password=None)):
+            with self.assertRaises(ValueError):
+                mqtt.configure(dict(request, **change), self.root, from_panel=True)
+            self.assertEqual(mqtt.settings(self.root), original)
+        with self.assertRaises(ValueError):
+            mqtt.configure(request, self.root)
+        mqtt.configure(request, self.root, from_panel=True)
+        self.assertEqual(mqtt.settings(self.root), dict(original, interval=70))
+        self.assertNotIn(original["password"], str(mqtt.public(self.root, self.root)))
+        mqtt.configure(dict(request, username="", control=False), self.root, from_panel=True)
+        self.assertEqual(mqtt.settings(self.root)["password"], "")
+
+    def test_downgrade_requires_legacy_broker_and_preserves_ordinary_ipv4(self):
+        from vless import app_restore
+        previous = "1.6.0-rc.72"
+        for values in (dict(address="mqtt.lan"), dict(interval=25), dict(prefix="test/custom")):
+            mqtt.configure(settings(**values), self.root)
+            with self.assertRaisesRegex(ValueError, "MQTT"):
+                app_restore.compatible(self.root, previous)
+        named = settings(address="mqtt.lan")
+        config.save(self.root / mqtt.FILE, {k: named[k] for k in mqtt.LEGACY})
+        with self.assertRaisesRegex(ValueError, "MQTT"):
+            app_restore.compatible(self.root, previous)
+        mqtt.configure(settings(), self.root)
+        self.assertEqual(set(config.read(self.root / mqtt.FILE)), mqtt.LEGACY)
+        self.assertEqual(mqtt.settings(self.root), settings())
+        app_restore.compatible(self.root, previous)
+        mqtt._status(self.root, self.root, mqtt.settings(self.root), "online")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "online")
+        mqtt.configure(settings(interval=30), self.root)
+        mqtt._status(self.root, self.root, settings(), "online")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "pending")
+        mqtt._status(self.root, self.root, settings(interval=30), "online")
+        self.assertEqual(mqtt.public(self.root, self.root)["state"], "online")
+
     def test_broker_status_is_bound_to_the_configuration_revision(self):
         old = settings()
         mqtt.configure(old, self.root)
@@ -261,12 +342,14 @@ class MqttTest(unittest.TestCase):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             listener.settimeout(8)
-            cfg = settings(port=listener.getsockname()[1], fingerprint=fingerprint, hostname="mqtt.example")
+            cfg = settings(port=listener.getsockname()[1], fingerprint=fingerprint, hostname="mqtt.example",
+                           prefix="my/home",interval=10)
+            discovery = mqtt.topics(cfg["node"],cfg["prefix"])[1]
             mqtt.configure(cfg, self.root)
 
             def broker():
                 try:
-                    for case in range(2):
+                    for case in range(3):
                         with listener.accept()[0] as raw:
                             raw.settimeout(8)
                             with context.wrap_socket(raw, server_side=True) as tls:
@@ -278,6 +361,14 @@ class MqttTest(unittest.TestCase):
                                     continue
                                 kind, connect = wire.receive(tls)
                                 self.assertEqual(kind, 0x10)
+                                if case == 1:
+                                    self.assertTrue(connect.startswith(b"\x00\x04MQTT\x04\xc2"))
+                                    self.assertIn(b"uvtest",connect)
+                                    self.assertNotIn(cfg["node"].encode(),connect)
+                                    self.assertNotIn(b"/availability",connect)
+                                    tls.sendall(wire.packet(0x20,b"\x00\x00"))
+                                    self.assertEqual(wire.receive(tls),(0xe0,b""))
+                                    continue
                                 self.assertTrue(connect.startswith(b"\x00\x04MQTT\x04\xe6"))
                                 self.assertIn(wire.field(prefix + "/availability") + wire.field("offline"), connect)
                                 self.assertTrue(connect.endswith(wire.field(cfg["password"])))
@@ -310,6 +401,8 @@ class MqttTest(unittest.TestCase):
             thread.start()
             with self.assertRaises(ssl.SSLError):
                 wire.connect(dict(cfg, fingerprint="0" * 64), prefix)
+            self.assertEqual(mqtt.test(cfg),dict(ok=True,tls=True))
+            self.assertFalse((self.root/mqtt.STATUS).exists())
             data = snapshot()
             del data["profiles"]["1"]
             with patch.object(integrations, "snapshot", return_value=data), patch.object(integrations, "operate") as op:

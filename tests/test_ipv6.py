@@ -9,6 +9,7 @@ from vless import config, ipv6, pbr, routeconfig, routing
 
 CFG = dict(rail="wgclt1", table=178, mark="0x21660000/0x3ffe0000", wan="eth3")
 NATIVE = dict(priority=32521, src="all", table="178", fwmark="0x21660000", fwmask="0x3ffe0000", protocol="0")
+KILL_SWITCH = dict(priority=65533, src="all", table="251", fwmark="0x10000", fwmask="0x10000", protocol="0")
 PAIR = dict(CFG, main="vless://example1", backup="vless://example2")
 
 
@@ -59,6 +60,39 @@ class TestIPv6(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ipv6.policy(CFG, "primary")
             run.assert_not_called()
+
+    def test_unifi_kill_switch_is_a_late_drop_policy_for_both_native_rails(self):
+        second = dict(CFG, rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000")
+        rules = [NATIVE, dict(NATIVE, priority=32523, table="179", fwmark="0x21680000"), KILL_SWITCH]
+        with patch.object(ipv6, "_rules", return_value=rules), patch.object(pbr, "_run") as run:
+            for entries in ([], [dict(type="6", dst="default")], [dict(type="blackhole", dst="::/0")]):
+                run.return_value = json.dumps(entries)
+                for slot, cfg in (("primary", CFG), ("1", second)):
+                    self.assertEqual(ipv6.policy(cfg, slot, check_only=True), "unifi")
+                    self.assertEqual(ipv6.policy(cfg, slot), "unifi")
+                    ipv6.policy(cfg, slot, remove=True)
+            self.assertTrue(run.called)
+            for call in run.call_args_list:
+                self.assertEqual(call.args, ("ip", "-j", "-6", "-N", "route", "show", "table", "251"))
+
+    def test_foreign_rules_and_forwarding_tables_cannot_claim_the_kill_switch_bit(self):
+        with patch.object(ipv6, "_rules") as rules, patch.object(pbr, "_run", return_value="[]") as run:
+            for change in (dict(table="252"), dict(priority=10), dict(protocol="198"), dict(iif="br0"),
+                           dict(src="fd00::/8"), dict(fwmark="0x200", fwmask="0x200"), dict(fwmask="0x10001")):
+                rules.return_value = [NATIVE, dict(KILL_SWITCH, **change)]
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    ipv6.policy(CFG, "primary", check_only=True)
+            for rows in ([KILL_SWITCH], [dict(NATIVE, priority=65534), KILL_SWITCH],
+                         [NATIVE, KILL_SWITCH, KILL_SWITCH], [NATIVE, KILL_SWITCH, dict(NATIVE, table="180")]):
+                rules.return_value = rows
+                with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                    ipv6.policy(CFG, "primary", check_only=True)
+            rules.return_value = [NATIVE, KILL_SWITCH]
+            for entry in (dict(dst="default", dev="eth3"), dict(dst="fd00::/8", type=1, dev="br0"),
+                          dict(dst="default", type="throw")):
+                run.return_value = json.dumps([dict(dst="default", type="6"), entry])
+                with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                    ipv6.policy(CFG, "primary", check_only=True)
 
     def test_private_rule_and_removal_are_exact(self):
         own = dict(NATIVE, priority=30780, protocol=ipv6.PROTO)
@@ -118,6 +152,20 @@ class TestIPv6(unittest.TestCase):
     def test_per_tunnel_sources_unique(self):
         addresses = {ipv6.address(slot, name) for slot in ipv6.SLOTS for name in ipv6.names_for(slot)}
         self.assertEqual(len(addresses), 18)
+
+    def test_shared_tun_nat_uses_only_the_source_of_the_selected_policy(self):
+        second = dict(CFG, rail="wgclt2", table=179, mark="0x21680000/0x3ffe0000")
+        for slot, binding in (("primary", CFG), ("1", second)):
+            with patch.object(pbr, "_sync_chain") as write:
+                ipv6.ancillary(binding, config.NAMES, slot=slot)
+                tool, table, chain, tag, rules = write.call_args.args
+                self.assertEqual((tool, table, chain, tag),
+                                 ("ip6tables", "nat", "POSTROUTING", pbr.firewall_tag(binding)))
+                self.assertEqual([name for name, rule in rules], list(config.NAMES))
+                for name, rule in rules:
+                    self.assertEqual(rule.split(), ["-o", name, "-m", "mark", "--mark", binding["mark"],
+                                                  "-j", "SNAT", "--to-source", ipv6.address(slot, name)])
+                    self.assertNotEqual(ipv6.address("primary", name), ipv6.address("1", name))
 
     def test_ipv6_never_opens_until_current_process_passes_probe(self):
         pool = Mock()
