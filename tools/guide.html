@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{{script_hash}}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>UDR-VLESS {{version}} · Руководство</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --bg:#fff;--muted:#596b7d;--ink:#172e43;--line:#dce4ec;--wash:#f3f6fa;
+  --brand:#075fc7;--tint:#e7f2ff;--highlight:#0c736e;--offset:90px;
+  font:17px/1.65 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+  scroll-padding-top:var(--offset);background:var(--bg);color:var(--ink)
+}
+@media (prefers-color-scheme:dark) {
+  :root {--bg:#101820;--muted:#a4b5c5;--ink:#e0eaf4;--line:#2f3e50;--wash:#192631;
+    --brand:#8fc2ff;--tint:#1e3550;--highlight:#77d6cc}
+}
+* {box-sizing:border-box}
+body,figure {margin:0}
+::selection {background:#badcff;color:#092443}
+[hidden] {display:none!important}
+a {color:var(--brand);text-underline-offset:3px;text-decoration-thickness:1px}
+a:hover {text-decoration-thickness:2px}
+a[target]::after {content:" ↗";font-size:.77em}
+:focus-visible {outline:3px solid var(--brand);outline-offset:3px}
+svg {flex:none}
+header {position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);z-index:5}
+.bar,.layout {max-width:1310px;margin:auto;padding:0 40px;display:grid;grid-template-columns:280px minmax(0,1fr);gap:clamp(36px,6vw,92px)}
+.bar {height:72px;align-items:center}
+.brand,.controls,.search,nav>div>a {display:flex;align-items:center}
+.brand {text-decoration:none;font-size:19px;font-weight:720;letter-spacing:-.6px;color:var(--ink);gap:10px;white-space:nowrap}
+.brand small {font-size:12px;letter-spacing:0;border:1px solid var(--line);border-radius:8px;padding:2px 6px}
+small,.overline {color:var(--muted)}
+.controls {justify-content:space-between;gap:12px}
+.search {flex:1;background:var(--wash);border-radius:10px;padding:0 14px;max-width:510px;gap:10px;color:var(--muted)}
+input,button {font:inherit;color:inherit;font-size:15px}
+input {height:42px;width:100%;min-width:0;background:none;border:0}
+input::placeholder {color:var(--muted);opacity:1}
+button {border-radius:9px;padding:7px 12px;cursor:pointer;background:var(--bg);border:1px solid var(--line)}
+button:hover {background:var(--tint);color:var(--brand)}
+#menu,#shade {display:none}
+aside {position:sticky;top:72px;align-self:start;max-height:calc(100vh - 72px);overflow:auto;padding:38px 12px 64px 0;scrollbar-width:thin}
+.overline {font-size:12px;font-weight:700;letter-spacing:1.55px;text-transform:uppercase}
+aside .overline {padding:0 12px 14px}
+nav a {text-decoration:none;line-height:1.35;color:var(--ink);display:block;font-size:15px;border-radius:8px;padding:10px 12px}
+nav b {color:var(--muted);font:500 12px ui-monospace,Consolas,monospace;padding-right:12px}
+nav a:hover {background:var(--wash);text-decoration:none}
+[aria-current] {background:var(--tint);color:var(--brand);font-weight:620}
+[aria-current] b {color:var(--brand)}
+.topics {margin:6px 0 9px 18px;padding-left:9px;border-left:1px solid var(--line);display:none}
+nav [aria-current]+.topics {display:block}
+.topics a {font-size:14px;color:var(--muted);padding:6px 9px}
+.topics a:hover {color:var(--brand)}
+main {min-width:0;max-width:845px;overflow-wrap:anywhere}
+article {padding:42px 0 52px}
+article+article {border-top:2px solid var(--line)}
+article .overline {color:var(--highlight);font-variant-numeric:tabular-nums}
+article .overline::before {content:"Руководство   ·   "}
+h1,h2,h3,h4 {letter-spacing:-.025em;line-height:1.22;text-wrap:balance;font-weight:690}
+h1 {font-size:clamp(32px,3.8vw,48px);margin:10px 0 22px}
+h2 {font-size:1.66rem;margin:2.1em 0 .7em}
+h3 {font-size:1.28rem;margin:1.9em 0 .75em}
+h4 {font-size:1.09rem;margin:1.65em 0 .75em}
+#readme>p:first-of-type {font-size:1.17rem;line-height:1.55}
+p {margin:0 0 1em}
+strong {font-weight:650}
+.anchor {display:block}
+li {padding-left:4px;margin:.45em 0}
+ul,ol {padding-left:1.4em}
+li::marker {color:var(--highlight);font-weight:650}
+pre,code {font: .89em/1.58 ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+code {background:var(--wash);padding:.13em .28em;border-radius:4px;color:var(--ink)}
+pre {background:#102236;color:#e5f1ff;overflow:auto;padding:20px;margin:0}
+pre code {padding:0;font:inherit;color:inherit;background:none}
+.sample {position:relative;background:#102236;overflow:hidden;border-radius:12px;margin:1.2em 0 1.65em}
+.sample button {float:right;margin:9px;font-size:12px;line-height:1.4;background:#19334b;color:#e5f1ff;border-color:#446078}
+.sample button:hover {background:#294f73}
+.table {overflow:auto;margin:1.5em 0;border-radius:12px;border:1px solid var(--line)}
+table {border-collapse:collapse;font-size:.92em;line-height:1.5;width:100%}
+th,td {padding:.78em .94em;text-align:left;vertical-align:top}
+th {font-weight:650;background:var(--wash)}
+td {border-top:1px solid var(--line)}
+td:first-child {min-width:9em}
+details {border:1px solid var(--line);border-radius:12px;padding:14px 18px;margin:24px 0}
+summary {font-weight:620;cursor:pointer;color:var(--brand)}
+figure {text-align:center;margin:1.6em auto .6em}
+img {max-width:100%;height:auto;border-radius:10px;border:1px solid var(--line)}
+figcaption {font-size:.88em;color:var(--muted)}
+#matches {position:fixed;inset:73px 0 0;background:var(--bg);overflow:auto;z-index:4;padding:24px max(5vw,calc((100vw - 830px)/2))}
+#matches a {display:block;text-decoration:none;padding:17px 0;border-top:1px solid var(--line);font-size:18px;font-weight:600}
+#matches a:hover {background:var(--wash)}
+#matches small {display:block;font-size:14px;font-weight:400;line-height:1.5;overflow-wrap:anywhere}
+mark {background:#ffe5a0;color:#332800}
+@media(max-width:940px) {
+  .bar,.layout {display:flex;padding:0 22px;gap:15px}
+  .bar {height:64px}
+  main {margin:auto;width:100%}
+  aside {position:fixed;top:65px;left:0;bottom:0;max-height:none;z-index:3;width:min(342px,90vw);padding:25px 18px;background:var(--bg);display:none}
+  .drawer aside,.drawer #shade {display:block}
+  #shade {position:fixed;inset:65px 0 0;background:#0b1c3659;z-index:2}
+  .drawer {overflow:hidden}
+  #menu {display:flex;padding:9px}
+  .controls {flex:1;min-width:0;justify-content:flex-end}
+  .search {max-width:430px;min-width:0}
+  #matches {top:65px}
+  #print {display:none}
+}
+@media(max-width:630px) {
+  :root {font-size:16px;--offset:120px}
+  .bar {height:104px;gap:0 12px;flex-wrap:wrap;padding:6px 16px}
+  .layout {padding:0 18px}
+  .controls {flex-basis:100%}
+  .search {max-width:none;padding:0 10px}
+  #menu {padding:6px}
+  input {font-size:16px;height:39px}
+  aside,#matches,#shade {top:105px}
+  article {padding-top:28px}
+  h2 {font-size:1.45rem}
+  .sample button {float:none;margin-bottom:0}
+  pre {padding:12px 14px}
+  td,th {min-width:9em}
+}
+@media print {
+  :root {--ink:black;--bg:white;--line:#ddd;--wash:#f5f5f5;--muted:#555;--brand:#004466;font-size:10pt}
+  header,aside,button,#shade,#matches {display:none!important}
+  .layout,main {display:block;max-width:none;padding:0}
+  article {padding:0}
+  article+article {break-before:page;border:0}
+  h1 {font-size:24pt}
+  h2,h3,h4 {break-after:avoid}
+  tr,figure,.sample {break-inside:avoid}
+  .table,.sample {overflow:visible}
+  pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--wash);color:black}
+  img {max-height:18cm;object-fit:contain}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="bar">
+<button type="button" aria-label="Оглавление" id="menu" aria-controls="chapters" aria-expanded="false"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M2 4h16M2 10h16M2 16h16"/></svg></button>
+<a class="brand" href="#readme">
+<svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#075fc7"/><path d="M7 8v9a6 6 0 0 0 12 0V8m-6 0v9a6 6 0 0 0 12 0V8" stroke="white" stroke-width="2.5" stroke-linecap="round"/></svg>
+UDR-VLESS <small>{{version}}</small></a>
+<div class="controls">
+<label class="search"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8" cy="8" r="6.3"/><path d="m13 13 5 5"/></svg>
+<input type="search" maxlength="160" placeholder="Поиск по руководству" aria-label="Поиск по руководству" autocomplete="off" id="query"></label>
+<button type="button" id="print">Печать</button>
+</div>
+</div>
+</header>
+<div id="shade"></div>
+<div class="layout">
+<aside id="chapters">
+<div class="overline">Содержание</div>
+<nav aria-label="Разделы руководства">
+{{navigation}}
+</nav>
+</aside>
+<main>
+{{chapters}}
+</main>
+</div>
+<section id="matches" aria-label="Результаты поиска" hidden>
+<p id="count" role="status"></p><div id="results"></div>
+</section>
+<script>
+"use strict";
+const byId=id=>document.getElementById(id);
+const query=byId("query"), matches=byId("matches"), results=byId("results"), chapters=byId("chapters");
+const links=[...document.querySelectorAll("nav>div>a")];
+const pages=[...document.querySelectorAll("article")];
+let selected=null, scheduled=false;
+function currentChapter() {
+  scheduled=false;
+  const cutoff=document.querySelector("header").offsetHeight+36;
+  let index=0;
+  pages.forEach((page,i)=>{ if(page.getBoundingClientRect().top<=cutoff) index=i; });
+  if(selected===links[index]) return;
+  selected?.removeAttribute("aria-current");
+  selected=links[index];
+  selected.setAttribute("aria-current","location");
+  const box=selected.getBoundingClientRect();
+  if(box.top<cutoff || box.bottom>innerHeight-60)
+    chapters.scrollTop+=box.top-chapters.getBoundingClientRect().top-50;
+}
+addEventListener("scroll",()=>{
+  if (!scheduled) { scheduled=true; requestAnimationFrame(currentChapter); }
+}, {passive:true});
+addEventListener("resize",currentChapter);
+currentChapter();
+function drawer(value) {
+  document.body.classList.toggle("drawer",value);
+  byId("menu").setAttribute("aria-expanded",String(value));
+  if(value) selected?.focus({preventScroll:false});
+}
+byId("menu").onclick=()=>{clearSearch();drawer(!document.body.classList.contains("drawer"));};
+byId("shade").onclick=()=>drawer(false);
+matchMedia("(min-width:941px)").addEventListener("change",()=>drawer(false));
+const lower=s=>s.toLowerCase().replaceAll("ё","е");
+const documents=[];
+let topic;
+for (const node of document.querySelectorAll("article :is(h1,h2,h3,h4,p,li,pre,tr,summary,figcaption)")) {
+  if(node.nodeName.startsWith("H")) {
+    topic={id:node.id,title:node.textContent,body:""};
+    documents.push(topic);
+  }
+  topic.body+=" "+node.textContent.replace(/\s+/g," ");
+}
+function search() {
+  const term=lower(query.value.trim());
+  results.replaceChildren();
+  matches.hidden=!term;
+  if(!term) return;
+  drawer(false);
+  const hits=[];
+  for(const entry of documents) {
+    const pos=lower(entry.body).indexOf(term);
+    if(pos<0) continue;
+    hits.push({entry,pos,rank:lower(entry.title).includes(term) ? 0 : 1});
+  }
+  hits.sort((a,b)=>a.rank-b.rank);
+  byId("count").textContent=hits.length ? "Найдено разделов · "+hits.length : "Совпадений нет. Попробуйте другое слово.";
+  for(const {entry,pos} of hits) {
+    const a=document.createElement("a"), snippet=document.createElement("small"), mark=document.createElement("mark");
+    a.href="#"+entry.id;
+    a.textContent=entry.title;
+    mark.textContent=entry.body.slice(pos,pos+term.length);
+    snippet.append((pos>58?"…":"")+entry.body.slice(Math.max(0,pos-58),pos),mark,
+      entry.body.slice(pos+term.length,pos+term.length+88)+(pos+term.length+88<entry.body.length?"…":""));
+    a.append(snippet);
+    results.append(a);
+  }
+  matches.scrollTop=0;
+}
+function clearSearch(){query.value="";search();}
+query.oninput=search;
+document.addEventListener("click",event=>{
+  const link=event.target.closest('a[href^="#"]');
+  if(!link) return;
+  const target=byId(decodeURIComponent(link.hash.slice(1)));
+  if(!target) return;
+  event.preventDefault();
+  drawer(false);
+  clearSearch();
+  query.blur();
+  if(location.hash!==link.hash) location.hash=link.hash;
+  target.scrollIntoView();
+  target.tabIndex=-1;
+  target.focus({preventScroll:true});
+  currentChapter();
+});
+document.addEventListener("keydown",event=>{
+  if(event.key==="Escape") {
+    clearSearch();
+    if(document.body.classList.contains("drawer")){drawer(false);byId("menu").focus();}
+    else query.blur();
+  }
+  if(event.key==="/" && event.target!==query && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault();query.focus();
+  }
+  if(event.key==="Enter" && event.target===query) results.querySelector("a")?.click();
+});
+for(const box of document.querySelectorAll(".sample")) {
+  const code=box.querySelector("code"), button=document.createElement("button");
+  button.type="button";
+  button.textContent="Копировать";
+  button.onclick=async()=>{
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent="Скопировано";
+    } catch {
+      const selection=getSelection(), range=document.createRange();
+      range.selectNodeContents(code);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent="Текст выделен";
+    }
+    setTimeout(()=>button.textContent="Копировать",2300);
+  };
+  box.prepend(button);
+}
+let closed=[];
+addEventListener("beforeprint",()=>{
+  closed=[...document.querySelectorAll("details:not([open])")];
+  closed.forEach(item=>item.open=true);
+});
+addEventListener("afterprint",()=>closed.forEach(item=>item.open=false));
+byId("print").onclick=()=>window.print();
+</script>
+</body>
+</html>
