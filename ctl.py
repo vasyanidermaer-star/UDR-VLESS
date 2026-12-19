@@ -489,7 +489,10 @@ def argument_parser():
                              choices=("active", *chain.ROLES) + (("wan",) if name == "ping" else ("wan", "all") if name == "ip" else ()))
         command.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, default="primary")
         if name in ("ping", "translate"):
-            command.add_argument("--count", type=int, default=3)
+            command.add_argument("--count", type=int, default=3 if name == "ping" else None)
+        if name == "translate":
+            command.add_argument("--compare", choices=chain.ROLES,
+                                 help="Сравнить с другим каналом профиля на том же IPv4 без смены маршрута")
         if name == "ip":
             command.add_argument("--show-address", action="store_true", help="Показать полный адрес")
             command.add_argument("--include-wan", action="store_true", help="Добавить прямой WAN при выборе all")
@@ -1688,7 +1691,11 @@ def dispatch(args):
         elif args.cmd == "ping":
             result = probes.ping(args.role, args.profile, args.count)
         elif args.cmd == "translate":
-            result = probes.translate(args.role, args.profile, args.count)
+            if args.compare:
+                result = probes.compare_translate(args.role, args.compare, args.profile,
+                                                  4 if args.count is None else args.count)
+            else:
+                result = probes.translate(args.role, args.profile, 3 if args.count is None else args.count)
         else:
             role, name = probes.selected(args.role, args.profile)
             if args.test:

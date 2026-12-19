@@ -20,6 +20,7 @@ FIELDS = {
     "selftest": set(), "dns-test": set(), "app-version": set(), "core-version": {"force"},
     "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
+    "translate-compare": {"profile", "role", "other"},
     "ping": {"profile", "role"}, "bulk": set(),
     "speed": {"profile", "role", "streams", "mib"}, "mtu": {"profile", "role", "confirm"},
     "subscription-set": {"name", "url", "path"}, "subscription-refresh": {"name"},
@@ -31,7 +32,7 @@ FIELDS = {
 TIMEOUT = {"selftest": 720, "support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
            "wan-policy": 1500, "app-version": 210, "core-version": 120,
            **{kind: 120 for kind in panel_checks.CHECKS},
-           "path-speed": 120, "path-ip": 30, "path-ping": 100, "path-trace": 75,
+           "translate-compare": 170, "path-speed": 120, "path-ip": 30, "path-ping": 100, "path-trace": 75,
            "subscription-set": 75, "subscription-refresh": 75, "subscription-check": 55}
 UNAVAILABLE = "Контроллер не подтвердил сетевую проверку. Проверьте службу udr-vless."
 
@@ -50,6 +51,8 @@ def validate(action, fields):
         return path_tools.validate(action, fields)
     if "role" in fields and (fields["role"] not in chain.ROLES or fields["profile"] not in chain.SLOTS):
         raise ValueError("Проверьте профиль и канал.")
+    if action == "translate-compare" and (fields["other"] not in chain.ROLES or fields["other"] == fields["role"]):
+        raise ValueError("Выберите два разных канала VLESS одного профиля.")
     if action in ("switch-check", "switch-test") and fields["profile"] not in chain.SLOTS:
         raise ValueError("Проверьте профиль и канал.")
     if action == "switch-test" and (not isinstance(fields["ticket"], str)
@@ -94,6 +97,8 @@ def execute(action, fields, progress, base):
         return switch_trial.run(fields["profile"], fields["ticket"], progress)
     if action == "dns-test":
         return diagnostics.doh_test()
+    if action == "translate-compare":
+        return probes.compare_translate(fields["role"], fields["other"], fields["profile"])
     if action == "selftest":
         from . import inspection
         return inspection.panel_report()

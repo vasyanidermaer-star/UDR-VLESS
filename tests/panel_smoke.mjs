@@ -95,7 +95,8 @@ function api(path) {
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
-      failures:{inactive:0, activation:1, changed:1, timeout:3}, recovered:8, coalesced:12, waited:7, resumed:6,
+      failures:{inactive:0, activation:1, changed:1, timeout:3, servfail:11, refused:12, truncated:2,
+        doh_limited:6,doh_http:7}, recovered:8, coalesced:12, waited:7, resumed:6,
       startup_ms:3467, wait_max_ms:3150,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
@@ -612,6 +613,14 @@ const server = createServer((req, res) => {
         assert.deepEqual(JSON.parse(body),{kind:"path-ip",profile:"primary",role:"all",direct:true});
         readiness={ok:true,kind:"path-ip",profile:"primary",role:"all",result:{ok:true,results:{
           main:{ok:true,external_ip:"1.2.x.x"},backup:{ok:true,external_ip:"3.4.x.x"},wan:{ok:true,external_ip:"8.9.x.x"}}}};
+      } else if (JSON.parse(body).kind === "translate-compare") {
+        assert.deepEqual(JSON.parse(body),{kind:"translate-compare",profile:"primary",role:"main",other:"backup"});
+        const result=(times,first_byte_ms,total_ms)=>({median:{first_byte_ms,total_ms},
+          received:times.filter(Boolean).length,samples:times.map(t=>t?{ok:true,total_ms:t}:{ok:false,http:302})});
+        readiness={ok:false,kind:"translate-compare",profile:"primary",role:"main",
+          result:{target:"translate.google.com",profile:"primary",role:"main",other:"backup",dns_ms:48,rounds:4,pairs:3,
+            first_minus_second:{first_byte_ms:40,total_ms:153},ok:false,results:{
+              main:result([1153,1153,1180,1203],600,1166.5),backup:result([1000,null,1027,1030],560,1027)}}};
       } else if (JSON.parse(body).kind === "selftest") {
         assert.deepEqual(JSON.parse(body), {kind:"selftest"});
         readiness = {ok:false, kind:"selftest", result:{passed:10, unknown:1, count:1,
@@ -1369,6 +1378,33 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("!el('tool-wan').checked && el('tool-result').textContent.includes('1.2.x.x')"));
     readiness=null;
     assert.deepEqual(writes.splice(0), ["/api/tools/start"]);
+    await ev("el('tool-kind').value='translate-compare';toolButtons();el('tool-role').value='backup';toolButtons()");
+    assert.ok(await ev("!el('tool-other-row').hidden && !el('tool-other').disabled && !el('tool-other').querySelector('[value=backup],[value=wan],[value=all]')"));
+    await ev("el('tool-role').value='main';toolButtons();el('tool-other').value='backup';toolButtons()");
+    assert.ok(await ev("el('tool-hint').textContent.includes('translate.google.com') && el('tool-wan-row').hidden && !el('tool-start').disabled"));
+    await click("#tool-start");
+    await wait(()=>ev("el('tool-result').textContent.includes('= 153')"), "paired Translate result");
+    const pageResult=await ev("el('tool-result').textContent");
+    assert.ok(pageResult.includes("HTTP 302") && pageResult.includes("1166.5") && pageResult.includes("1027"));
+    assert.ok(pageResult.includes(lang==="ru"?"Успешных пар 3 из 4":"Successful pairs 3 of 4"));
+    assert.ok(pageResult.includes(lang==="ru"?"Повторите сравнение.":"Repeat the comparison."));
+    const faster=lang==="ru"?"В этой серии быстрее":"Faster in this run";
+    assert.ok(!pageResult.includes(faster));
+    for (const [delta,winner] of [[121,"backup"],[-33,"main"],[0,null]]) {
+      const shown=await ev(`(()=>{
+        const role={received:4,median:{first_byte_ms:700,total_ms:1150},samples:Array(4).fill({ok:true,total_ms:1150})};
+        showTool({ok:true,kind:"translate-compare",profile:"primary",role:"main",result:{
+          ok:true,target:"translate.google.com",profile:"primary",role:"main",other:"backup",rounds:4,pairs:4,dns_ms:88,
+          first_minus_second:{total_ms:${delta}},results:{main:role,backup:role}}});
+        return el("tool-result").textContent;
+      })()`);
+      if (winner) assert.ok(shown.includes(faster+" · "+await ev("channelName('primary','"+winner+"')")+" · "+Math.abs(delta)));
+      else assert.ok(shown.includes(lang==="ru"?"равна нулю":"difference is zero") && !shown.includes(faster));
+    }
+    await ev("el('tool-kind').value='translate';toolButtons()");
+    assert.ok(await ev("el('tool-other-row').hidden && el('tool-other').disabled"));
+    readiness=null;
+    assert.deepEqual(writes.splice(0), ["/api/tools/start"]);
     await click("#domain-routes");
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);
@@ -1725,6 +1761,9 @@ async function verify({call, ev, errors}) {
     assert.ok(dnsReuse.includes(lang === "ru" ? "не дождались канала 1" : "tunnel wait expired 1"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответил запасной DNS 8" : "resolved by fallback DNS 8"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "истекло время 3" : "timed out 3"));
+    for (const item of ["SERVFAIL 11", "REFUSED 12", "HTTP 429 6"]) assert.ok(dnsReuse.includes(item));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "неполный ответ DNS 2" : "truncated DNS response 2"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "другие ошибки HTTP 7" : "other HTTP errors 7"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "из них параллельно 37" : "including concurrent requests 37"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "свободных соединений 3" : "idle connections 3"));
@@ -1741,6 +1780,7 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("el('doh-run').disabled && !el('doh-rounds').childElementCount"));
     await ev("showDNS({...latest,dns:{...latest.dns,mode:'dot'}})");
     assert.ok(await ev("el('doh-test').hidden"));
+    assert.ok(await ev("el('dns-status').textContent.includes('HTTP 429 6')"));
     assert.ok(!await ev("el('dns-status').textContent.includes('DoH')"));
     await ev("showDNS(latest)");
     await click("[data-page=tunnels]");

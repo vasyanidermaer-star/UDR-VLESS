@@ -160,7 +160,9 @@ def question(msg, response=False):
 def ordinary(msg, q, end):
     """Single uncompressed IN lookup, optionally with one well-framed EDNS OPT."""
     name, kind, cls = q
-    if (not 0 < kind < 249 or cls != 1 or msg[6:10] != b"\0" * 4
+    # Exclude reserved values, transaction keys, zone transfers and meta-queries.
+    # Ordinary RR types also exist above 255 (for example CAA).
+    if (kind in (0, 65535) or 249 <= kind <= 255 or cls != 1 or msg[6:10] != b"\0" * 4
             or end != 17 + sum(1 + len(label) for label in name)):
         return False
     pos = 12
@@ -337,6 +339,13 @@ def stream_query(name, ip, host, msg, mode, deadline):
             return _doh_exchange(conn, host, msg, deadline, keep_alive=False)[0]
 
 
+class UpstreamError(ValueError):
+    """Fixed error categories. Never keep a request, response body or name."""
+    def __init__(self, reason):
+        super().__init__("upstream DNS unavailable")
+        self.reason = reason
+
+
 def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
     # Fixed endpoint, host validated on save. No redirects, proxy or DNS.
     headers = ("POST /dns-query HTTP/1.1\r\nHost: %s\r\n"
@@ -349,8 +358,10 @@ def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
     response = http.client.HTTPResponse(conn)
     try:
         response.begin()
-        if response.status != 200 or response.headers.get_content_type() != "application/dns-message":
-            raise ValueError("DoH HTTP error")
+        if response.status != 200:
+            raise UpstreamError("doh_limited" if response.status == 429 else "doh_http")
+        if response.headers.get_content_type() != "application/dns-message":
+            raise ValueError("unexpected DoH content type")
         length = response.length
         if length is not None and length > MAX_DNS:
             raise ValueError("DoH answer too large")
@@ -556,6 +567,8 @@ def query_upstream(name, ip, host, msg, mode, timeout=3.0, *, doh_pool=None):
     else:
         answer = stream_query(name, ip, host, wire, mode, deadline)
     flags = validate_answer(wire, answer)
-    if flags & 0x000f in (2, 5) or flags & 0x0200:
-        raise ValueError("upstream DNS unavailable")
+    if flags & 0x0200:
+        raise UpstreamError("truncated")
+    if flags & 0x000f in (2, 5):
+        raise UpstreamError("servfail" if flags & 0x000f == 2 else "refused")
     return msg[:2] + answer[2:]

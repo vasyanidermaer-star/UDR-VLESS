@@ -726,6 +726,8 @@ function showDNS(data) {
       ["не дождались канала", causes.activation],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
       ["TLS", causes.tls], ["сбой сети", causes.network], ["ошибка ответа DNS", causes.response],
+      ["SERVFAIL", causes.servfail], ["REFUSED", causes.refused], ["неполный ответ DNS", causes.truncated],
+      ["HTTP 429", causes.doh_limited], ["другие ошибки HTTP", causes.doh_http],
       ["ошибка правил", causes.routing]];
     for (const [label, value] of counters) {
       if (Number.isInteger(value) && value > 0) status.textContent += " · " + label + " " + value;
@@ -1404,6 +1406,10 @@ function toolButtons() {
   const choices = secondary ? secondary.roles || ["main","backup"] : primaryRoles(latest);
   channelOptions(el("tool-role"), [...choices, ...(multi ? ["all"] : []), ...(path ? ["wan"] : [])], false, slot);
   const role = el("tool-role").value;
+  const compare = kind === "translate-compare", other = el("tool-other");
+  el("tool-other-row").hidden = other.disabled = !compare;
+  if (compare) channelOptions(other, choices.filter(key => key !== role), false, slot);
+  const missingPair = compare && (!other.value || other.value === role || !choices.includes(other.value));
   for (const [field, visible] of Object.entries({target:path && !multi, method:kind==="path-ping",
       tries:kind==="path-ping",hops:kind==="path-trace",wan:multi && role==="all"})) {
     const node=el("tool-"+field);
@@ -1434,7 +1440,7 @@ function toolButtons() {
   const channelReady = secondary ? secondary.enabled : latest?.[path && ["all","wan"].includes(role)?"main":role]?.host;
   const sharedOnly = secondary?.shared && (kind === "mtu" || checkSwitch);
   el("tool-start").disabled = occupied() || (!latest?.running && kind !== "selftest" && !localChecks.includes(kind)) || (!allProfiles && !checkSwitch && !channelReady) ||
-    Boolean(sharedOnly) || (kind === "mtu" && (!active || active === role || !activeOK));
+    missingPair || Boolean(sharedOnly) || (kind === "mtu" && (!active || active === role || !activeOK));
   if (sharedOnly) {
     el("switch-preview").hidden = el("switch-apply").disabled = true;
     el("switch-password").value = "";
@@ -1457,13 +1463,15 @@ function toolButtons() {
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
     kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый канал." :
+    missingPair ? "Для сравнения добавьте в профиль второй канал VLESS." :
+    compare ? "Четыре пары загрузок HTML translate.google.com на одном IPv4. Каналы проверяются по очереди, порядок меняется. Маршрут устройств сохранится. До 16 МиБ." :
     kind === "translate" ? "Три загрузки HTML translate.google.com на одном IPv4 через выбранный канал. Без cookies, перенаправлений и выполнения JavaScript. До 6 МиБ." :
     kind === "ping" ? "Три независимых запроса HTTPS через VLESS. Время включает TCP, TLS и ответ сервера." :
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
     "Два DNS-запроса к 1.1.1.1 через выбранный канал. Отдельно проверяются UDP, DNS-over-HTTPS, внешний IPv4 и соответствие MTU настройке.";
   if (!allProfiles && secondary?.shared && role !== "wan") {
     const mapping = secondary.shared.map((owner, i) => [choices[i], owner])
-      .filter(([local]) => role === "all" || local === role)
+      .filter(([local]) => role === "all" || local === role || (compare && local === other.value))
       .map(([local, owner]) => channelName(slot, local) + " → " + channelName("primary", owner));
     el("tool-hint").textContent += " " + "Общие каналы" + " · " + mapping.join(", ");
   }
@@ -1556,6 +1564,26 @@ function showTool(job) {
       });
       if (r.median_total_ms != null) lines.push("Медиана с учётом всех попыток · " + r.median_total_ms + " мс");
     }
+  }
+  if (r && job.kind === "translate-compare") {
+    lines.push(r.target + " · DNS на UDR " + r.dns_ms + " мс",
+      "Успешных пар " + r.pairs + " из " + r.rounds);
+    for (const key of [r.role, r.other]) {
+      const row = r.results[key], m = row.median;
+      lines.push(channelName(r.profile, key) + " · " + row.received + " из " + r.rounds,
+        row.samples.map(s => s.ok ? s.total_ms + " мс" : s.error === "timeout" ? "таймаут" :
+          s.http && s.http !== 200 ? "HTTP " + s.http : "сбой").join(" · "));
+      if (row.received) lines.push("Первый байт " + m.first_byte_ms + " · весь HTML " + m.total_ms + " мс");
+    }
+    const delta = r.first_minus_second.total_ms;
+    if (delta != null) {
+      lines.push("Медиана разницы за весь HTML, мс" + " · " + channelName(r.profile, r.role) +
+        " − " + channelName(r.profile, r.other) + " = " + delta);
+    }
+    if (!r.ok) lines.push("Часть пар неполная. Повторите сравнение.");
+    else if (delta === 0) lines.push("В этой серии разница между каналами равна нулю.");
+    else if (Number.isFinite(delta)) lines.push("В этой серии быстрее" + " · " +
+      channelName(r.profile, delta > 0 ? r.other : r.role) + " · " + Math.abs(delta) + " мс");
   }
   if (r && job.kind === "translate") {
     lines.push(r.target + " · DNS на UDR " + r.dns_ms + " мс");
@@ -7212,6 +7240,10 @@ el("tools").onsubmit = async event => {
     if (direct && !confirm("Выполнить проверку напрямую через WAN? Внешний сервис увидит IP провайдера.")) return;
     el("tool-wan").checked=false;
     return startTool(fields);
+  }
+  if (kind === "translate-compare") {
+    if (!el("tool-other").value || el("tool-other").value === role) return;
+    return startTool({kind, role, other:el("tool-other").value, profile:el("tool-profile").value});
   }
   const request = kind === "switch-check" ? {kind, profile:el("tool-profile").value} :
     ["bulk", "selftest", ...localChecks].includes(kind) ? {kind} : ["trace", "translate", "ping"].includes(kind) ? {kind, role, profile:el("tool-profile").value} :

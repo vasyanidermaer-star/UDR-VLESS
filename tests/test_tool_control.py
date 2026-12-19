@@ -96,6 +96,19 @@ class NetworkToolsTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertFalse((self.root / profile_control.SOCKET).exists())
 
+    def test_compare_two_vless_channels_over_local_socket_with_fixed_site(self):
+        fields = dict(profile="1", role="backup", other="extra1")
+        action = "translate-compare"
+        with patch.object(tools.probes, "compare_translate", return_value={"ok": True}) as checked:
+            for bad in (dict(fields, other="wan"), dict(fields, other="backup"), dict(fields, other=1),
+                        dict(fields, other="active"), dict(fields, profile="9"), dict(fields, url="private"),
+                        dict(fields, count=20), dict(fields, role="wan"), dict(fields, server="proxy")):
+                with self.assertRaises(ValueError):
+                    self.request(action, bad)
+            checked.assert_not_called()
+            self.assertEqual(self.request(action, fields), {"ok": True})
+            checked.assert_called_once_with("backup", "extra1", "1")
+
     def test_reject_unsupported_or_unconfirmed_requests(self):
         pair = dict(profile="primary", role="main")
         for action, fields in (("xray", {}), ("mtu", pair), ("mtu", dict(pair, confirm=1)),

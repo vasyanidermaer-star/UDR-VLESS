@@ -273,7 +273,8 @@ class Manager:
         self.servers = {}
         self.requests = self.failed = self.recovered = self.coalesced = 0
         self.failures = dict(inactive=0, activation=0, changed=0, timeout=0, tls=0,
-                             network=0, response=0, routing=0)
+                             network=0, response=0, routing=0, servfail=0, refused=0,
+                             truncated=0, doh_limited=0, doh_http=0)
         self.inflight = {}
         self.opening = None
         self.waited = self.resumed = self.wait_max_ms = 0
@@ -340,6 +341,8 @@ class Manager:
             cause = "timeout"
         except ssl.SSLError:
             cause = "tls"
+        except wire.UpstreamError as exc:
+            cause = exc.reason
         except (ValueError, http.client.HTTPException):
             cause = "response"
         except (OSError, RuntimeError, subprocess.SubprocessError):

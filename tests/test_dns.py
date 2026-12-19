@@ -369,7 +369,12 @@ class Activation(unittest.TestCase):
     def test_malformed_meta_and_policy_queries_never_wait(self):
         msg = query()
         opt = msg[:10] + b"\0\1" + msg[12:] + struct.pack("!BHHIH", 0, 41, 1232, 0, 4)
-        for invalid in (query(qtype=252), msg + b"\0", msg[:-2] + b"\0\3", opt,
+        for kind in (12, 16, 33, 64, 257):
+            ordinary = query(qtype=kind)
+            self.assertTrue(wire.ordinary(ordinary, *wire.question(ordinary)))
+            self.assertFalse(wire.shareable(ordinary, *wire.question(ordinary)))
+        for invalid in (query(qtype=0), query(qtype=249), query(qtype=252), query(qtype=255),
+                        query(qtype=65535), msg + b"\0", msg[:-2] + b"\0\3", opt,
                         opt + b"\0\1\0\3", opt[:-1] + b"\2\0\1"):
             self.assertFalse(wire.ordinary(invalid, *wire.question(invalid)))
             self.assertEqual(self.mgr.answer(invalid, "lo", "127.0.0.1"), wire.error_reply(invalid))
@@ -476,6 +481,40 @@ class ParallelQueries(unittest.TestCase):
         for value in ("secret", "ui.com", "127.0.0.1"):
             self.assertNotIn(value, str(state))
         self.assertFalse(mgr.inflight)
+
+    def test_final_upstream_replies_are_classified_without_client_or_domain(self):
+        mgr, msg = self.manager, query("private.example.net")
+
+        def received(rcode, truncated=False):
+            def reply(_name, _ip, _host, wire_msg, _deadline):
+                return wire.error_reply(wire_msg, code=rcode, truncated=truncated)
+            return reply
+
+        for expected, rc, cut in (("servfail", 2, False), ("refused", 5, False), ("truncated", 0, True)):
+            with self.subTest(expected=expected), patch.object(mgr.doh, "query", side_effect=received(rc, cut)):
+                self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+                self.assertEqual(mgr.failures[expected], 1)
+        with patch.object(mgr.doh, "query", side_effect=received(3)):
+            # An upstream NXDOMAIN is an ordinary answer, not a transport failure.
+            self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg, code=3))
+        with patch.object(wire, "query_upstream", side_effect=[wire.UpstreamError("refused"), response(msg)]):
+            self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), response(msg))
+        self.assertEqual((mgr.requests, mgr.failed, mgr.recovered), (5, 3, 1))
+        self.assertEqual((mgr.failures["response"], sum(mgr.failures.values())), (0, 3))
+        self.assertNotIn("private", str(mgr.status()))
+
+    def test_doh_rate_limit_separate_from_other_http_and_malformed_replies(self):
+        mgr, msg = self.manager, query()
+        for code, category in ((429, "doh_limited"), (503, "doh_http"), (200, "response")):
+            reply = Mock(status=code)
+            reply.headers.get_content_type.return_value = "text/plain"
+            with (patch.object(wire, "_doh_connect", return_value=Mock()),
+                  patch.object(wire.http.client, "HTTPResponse", return_value=reply)):
+                self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+                self.assertEqual(mgr.failures[category], 1)
+                reply.read.assert_not_called()
+                reply.close.assert_called()
+        self.assertEqual((mgr.failed, sum(mgr.failures.values())), (3, 3))
 
     def test_cloud_set_error_does_not_change_the_tun_for_the_next_resolver(self):
         mgr, msg = self.manager, query()

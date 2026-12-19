@@ -1,6 +1,16 @@
 """English panel strings. Keys are complete Russian literals, without outer spaces."""
 
 UI = {
+    "неполный ответ DNS": "truncated DNS response",
+    "другие ошибки HTTP": "other HTTP errors",
+    "Google Переводчик · сравнить каналы": "Google Translate · compare channels",
+    "Для сравнения добавьте в профиль второй канал VLESS.": "Add a second VLESS channel to this profile to compare them.",
+    "Четыре пары загрузок HTML translate.google.com на одном IPv4. Каналы проверяются по очереди, порядок меняется. Маршрут устройств сохранится. До 16 МиБ.": "Four pairs of HTML downloads from translate.google.com at the same IPv4 address. Channels alternate the starting position. Device routes stay unchanged. Up to 16 MiB.",
+    "Успешных пар": "Successful pairs",
+    "В этой серии быстрее": "Faster in this run",
+    "В этой серии разница между каналами равна нулю.": "The paired difference is zero for this run.",
+    "Медиана разницы за весь HTML, мс": "Median paired difference for the full HTML, ms",
+    "Часть пар неполная. Повторите сравнение.": "Some pairs were incomplete. Repeat the comparison.",
     "объединено запросов": "coalesced lookups",
     "Неудачных проверок подряд": "Consecutive failed checks",
     "длительность серии": "elapsed time",
@@ -1857,6 +1867,11 @@ UI = {
 }
 
 MESSAGES = {
+    "Сравниваю два канала VLESS на одном адресе Google Переводчика…": "Comparing two VLESS channels at the same Google Translate address…",
+    "Выберите два разных канала VLESS одного профиля.": "Choose two different VLESS channels in one profile.",
+    "Дождитесь применения настроек канала и повторите сравнение.": "Wait for the channel settings to take effect and repeat the comparison.",
+    "Канал изменился. Повторите сравнение.": "The channel changed. Repeat the comparison.",
+    "Число пар": "Pair count",
     "Не удалось проверить TLS источника подписки. Проверьте сертификат и часы UDR.": "Subscription TLS verification failed. Check the certificate and the UDR clock.",
     "Источник подписки отказал в доступе. Проверьте ссылку и срок подписки.": "Subscription access denied. Check the link and subscription expiry.",
     "Источник подписки вернул ошибку HTTP. Повторите запрос позже.": "The subscription source returned an HTTP error. Try again later.",

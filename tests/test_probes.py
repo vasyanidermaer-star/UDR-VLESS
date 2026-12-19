@@ -232,6 +232,67 @@ class ToolScope(unittest.TestCase):
                     probes.translate("main", "1", 1)
             page.assert_called_once_with("vlr1m", "1.1.1.1")
 
+    def test_translate_comparison_pins_one_address_alternates_and_pairs_only_successes(self):
+        def sample(ms):
+            if ms is None:
+                return dict(ok=False, http=302)
+            return dict(ok=True, connect_ms=1, tls_ms=20, first_byte_ms=ms-10, total_ms=ms)
+        # AB BA AB BA. One failed B means the 900 ms A is excluded from paired deltas.
+        results = [sample(t) for t in (125, 100, None, 900, 110, 150, 100, 105)]
+        with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)), \
+                patch.object(config, "resolve", return_value="8.8.8.8") as resolve, \
+                patch.object(probes, "_page", side_effect=results) as page:
+            row = probes.compare_translate("active", "extra1", "1")
+        self.assertEqual((row["ok"], row["role"], row["other"], row["pairs"]), (False, "main", "extra1", 3))
+        self.assertEqual(row["first_minus_second"], {"first_byte_ms": 5, "total_ms": 5})
+        self.assertEqual(row["results"]["main"]["median"]["total_ms"], 117.5)
+        self.assertEqual(row["results"]["extra1"]["received"], 3)
+        self.assertEqual(row["results"]["extra1"]["samples"][1]["http"], 302)
+        resolve.assert_called_once_with(probes.SITE)
+        self.assertEqual([x.args for x in page.call_args_list],
+                         [("vlr1" + key, "8.8.8.8") for key in ("m","e1","e1","m","m","e1","e1","m")])
+        self.assertNotIn("8.8.8.8", json.dumps(row))
+        self.assertNotIn("private-link", json.dumps(row))
+
+    def test_translate_comparison_rejects_bad_roles_dns_and_invalidated_pair(self):
+        identity = (1, 2, self.generation)
+        with patch.object(bench, "snapshot", return_value=(identity, 0)) as snapshot, \
+                patch.object(config, "resolve", return_value="127.0.0.1") as resolve, \
+                patch.object(probes, "_page", return_value=dict(ok=False, http=302)) as page:
+            for args in (("main","main","1"), ("active","main","1"), ("main","wan","1"),
+                         ("main","extra3","1"), ("main","backup","3"), ("main","backup","1",0),
+                         ("main","backup","1",True), ("main","backup","1",6)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    probes.compare_translate(*args)
+            resolve.assert_not_called()
+            with self.assertRaises(ValueError):
+                probes.compare_translate("main", "backup", "1")
+            page.assert_not_called()
+            resolve.return_value = "8.8.8.8"
+            row = probes.compare_translate("main", "backup", "1", 1)
+            self.assertFalse(row["ok"])
+            self.assertIsNone(row["first_minus_second"]["total_ms"])
+            self.assertEqual(row["pairs"], 0)
+            page.reset_mock()
+            snapshot.side_effect = [(identity, 0)] * 5 + [((1, 4, self.generation), 0)]
+            with self.assertRaises(ValueError):
+                probes.compare_translate("main", "backup", "1")
+            self.assertEqual(page.call_count, 1)
+
+    def test_translate_comparison_shared_roles_are_rechecked_before_final_publish(self):
+        from vless import shared
+        a = shared.ProbeRef("2", "main", "main", "extra1", "vlex1", 4, 17, 91)
+        b = shared.ProbeRef("2", "backup", "backup", "main", "vlmain", 4, 17, 92)
+        def identity(name):
+            return ((91 if name == "vlex1" else 92, 3, 17), 0)
+        with patch.object(shared, "probe_ref", side_effect=[a,b] * 3 + [a,b._replace(generation=5)]), \
+                patch.object(bench, "snapshot", side_effect=identity), \
+                patch.object(config, "resolve", return_value="8.8.8.8"), \
+                patch.object(probes, "_page", return_value={"ok": False}) as page:
+            with self.assertRaises(ValueError):
+                probes.compare_translate("main", "backup", "2", 1)
+            self.assertEqual([x.args[0] for x in page.call_args_list], ["vlex1", "vlmain"])
+
     def test_single_live_diagnosis_shows_failed_targets_without_extra_connections(self):
         with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)), \
                 patch.object(monitor, "timed_probe", return_value=(None, ["tcp_connect", "http_status"], 2431)) as timed, \

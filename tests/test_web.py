@@ -2233,6 +2233,26 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(result["result"], report)
             run.assert_called_once_with(mib=3, samples=1, timeout=12)
 
+    def test_translate_compare_is_admin_only_with_two_distinct_named_vless_roles(self):
+        start = "/api/tools/start"
+        data = {"kind": "translate-compare", "profile": "1", "role": "main", "other": "extra1"}
+        self.assertEqual(self.call(start, data)[0], 401)
+        token = self.login()
+        self.assertEqual(self.call(start, data)[0], 403)
+        self.headers["X-CSRF"] = token
+        for bad in (dict(data, other="wan"), dict(data, other="main"), dict(data, other="all"),
+                    dict(data, url="https://invalid"), dict(data, proxy="local"), dict(data, count=9),
+                    dict(data, profile="0"), {"kind": "translate-compare", "profile": "1", "role": "main"}):
+            self.assertEqual(self.call(start, bad)[0], 400)
+        with patch("vless.probes.compare_translate", return_value={"ok": False, "pairs": 3}) as page:
+            self.assertEqual(self.call(start, data)[0], 202)
+            self.assertTrue(self.panel.updating.acquire(timeout=3))
+            self.panel.updating.release()
+            result = json.loads(self.call("/api/tools/job")[1])
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["result"]["pairs"], 3)
+            page.assert_called_once_with("main", "extra1", "1")
+
     def test_profile_tools_reject_wrong_slot_and_record_actual_role(self):
         self.headers["X-CSRF"] = self.login()
 

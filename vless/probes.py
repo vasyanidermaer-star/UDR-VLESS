@@ -140,23 +140,80 @@ def _page(name, address):
         return dict(ok=False, error="invalid_result")
 
 
-def translate(role, profile, count=3):
-    config.integer(count, 1, 5, "Число загрузок")
-    role, name, ref = _selection(role, profile)
-    before, _ = bench.snapshot(name)
+def _translate_address():
     start = time.monotonic()
     address = config.resolve(SITE)
     resolution = round(1000 * (time.monotonic() - start))
     if not ipaddress.IPv4Address(address).is_global:
         raise ValueError("DNS не вернул публичный IPv4 для Google Переводчика.")
+    return address, resolution
+
+
+def _translate_summary(samples):
+    good = [sample for sample in samples if sample["ok"]]
+    median = {key: statistics.median(row[key] for row in good) if good else None
+              for key in ("connect_ms", "tls_ms", "first_byte_ms", "total_ms")}
+    return dict(ok=len(good) == len(samples), received=len(good), median=median, samples=samples)
+
+
+def translate(role, profile, count=3):
+    config.integer(count, 1, 5, "Число загрузок")
+    role, name, ref = _selection(role, profile)
+    before, _ = bench.snapshot(name)
+    address, resolution = _translate_address()
     samples = []
     for _ in range(count):
         samples.append(_page(name, address))
         _identity(name, before)
         if ref:
             ref.check()
-    good = [sample for sample in samples if sample["ok"]]
-    median = {key: statistics.median(row[key] for row in good) if good else None
-              for key in ("connect_ms", "tls_ms", "first_byte_ms", "total_ms")}
-    return dict(ok=len(good) == count, profile=profile, role=role, target=SITE, dns_ms=resolution,
-                received=len(good), median=median, samples=samples)
+    return dict(profile=profile, role=role, target=SITE, dns_ms=resolution, **_translate_summary(samples))
+
+
+def _comparison_channel(role, profile):
+    """Bind the role to a single process, including both generations for a shared TUN."""
+    current, name, ref = _selection(role, profile)
+    if ref is None:
+        _, state, generation, device = diagnostics.channel(current, profile)
+        if (name != device or state.get("mtu_test") or state.get("trial_device")
+                or state.get("vision_pending")):
+            raise ValueError("Дождитесь применения настроек канала и повторите сравнение.")
+    else:
+        generation = ref.owner_generation
+    identity, _ = bench.snapshot(name)
+    if identity[2] != generation or (ref and ref.pid != identity[0]):
+        raise ValueError("Канал изменился. Повторите сравнение.")
+    return current, name, ref, identity
+
+
+def compare_translate(role, other, profile, count=4):
+    """Alternate two VLESS paths to the same address. Never change the active route."""
+    config.integer(count, 1, 5, "Число пар")
+    if (profile not in chain.SLOTS or role not in ("active", *chain.ROLES)
+            or other not in chain.ROLES or role == other):
+        raise ValueError("Выберите два разных канала VLESS одного профиля.")
+
+    def snapshot():
+        return tuple(_comparison_channel(key, profile) for key in (role, other))
+
+    channels = snapshot()
+    left, right = (channel[0] for channel in channels)
+    if left == right or channels[0][1] == channels[1][1]:
+        raise ValueError("Выберите два разных канала VLESS одного профиля.")
+    address, resolution = _translate_address()
+    samples = {left: [], right: []}
+    for i in range(count):
+        for key, name, _, _ in (channels[::-1] if i % 2 else channels):
+            # Reject changes even to the idle peer between requests. A result
+            # from before a role change must never describe the new pair.
+            if snapshot() != channels:
+                raise ValueError("Канал изменился. Повторите сравнение.")
+            samples[key].append(_page(name, address))
+    if snapshot() != channels:
+        raise ValueError("Канал изменился. Повторите сравнение.")
+    pairs = [(a, b) for a, b in zip(samples[left], samples[right]) if a["ok"] and b["ok"]]
+    difference = {key: statistics.median(a[key] - b[key] for a, b in pairs) if pairs else None
+                  for key in ("first_byte_ms", "total_ms")}
+    return dict(ok=len(pairs) == count, profile=profile, role=left, other=right, target=SITE,
+                dns_ms=resolution, rounds=count, pairs=len(pairs), first_minus_second=difference,
+                results={key: _translate_summary(rows) for key, rows in samples.items()})

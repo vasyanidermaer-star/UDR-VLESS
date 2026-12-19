@@ -877,7 +877,7 @@ class _Handler(BaseHTTPRequestHandler):
                 streams, mib, mode = data.get("streams", 4), data.get("mib", 16), data.get("mode", "")
                 ticket = None
                 extra = None
-                if isinstance(kind, str) and kind in path_tools.FIELDS:
+                if isinstance(kind, str) and (kind in path_tools.FIELDS or kind == "translate-compare"):
                     extra = {key: value for key, value in data.items() if key != "kind"}
                     try:
                         tool_control.validate(kind, extra)
@@ -1348,6 +1348,9 @@ class _Panel(ThreadingHTTPServer):
             elif kind == "diagnose":
                 progress("Проверяю HTTPS, UDP DNS, DoH, внешний IPv4 и MTU…")
                 result = measure()
+            elif kind == "translate-compare":
+                progress("Сравниваю два канала VLESS на одном адресе Google Переводчика…")
+                result = self.network(kind, extra, progress)
             elif kind in ("translate", "ping"):
                 progress("Трижды загружаю HTML Google Переводчика…" if kind == "translate" else
                          "Трижды проверяю задержку HTTPS…")
@@ -1389,7 +1392,7 @@ class _Panel(ThreadingHTTPServer):
                 ok, message = False, "Не все сетевые проверки прошли."
             elif kind in ("selftest", *tool_control.panel_checks.CHECKS) and not result["ok"]:
                 ok, message = False, "Самопроверка выявила замечания."
-            elif kind in ("bulk", "translate", "ping", *path_tools.FIELDS) and not result["ok"]:
+            elif kind in ("bulk", "translate", "translate-compare", "ping", *path_tools.FIELDS) and not result["ok"]:
                 ok, message = False, "Не все запросы завершились успешно."
             elif kind == "trace":
                 ok = result["reached"]
