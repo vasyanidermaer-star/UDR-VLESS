@@ -37,7 +37,7 @@ clients.controller.refresh clients.controller.off backup.export backup.inspect b
 backup.restore backup.schedule.set backup.schedule.run backup.schedule.check backup.schedule.off
 backup.telegram.enable backup.telegram.sync backup.telegram.off backup.remote.set backup.remote.key
 backup.remote.sync backup.remote.off backup.remote.rotation backup.remote.restore
-backup.local backup.telegram backup.sftp backup.integrity priority.released subscriptions.replaced
+backup.local backup.telegram backup.sftp backup.integrity priority.released subscriptions.replaced subscriptions.refresh subscriptions.rejected
 firmware.failed firmware.restored
 sessions.revoke-all sessions.set users.totp users.totp-off vps.main vps.backup vps.key vps.register
 vps.audit vps.rename vps.forget vps.rotate vps.update vps.recover

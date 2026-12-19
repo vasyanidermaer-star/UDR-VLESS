@@ -53,6 +53,52 @@ class BotTest(unittest.TestCase):
         bot.configure("control", VIEWER, self.root)
         self.bot = bot.Bot(bot.access(self.root), self.root, self.root)
 
+    def test_pick_two_roles_rejects_stale_buttons_and_repeat_confirmations(self):
+        rows = [dict(link=endpoint("192.0.2."+str(i)), ip="192.0.2."+str(i), mtu=1400) for i in (3,4)]
+        cfg = dict(self.cfg, standbys=rows)
+        config.save(self.path, cfg)
+
+        def reply(command):
+            response = self.bot.reply(OWNER, "control", command, callback=True)
+            self.assertNotIn(UUID, json.dumps(response))
+            self.assertNotIn("192.0.2.", json.dumps(response))
+            return response
+
+        def pick(command, prefix):
+            buttons = reply(command)["reply_markup"]["inline_keyboard"]
+            for row in buttons:
+                for button in row:
+                    value = button["callback_data"]
+                    self.assertLessEqual(len(value.encode()), 64)
+                    if value.startswith(prefix):
+                        return value
+            self.fail(prefix)
+
+        with patch.object(roles, "swap") as change:
+            menu = pick("/menu primary", "/order")
+            first = pick(menu, "/order primary extra1 ")
+            second = pick(first, "/order primary extra1 extra2 ")
+            config.save(self.path, dict(cfg, recover=120))
+            for command in (first, second):
+                self.assertIn("изменился", reply(command)["text"])
+            config.save(self.path, cfg)
+            self.assertIn("extra1 ↔ extra2", reply(second)["text"])
+            confirm = pick(second, "yes:")
+            self.assertIsNone(self.bot.reply(VIEWER, "read", confirm, callback=True))
+            change.assert_not_called()
+            self.assertIn("принята", reply(confirm)["text"])
+            self.assertIn("устарело", reply(confirm)["text"])
+            change.assert_called_once_with("primary", roles.revision(cfg), self.root, self.root,
+                                           rail="wgclt1", assignment=("extra1", "extra2"))
+            confirm = pick("/swap backup extra1", "yes:")
+            config.save(self.path, self.cfg)
+            self.assertIn("изменился", reply(confirm)["text"])
+            self.assertEqual(change.call_count, 1)
+            for bad in ("/swap main main", "/swap extra1 backup", "/order missing"):
+                with self.assertRaises(ValueError):
+                    reply(bad)
+            self.assertIn("просмотр", self.bot.reply(VIEWER, "read", "/order primary")["text"])
+
     def test_delegated_chats_are_explicit_and_groups_are_read_only(self):
         admin, group="666777888","-100111222"
         notify.configure("telegram", dict(telegram(), recipients=[admin, group]),self.root)

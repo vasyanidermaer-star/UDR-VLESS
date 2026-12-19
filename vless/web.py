@@ -1290,6 +1290,12 @@ class _Handler(BaseHTTPRequestHandler):
         fields = {"set": {"name", "url", "path"}, "refresh": {"name"}, "remove": {"name"},
                   "check": {"node", "profile"}, "apply": {"main", "backup"}, "unfollow": {"profile"}}[action]
         params = dict(data)
+        if action == "set":
+            try:
+                for key in subscriptions.source_options(params):
+                    params.pop(key)
+            except ValueError:
+                return self.reply(400, {"error": subscriptions.BAD_FORMAT})
         slot = params.pop("profile", "primary") if action == "apply" else params.get("profile", "primary")
         follow = params.pop("follow", False) if action == "apply" else False
         single = params.pop("single", False) if action == "apply" else False

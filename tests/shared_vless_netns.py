@@ -367,7 +367,7 @@ def routing(root, lan, sites):
 
         for desired in ("vlmain","vlbackup"):
             entry = profiles.read_registry(root)["1"]
-            change = pool.submit(roles.swap, "1", chain.revision(entry), root, runtime, 12,
+            change = pool.submit(roles.swap, "1", chain.role_revision(entry, config.read(root / "config.json")), root, runtime, 12,
                                  rail=entry["rail"], assignment=("backup","main"))
             while not change.done():
                 other.step(pool, time.monotonic())

@@ -1,4 +1,5 @@
 """Scoped DNS interception, selective UniFi DNS and a TUN-bound resolver."""
+from concurrent.futures import Future, TimeoutError as WaitTimeout
 import hashlib
 import http.client
 import ipaddress
@@ -6,6 +7,7 @@ import re
 import shutil
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import threading
@@ -254,7 +256,9 @@ class Manager:
         self.protected = set()
         self.bridges = []
         self.servers = {}
-        self.requests = self.failed = 0
+        self.requests = self.failed = self.recovered = self.coalesced = 0
+        self.failures = dict(inactive=0, changed=0, timeout=0, tls=0, network=0, response=0, routing=0)
+        self.inflight = {}
         self.doh = wire.DoHPool()
         self.doh_changed = threading.Event()
         self.error = None
@@ -287,14 +291,64 @@ class Manager:
             self.doh_changed.wait(2)
             self.doh_changed.clear()
 
-    def answer(self, msg, iface, source):
-        if not self.allowed(iface, source):
-            return None
+    def _exchange(self, target, ip, host, msg, mode, pool, requester):
+        """Share only a live lookup. Never cache after completion or across TUN changes."""
+        key = (pool, target, ip, host, mode, requester, msg[2:]) if requester else None
+        if key:
+            with self.lock:
+                pending = self.inflight.get(key)
+                if pending is None:
+                    self.inflight[key] = Future()
+                else:
+                    self.coalesced += 1
+            if pending is not None:
+                try:
+                    answer, cause = pending.result(timeout=3.25)
+                    if answer is None:
+                        return None, cause
+                    reply = msg[:2] + answer[2:]
+                    wire.validate_answer(msg, reply)
+                    return reply, None
+                except WaitTimeout:
+                    return None, "timeout"
+                except ValueError:
+                    return None, "response"
+        answer, cause = None, "network"
         try:
-            q, _ = wire.question(msg)
+            answer = wire.query_upstream(target, ip, host, msg, mode, doh_pool=pool)
+            cause = None
+        except TimeoutError:
+            cause = "timeout"
+        except ssl.SSLError:
+            cause = "tls"
+        except (ValueError, http.client.HTTPException):
+            cause = "response"
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            cause = "network"
+        finally:
+            if key:
+                with self.lock:
+                    self.inflight.pop(key).set_result((answer, cause))
+        return answer, cause
+
+    def _update_cloud(self, d, answer):
+        skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
+        records = [(address, ttl) for address, ttl in wire.cloud_answers(answer) if address not in skip]
+        if records:
+            name = _cloud_set(d)
+            commands = "".join("add %s %s timeout %d -exist\n" % (name, ip, ttl) for ip, ttl in records)
+            result = subprocess.run(["ipset", "restore"], input=commands, text=True, capture_output=True, timeout=3)
+            if result.returncode:
+                raise ValueError("UniFi routing set update failed")
+
+    def answer(self, msg, iface, source):
+        try:
+            q, end = wire.question(msg)
         except ValueError:
             return None
         with self.lock:
+            if not self.allowed(iface, source):
+                return None
             self.requests += 1
             d, active, wan, doh = self.settings, self.active, self.wan, self.doh
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
@@ -307,35 +361,43 @@ class Manager:
         if not special and wan and self.use_ali and self.use_ali(q):
             target = ("wan", wan)
             endpoints = [("223.5.5.5", "dns.alidns.com"), ("223.6.6.6", "dns.alidns.com")]
+        mode = "doh" if target != active else d["mode"]
+        requester = (iface, source) if not special and target == active and wire.shareable(msg, q, end) else None
+
+        def current():
+            return self.doh is doh and self.active == active and self.settings == d and self.wan == wan
+
+        cause = "inactive"
         if active:
-            for ip, host in dict.fromkeys(endpoints):
+            for index, (ip, host) in enumerate(dict.fromkeys(endpoints)):
+                with self.lock:
+                    if not current():
+                        cause = "changed"
+                        break
+                answer, cause = self._exchange(target, ip, host, msg, mode, doh, requester)
                 try:
-                    answer = wire.query_upstream(target, ip, host, msg,
-                                                 "doh" if target != active else d["mode"], doh_pool=doh)
-                    # If active or DNS settings changed during the request,
-                    # don't publish stale cloud routing state.
                     with self.lock:
-                        if self.doh is not doh or self.active != active or self.settings != d or self.wan != wan:
+                        if not current():
+                            cause = "changed"
                             break
+                        if answer is None:
+                            continue
                         if special:
-                            skip = self.protected | {d["primary"], d["secondary"], d["cloud_ip"]}
-                            records = [(address, ttl) for address, ttl in wire.cloud_answers(answer)
-                                       if address not in skip]
-                            if records:
-                                target = _cloud_set(d)
-                                commands = "".join("add %s %s timeout %d -exist\n" % (target, ip, ttl)
-                                                   for ip, ttl in records)
-                                result = subprocess.run(["ipset", "restore"], input=commands, text=True,
-                                                        capture_output=True, timeout=3)
-                                if result.returncode:
-                                    raise ValueError("UniFi routing set update failed")
+                            self._update_cloud(d, answer)
                     if self.learn is not None:
                         self.learn(msg, answer)
+                    with self.lock:
+                        if not current():
+                            cause = "changed"
+                            break
+                        if index:
+                            self.recovered += 1
                     return answer
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException):
-                    continue
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    cause = "routing"
         with self.lock:
             self.failed += 1
+            self.failures[cause or "response"] += 1
         return wire.error_reply(msg)
 
     def listeners(self, wanted):
@@ -472,5 +534,6 @@ class Manager:
     def status(self):
         with self.lock:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
-                    "requests": self.requests, "failed": self.failed,
+                    "requests": self.requests, "failed": self.failed, "failures": self.failures.copy(),
+                    "recovered": self.recovered, "coalesced": self.coalesced,
                     "error": self.error or self.cloud_wait, **self.doh.status()}

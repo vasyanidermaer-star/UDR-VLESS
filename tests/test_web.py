@@ -1775,6 +1775,16 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual((code, json.loads(body)), (200, {}))
             self.assertNotIn(b"token=private", body)
             save.assert_called_once_with("example", source["url"], "tunnel", self.dir)
+            save.reset_mock()
+            for value in (True, 1, None, "curl", [], {}):
+                self.assertEqual(self.call(path, dict(source, compat=value))[0], 400)
+            save.assert_not_called()
+            self.assertEqual(self.call(path, dict(source, compat="v2rayn"))[0], 200)
+            save.assert_called_once_with("example", source["url"], "tunnel", self.dir, compat="v2rayn")
+            save.reset_mock()
+            self.assertEqual(self.call(path, dict(source, refresh_on_failure=1))[0], 400)
+            self.assertEqual(self.call(path, dict(source, refresh_on_failure=True))[0], 200)
+            save.assert_called_once_with("example", source["url"], "tunnel", self.dir, refresh_on_failure=True)
             self.configure.assert_not_called()
             self.assertEqual(json.loads(self.call("/api/subscriptions")[1]),
                              {"sources": {"example": {"nodes": []}}})

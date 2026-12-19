@@ -17,3 +17,8 @@ hash_files() {
 hash_files "${files[@]}" > SHA256SUMS
 sed -i "s/^MANIFEST=.*/MANIFEST=$(sha256sum SHA256SUMS | cut -d ' ' -f1)/" install.sh
 hash_files install.sh > install.sh.sha256
+# Keep the checksum in every installation example consistent with the reviewed script.
+if [[ -f README.md ]]; then
+    read -r installer _ < install.sh.sha256
+    sed -E -i "s/^([[:space:]]*echo ')[0-9a-f]{64}(  install\\.sh' \\| sha256sum -c -)/\\1$installer\\2/" README.md
+fi

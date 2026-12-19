@@ -718,6 +718,16 @@ function showDNS(data) {
     "DNS: " + (state.active || "нет активного канала") +
     " · интерфейсы: " + (state.listeners?.join(", ") || "—") +
     " · запросов: " + (state.requests ?? 0) + " · ошибок: " + (state.failed ?? 0);
+  if (!state?.error && data.running && enabled && state?.failures) {
+    const causes = state.failures;
+    const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
+      ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
+      ["TLS", causes.tls], ["сбой сети", causes.network], ["ошибка ответа DNS", causes.response],
+      ["ошибка правил", causes.routing]];
+    for (const [label, value] of counters) {
+      if (Number.isInteger(value) && value > 0) status.textContent += " · " + label + " " + value;
+    }
+  }
   if (!state?.error && data.running && d.mode === "doh" && (d.router || d.intercept && d.intercept_target === "proxy") &&
       Number.isInteger(state?.doh_parallel_reused)) {
     status.textContent += " · DoH · запросов по готовому TLS " + state.doh_reused +
@@ -963,7 +973,7 @@ el("path-profile").onchange = trafficPath;
 let overviewSeen = 0;
 function quickButtons() {
   const block = occupied() || !overviewSeen || Date.now() - overviewSeen > 25000;
-  for (const button of document.querySelectorAll(".activate,.auto-choice,.assign-role"))
+  for (const button of document.querySelectorAll(".activate,.auto-choice,.assign-role,.exchange-pair"))
     button.disabled = block || button.dataset.ready !== "true";
 }
 async function quickChoice(button, id, rail, role, feedback) {
@@ -1034,11 +1044,13 @@ async function assignedEditors(slot, session, role, target) {
     profileResult(roleDraftHint);
 }
 
-async function assignRole(button, slot, row, role, target, result) {
+async function assignRole(button, slot, row, role, target, result, current) {
   if (occupied() || trafficPaused() || button.disabled || !token || latest?.role !== "admin") return;
   if (!overviewSeen || Date.now() - overviewSeen > 25000) return refresh();
   const entry = latest.channel_catalog?.[slot];
-  if (!entry || entry.rail !== row.rail || !entry.channels[role] || !entry.channels[target]) return refresh();
+  if (!button.isConnected || !entry || entry.current !== current || entry.rail !== row.rail ||
+      !entry.channels[role] || !entry.channels[target] || entry.channels[role].reserved ||
+      entry.channels[target].reserved || role === target) return refresh();
   const session = token;
   const report = (label, ok) => {
     result.textContent = label;
@@ -1105,8 +1117,80 @@ function roleButtons(button, slot, row, safe, result) {
       "Поменять местами" + " · " + server(role) + " ↔ " + server(target) :
       "Дождитесь проверки канала и Kill Switch.";
     assign.setAttribute("aria-label", assign.textContent + " · " + server(role) + " · " + row.rail);
-    assign.onclick = () => assignRole(assign, slot, row, role, target, result);
+    assign.onclick = () => assignRole(assign, slot, row, role, target, result, entry.current);
   }
+}
+function pairChooser(slot, row, bar, safe, result) {
+  const entry = latest.channel_catalog?.[slot];
+  const choices = row.roles.filter(k => entry?.channels?.[k] && !entry.channels[k].reserved);
+  const compatible = (a,b) => a !== b && (!entry.same_ip || extraRoles.includes(a) === extraRoles.includes(b));
+  const options = choices.filter(a => choices.some(b => compatible(a,b)));
+  let pair = bar.querySelector(".role-pair");
+  if (latest.role !== "admin" || entry?.rail !== row.rail || row.roles.length < 3 || options.length < 2) {
+    pair?.remove();
+    return;
+  }
+  const key = JSON.stringify([entry.current, options, profileNames[slot]?.channels]);
+  // Never apply a selection made before a background change to two new servers.
+  if (pair && pair.dataset.key !== key) {
+    if (pair.open && !busy) {
+      result.textContent = "Список изменился. Выберите каналы заново.";
+      result.dataset.ok = "false";
+      result.dataset.until = Date.now() + 20000;
+    }
+    pair.remove();
+    pair = null;
+  }
+  const option = role => {
+    const node = entry.channels[role];
+    return new Option(channelName(slot, role) + " · " + node.host + ":" + node.port, role);
+  };
+  if (!pair) {
+    pair = document.createElement("details");
+    pair.className = "role-pair";
+    pair.dataset.key = key;
+    const summary = document.createElement("summary"), grid = document.createElement("div");
+    summary.textContent = "Поменять два канала";
+    summary.setAttribute("aria-label", summary.textContent + " · " + row.rail);
+    for (const label of ["Первый канал", "Второй канал"]) {
+      const field = document.createElement("label"), select = document.createElement("select");
+      field.append(label, select);
+      grid.append(field);
+    }
+    const first = grid.querySelector("select");
+    first.replaceChildren(...options.map(option));
+    first.value = options.find(a => a !== "main" && options.some(b => b !== "main" && compatible(a,b))) || options[0];
+    const apply = document.createElement("button");
+    apply.type = "button";
+    apply.className = "exchange-pair";
+    apply.textContent = "Поменять местами";
+    grid.append(apply);
+    pair.append(summary, grid, document.createElement("p"));
+    bar.append(pair);
+  }
+  const [first, second] = pair.querySelectorAll("select");
+  const apply = pair.querySelector("button"), note = pair.querySelector("p");
+  function sync() {
+    const a = first.value, previous = second.value;
+    if (second.dataset.for !== a) {
+      const rest = options.filter(b => compatible(a,b));
+      second.replaceChildren(...rest.map(option));
+      second.value = rest.includes(previous) ? previous : rest.find(b => b !== "main") || rest[0];
+      second.dataset.for = a;
+    }
+    const b = second.value, main = a === "main" || b === "main";
+    const required = row.roles.indexOf(a) > row.roles.indexOf(b) ? a : b;
+    const ready = safe && !trafficPaused() && Number.isFinite(row.latency_ms?.[required]) &&
+      (main || Number.isFinite(row.latency_ms?.[row.active]));
+    apply.dataset.ready = Boolean(ready);
+    note.textContent = !ready ? "Дождитесь проверки канала и Kill Switch." : main ?
+      "Изменится основной сервер. Открытые соединения могут прерваться." :
+      "Порядок резервов сохранится. Активный сервер останется прежним.";
+    apply.onclick = () => assignRole(apply, slot, row, a, b, result, entry.current);
+    quickButtons();
+  }
+  first.onchange = second.onchange = sync;
+  sync();
 }
 function showChoice(slot, cards, bar, row) {
   const allowed = ["admin","operator"].includes(latest?.role) && row.enabled && row.rail && row.roles.length > 1;
@@ -1166,6 +1250,7 @@ function showChoice(slot, cards, bar, row) {
     button.onclick = () => quickChoice(button, slot, row.rail, role, result);
     roleButtons(button, slot, row, safe && !pending, result);
   }
+  pairChooser(slot, row, bar, safe && !pending, result);
   quickButtons();
 }
 
@@ -3200,6 +3285,8 @@ function resetServices() {
   clearTimeout(serviceRefresh);
   serviceView = null;
   el("service-result").textContent = "";
+  el("boot-advice").hidden = true;
+  el("boot-copy-status").textContent = "";
   el("service-list").replaceChildren();
   el("service-actions").hidden = el("services-view").hidden = true;
   el("service-password").value = "";
@@ -3280,6 +3367,34 @@ function firmwareSummary(state) {
   }
   return labels.join(" · ");
 }
+function bootAdvice(info) {
+  const hint = el("boot-readiness");
+  const handler = info?.udm_boot;
+  const ready = info?.hook === "enabled" && handler === "enabled";
+  hint.dataset.ready = String(ready);
+  hint.textContent = ready ?
+    "Скрипт и служба udm-boot включены. Запуск скрипта зависит от прошивки." :
+    "Если прошивка удалит обе службы, может потребоваться восстановление по SSH." + " " +
+    (info?.hook !== "enabled" ? "Скрипт on_boot.d не подключён." :
+     handler === "failed" ? "Служба udm-boot завершилась с ошибкой." :
+     handler === "disabled" ? "Служба udm-boot отключена." :
+     "Работа обработчика on_boot.d не подтверждена.");
+  el("boot-advice").hidden = false;
+}
+el("boot-copy").onclick = async () => {
+  const command = el("boot-command"), result = el("boot-copy-status");
+  try {
+    await navigator.clipboard.writeText(command.textContent);
+    result.textContent = "Команда скопирована.";
+  } catch {
+    const range = document.createRange(), selection = window.getSelection();
+    command.focus();
+    range.selectNodeContents(command);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    result.textContent = "Скопируйте выделенную команду.";
+  }
+};
 async function checkDrift(retryUntil = 0) {
   resetServices();
   const button = el("drift-check"), output = el("drift-status"), session = token, epoch = serviceEpoch;
@@ -3306,6 +3421,7 @@ async function checkDrift(retryUntil = 0) {
       unavailable:"нет защищённого каталога on_boot.d", off:"выключено"};
     differences.push("Скрипт on_boot.d · " + (hook[data.boot.hook] || "неизвестно"));
     if (data.boot.firmware) differences.push(firmwareSummary(data.boot.firmware));
+    bootAdvice(data.boot);
     output.textContent = differences.join(" · ");
     showServices(data);
     retry = data.job?.running || Object.values(data.modules?.items || {}).some(row=>row.state==="pending");
@@ -4364,17 +4480,27 @@ function rankCompared(rows) {
   list.hidden = !rows.length;
 }
 
-async function compareNodes(more = false) {
+async function compareNodes(more = false, applyBest = false) {
   if (subRun || occupied() || el("sub-compare").disabled || more && !subRound) return;
   if (!more) clearComparison();
   const profile = subProfile(), name = el("sub-source").value, country = el("sub-country").value;
   const source = latestSources[name], rows = more ? subRound.map(row => ({...row})) : [], state = {session:token};
   const target = el("sub-target").value;
-  const usable = row => !row.assigned || row.assigned === target ||
-    target === "pair" && ["main","backup"].includes(row.assigned);
+  const follow = el("sub-follow").checked;
+  const usable = row => {
+    if (applyBest && follow) {
+      const node = source.nodes.find(n => name + "/" + n.id === row.node);
+      if (!node?.country || !["tls","reality"].includes(node.security)) return false;
+    }
+    return !row.assigned || row.assigned === target || target === "pair" && ["main","backup"].includes(row.assigned);
+  };
+  if (applyBest && (!subOne() || el("sub-best").disabled || !el("sub-password").value)) return;
+  const password = applyBest ? el("sub-password").value : "";
   const snapshot = {profile, current:subTargets[profile].current, revision:source.revision};
   const active = () => subRun === state && token === state.session && profile === subProfile() &&
-    el("subscriptions-panel").open && currentPage === "tunnels";
+    el("subscriptions-panel").open && currentPage === "tunnels" && el("sub-source").value === name &&
+    el("sub-target").value === target && el("sub-country").value === country &&
+    subTargets[profile]?.current === snapshot.current && latestSources[name]?.revision === snapshot.revision;
   const progress = el("sub-progress");
   el("sub-result").textContent = el("sub-password").value = "";
   progress.dataset.ok = "";
@@ -4414,6 +4540,12 @@ async function compareNodes(more = false) {
       " · HTTPS " + passed + " / " + verified.length + (reserved ? " · Занято в профиле · " + reserved : "") +
       (passed ? "" : " · Нет проверенного узла.");
     progress.dataset.ok = String(passed > 0);
+    if (applyBest && passed && active() && !trafficPaused()) {
+      const winner = verified.find(row => row.status === "ok");
+      subRun = null;
+      el("sub-main").value = winner.node;
+      return subscriptionRequest("assign", {...snapshot, node:winner.node, role:target, follow, password}, "");
+    }
   } catch (error) {
     if (active()) { progress.dataset.ok = "false"; progress.textContent = error.message; }
   } finally {
@@ -4423,6 +4555,15 @@ async function compareNodes(more = false) {
 
 el("sub-compare").onclick = () => compareNodes();
 el("sub-more").onclick = () => compareNodes(true);
+el("sub-best").onclick = () => {
+  if (el("sub-best").disabled || !subOne()) return;
+  const scope = ["profile","target","source","country"].map(k => el("sub-"+k).selectedOptions[0].text);
+  if (el("sub-follow").checked) scope.push("Заменять исчезнувшие узлы после проверки HTTPS через VLESS");
+  if (confirm(scope.join("\n") + "\n" + "Назначить лучший проверенный узел? Соединения могут прерваться."))
+    return compareNodes(false, true);
+  el("sub-password").value = "";
+  subscriptionButtons();
+};
 el("sub-cancel").onclick = () => {
   clearComparison();
   el("sub-progress").textContent = "Сравнение остановлено. Текущий запрос завершится на UDR.";
@@ -4483,12 +4624,31 @@ function subscriptionButtons() {
   const allowSingle = !one && (slot === "primary" ? !latest?.backup?.host : profileView?.profiles?.[slot]?.roles?.length === 1);
   const feed = latestSources[source], country = el("sub-country").value;
   const count = feed?.nodes.filter(n => !country || n.country === country).length || 0;
+  const info = el("sub-inventory");
+  info.hidden = !feed;
+  if (feed) {
+    const route = Array.from(el("sub-path").options).find(o => o.value === feed.path);
+    const attempt = feed.last_refresh;
+    const refreshLabel = attempt?.state === "failed" ? "Не удалось обновить подписку. Используется сохранённый список." :
+      attempt?.state === "checking" ? "Обновление начато." : "";
+    info.textContent = [
+      route?.text, feed.compat === "v2rayn" ? "v2rayN" : "", "Принято" + " " + feed.nodes.length,
+      "пропущено" + " " + (feed.skipped || 0), "дубликатов" + " " + (feed.duplicates || 0),
+      feed.updated ? new Date(feed.updated * 1000).toLocaleString(locale) : "",
+      feed.refresh_on_failure ? "Проверка при отказе включена" : "",
+      refreshLabel ? refreshLabel + " " + new Date(attempt.time * 1000).toLocaleString(locale) : "",
+      attempt?.state === "failed" ? attempt.reason : "",
+      feed.overflow ? "За пределами лимита" + " " + feed.overflow + ". " + "Автозамена приостановлена до получения полного списка." : ""
+    ].filter(Boolean).join(" · ");
+  } else info.textContent = "";
   el("sub-mode").textContent = tracked.length ? "Автозамена включена. " + tracked.map(row =>
     names[row.role] + " · " + row.source + (latestSources[row.source]?.nodes.some(n => n.id === row.id) ? "" :
     " · узел отсутствует в списке")).join(" / ") : following ? "Автозамена включена." : "Сейчас в профиле автозамена выключена.";
   el("sub-unfollow").disabled = disabled || !(following || tracked.length);
-  for (const id of ["profile","save","list","main","country","source","single","follow","target"]) el("sub-"+id).disabled = disabled;
+  for (const id of ["profile","save","list","main","country","source","single","follow","target","compat","path","recovery"]) el("sub-"+id).disabled = disabled;
   el("sub-compare").disabled = disabled || !count || !feed?.revision || !subTargets[slot]?.current;
+  el("sub-best-row").hidden = !one;
+  el("sub-best").disabled = !one || el("sub-compare").disabled || !el("sub-password").value || trafficPaused();
   el("sub-compare").textContent = count ? "Сравнить узлы · " + count : "Сравнить узлы";
   el("sub-cancel").hidden = !subRun;
   el("sub-more").hidden = !subRound || !!subRun;
@@ -4602,13 +4762,21 @@ async function subscriptionRequest(action, data, message) {
   finally{busy=el("logout").disabled=false;buttons();if(token)refresh();}
 }
 
-el("sub-add").ontoggle = () => { if (!el("sub-add").open) el("sub-url").value = ""; };
+el("sub-add").ontoggle = () => {
+  if (!el("sub-add").open) {
+    el("sub-url").value = "";
+    el("sub-compat").checked = el("sub-recovery").checked = false;
+    el("sub-path").value = "auto";
+  }
+};
 el("sub-create").onsubmit=event=>{
   event.preventDefault();
   if(el("sub-save").disabled)return;
   const input=el("sub-url"), url=input.value.trim();
   input.value="";
-  subscriptionRequest("set",{name:el("sub-name").value,url,path:el("sub-path").value},"Подписка сохранена.");
+  subscriptionRequest("set",{name:el("sub-name").value,url,path:el("sub-path").value,
+    ...(el("sub-compat").checked ? {compat:"v2rayn"} : {}),
+    ...(el("sub-recovery").checked ? {refresh_on_failure:true} : {})},"Подписка сохранена.");
 };
 el("subscriptions-panel").ontoggle = () => {
   if (el("subscriptions-panel").open) subscriptionRequest("", null, "");

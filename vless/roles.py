@@ -1,10 +1,10 @@
-"""Confirm a permanent VLESS role change on the running worker before saving it."""
+"""Confirm an order change or idle subscription replacement on the live worker."""
 import fcntl
 import re
 import secrets
 import time
 
-from . import chain, config, profiles, switch_trial, versions, wan
+from . import chain, config, priority, profiles, switch_trial, versions, wan
 
 FILE = "role-trial.json"
 LOCK = ".role-trial.lock"
@@ -15,22 +15,27 @@ REFUSED = "Новый маршрут или Kill Switch не подтвержд�
 revision = chain.revision
 
 
-def proposed(cfg, job):
+def proposed(cfg, job, base=config.BASE):
+    if "replace" in job:
+        from . import subscription_watch
+        return subscription_watch.proposal(cfg, job["replace"], base)
     if "role" not in job and "target" not in job:
         return config.reversed_roles(cfg)
     return chain.exchanged(cfg, job.get("role"), job.get("target"))
 
 
-def proposed_if_current(cfg, job):
+def proposed_if_current(cfg, job, owner=None, *, base=config.BASE):
     """Discard a stale or malformed request without interrupting the live worker."""
-    if not job or revision(cfg) != job["expected"]:
+    if not job:
         return None
     if (("shared" in cfg and "role" not in job) or
             ("shared" not in cfg and not cfg.get("backup"))):
         return None
     try:
-        return proposed(cfg, job)
-    except (ValueError, KeyError, TypeError, IndexError):
+        if chain.role_revision(cfg, owner) != job["expected"]:
+            return None
+        return proposed(cfg, job, base)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, RecursionError):
         return None
 
 
@@ -42,7 +47,13 @@ def _current(base, slot):
     return versions.current(base, slot)
 
 
-def _commit_shared(base, slot, before, after, guard):
+def snapshot(base, slot):
+    entry = _current(base, slot)
+    owner = config.read(base / "config.json", {}) if "shared" in entry else None
+    return entry, chain.role_revision(entry, owner)
+
+
+def _commit_shared(base, slot, before, after, guard, preserve):
     with (base / ".config.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         entries = profiles.read_registry(base)
@@ -50,7 +61,8 @@ def _commit_shared(base, slot, before, after, guard):
             raise ValueError(CHANGED)
         guard()
         entries[slot] = after
-        config.save(base / profiles.REGISTRY, entries)
+        with preserve:
+            config.save(base / profiles.REGISTRY, entries)
     return True
 
 
@@ -63,9 +75,19 @@ def pending(worker, generation, now):
                 or not chain.HASH.fullmatch(job.get("expected", ""))):
             return None
         if "role" in job or "target" in job:
-            if (job.get("role") not in chain.ROLES or job.get("target") not in config.ROLES
+            if (job.get("role") not in chain.ROLES or job.get("target") not in chain.ROLES
                     or job.get("role") == job.get("target")):
                 return None
+        if "replace" in job:
+            change = job["replace"]
+            if ("role" in job or not isinstance(job.get("keep"), str) or not isinstance(change, dict)
+                    or set(change) != {"role", "node", "address", "revision"} or change["role"] not in chain.ROLES
+                    or not isinstance(change["address"], str) or not chain.HASH.fullmatch(change["revision"])
+                    or not re.fullmatch("[0-9a-f]{24}", change["node"])):
+                return None
+        elif "keep" in job and ("role" not in job or "main" in (job["role"], job["target"])
+                              or not isinstance(job["keep"], str)):
+            return None
         with (worker / LOCK).open("r") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -84,7 +106,7 @@ def _path(slot, base):
     return base / ("config.json" if slot == "primary" else profiles.REGISTRY)
 
 
-def _healthy(slot, entry, base, runtime, *, after, assignment=None):
+def _healthy(slot, entry, base, runtime, *, after, assignment=None, keep=None, probe=None):
     path = _path(slot, base)
     generation = path.stat().st_mtime_ns
     worker = _worker(slot, runtime)
@@ -102,14 +124,36 @@ def _healthy(slot, entry, base, runtime, *, after, assignment=None):
         return False
     check = names[:2]
     allowed = names[:1] if after else names[:2]
+    if probe:
+        from . import subscription_watch
+        if (probe not in chain.roles(names) or active != keep or active not in names
+                or status.get("generation") != (after or generation)
+                or not subscription_watch.idle(base, runtime, slot, entry, probe, after=after)):
+            return False
+        target = names[chain.ROLES.index(probe)]
+        if target == active or target == (status.get("ipv6") or {}).get("active"):
+            return False
+        if after:
+            quality = status.get("quality", {})
+            pids = status.get("pids", {})
+            if (not isinstance(quality, dict) or not isinstance(quality.get(target), dict)
+                    or quality[target].get("source") != "https" or not isinstance(pids, dict)
+                    or type(pids.get(target)) is not int or pids[target] <= 0):
+                return False
+        check, allowed = ((keep, target) if after else (keep,)), (keep,)
     if assignment:
-        role, target = assignment
-        # The old main may already be down. Verify the destination of
-        # the handover, not the failed server it is replacing.
-        main = target == "main" or role == "main"
-        chosen = names[(0 if main else 1) if after else chain.ROLES.index("backup" if role == "main" else role)]
-        check = (chosen,)
-        allowed = ((chosen,) if main else names[:2]) if after else names
+        first, second = sorted(chain.ROLES.index(key) for key in assignment)
+        if second >= len(names):
+            return False
+        # The old main may already be down. Verify the destination of the
+        # handover. For a spare-only edit also prove the same live path.
+        chosen = names[first if after else second]
+        if first:
+            if active != keep or keep not in names:
+                return False
+            check, allowed = (chosen, keep), (keep,)
+        else:
+            check, allowed = (chosen,), (chosen,) if after else names
     if "shared" in entry:
         if (status.get("owner_generation") != (base / "config.json").stat().st_mtime_ns
                 or status.get("shared_order") != entry["shared"]):
@@ -152,27 +196,48 @@ def _release(worker, ticket):
 
 
 def swap(slot, expected, base=config.BASE, runtime=config.RUN, timeout=40, *, offline=False, assignment=None, rail=None):
-    from . import core, monitor
+    return _trial(slot, expected, base, runtime, timeout, offline=offline, assignment=assignment, rail=rail)
 
-    old = _current(base, slot)
-    if revision(old) != expected or (rail is not None and old.get("rail") != rail):
+
+def replace_idle(slot, expected, replacement, base, runtime, stop, timeout=40):
+    """The monitor may try one idle server from a previously authorized source."""
+    return _trial(slot, expected, base, runtime, timeout, replacement=replacement, stop=stop)
+
+
+def _trial(slot, expected, base, runtime, timeout, *, offline=False, assignment=None, rail=None,
+           replacement=None, stop=None):
+    from . import core, monitor, traffic_mode
+
+    old, current = snapshot(base, slot)
+    if current != expected or (rail is not None and old.get("rail") != rail):
         raise ValueError(CHANGED)
 
     def available():
+        if (traffic_mode.status(runtime) or {}).get("phase") in ("pausing", "direct", "resuming", "expired"):
+            raise ValueError(NOT_READY)
+        if stop is not None and stop.is_set():
+            raise ValueError(REFUSED)
         if slot == "primary":
-            for key in assignment or ("backup",):
+            keys = (replacement["role"],) if replacement else assignment or ("backup",)
+            for key in keys:
                 profiles.require_available_role(base, key)
 
+    if assignment is not None and (not isinstance(assignment, (tuple, list)) or len(assignment) != 2
+                                   or any(key not in chain.ROLES for key in assignment)):
+        raise ValueError("Выберите две роли канала.")
     available()
     change = dict(zip(("role", "target"), assignment)) if assignment else {}
     proof = {"assignment": assignment} if assignment else {}
+    if replacement is not None:
+        change["replace"] = replacement
+        proof["probe"] = replacement["role"]
     if "shared" in old and not assignment:
         raise ValueError("Для общего профиля выберите две роли.")
-    swapped = proposed(old, change)
+    swapped = proposed(old, change, base)
     worker = _worker(slot, runtime)
     if not old.get("enabled", True):
         # A disabled secondary profile has no running path to probe. Never enable it.
-        if slot == "primary" or not offline:
+        if slot == "primary" or not offline or "shared" in old:
             raise ValueError(NOT_READY)
         with core._lock(base / "install.lock", False):
             return versions.replace(base, slot, old, swapped, swapped.get("follow"), ips=swapped["ips"])
@@ -187,9 +252,14 @@ def swap(slot, expected, base=config.BASE, runtime=config.RUN, timeout=40, *, of
                      versions.prepare(base, slot, old, swapped, swapped.get("follow"), ips=swapped["ips"]))
         with core._lock(base / ".config.lock"):
             available()
-            if _current(base, slot) != old:
+            if snapshot(base, slot) != (old, expected):
                 raise ValueError(CHANGED)
             generation = path.stat().st_mtime_ns
+            if replacement or assignment and "main" not in assignment:
+                state = config.read(worker / "state.json", {})
+                if not isinstance(state, dict):
+                    raise ValueError(NOT_READY)
+                proof["keep"] = change["keep"] = state.get("active")
             if not _healthy(slot, old, base, runtime, after=False, **proof):
                 raise ValueError(NOT_READY)
             started = time.monotonic()
@@ -200,6 +270,8 @@ def swap(slot, expected, base=config.BASE, runtime=config.RUN, timeout=40, *, of
 
         def confirm():
             available()
+            if snapshot(base, slot) != (old, expected):
+                raise ValueError(CHANGED)
             if (not _healthy(slot, candidate, base, runtime, after=ticket, **proof)
                     or time.monotonic() >= deadline or path.stat().st_mtime_ns != generation
                     or pending(worker, generation, time.monotonic()) != job):
@@ -207,12 +279,21 @@ def swap(slot, expected, base=config.BASE, runtime=config.RUN, timeout=40, *, of
 
         try:
             while time.monotonic() < deadline:
-                if path.stat().st_mtime_ns != generation or _current(base, slot) != old:
+                if stop is not None and stop.is_set():
+                    raise ValueError(REFUSED)
+                if path.stat().st_mtime_ns != generation or snapshot(base, slot) != (old, expected):
                     raise ValueError(CHANGED)
                 if _healthy(slot, candidate, base, runtime, after=ticket, **proof):
+                    if replacement:
+                        from . import subscriptions
+                        with subscriptions._locked(base):
+                            if proposed(old, change, base) != swapped:
+                                raise ValueError(CHANGED)
+                            return versions.commit(base, slot, old, candidate, guard=confirm)
+                    preserve = priority.reorder(worker, path, old, candidate, assignment)
                     if "shared" in old:
-                        return _commit_shared(base, slot, old, candidate, confirm)
-                    return versions.commit(base, slot, old, candidate, guard=confirm)
+                        return _commit_shared(base, slot, old, candidate, confirm, preserve)
+                    return versions.commit(base, slot, old, candidate, guard=confirm, preserve=preserve)
                 time.sleep(.25)
             raise ValueError(REFUSED)
         finally:

@@ -122,16 +122,33 @@ def _order(row):
             row["tcp_ms"] is None, row["tcp_ms"] or 0, row["node"])
 
 
-def compare(name, profile="primary", country="", *, tcp_only=False, channel=None, directory=config.BASE):
+def compare(name, profile="primary", country="", *, tcp_only=False, channel=None, directory=config.BASE,
+            assign_best=False, follow=False):
     """CLI equivalent of the panel's incremental, cancellable comparison."""
-    if channel is not None and channel not in ASSIGN:
+    if (type(assign_best) is not bool or type(follow) is not bool or follow and not assign_best
+            or channel is not None and channel not in ASSIGN):
         raise ValueError(INVALID)
 
+    if assign_best and (tcp_only or channel is None):
+        raise ValueError("Для --assign-best укажите --channel и оставьте проверку HTTPS включённой.")
+
     def usable(row):
-        return not row["assigned"] or not channel or row["assigned"] == channel
+        if row["assigned"] and channel and row["assigned"] != channel:
+            return False
+        if follow:
+            node = source["nodes"][row["node"].split("/")[1]]
+            if node["security"] not in ("tls", "reality") or not (node["country"] or feeds.country_for(node["name"])):
+                return False
+        return True
 
     source = feeds._lookup(feeds._read(directory), name)
     entry, _ = feeds._profile(profile, directory)
+    if assign_best:
+        if not config.configured(entry):
+            raise ValueError("Сначала настройте VLESS в выбранном профиле.")
+        roles = chain.roles(chain.names(profile, entry))
+        if channel == "append" and len(roles) == len(chain.ROLES) or channel != "append" and channel not in roles:
+            raise ValueError("В профиле нет такого канала.")
     snapshot = dict(profile=profile, current=chain.revision(entry), revision=chain.revision(source))
     rows = []
     while True:
@@ -146,8 +163,13 @@ def compare(name, profile="primary", country="", *, tcp_only=False, channel=None
             measured.pop("address", None)
             row.update(measured)
     rows.sort(key=_order)
-    return dict(name=name, profile=profile, country=country, rows=rows,
-                recommended=next((x["node"] for x in rows if x["status"] == "ok" and usable(x)), None))
+    recommended = next((x["node"] for x in rows if x["status"] == "ok" and usable(x)), None)
+    result = dict(name=name, profile=profile, country=country, rows=rows, recommended=recommended)
+    if assign_best and recommended:
+        # Re-probe the winner against the same revisions. Never commit a
+        # cached DNS result, an unverified TCP rank or a stale recommendation.
+        result["assignment"] = assign(recommended, channel, follow=follow, directory=directory, **snapshot)
+    return result
 
 
 def _verified(directory, fields, verify, failure=UNVERIFIED):

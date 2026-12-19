@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vless import chain, config, diagnostics, monitor, pbr, priority, profile_control, profiles, roles, selftest, wan
+from vless import subscriptions as feeds
 
 wan.LEASE = 4
 
@@ -36,6 +37,8 @@ def worker(root):
             return (None, ["tcp_connect"]) if (root / ("fail-" + name)).exists() else (650, [])
         if name != "vlr1m":
             return (None, ["tcp_connect"]) if (root / "fail-backup").exists() else (500, [])
+        if (root / "allow-trial").exists() and (root / "run/profile-1" / roles.FILE).exists():
+            return 320, []
         if (root / "fail-main").exists():
             return None, ["tcp_connect"]
         return (1400 if (root / "slow-main").exists() else 700), []
@@ -257,6 +260,23 @@ def scenario():
                            for key, name in zip(chain.ROLES, names))
             assert profiles.read_registry(root)["1"] == initial
             print("Live primary, backup and extra role exchanges preserved all four Xray PIDs.", flush=True)
+            selected = names[2]
+            action("priority", role="extra1", seconds=0, until_failure=True)
+            wait_active(selected, "manual")
+            before = config.read(state)["history"]
+            for left, right in (("extra1", "extra2"), ("extra2", "backup"),
+                                ("backup", "extra2"), ("extra2", "extra1")):
+                current = profiles.read_registry(root)["1"]
+                action("assign", role=left, target=right, current=roles.revision(current))
+                names = chain.names("1", profiles.read_registry(root)["1"])
+                wait_active(selected)
+                status = config.read(state)
+                assert status["history"] == before and status["pids"] == identities, status
+                assert status["temporary_priority"]["role"] == right and status["kill_switch"] is True
+            assert profiles.read_registry(root)["1"] == initial
+            action("priority", role="auto", seconds=0)
+            wait_active(names[0], "preferred")
+            print("Spare swaps kept the manual server, history and four PIDs with no route changes.", flush=True)
             action("assign", role="extra2", target="main", current=chain.revision(initial))
             promoted = profiles.read_registry(root)["1"]
             names = chain.names("1", promoted)
@@ -411,6 +431,44 @@ def scenario():
             wait_active(names[1])
             assert not wan.leased(config.read(state))
             assert pbr.lease_name(ROUTE) not in cmd("ipset", "list", "-n")
+            # Exercise a production worker and real Xray PIDs with controlled
+            # end-to-end probe results. No public traffic leaves this namespace.
+            def feed_link(ip):
+                return link(ip).replace("security=none", "security=tls") + "&sni=feed.invalid#NL"
+
+            old_url, replacement = feed_link("9.9.9.3"), feed_link("9.9.9.5")
+            source = dict(url="https://feed.invalid/list", refresh_on_failure=True, updated=100, skipped=0,
+                          path="tunnel", nodes=feeds.parse(old_url.encode())[0])
+            rule = feeds._tracking("demo", next(iter(source["nodes"])), source)
+            current = dict(profiles.read_registry(root)["1"], main=old_url, backup=feed_link("9.9.9.4"),
+                           ips=["9.9.9.3","9.9.9.4"], follow={"main":rule}, recover=30)
+            source["nodes"] = feeds.parse(replacement.encode())[0]
+            config.save(root / feeds.REGISTRY, {"demo":source})
+            config.save(registry, {"1":current})
+            wait_active(pair[1])
+            before = config.read(state)
+            change = dict(role="main", node=next(iter(source["nodes"])), address="9.9.9.5",
+                          revision=chain.revision(source))
+            expected = chain.revision(current)
+            try:
+                roles.replace_idle("1", expected, change, root, run, stop, timeout=4)
+            except ValueError as exc:
+                assert str(exc) == roles.REFUSED, exc
+            else:
+                raise AssertionError("A failed standby trial was committed")
+            assert profiles.read_registry(root)["1"] == current
+            wait_active(pair[1])
+            after = config.read(state)
+            assert after["history"] == before["history"] and after["pids"][pair[1]] == before["pids"][pair[1]]
+            assert after["pids"][pair[0]] != before["pids"][pair[0]]
+            (root / "allow-trial").touch()
+            assert roles.replace_idle("1", expected, change, root, run, stop, timeout=14)
+            assert profiles.read_registry(root)["1"]["main"] == replacement
+            wait_active(pair[1])
+            after = config.read(state)
+            assert after["history"] == before["history"] and after["pids"][pair[1]] == before["pids"][pair[1]]
+            assert after["kill_switch"] is True and not wan.leased(after)
+            print("Idle subscription trial rolled back on probe failure, then saved only on verified success.", flush=True)
             action("disable")
             wait_active(None)
             assert not wan.records(root)
@@ -448,4 +506,4 @@ if __name__ == "__main__":
     else:
         subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
                         sys.executable, "-B", __file__, "scenario"],
-                       check=True, timeout=185)
+                       check=True, timeout=225)

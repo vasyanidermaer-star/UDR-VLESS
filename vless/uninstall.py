@@ -23,7 +23,7 @@ _FILES = _PRIVATE | frozenset("""
     app-previous.json app-release-job.json service-job.json xray-job.json xray-previous.json xray-selected.json update-channel.json
     update-operations.log
     install.lock firmware.json events.jsonl events.jsonl.1 client-traffic.json notification-queue.json speed-history.json
-    telegram-offset.json mqtt-components.json web-totp-steps.json .app-job.lock .backup-remote.lock .backup-schedule.lock
+    subscription-status.json telegram-offset.json mqtt-components.json web-totp-steps.json .app-job.lock .backup-remote.lock .backup-schedule.lock
     .config.lock .events.lock .node-check.lock .notifications.lock .priority.lock .route-check.lock .speed.lock
     .subscriptions.lock .vps.lock .wan-security.lock .wan.lock .web-users.lock .xray-job.lock
     udr-vless xray

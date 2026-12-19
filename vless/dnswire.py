@@ -157,6 +157,25 @@ def question(msg, response=False):
     return (name, kind, cls), end + 4
 
 
+def shareable(msg, q, end):
+    """Only plain uncompressed IN A/AAAA/HTTPS questions, optionally an empty OPT."""
+    name, kind, cls = q
+    if (kind not in (1, 28, 65) or cls != 1 or msg[6:10] != b"\0" * 4
+            or end != 17 + sum(1 + len(label) for label in name)):
+        return False
+    pos = 12
+    for label in name:
+        if msg[pos] != len(label):
+            return False
+        pos += 1 + len(label)
+    if msg[pos] != 0:
+        return False
+    if msg[10:12] == b"\0\0":
+        return len(msg) == end
+    return (msg[10:12] == b"\0\1" and len(msg) == end + 11
+            and msg[end:end+3] == b"\0\0\x29" and msg[-2:] == b"\0\0")
+
+
 def cloud_question(q, d):
     name = q[0]
     for domain in d["cloud_domains"].split():

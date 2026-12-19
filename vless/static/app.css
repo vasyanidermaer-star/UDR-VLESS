@@ -477,9 +477,21 @@ header .wrap, main.wrap {width:min(1160px,93%)}
 .channel-choice {display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;width:100%;font-size:14px;color:var(--dim);overflow-wrap:anywhere}
 .channel-choice [role=alert]:empty {display:none}
 .channel-choice .auto-choice {color:var(--focus-ink);padding:8px 10px;min-height:38px;background:var(--panel);margin-left:auto}
+.channel-choice .role-pair {flex-basis:100%;min-width:0;margin:0;padding:0;border:0}
+.role-pair summary {cursor:pointer;color:var(--focus-ink);padding:8px 0;font-weight:600}
+.role-pair>div {display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto;gap:12px;align-items:end}
+.role-pair label {display:grid;gap:5px;min-width:0;margin:0}
+.role-pair select {width:100%;min-width:0;text-overflow:ellipsis}
+.role-pair p {margin:8px 0}
+@media (max-width:760px) {.role-pair>div {grid-template-columns:minmax(0,1fr)}}
 #primary-choice {margin:-6px 0 18px}
 @media (max-width:540px) {.channel-choice .auto-choice {width:100%}}
 
+#boot-advice {padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow-wrap:anywhere}
+#boot-advice h3 {margin:0;font-size:16px}
+#boot-advice p {margin:8px 0}
+#boot-command {min-width:0;white-space:pre-wrap;user-select:all;color:var(--focus-ink)}
+#boot-readiness[data-ready=false] {font-weight:600}
 #services-view {border-block:1px solid var(--line);margin-block:16px;padding:12px 0}
 #services-view h3 {margin:0;font-size:16px}
 #service-list {list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}

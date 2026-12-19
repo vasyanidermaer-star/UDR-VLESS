@@ -140,6 +140,23 @@ class SharedChannels(unittest.TestCase):
             self.assertTrue((self.runtime / "state.json").exists())
             self.assertFalse((self.session.worker / "state.json").exists())
 
+    def test_borrower_bridges_only_a_matching_live_owner_exchange(self):
+        self.publish()
+        self.assertEqual(self.step()["active"], "vlbackup")
+        before = chain.revision(self.owner)
+        after = chain.revision(chain.exchanged(self.owner, "main", "backup"))
+        self.now += 1
+        self.publish(generation="a"*32, role_snapshots=[before, after])
+        self.assertEqual(self.step()["active"], "vlbackup")
+        with self.assertRaises(ValueError):
+            shared.owner_snapshot(self.base, self.runtime, self.now, self.names)
+        self.now += 1
+        self.publish(generation="a"*32, role_snapshots=["b"*64, after])
+        self.assertIsNone(self.step()["active"])
+        self.now += 1
+        self.publish(generation="a"*32, role_snapshots=[before, after], pids={})
+        self.assertIsNone(self.step()["active"])
+
     def test_stale_data_and_missing_role_close_only_the_borrower(self):
         self.publish()
         self.step()

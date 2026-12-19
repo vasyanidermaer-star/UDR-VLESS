@@ -411,6 +411,39 @@ def check_arguments(args):
     return values
 
 
+def swap_options(parser):
+    parser.add_argument("first", nargs="?", choices=chain.ROLES, help="Первая роль, например backup")
+    parser.add_argument("second", nargs="?", choices=chain.ROLES, help="Вторая роль, например extra1")
+    parser.add_argument("--current", help="Проверить ревизию из swap --list перед изменением")
+    parser.add_argument("--list", action="store_true", help="Показать роли и ревизию без изменения порядка")
+
+
+def swap_channels(args, slot):
+    from vless import roles
+
+    if args.list:
+        if args.first or args.second or args.current is not None:
+            raise ValueError("Для просмотра списка не указывайте каналы и ревизию.")
+        row = chain.catalog(BASE).get(slot)
+        if not row:
+            raise ValueError("Сначала настройте и включите профиль VLESS.")
+        print(json.dumps(row, indent=2))
+        return
+    if bool(args.first) != bool(args.second):
+        raise ValueError("Укажите обе роли, например backup extra1.")
+    if not args.first and args.current is None:
+        if slot == "primary":
+            config.swap_roles()
+        else:
+            profiles.swap_roles(slot)
+    else:
+        entry, current = roles.snapshot(BASE, slot)
+        expected = args.current if args.current is not None else current
+        pair = (args.first, args.second) if args.first else (("main", "backup") if "shared" in entry else None)
+        roles.swap(slot, expected, BASE, config.RUN, assignment=pair, rail=entry["rail"], offline=True)
+    print("Каналы поменялись ролями.")
+
+
 def argument_parser():
     """Build the CLI grammar without reading the router or performing actions."""
     from vless import display
@@ -420,8 +453,11 @@ def argument_parser():
     login = sub.add_parser("ssh-login", help="Экран root при интерактивном входе по SSH", allow_abbrev=False)
     login.add_argument("action", choices=("status", "off", "summary", "dashboard", "show"), default="status", nargs="?")
     login.add_argument("--quiet", action="store_true", help="Скрыть MOTD и время входа для root через .hushlogin")
-    for name in ("run", "panel", "rollback", "swap", "status", "rail", "cleanup", "web-off"):
+    for name in ("run", "panel", "rollback", "status", "rail", "cleanup", "web-off"):
         sub.add_parser(name)
+    swap = sub.add_parser("swap", help="Поменять две роли VLESS", allow_abbrev=False)
+    swap.add_argument("--profile", type=display.resolve, choices=chain.SLOTS, default="primary")
+    swap_options(swap)
     traffic = sub.add_parser("traffic-mode", help="Прямой выход всех профилей до возврата в VPN", allow_abbrev=False)
     traffic.add_argument("action", choices=("status", "direct", "vpn"), default="status", nargs="?")
     traffic.add_argument("--confirm-direct", action="store_true", help="Разрешить прямой выход без VPN и защиты DNS")
@@ -762,7 +798,10 @@ def argument_parser():
     share.add_argument("--only", action=argparse.BooleanOptionalAction,
                        help="Исключить выбранные резервы из основного маршрута. --no-only снимает ограничение этого профиля")
     for action in ("disable", "remove", "swap"):
-        actions.add_parser(action).add_argument("id", type=display.resolve, choices=profiles.IDS)
+        command = actions.add_parser(action, allow_abbrev=False)
+        command.add_argument("id", type=display.resolve, choices=profiles.IDS)
+        if action == "swap":
+            swap_options(command)
     quality = actions.add_parser("quality", help="Задать пороги качества HTTPS для профиля")
     quality.add_argument("id", type=display.resolve, choices=profiles.IDS)
     check_options(quality)
@@ -773,6 +812,10 @@ def argument_parser():
     feed_set = feed_actions.add_parser("set")
     feed_set.add_argument("name")
     feed_set.add_argument("--path", choices=subscriptions.PATHS, default="auto")
+    feed_set.add_argument("--compat", choices=(subscriptions.COMPAT,),
+                          help="Совместимость v2rayN, HTTPS-порты и до трёх проверенных перенаправлений")
+    feed_set.add_argument("--refresh-on-failure", action="store_true",
+                          help="Обновлять подписку при подтверждённом отказе отслеживаемого канала с рабочим резервом")
     feed_list = feed_actions.add_parser("list")
     feed_list.add_argument("name", nargs="?")
     feed_list.add_argument("--country", metavar="CC", type=str.upper)
@@ -787,6 +830,9 @@ def argument_parser():
     compare.add_argument("--profile", choices=("primary", *profiles.IDS), default="primary")
     compare.add_argument("--channel", choices=(*chain.ROLES, "append"), help="Исключить IPv4 остальных каналов")
     compare.add_argument("--tcp-only", action="store_true", help="Не проверять HTTPS через три лучших узла")
+    compare.add_argument("--assign-best", action="store_true",
+                         help="Повторно проверить через VLESS и назначить лучший узел в --channel")
+    compare.add_argument("--follow", action="store_true", help="С --assign-best заменять исчезнувший узел")
     assign = feed_actions.add_parser("assign", help="Проверить и назначить узел одному каналу VLESS")
     assign.add_argument("node", metavar="NAME/ID")
     assign.add_argument("--channel", choices=(*chain.ROLES, "append"), required=True)
@@ -1361,14 +1407,14 @@ def dispatch(args):
         elif args.action == "remove":
             profiles.remove(args.id)
         elif args.action == "swap":
-            profiles.swap_roles(args.id)
-            print("Основной и резервный каналы профиля поменялись ролями.")
+            swap_channels(args, args.id)
         elif args.action == "quality":
             profiles.set_quality(args.id, **check_arguments(args))
             print("Пороги качества сохранены.")
     elif args.cmd == "subscriptions":
         if args.action == "set":
-            result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path)
+            result = subscriptions.set_source(args.name, secret("HTTPS URL подписки "), args.path,
+                                              compat=args.compat, refresh_on_failure=args.refresh_on_failure)
         elif args.action == "refresh":
             result = subscriptions.refresh(args.name)
         elif args.action == "list":
@@ -1377,8 +1423,12 @@ def dispatch(args):
             result = subscriptions.measure(args.node, args.profile or "primary")
         elif args.action == "compare":
             from vless import subscription_tools
+            choose = getattr(args, "assign_best", False)
+            if getattr(args, "follow", False) and not choose:
+                raise ValueError("Для автозамены при сравнении нужен --assign-best.")
             result = subscription_tools.compare(args.name, args.profile, args.country,
-                                                tcp_only=args.tcp_only, channel=args.channel)
+                                                tcp_only=args.tcp_only, channel=args.channel,
+                                                **(dict(assign_best=True, follow=args.follow) if choose else {}))
         elif args.action == "assign":
             from vless import subscription_tools
             result = subscription_tools.assign(args.node, args.channel, args.profile, follow=args.follow)
@@ -1498,8 +1548,7 @@ def dispatch(args):
         config.update(rollback=True)
         print("Восстановлена предыдущая пара серверов.")
     elif args.cmd == "swap":
-        config.swap_roles()
-        print("Основной и резервный каналы поменялись ролями.")
+        swap_channels(args, args.profile)
     elif args.cmd == "set":
         print(config.apply_tuning(mtu=args.mtu, mtu_main=args.mtu_main,
                                   mtu_backup=args.mtu_backup, preferred=args.preferred,

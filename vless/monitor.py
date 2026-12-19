@@ -158,6 +158,15 @@ class Failover:
         self.reason = None
         self.series_count, self.series_id = 0, None
 
+    def reordered(self, names):
+        """Apply an operator permutation without failing back on a spare-only edit."""
+        updated = Failover(names)
+        if names[0] == self.names[0] and self.active in names:
+            updated.active = self.active
+            updated.chosen_at = self.chosen_at
+            updated.failed = self.failed
+        return updated
+
     def reset_quality(self):
         self.degraded = 0
         self.series_count, self.series_id = 0, None
@@ -639,7 +648,7 @@ def run(profile=None):
         _background(tool_control.serve, stop, RUN)
         _background(wan_guard.run, shutdown, BASE, RUN)
         _background(firmware.run, stop, BASE, RUN)
-        _background(subscriptions.run_refreshes, stop)
+        _background(subscriptions.run_refreshes, stop, BASE, RUN)
         _background(backup_schedule.run_scheduled, stop, BASE, RUN)
         _background(backup_remote.run_scheduled, stop, BASE, RUN)
         _background(backup_telegram.run_scheduled, stop, BASE, RUN)
@@ -697,23 +706,24 @@ def run(profile=None):
                     if path.stat().st_mtime_ns != version:
                         continue
                     if proposal:
-                        trial_config = roles.proposed_if_current(candidate, proposal)
+                        trial_config = roles.proposed_if_current(candidate, proposal, base=BASE)
+                        if "replace" in proposal and policy.active != proposal["keep"]:
+                            trial_config = None
                         if trial_config is not None:
                             candidate = trial_config
                         else:
                             proposal, next_generation = None, version
                     next_names, next_addresses = chain.layout(profile or "primary", candidate)
-                    if names != next_names and set(next_names) == set(names):
-                        # Reassign priority without tearing down live TUNs. Do
-                        # not wait out the failback timer for an explicit edit.
+                    permutation = names != next_names and set(next_names) == set(names)
+                    if permutation:
                         names = six.names = next_names
-                        policy = Failover(names)
+                        policy = policy.reordered(names)
                     elif next_names != names or chain.items(cfg or {}) != chain.items(candidate):
                         # Withdraw the IPv6 route before retiring its device. Do
                         # not restart unchanged Xray processes or the first pair.
                         if was_wan:
                             wan.revoke(cfg)
-                        if cfg and six.managed:
+                        if cfg and six.managed and names != next_names:
                             six.close(cfg)
                         for stale in set(names) - set(next_names):
                             tunnels[stale].close()
@@ -744,7 +754,7 @@ def run(profile=None):
                               or loss_limit(cfg) != loss_limit(candidate) or checks(cfg) != checks(candidate)
                               or cfg.get("compat_targets") != candidate.get("compat_targets")):
                             policy.reset_quality()
-                            if any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
+                            if not permutation and any(policy.active == n and k in changed for k, n in zip(("main", "backup"), names)):
                                 policy = Failover(names)
                         ips = updated_ips(cfg, candidate, ips)
                     else:
@@ -806,7 +816,7 @@ def run(profile=None):
                         last_trial = test_token
                     latency, probe_failures, measured = measure_pair(
                         pool, tunnels, configs, windows, last_active if last_active in names else None, start,
-                        force=bool(test_token or trial_job or requested != previous_priority or restart_role
+                        force=bool(test_token or trial_job or proposal or requested != previous_priority or restart_role
                                    or repair != last_repair or last_error),
                         rx_min=0 if latency_limit(cfg) or loss_limit(cfg) else limits["check_rx_min"],
                         max_age=limits["check_max_age"], options=limits, shared_groups=shared_groups)
@@ -841,6 +851,13 @@ def run(profile=None):
                         # Do not silently release any reservation on a failed read.
                         registry_ok = False
                         reserved, shared_roles = set(chain.ROLES[1:]), set(chain.ROLES)
+                replacement = (proposal or {}).get("replace")
+                trial_device = None
+                if replacement:
+                    # An uncommitted replacement is measurable but cannot
+                    # carry a client route, even when the working path fails.
+                    reserved = reserved | {replacement["role"]}
+                    trial_device = names[chain.ROLES.index(replacement["role"])]
                 available = route_candidates(policy, latency, reserved)
                 temporary = None if proposal else priority.current(runtime, generation, now, cfg)
                 if temporary and temporary["role"] in reserved:
@@ -859,13 +876,16 @@ def run(profile=None):
                     preferred = "auto"
                 role = temporary["role"] if temporary else preferred
                 preferred_name = names[chain.ROLES.index(role)] if role in chain.roles(names) else names[0]
+                keep = (proposal or {}).get("keep")
+                if keep in names and available[keep] is not None:
+                    preferred_name = keep
                 apply_now = (temporary is not None and not priority_applied and test_token is None
                              and available[preferred_name] is not None)
                 policy.choose(available, now, 0 if apply_now else limits["recover"], preferred_name,
                               min_dwell=0 if apply_now else limits["min_dwell"],
-                              limit=0 if temporary else latency_limit(cfg),
-                              loss=0 if temporary else loss_limit(cfg), quality=quality, trial=test_token is not None,
-                              network=None if temporary else limits)
+                              limit=0 if temporary or keep else latency_limit(cfg),
+                              loss=0 if temporary or keep else loss_limit(cfg), quality=quality, trial=test_token is not None,
+                              network=None if temporary or keep else limits)
                 if policy.active and limits["network_interval"]:
                     quality[policy.active]["bad_series"] = policy.series_count
                 repairing = repair != last_repair
@@ -975,7 +995,7 @@ def run(profile=None):
                     last_active, last_identity = active, pid
                 pids = {n: t.child.pid for n, t in tunnels.items() if t.child and t.child.poll() is None}
                 confirmed_down = []
-                if primary and registry_ok and not (proposal or test_token or trial_job or installing or order):
+                if registry_ok and not (proposal or test_token or trial_job or installing or order):
                     confirmed_down = [n for n in names if n in measured and n in pids and windows[n].offline(now)]
                 telemetry_snapshot = sampler.sample(pids)
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
@@ -994,6 +1014,12 @@ def run(profile=None):
                                          "temporary_priority": temporary,
                                          "dns": dns_manager.status() if primary else None,
                                          "routing": route_manager.status() if primary else None,
+                                         # Borrowers can keep using unchanged physical PIDs until
+                                         # the first sample after commit or cancellation.
+                                         "trial_device": trial_device,
+                                         "role_snapshots": ([proposal["expected"], chain.revision(cfg)]
+                                                            if primary and proposal and ("role" in proposal or replacement)
+                                                            else None),
                                          "stamp": time.monotonic(), "generation": generation,
                                          "native_error": native.error, **exception})
                 if primary and restoring:

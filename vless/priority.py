@@ -67,6 +67,35 @@ def _write(runtime, request):
             manual.unlink(missing_ok=True)
 
 
+@contextmanager
+def reorder(runtime, path, before, after, assignment):
+    """Keep the same server and expiry for an explicit standby-only swap.
+
+    The caller holds .config.lock, as in set_priority. A failed trial must
+    leave the old choice untouched. Other edits still invalidate the choice.
+    """
+    if not assignment or "main" in assignment:
+        yield
+        return
+    with _guard(runtime):
+        request = current(runtime, path.stat().st_mtime_ns, time.monotonic(), before)
+        yield
+        if not request:
+            return
+        left, right = assignment
+        role = {left: right, right: left}.get(request["role"], request["role"])
+        try:
+            updated = dict(request, role=role, generation=path.stat().st_mtime_ns)
+            if request.get("until_failure"):
+                config.save(_manual(runtime), dict(updated, binding=binding(after)))
+            elif request["until"] > time.monotonic():
+                config.save(runtime / FILENAME, updated)
+        except OSError:
+            # The configuration is already durable. The worker will ignore
+            # the stale generation or binding and resume automatic failover.
+            pass
+
+
 def clear(directory, slot=None):
     """Forget boot-scoped overrides on disable, restore and uninstall."""
     root = LIVE if directory == LIVE_BASE else directory / "run"

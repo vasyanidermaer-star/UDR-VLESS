@@ -234,6 +234,12 @@ def swap_roles(profile, *, rail=None, expected=None):
 
     layout(profile)
     entry = _entry(read_registry(config.BASE), profile, rail)
+    if "shared" in entry:
+        from . import chain
+        owner = config.read(config.BASE / "config.json", {})
+        current = chain.role_revision(entry, owner)
+        return roles.swap(profile, current if expected is None else expected, config.BASE, config.RUN,
+                          assignment=("main", "backup"), rail=entry["rail"], offline=True)
     roles.swap(profile, roles.revision(entry) if expected is None else expected,
                config.BASE, config.RUN, offline=True)
 

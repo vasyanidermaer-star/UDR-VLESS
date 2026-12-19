@@ -216,14 +216,17 @@ def with_mtu(cfg, role, mtu):
 
 def exchanged(cfg, role, target):
     """Exchange two complete servers while keeping each running TUN intact."""
-    if role not in ROLES or target not in config.ROLES or role == target:
+    if role not in ROLES or target not in ROLES or role == target:
         raise ValueError("Выберите другую роль канала.")
+    # Treat a swap as an unordered pair. The higher-priority position is
+    # always the destination, regardless of which button was pressed first.
+    j, i = sorted((ROLES.index(role), ROLES.index(target)))
+    target, role = ROLES[j], ROLES[i]
     if "shared" in cfg:
         rows = list(cfg["shared"])
-        a, b = ROLES.index(role), ROLES.index(target)
-        if max(a, b) >= len(rows):
+        if i >= len(rows):
             raise ValueError("В профиле нет такого канала.")
-        rows[a], rows[b] = rows[b], rows[a]
+        rows[i], rows[j] = rows[j], rows[i]
         return dict(cfg, shared=rows)
     if cfg.get("single") or not cfg.get("backup"):
         raise ValueError("Сначала настройте резерв VLESS.")
@@ -231,21 +234,21 @@ def exchanged(cfg, role, target):
     if role in config.ROLES:
         result = config.reversed_roles(cfg)
     else:
-        if cfg.get("same_ip"):
+        if cfg.get("same_ip") and target in config.ROLES:
             raise ValueError("Нельзя разделить пару VLESS с одним IPv4.")
         ips = addresses(cfg)
-        result = with_node(cfg, role, right, ips[ROLES.index(target)])
-        result = with_node(result, target, left, ips[ROLES.index(role)])
+        result = with_node(cfg, role, right, ips[j])
+        result = with_node(result, target, left, ips[i])
         result = with_mtu(result, target, mtu_for(cfg, role))
         result = with_mtu(result, role, mtu_for(cfg, target))
-        if result["mtu_" + target] == result.get("mtu", 1400):
+        if target in config.ROLES and result["mtu_" + target] == result.get("mtu", 1400):
             result.pop("mtu_" + target)
-        result["preferred"] = "auto"
+        if target == "main":
+            result["preferred"] = "auto"
         if cfg.get("follow"):
             result["follow"] = {(target if k == role else role if k == target else k): rule
                                 for k, rule in cfg["follow"].items()}
     order = tun_order(cfg)
-    i, j = ROLES.index(role), ROLES.index(target)
     order[i], order[j] = order[j], order[i]
     _set_order(result, order)
     return result
@@ -268,6 +271,14 @@ def check(directory, slot, cfg):
 
 def revision(cfg):
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+
+
+def role_revision(entry, owner=None):
+    """Bind the confirmation to the actual servers behind a shared profile."""
+    if "shared" not in entry:
+        return revision(entry)
+    selected = entry["shared"]
+    return revision([entry, shared_names(selected, owner), [link_at(owner, role) for role in selected]])
 
 
 def validate(fields):
@@ -382,7 +393,7 @@ def catalog(base):
             for role, server in zip(ROLES, servers_here):
                 rows[role] = dict(host=server["host"], port=server["port"], id=node_id(server),
                                   reserved=slot == "primary" and role in reserved)
-            result[slot] = dict(current=revision(entry), rail=entry["rail"], channels=rows,
+            result[slot] = dict(current=role_revision(entry, primary), rail=entry["rail"], channels=rows,
                                 shared="shared" in entry, same_ip=entry.get("same_ip") is True)
         except (TypeError, ValueError, KeyError, IndexError):
             continue

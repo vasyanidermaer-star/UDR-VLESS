@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import time
 
@@ -51,10 +52,32 @@ def _link(base, link):
     return "foreign" if link.exists() else "missing"
 
 
+def _handler():
+    """Report a known boot runner, never infer execution from a directory."""
+    try:
+        row = subprocess.run(["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState",
+                              "udm-boot.service"], capture_output=True, timeout=3)
+        props = dict(line.split(b"=", 1) for line in row.stdout.splitlines())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+    if row.returncode in (0, 4) and props.get(b"LoadState") == b"not-found":
+        return "missing"
+    if props.get(b"LoadState") == b"masked":
+        return "disabled"
+    if row.returncode or props.get(b"LoadState") != b"loaded":
+        return "unknown"
+    if props.get(b"ActiveState") == b"failed":
+        return "failed"
+    if props.get(b"UnitFileState") == b"enabled":
+        return "enabled"
+    return "disabled" if props.get(b"UnitFileState") in (b"disabled", b"masked") else "unknown"
+
+
 def status(base=config.BASE, hook=HOOK, link=LINK):
     from vless import firmware
-    return dict(hook=_hook(hook), cli=_link(base, link), handler_required=True,
-                firmware=firmware.status(base))
+    handler = _handler() if hook == HOOK and base == Path("/data/udr-vless") else "unknown"
+    return dict(hook=_hook(hook), cli=_link(base, link), handler_required=True, udm_boot=handler,
+                recover_command="/data/udr-vless/udr-vless boot recover", firmware=firmware.status(base))
 
 
 def cli(base, link=LINK, remove=False):

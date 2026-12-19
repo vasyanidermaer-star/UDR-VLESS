@@ -54,6 +54,12 @@ def compatible(base, version):
     if package.number(version) < package.number("1.6.0-rc.50") and (base / wan_policy.FILE).exists():
         raise ValueError("Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.")
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if package.number(version) < package.number("1.6.0-rc.81"):
+        from . import subscriptions
+        sources = subscriptions._read(base)
+        if any(not isinstance(row, dict) or row.get("compat") or row.get("refresh_on_failure")
+               or row.get("path") == "direct-first" for row in sources.values()):
+            raise ValueError("Перед откатом сохраните подписки со стандартной загрузкой без совместимости и проверки при отказе.")
     if package.number(version) < package.number("1.6.0-rc.80"):
         from . import routeconfig
         routing = entries[0].get("routing") or {}

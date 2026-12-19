@@ -114,6 +114,8 @@ def cli_action(args):
     if command == "mtu" and not args.test:
         return None
     if command == "subscriptions" and args.action in ("check", "compare"):
+        return "subscriptions.assign" if getattr(args, "assign_best", False) else None
+    if command in ("swap", "profiles") and getattr(args, "list", False):
         return None
     if command == "update" and args.action in ("check", "verify", "log"):
         return None

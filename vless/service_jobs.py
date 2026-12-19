@@ -42,7 +42,7 @@ def snapshot(base, units, link):
     if not names or any(s not in ("match", "missing") for s in state.values()):
         raise ValueError("Файл службы изменён. Проверьте его по SSH.")
     boot.require_units(base, units, state)
-    cli = boot.status(base, link=link)["cli"]
+    cli = boot._link(base, link)
     if cli == "foreign":
         raise ValueError("Проверьте назначение команды udr-vless по SSH.")
     details = {}

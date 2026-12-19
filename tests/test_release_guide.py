@@ -15,6 +15,21 @@ class Examples(unittest.TestCase):
     def parse(self, command):
         return check_release.check_command(command, self.parser, self.options)
 
+    def test_installer_examples_pin_the_current_source_and_checksum_before_execution(self):
+        release = {"version":"1.0.0", "sha256":"a"*64}
+        url = "https://raw.githubusercontent.com/org/repo/release-1.0.0/install.sh"
+        archive = "https://github.com/org/repo/archive/refs/heads/release-1.0.0.tar.gz"
+        pin = "echo '" + release["sha256"] + "  install.sh' | sha256sum -c -"
+        online = f"```bash\ncurl {url}\n{pin}\nbash install.sh --update\n```\n"
+        offline = f"{archive}\n```sh\ntar -xf file.tar.gz\n{pin}\nbash install.sh --verify\n```\n"
+        check_release.verify_readme(online + offline, release, "org/repo")
+        for text in (online.replace(pin, "") + offline, online + offline.replace("a"*64, "b"*64),
+                     online + online.replace(url,url.replace("1.0.0","1.0.1")) + offline,
+                     online.replace(pin, "").replace("--update", "--update\n"+pin) + offline,
+                     online + offline.replace(archive, archive.replace("1.0.0","1.0.1"))):
+            with self.assertRaises(ValueError):
+                check_release.verify_readme(text, release, "org/repo")
+
     def test_examples_are_not_executed(self):
         with patch.object(ctl, "dispatch", side_effect=AssertionError), patch("subprocess.run", side_effect=AssertionError):
             for cmd in ("udr-vless selftest --full --explain", "udr-vless purge --dry-run",

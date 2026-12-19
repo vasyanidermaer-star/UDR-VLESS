@@ -267,6 +267,42 @@ def enqueue(level, name, text, slot=None, base=config.BASE, target=None):
         return True
 
 
+def _subscription_event(item, label, base):
+    """Report a failed refresh or trial once per recipient and hour. No feed metadata."""
+    name, slot, ok = item["operation"], item["profile"], item["ok"]
+    if name == "subscriptions.refresh" and not ok:
+        text = "Не удалось обновить подписку VLESS. Проверьте причину в разделе «Каналы»."
+        group = "refresh"
+    elif name == "subscriptions.rejected" and not ok:
+        text = label + " · замена из подписки не подтверждена. Сохранены прежние каналы."
+        group = "trial." + (slot or "primary")
+    elif name == "subscriptions.replaced" and ok:
+        text = label + " · узел VLESS из подписки заменён после проверки."
+        group = "trial." + (slot or "primary")
+    else:
+        return
+    with _locked(base):
+        now = int(time.time())
+        rows = _channels(settings(base))
+        state = _state(base, rows, now)
+        recent = state.get("subscription_warnings", {})
+        warnings = {key: when for key, when in recent.items() if type(when) is int and 0 <= now - when < 3600}
+        targets = {}
+        for kind, cfg in rows.items():
+            key = cfg["tag"] + "." + group
+            if _muted(state, cfg, now) or not ok and key in warnings:
+                continue
+            targets[kind] = cfg
+            if ok:
+                warnings.pop(key, None)
+            else:
+                warnings[key] = now
+        if targets:
+            state["subscription_warnings"] = warnings
+            _append(state, targets, now, "ok" if ok else "warning", name, text, slot)
+            config.save(base / QUEUE, state)
+
+
 def on_event(item, base):
     operation = item["operation"]
     slot = item["profile"]
@@ -296,6 +332,8 @@ def on_event(item, base):
                 "backup.integrity": "Не прошла проверка контрольной суммы резервной копии.",
                 "backup.sftp": "SFTP не подтвердил резервную копию. Проверьте очередь отправки."}
         enqueue("warning", operation, text[operation], base=base)
+    elif item["origin"] == "monitor" and operation.startswith("subscriptions."):
+        _subscription_event(item, label, base)
     elif operation in ("firmware.failed", "firmware.restored") and item["origin"] == "monitor":
         from . import firmware
         state = firmware.status(base)

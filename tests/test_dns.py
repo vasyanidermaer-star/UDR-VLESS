@@ -204,6 +204,110 @@ class Policy(unittest.TestCase):
                                 for c in sync.call_args_list for s in c.args[1]))
 
 
+class ParallelQueries(unittest.TestCase):
+    def setUp(self):
+        self.manager = dns.Manager()
+        self.manager.active = "vlmain"
+        self.manager.settings = wire.normalize({"router": True, "mode": "doh"})
+
+    def test_only_plain_queries_and_empty_opt_are_eligible(self):
+        def eligible(msg):
+            return wire.shareable(msg, *wire.question(msg))
+        for kind in (1, 28, 65):
+            msg = query(qtype=kind)
+            self.assertTrue(eligible(msg))
+            opt = msg[:10] + b"\0\1" + msg[12:] + struct.pack("!BHHIH",0,41,1232,0,0)
+            self.assertTrue(eligible(opt))
+            self.assertFalse(eligible(opt[:-2] + b"\0\4\0\3\0\0"))
+            self.assertFalse(eligible(opt[:-10] + b"\0\xfa" + opt[-8:]))
+            self.assertFalse(eligible(msg + b"\0"))
+        self.assertFalse(eligible(query(qtype=16)))
+        self.assertFalse(eligible(query(ident=b"\0\0")[:12] + b"\xc0\x00" + query()[-4:]))
+
+    def test_simultaneous_queries_reuse_one_lookup_only_until_it_finishes(self):
+        mgr = self.manager
+        for change in (False, True):
+            with self.subTest(change=change):
+                release, started = threading.Event(), threading.Event()
+
+                def issue(target, ip, host, msg, *args, **kwargs):
+                    started.set()
+                    self.assertTrue(release.wait(4))
+                    return response(msg)
+
+                messages = [query("example.net", ident=struct.pack("!H", i)) for i in range(5)]
+                before = mgr.coalesced
+                with (patch.object(wire, "query_upstream", side_effect=issue) as upstream,
+                      ThreadPoolExecutor(max_workers=6) as pool):
+                    futures = [pool.submit(mgr.answer, msg, "lo", "127.0.0.1") for msg in messages]
+                    try:
+                        self.assertTrue(started.wait(2))
+                        deadline = time.monotonic() + 2
+                        while mgr.status()["coalesced"] < before + 4 and time.monotonic() < deadline:
+                            time.sleep(.005)
+                        self.assertEqual(mgr.coalesced, before + 4)
+                        self.assertEqual(upstream.call_count, 1)
+                        if change:
+                            with mgr.lock:
+                                mgr.doh = wire.DoHPool()
+                        self.assertNotIn("example", str(mgr.status()))
+                    finally:
+                        release.set()
+                    expected = wire.error_reply if change else response
+                    self.assertEqual([f.result(3) for f in futures], [expected(m) for m in messages])
+                    self.assertFalse(mgr.inflight)
+                    self.assertEqual(mgr.answer(messages[0], "lo", "127.0.0.1"), response(messages[0]))
+                    self.assertEqual(upstream.call_count, 2)
+        self.assertEqual(mgr.status()["failures"]["changed"], 5)
+
+    def test_separate_clients_question_types_and_tun_instances(self):
+        mgr, release = self.manager, threading.Event()
+        seen = threading.Barrier(5, timeout=3)
+        def issue(target, ip, host, msg, *args, **kwargs):
+            seen.wait()
+            self.assertTrue(release.wait(3))
+            return response(msg)
+        with (patch.object(wire, "query_upstream", side_effect=issue) as upstream,
+              ThreadPoolExecutor(max_workers=4) as pool):
+            msg = query()
+            futures = [pool.submit(mgr.answer, packet, "lo", address) for packet, address in (
+                (msg,"127.0.0.1"), (msg,"127.0.0.2"), (query(qtype=28),"127.0.0.1"), (query("WWW.ui.com"),"127.0.0.1"))]
+            try:
+                seen.wait()
+            finally:
+                release.set()
+            self.assertTrue(all(f.result(3)[3] & 15 == 0 for f in futures))
+            self.assertEqual(upstream.call_count, 4)
+            self.assertEqual(mgr.coalesced, 0)
+
+    def test_failures_are_counted_per_client_without_names_addresses_or_exception_text(self):
+        mgr, msg = self.manager, query()
+        for exc, category in ((TimeoutError, "timeout"), (ssl.SSLError, "tls"), (OSError, "network"),
+                              (ValueError, "response")):
+            with patch.object(wire, "query_upstream", side_effect=exc("secret")):
+                self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+            self.assertEqual(mgr.status()["failures"][category], 1)
+        with patch.object(wire, "query_upstream", side_effect=[TimeoutError(), response(msg)]):
+            self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), response(msg))
+        mgr.active = None
+        self.assertEqual(mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+        state = mgr.status()
+        self.assertEqual((state["failed"], state["recovered"], sum(state["failures"].values())), (5,1,5))
+        for value in ("secret", "ui.com", "127.0.0.1"):
+            self.assertNotIn(value, str(state))
+        self.assertFalse(mgr.inflight)
+
+    def test_cloud_set_error_does_not_change_the_tun_for_the_next_resolver(self):
+        mgr, msg = self.manager, query()
+        mgr.settings = wire.normalize({"router":True, "cloud":True})
+        with (patch.object(wire, "query_upstream", return_value=response(msg)) as request,
+              patch.object(mgr, "_update_cloud", side_effect=OSError())):
+            self.assertEqual(mgr.answer(msg,"lo","127.0.0.1"), wire.error_reply(msg))
+            self.assertGreater(request.call_count, 1)
+            self.assertTrue(all(call.args[0] == "vlmain" for call in request.call_args_list))
+            self.assertEqual(mgr.status()["failures"]["routing"], 1)
+
+
 class CloudRouting(unittest.TestCase):
     """Keep simulated ipsets and rules alive through controller restarts."""
     mark = ("iptables", "mangle", "OUTPUT")

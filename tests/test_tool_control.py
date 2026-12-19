@@ -158,6 +158,14 @@ class NetworkToolsTest(unittest.TestCase):
         with patch.object(subscriptions, "set_source", return_value={"secret": "private"}) as download:
             self.assertEqual(self.request("subscription-set", fields), {})
             download.assert_called_once_with("example", fields["url"], "tunnel", self.root)
+            download.reset_mock()
+            for bad in (dict(fields, compat=True), dict(fields, compat="untrusted"), dict(fields, port=8443),
+                        dict(fields, refresh_on_failure=1)):
+                with self.assertRaises(ValueError):
+                    self.request("subscription-set", bad)
+            download.assert_not_called()
+            self.assertEqual(self.request("subscription-set", dict(fields, compat="v2rayn")), {})
+            download.assert_called_once_with("example", fields["url"], "tunnel", self.root, compat="v2rayn")
         with patch.object(subscriptions, "refresh", side_effect=OSError("private")):
             with self.assertRaises(ValueError) as raised:
                 self.request("subscription-refresh", {"name": "example"})

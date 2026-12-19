@@ -92,7 +92,8 @@ function api(path) {
     backup:{host:hidden ? null : "edge-2.example.net", port:443, ok:!setup, mtu:1400, ms:307},
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
-    dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:0,
+    dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
+      failures:{inactive:0, changed:1, timeout:3}, recovered:8, coalesced:12,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
   if (path === "/api/routing/vpn-subnets") return assignmentDemo?.noVpns ? {subnets:[]} : {subnets:[
@@ -194,7 +195,7 @@ const server = createServer((req, res) => {
           res.end("{}");
           return;
         }
-        const devices={1:"vlmain",2:"vlbackup",3:"vlex1"};
+        const devices={1:"vlmain",2:"vlbackup",3:"vlex1",7:"vlex2"};
         assignmentDemo.tun_devices={};
         for (const [key,node] of Object.entries(channels)) {
           assignmentDemo[key]={...node,ok:true,ms:105,mtu:1400};
@@ -460,6 +461,12 @@ const server = createServer((req, res) => {
       const fields = JSON.parse(payload), action = path.split("/").pop();
       compareHistory.push({action, ...fields});
       const {profile, offset, country, node} = fields;
+      if (action === "set") {
+        assert.deepEqual(fields,{name:"demo",path:"direct-first",compat:"v2rayn",refresh_on_failure:true,url:"https://demo.invalid:8443/example"});
+        Object.assign(fixtureFeeds.sources.demo,{compat:"v2rayn",refresh_on_failure:true,overflow:14,duplicates:6,path:"direct-first"});
+        res.writeHead(200, {"Content-Type":"application/json"});
+        return res.end("{}");
+      }
       if (action === "pair") assert.deepEqual(fields.revisions, ["a".repeat(64), "a".repeat(64)]);
       else assert.equal(fields.revision, "a".repeat(64));
       assert.equal(fields.current, fixtureFeeds.targets[profile].current);
@@ -672,13 +679,13 @@ async function verify({call, ev, errors}) {
       await call("Input.dispatchMouseEvent", {type, x, y, button:"left", clickCount:1});
     }
   }
+  const field = (selector, property) => ev("document.querySelector(" + JSON.stringify(selector) + ")." + property);
   async function checkQuickSwitch(id, lang) {
     const first = id === "primary";
     const rail = first ? "wgclt1" : "wgclt2";
     const root = first ? "#channels" : "#other-routes";
     const bar = first ? "#primary-choice" : "#other-routes .channel-choice";
     const backup = root + " [data-activate=backup]", main = root + " [data-activate=main]";
-    const field = (selector, property) => ev("document.querySelector(" + JSON.stringify(selector) + ")." + property);
     const active = lang === "ru" ? "Активен" : "Active";
     const pending = lang === "ru" ? "Ожидаем переключения" : "Switch pending";
     assert.equal(await field(main,"textContent"), active);
@@ -772,6 +779,47 @@ async function verify({call, ev, errors}) {
         assert.deepEqual(await drafts(),original);
       }
     }
+    const chooser="#primary-choice .role-pair";
+    assert.equal(await field(chooser+" summary", "textContent"),lang==="ru" ? "Поменять два канала" : "Swap two channels");
+    await click(chooser+" summary");
+    const selection = () => ev("[...document.querySelectorAll('#primary-choice .role-pair select')].map(e=>e.value)");
+    assert.deepEqual(await selection(), ["backup","extra1"]);
+    await ev("refresh()");
+    assert.ok(await field(chooser,"open"));
+    primaryCatalog.current="f".repeat(64);
+    await ev("refresh()");
+    assert.equal(await field(chooser,"open"),false);
+    assert.ok(await ev("el('primary-choice').querySelector('[role=alert]').dataset.ok==='false'"));
+    primaryCatalog.current="c".repeat(64);
+    primaryCatalog.channels.extra2 = {host:"edge-7.example.net",port:443,id:"7".repeat(32)};
+    assignmentDemo.extra2 = {...primaryCatalog.channels.extra2,ms:90,mtu:1400,ok:true};
+    await ev("refresh()");
+    const chooseFirst = async value => ev("(()=>{ const first=document.querySelector('#primary-choice .role-pair select');first.value="+
+      JSON.stringify(value)+";first.dispatchEvent(new Event('change')); })()");
+    for (const previous of ["c","d"]) {
+      await click(chooser+" summary");
+      await chooseFirst("extra1");
+      assert.deepEqual(await selection(), ["extra1","backup"]);
+      await ev("(()=>{const second=document.querySelectorAll('#primary-choice .role-pair select')[1];second.value='extra2';second.onchange()})()");
+      assert.deepEqual(await selection(), ["extra1","extra2"]);
+      await click(chooser+" button");
+      await wait(()=>ev("!busy && overviewSeen && latest.channel_catalog.primary.current[0]!=="+JSON.stringify(previous)), "standby reorder");
+      assert.deepEqual(assignmentsPosted.splice(0),[{id:"primary",rail:"wgclt1",current:previous.repeat(64),role:"extra1",target:"extra2"}]);
+      assert.deepEqual(await drafts(),original);
+      assert.equal(await ev("latest.active"),"vlmain");
+    }
+    primaryCatalog.same_ip=true;
+    await ev("refresh()");
+    await chooseFirst("extra2");
+    assert.deepEqual(await selection(), ["extra2","extra1"]);
+    assert.equal(await ev("document.querySelectorAll('#primary-choice .role-pair select')[1].length"),1);
+    primaryCatalog.same_ip=false;
+    primaryCatalog.channels.extra2.reserved=true;
+    await ev("refresh()");
+    assert.ok(await ev("![...document.querySelectorAll('#primary-choice .role-pair option')].some(o=>o.value==='extra2')"));
+    delete primaryCatalog.channels.extra2;
+    delete assignmentDemo.extra2;
+    await ev("refresh()");
     profiles["1"].kill_switch=true;
     try {
       await ev("loadProfiles()");
@@ -795,9 +843,10 @@ async function verify({call, ev, errors}) {
       assert.deepEqual(assignmentsPosted,[]);
     } finally { profiles["1"].kill_switch=false; }
     await ev("delete window.confirm;resetEditors();resetChain();tuningDirty.clear();showProfileSelection();buttons()");
+    await click(chooser+" summary");
     for (const width of [320,375,720,1250]) {
       await viewport(width);
-      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll('.assign-role')].every(b=>b.scrollWidth<=b.clientWidth)"),"roles "+width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll('.assign-role,.exchange-pair')].every(b=>b.scrollWidth<=b.clientWidth)"),"roles "+width);
     }
     await ev("selectPage('routing',{push:true});el('domain-policy').open=true");
     await loaded("routing");
@@ -1194,6 +1243,18 @@ async function verify({call, ev, errors}) {
                        "observed:{os:'6.1.9'}}).includes('6.1.7 → 6.1.9')"));
     assert.ok(await ev("el('service-apply').disabled && el('service-password').disabled"));
     assert.ok(await ev("el('drift-status').textContent.includes('PBR')"));
+    assert.ok(await ev("!el('boot-advice').hidden && el('boot-readiness').dataset.ready==='false' && el('boot-readiness').textContent.includes('SSH')"));
+    await ev("bootAdvice({hook:'enabled',udm_boot:'failed'})");
+    assert.ok(await ev("el('boot-readiness').dataset.ready==='false' && el('boot-readiness').textContent.includes('udm-boot')"));
+    await ev("bootAdvice({hook:'enabled',udm_boot:'enabled'})");
+    assert.ok(await ev("el('boot-readiness').dataset.ready==='true'"));
+    await ev("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedBoot=text}}})");
+    await click("#boot-copy");
+    assert.equal(await ev("window.copiedBoot"),"/data/udr-vless/udr-vless boot recover");
+    await ev("delete navigator.clipboard; delete window.copiedBoot");
+    await viewport(320);
+    assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('boot-command').offsetWidth>0"));
+    await viewport(1250);
     for (const action of ["baseline","dedup","resume.bot","pause.mqtt","restart.mqtt"]) {
       await ev("el('service-action').value='"+action+"';el('service-action').dispatchEvent(new Event('change'))");
       assert.ok(await ev("el('service-note').textContent && !el('service-password').disabled && el('service-apply').disabled"));
@@ -1647,6 +1708,9 @@ async function verify({call, ev, errors}) {
     await click("[data-page=dns]");
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
+    assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ответил запасной DNS 8" : "resolved by fallback DNS 8"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "истекло время 3" : "timed out 3"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "из них параллельно 37" : "including concurrent requests 37"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "свободных соединений 3" : "idle connections 3"));
@@ -1706,6 +1770,18 @@ async function verify({call, ev, errors}) {
     await ev("delete window.confirm");
     await click("#subscriptions-panel summary");
     await wait(() => ev("!busy && !el('sub-compare').disabled"), "saved subscriptions");
+    assert.ok(await ev("el('sub-best-row').hidden && !el('sub-compat').checked"));
+    await click("#sub-add summary");
+    await edit("sub-name","demo");
+    await edit("sub-url","https://demo.invalid:8443/example");
+    await click("#sub-compat");
+    await click("#sub-recovery");
+    await ev("el('sub-path').value='direct-first'");
+    await click("#sub-save");
+    await wait(() => ev("!busy && !el('sub-add').open && el('sub-inventory').textContent.includes('v2rayN')"), "compatibility mode");
+    assert.ok(await ev("!el('sub-url').value && !el('sub-compat').checked && el('sub-inventory').textContent.includes('14')"));
+    assert.deepEqual(compareHistory.splice(0).map(e=>e.action),["set"]);
+    Object.assign(fixtureFeeds.sources.demo,{overflow:0});
     const changeSub = (id, value) => ev("el('sub-" + id + "').value=" + JSON.stringify(value) +
       ";el('sub-" + id + "').dispatchEvent(new Event('change',{bubbles:true}))");
     await changeSub("profile","1");
@@ -1769,6 +1845,22 @@ async function verify({call, ev, errors}) {
       role:"extra1", current:"b".repeat(64), revision:"a".repeat(64), follow:true, password:"synthetic"});
     assert.ok(await ev("el('sub-password').value==='' && el('sub-target').value==='extra1'"));
     compareHistory.length = 0;
+    assert.ok(await ev("!el('sub-best-row').hidden && el('sub-best').disabled"));
+    await edit("sub-password","synthetic");
+    await ev("window.confirm=()=>false");
+    await click("#sub-best");
+    assert.ok(await ev("el('sub-best').disabled && !el('sub-password').value"));
+    assert.equal(compareHistory.length,0);
+    await edit("sub-password","synthetic");
+    await ev("window.confirm=msg=>msg.includes('demo') && msg.includes('edge-2.example.net')");
+    await click("#sub-best");
+    await wait(()=>ev("!busy && !subRun && el('sub-result').textContent.includes('195')"),"best HTTPS applied");
+    assert.deepEqual(compareHistory.map(e=>e.action),["compare","compare","confirm","confirm","confirm","assign"]);
+    assert.ok(compareHistory.slice(0,-1).every(row=>!row.password));
+    assert.deepEqual(compareHistory.at(-1),{action:"assign",node:"demo/"+inventory[2].id,profile:"1",
+      role:"extra1",current:"b".repeat(64),revision:"a".repeat(64),follow:false,password:"synthetic"});
+    compareHistory.length=0;
+    await ev("delete window.confirm");
     failFirst = true;
     await changeSub("target","append");
     await click("#sub-compare");
@@ -1783,11 +1875,15 @@ async function verify({call, ev, errors}) {
     failFirst = false;
     compareHistory.length = 0;
     holdCompare = true;
-    await click("#sub-compare");
+    await edit("sub-password","synthetic");
+    await ev("window.confirm=()=>true");
+    await click("#sub-best");
     await wait(() => !!finishCompare, "delayed batch");
     await click("#sub-cancel");
     finishCompare();
     await wait(() => ev("!subRun && el('sub-ranking').hidden && el('sub-cancel').hidden"), "cancel batch");
+    assert.ok(!compareHistory.some(row=>row.action==="assign" || row.password));
+    await ev("delete window.confirm");
     await edit("sub-password","synthetic");
     await edit("sub-url","synthetic");
     await click("[data-page=routing]");

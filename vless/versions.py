@@ -1,4 +1,5 @@
 """Versioned VLESS pairs. Files and exports contain credentials, public views never do."""
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -226,7 +227,7 @@ def prepare(directory, slot, old, pair, follow=None, *, ips=None):
     return updated
 
 
-def commit(directory, slot, old, updated, *, initial=False, guard=None):
+def commit(directory, slot, old, updated, *, initial=False, guard=None, preserve=None):
     """Persist a prepared snapshot. Recheck any live proof under the write lock."""
     primary = slot == "primary"
     with (directory / ".config.lock").open("a") as lock:
@@ -242,18 +243,28 @@ def commit(directory, slot, old, updated, *, initial=False, guard=None):
         registry = profiles.read_registry(directory)
         if primary and registry:
             profiles.check_primary_endpoints(updated["ips"])
-            if config.preference(updated) in profiles.route_only(registry):
+            reserved = profiles.route_only(registry)
+            if config.preference(updated) in reserved:
                 raise ValueError(profiles.RESERVED)
+            if reserved and config.configured(old):
+                # Deleting or moving an earlier standby also moves later
+                # slots. Check the actual TUN mapping under the write lock.
+                before = dict(zip(chain.ROLES, chain.names(slot, old)))
+                after = dict(zip(chain.ROLES, chain.names(slot, updated)))
+                if any(role in before and before[role] != after.get(role) for role in reserved):
+                    raise ValueError(profiles.RESERVED)
         if guard:
             guard()
         remember(directory, slot, old, updated)
         if primary:
             if config.configured(old) and _payload(old) != _payload(updated):
                 config.save(directory / "previous.json", dict(old, restore_roles=True))
-            config.save(directory / "config.json", updated)
+            path, data = directory / "config.json", updated
         else:
             registry[slot] = updated
-            config.save(directory / profiles.REGISTRY, registry)
+            path, data = directory / profiles.REGISTRY, registry
+        with preserve if preserve is not None else nullcontext():
+            config.save(path, data)
     return True
 
 

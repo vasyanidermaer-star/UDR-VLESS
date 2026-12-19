@@ -62,14 +62,21 @@ def probe_ref(slot, role, base=None, runtime=None):
     return ProbeRef(slot, role, local, row["shared"][i], name, generation, source["owner_generation"], pid)
 
 
-def owner_snapshot(base, runtime, now, names):
+def owner_snapshot(base, runtime, now, names, *, routing=False):
     path = base / "config.json"
     version = path.stat().st_mtime_ns
     owner = config.read(path)
     state = config.read(runtime / "state.json", {})
     stamp = state.get("stamp") if isinstance(state, dict) else None
+    # An exchange keeps the physical processes. A subscription trial only
+    # changes one idle TUN. Allow routing on the other devices until commit.
+    # User probes, fresh WAN consent and new diagnostics still need a final sample.
+    snapshots = state.get("role_snapshots") if isinstance(state, dict) else None
+    exchanging = (routing and isinstance(snapshots, list) and len(snapshots) == 2
+                  and state.get("trial_device") not in names and isinstance(state.get("generation"), str)
+                  and chain.revision(owner) in snapshots)
     if (type(stamp) not in (int, float) or not 0 <= now - stamp <= 25
-            or state.get("generation") != version or path.stat().st_mtime_ns != version
+            or (not exchanging and state.get("generation") != version) or path.stat().st_mtime_ns != version
             or not config.configured(owner)
             or state.get("mtu_test") and (state.get("mtu_device") not in chain.names("primary", owner)
                                           or state["mtu_device"] in names)):
@@ -93,12 +100,13 @@ def owner_snapshot(base, runtime, now, names):
         actual[dev] = state.get("mtu_actual", {}).get(dev)
         failures[dev] = state.get("failure_streak", {}).get(dev, 0)
     down = state.get("confirmed_down")
-    confirmed = (isinstance(down, list) and now - stamp <= 10
+    confirmed = (not exchanging and isinstance(down, list) and now - stamp <= 10
                  and not (state.get("mtu_test") or state.get("vision_pending"))
                  and all(n in pids and n in down and n in state.get("latency", {})
                          and state["latency"][n] is None and quality[n].get("source") == "https"
                          for n in names))
     return dict(owner_generation=version, owner_stamp=stamp, latency=latency, quality=quality,
+                exchanging=exchanging,
                 confirmed_outage=confirmed,
                 owner_interval=config.checks(owner)["network_interval"],
                 shared_vision=vision, pids=pids, mtu_actual=actual, failure_streak=failures)
@@ -115,6 +123,7 @@ class Session:
         self.physical, self.addresses = chain.layout("primary", count=chain.LIMIT)
         self.policy = self.cfg = self.previous = self.sample = self.manual = None
         self.history = []
+        self.exchanging = False
         self.was_wan = False
         self.native = guard_policy.Session(base, slot)
         self.cleanup_wan = (base / wan.FILE).exists()
@@ -129,7 +138,8 @@ class Session:
         if self.path.stat().st_mtime_ns != version:
             return True
         proposal = roles.pending(self.worker, version, now)
-        trial_config = roles.proposed_if_current(cfg, proposal)
+        owner = config.read(self.base / "config.json", {}) if proposal else None
+        trial_config = roles.proposed_if_current(cfg, proposal, owner)
         if trial_config is not None:
             cfg = trial_config
         else:
@@ -139,12 +149,14 @@ class Session:
         if self.cfg and pbr._validate(self.cfg) != pbr._validate(cfg):
             raise ValueError("Изменилась привязка маршрута с общими каналами.")
         if self.policy is None or names != self.policy.names:
-            if self.cfg:
-                self.six.close(self.cfg)
-            # Withdraw a formerly selected TUN even if removed from the order.
-            if not self.policy or set(names) != set(self.policy.names):
+            if self.policy and set(names) == set(self.policy.names):
+                self.policy = self.policy.reordered(names)
+            else:
+                if self.cfg:
+                    self.six.close(self.cfg)
+                # Withdraw a formerly selected TUN even if removed from the order.
                 pbr.reconcile(cfg, None, self.physical)
-            self.policy = monitor.Failover(names)
+                self.policy = monitor.Failover(names)
             self.six.names = names
             self.manual = self.sample = None
         if self.cfg and config.checks(self.cfg) != config.checks(cfg):
@@ -157,7 +169,7 @@ class Session:
         try:
             if not cfg["enabled"]:
                 raise ValueError
-            source = owner_snapshot(self.base, self.runtime, now, names)
+            source = owner_snapshot(self.base, self.runtime, now, names, routing=True)
         except (ValueError, KeyError, TypeError, RecursionError, AttributeError, OSError):
             source = dict(latency=dict.fromkeys(names), quality={}, pids={}, mtu_actual={},
                           failure_streak={}, shared_vision=[], owner_generation=None, owner_stamp=None)
@@ -168,19 +180,24 @@ class Session:
             policy.active = None
             policy.reset_quality()
         if self.sample and self.sample[0] != key[0]:
-            policy.active = None
+            if not (self.exchanging or source.get("exchanging")):
+                policy.active = None
             policy.reset_quality()
+        self.exchanging = source.get("exchanging", False)
         if key != self.sample or self.manual != manual:
             limits = config.checks(cfg)
             choice = manual["role"] if manual else "main"
             wanted = names[chain.ROLES.index(choice)] if choice in chain.roles(names) else names[0]
+            keep = (proposal or {}).get("keep")
+            if keep in names and latency[keep] is not None:
+                wanted = keep
             instant = bool(manual and manual != self.manual and latency[wanted] is not None)
             if limits["network_interval"]:
                 limits["network_interval"] = source.get("owner_interval", 0)
             policy.choose(latency, now, 0 if instant else limits["recover"], wanted,
-                          limit=0 if manual else config.latency_limit(cfg),
-                          loss=0 if manual else config.loss_limit(cfg), quality=source["quality"],
-                          network=None if manual else limits,
+                          limit=0 if manual or keep else config.latency_limit(cfg),
+                          loss=0 if manual or keep else config.loss_limit(cfg), quality=source["quality"],
+                          network=None if manual or keep else limits,
                           min_dwell=0 if instant else limits["min_dwell"])
             if instant:
                 policy.reason = "manual" if manual.get("until_failure") else "temporary"

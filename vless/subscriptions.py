@@ -13,9 +13,18 @@ import time
 from urllib.parse import urlsplit
 
 from . import chain, config, countries, events, links, profiles, routeconfig, routelists, versions
+from . import subscription_watch as watch
 
 REGISTRY = "subscriptions.json"
-PATHS = ("auto", "tunnel", "direct")
+PATHS = ("auto", "tunnel", "direct", "direct-first")
+COMPAT = "v2rayn"
+USER_AGENT = "v2rayN/7.10.5"
+COMPAT_NODES = 500
+MAX_REDIRECTS = 3
+BAD_URL = "Нужен корректный HTTPS URL подписки."
+BAD_REDIRECT = watch.FAULTS["redirect"]
+BAD_FORMAT = "Проверьте параметры подписки."
+TOO_LARGE = watch.FAULTS["size"]
 MAX_BYTES = 2 * 1024 * 1024
 MAX_NODES = 512
 MAX_SOURCES = 8
@@ -44,6 +53,20 @@ def country_for(label):
         return LABELS[match[0]]
     code = re.match(r"^[\[( ]*([A-Z]{2})(?=$|[\W_\d])", label)
     return code[1] if code and code[1] in countries.NAMES else None
+
+
+def source_options(data):
+    """Keep the original API shape when no optional settings are supplied."""
+    options = {}
+    if "compat" in data:
+        if data["compat"] != COMPAT:
+            raise ValueError(BAD_FORMAT)
+        options["compat"] = COMPAT
+    if "refresh_on_failure" in data:
+        if type(data["refresh_on_failure"]) is not bool:
+            raise ValueError(BAD_FORMAT)
+        options["refresh_on_failure"] = data["refresh_on_failure"]
+    return options
 
 
 def _name(value):
@@ -87,8 +110,13 @@ def _node_id(values):
 
 
 def parse(raw):
+    nodes, stats = _inventory(raw)
+    return nodes, stats["skipped"]
+
+
+def _inventory(raw, compat=None):
     if len(raw) > MAX_BYTES:
-        raise ValueError("Размер подписки превышает 2 МиБ.")
+        raise ValueError(TOO_LARGE)
     try:
         if b"vless://" not in raw.lower():
             encoded = b"".join(raw.split())
@@ -96,7 +124,7 @@ def parse(raw):
         lines = raw.decode("utf-8-sig").splitlines()
     except (UnicodeError, binascii.Error):
         raise ValueError("Подписка должна содержать список ссылок VLESS в UTF-8 или Base64.") from None
-    result, skipped = {}, 0
+    result, skipped, duplicates, overflow = {}, 0, 0, 0
     for row in lines:
         url = row.strip()
         if not url or url.startswith("#"):
@@ -109,14 +137,20 @@ def parse(raw):
         remark = values.pop("remark")
         country = country_for(remark)
         identity = _node_id(values)
-        result.setdefault(identity, {"url": url, "host": values["host"], "port": values["port"],
-                                     "type": values["type"], "security": values["security"],
-                                     "name": remark, "country": country})
+        if identity in result:
+            duplicates += 1
+            continue
+        if compat == COMPAT and len(result) >= COMPAT_NODES:
+            overflow += 1
+            continue
+        result[identity] = {"url": url, "host": values["host"], "port": values["port"],
+                            "type": values["type"], "security": values["security"],
+                            "name": remark, "country": country}
         if len(result) > MAX_NODES:
             raise ValueError("В подписке больше 512 разных VLESS-узлов.")
     if not result:
-        raise ValueError("Подписка не содержит поддерживаемых VLESS-ссылок.")
-    return result, skipped
+        raise ValueError(watch.FAULTS["format"])
+    return result, dict(skipped=skipped, duplicates=duplicates, overflow=overflow)
 
 
 def _curl(args, url):
@@ -126,62 +160,151 @@ def _curl(args, url):
         try:
             proc.stdin.write(('url = "' + url + '"\n').encode("ascii"))
             proc.stdin.close()
-            payload = proc.stdout.read(MAX_BYTES + 5)
-            if len(payload) > MAX_BYTES + 4:
-                raise ValueError("Размер подписки превышает 2 МиБ.")
-            if proc.wait(timeout=3) == 0 and payload.endswith(b"\n200"):
-                return payload[:-4]
+            # Keep curl's result separate from the body, even if a 30x
+            # contains valid-looking VLESS links. Never follow it in curl.
+            payload = proc.stdout.read(MAX_BYTES + 1032)
+            if len(payload) >= MAX_BYTES + 1032:
+                raise ValueError(TOO_LARGE)
+            code = proc.wait(timeout=3)
+            if code == 63:
+                raise ValueError(TOO_LARGE)
+            body, separator, trailer = payload.rpartition(b"\n")
+            status, tab, target = trailer.partition(b"\t")
+            if len(body) > MAX_BYTES:
+                raise ValueError(TOO_LARGE)
+            # Do not replay a token over another route after an HTTP
+            # refusal, certificate failure or TLS handshake error.
+            if code in (35, 51, 53, 54, 58, 59, 60, 66, 77, 80, 82, 83, 90, 91):
+                raise ValueError(watch.FAULTS["tls"])
+            if code == 22 or (separator and tab and status.isdigit() and int(status) >= 400):
+                key = "auth" if status in (b"401", b"403", b"407") else "http"
+                raise ValueError(watch.FAULTS[key])
+            if not separator or not tab or code:
+                return None
+            if status == b"200":
+                return body
+            if status in (b"301", b"302", b"303", b"307", b"308"):
+                if not target or not target.isascii():
+                    raise ValueError(BAD_REDIRECT)
+                return target.decode("ascii")
+            raise ValueError(watch.FAULTS["http"])
         finally:
             if proc.poll() is None:
                 proc.kill()
-    return None
 
 
-def fetch(url, active, path):
-    if not isinstance(url, str) or '"' in url:
-        raise ValueError("Нужен корректный HTTPS URL подписки.")
-    routeconfig.source_url(url)
-    if path not in PATHS:
-        raise ValueError("Маршрут подписки: auto, tunnel или direct.")
-    host = urlsplit(url).hostname
-    ip = routelists.resolve_public(host)
-    if not ip:
-        raise ValueError("У источника подписки нет публичного IPv4.")
+def _endpoint(url, compat):
+    """Validate the authority exactly as passed to curl before resolving it."""
+    if (not isinstance(url, str) or len(url) > 1024 or '"' in url or "\\" in url or "#" in url
+            or any(not 33 <= ord(c) <= 126 for c in url)):
+        raise ValueError(BAD_URL)
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = 443 if parts.port is None else parts.port
+        if (not host or parts.scheme != "https" or not port
+                or parts.netloc.lower() not in (host, f"{host}:{port}")):
+            raise ValueError
+        # Reject alternate numeric spellings such as 127.1 and dotted hex.
+        if re.fullmatch(r"(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*", host):
+            if not routeconfig.public4(host):
+                raise ValueError
+        routeconfig.source_url(parts._replace(netloc=host).geturl() if compat == COMPAT else url)
+    except ValueError:
+        raise ValueError(BAD_URL if compat else
+                         "Подписка требует публичного HTTPS на порту 443. Для другого порта включите совместимость.") from None
+    address = routelists.resolve_public(host)
+    if not address or not routeconfig.public4(address):
+        raise ValueError(watch.FAULTS["dns"])
+    return f"{host}:{port}:{address}"
+
+
+def fetch(url, active, path, *, compat=None):
+    if compat not in (None, COMPAT) or path not in PATHS:
+        raise ValueError(BAD_FORMAT)
+    first = _endpoint(url, compat)
     candidates = []
     if path != "direct" and chain.primary(active):
         candidates.append(["--interface", "if!" + active])
     if path != "tunnel":
         candidates.append([])
+    if path == "direct-first":
+        candidates.reverse()
+    if not candidates:
+        raise ValueError(watch.FAULTS["inactive"])
+    # Bound the entire chain across both routes to the controller's timeout.
+    deadline = time.monotonic() + 55
     for binding in candidates:
-        args = ["curl", "-q", "-4", "-fsS", "--globoff", "--proto", "=https", "--noproxy", "*",
-                "--connect-timeout", "6", "--max-time", "22", "--max-filesize", str(MAX_BYTES),
-                "--resolve", "%s:443:%s" % (host, ip), "--write-out", "\n%{http_code}",
-                "--config", "-", *binding]
+        current, pinned, seen = url, first, {url}
+        for hop in range(MAX_REDIRECTS + 1):
+            remaining = int(deadline - time.monotonic())
+            if remaining < 1:
+                break
+            args = ["curl", "-q", "-4", "-fsS", "--globoff", "--proto", "=https", "--noproxy", "*",
+                    "--connect-timeout", "6", "--max-time", str(min(remaining, 22)),
+                    "--max-filesize", str(MAX_BYTES), "--resolve", pinned,
+                    "--write-out", "\n%{http_code}\t%{redirect_url}", "--config", "-", *binding]
+            if compat:
+                args.extend(["--user-agent", USER_AGENT])
+            try:
+                raw = _curl(args, current)
+            except (OSError, subprocess.SubprocessError):
+                break
+            if raw is None:
+                break
+            if isinstance(raw, bytes):
+                return raw
+            if not compat:
+                raise ValueError("Источник перенаправляет запрос. Проверьте URL или включите совместимость.")
+            if hop == MAX_REDIRECTS or raw in seen:
+                raise ValueError(BAD_REDIRECT)
+            try:
+                pinned = _endpoint(raw, compat)
+            except (ValueError, OSError):
+                raise ValueError(BAD_REDIRECT) from None
+            current = raw
+            seen.add(current)
+    raise ValueError(watch.FAULTS["network"])
+
+
+def _download(directory, name, previous, url, path, *, compat=None, refresh_on_failure=False, trigger=None):
+    if compat not in (None, COMPAT) or type(refresh_on_failure) is not bool:
+        raise ValueError(BAD_FORMAT)
+    options = dict(compat=compat) if compat else {}
+    if trigger and not watch.note(directory, name, previous, trigger, "checking"):
+        raise ValueError("Подписка изменилась во время загрузки. Повторите операцию.")
+    try:
+        active = config.status(directory=directory).get("active")
+        nodes, counts = _inventory(fetch(url, active, path, **options), compat)
+        if refresh_on_failure:
+            options["refresh_on_failure"] = True
+        record = dict(url=url, path=path, nodes=nodes, updated=int(time.time()), **options, **counts)
+        _store(directory, name, previous, record)
+    except (OSError, ValueError) as error:
+        if trigger:
+            watch.note(directory, name, previous, trigger, "failed", error=error)
+        raise
+    if trigger:
         try:
-            raw = _curl(args, url)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if raw is not None:
-            return raw
-    raise ValueError("Не удалось скачать подписку по выбранному маршруту.")
+            watch.note(directory, name, record, trigger, "updated")
+        except OSError:
+            pass  # A status write cannot undo a saved source.
+    return dict(name=name, nodes=len(nodes), **options, **counts)
 
 
-def _download(directory, name, previous, url, path):
-    active = config.status(directory=directory).get("active")
-    nodes, skipped = parse(fetch(url, active, path))
-    record = dict(url=url, path=path, nodes=nodes, skipped=skipped, updated=int(time.time()))
-    _store(directory, name, previous, record)
-    return dict(name=name, nodes=len(nodes), skipped=skipped)
-
-
-def set_source(name, url, path, directory=config.BASE):
+def set_source(name, url, path, directory=config.BASE, *, compat=None, refresh_on_failure=False):
     name = _name(name)
-    return _download(directory, name, _read(directory).get(name), url, path)
+    return _download(directory, name, _read(directory).get(name), url, path, compat=compat,
+                     refresh_on_failure=refresh_on_failure)
+
+
+def _refresh(directory, name, previous, trigger):
+    return _download(directory, name, previous, previous["url"], previous["path"], trigger=trigger,
+                     compat=previous.get("compat"), refresh_on_failure=previous.get("refresh_on_failure", False))
 
 
 def refresh(name, directory=config.BASE):
-    previous = _lookup(_read(directory), name)
-    return _download(directory, name, previous, previous["url"], previous["path"])
+    return _refresh(directory, name, _lookup(_read(directory), name), "manual")
 
 
 def remove(name, directory=config.BASE):
@@ -197,7 +320,10 @@ def list_nodes(name=None, country=None, directory=config.BASE):
         data = {name: _lookup(data, name)}
     return {
         key: {"path": record["path"], "updated": record["updated"], "skipped": record["skipped"],
-              "revision": chain.revision(record),
+              "revision": chain.revision(record), "compat": record.get("compat"),
+              "refresh_on_failure": record.get("refresh_on_failure") is True,
+              "last_refresh": watch.public(directory, key, record),
+              "duplicates": record.get("duplicates", 0), "overflow": record.get("overflow", 0),
               "nodes": [{"id": node, **{k: row[k] for k in ("name", "host", "port", "type", "security", "country")}}
                         for node, row in record["nodes"].items() if not country or row["country"] == country]}
         for key, record in sorted(data.items())
@@ -366,6 +492,13 @@ def stop_following(slot, directory=config.BASE):
         versions.replace(directory, slot, old, old, ips=old["ips"])
 
 
+def compatible(before, server):
+    return (before["security"] in ("tls", "reality") and server["security"] == before["security"]
+            and server["type"] == before["type"] and server["flow"] == before["flow"]
+            and (not before["pcs"] or bool(server["pcs"]))
+            and (before["encryption"] == "none" or server["encryption"] != "none"))
+
+
 def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
     from . import vps
 
@@ -386,9 +519,7 @@ def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
             return None
         try:
             _, server = _node(source, key)
-            if (server["security"] != before["security"] or server["type"] != before["type"]
-                    or server["flow"] != before["flow"] or bool(before["pcs"]) and not server["pcs"]
-                    or before["encryption"] != "none" and server["encryption"] == "none"):
+            if not compatible(before, server):
                 continue
             address = routelists.resolve_public(server["host"])
             if not address or address in avoid or not routeconfig.public4(address):
@@ -400,8 +531,10 @@ def _replacement(directory, entry, role, rule, source, avoid, offset, stop):
     return min(results) if results else None
 
 
-def reconcile_followed(directory, stop, attempts):
-    data = _read(directory)
+def reconcile_followed(directory, stop, attempts, runtime=config.RUN, *, data=None):
+    from . import roles
+    if data is None:
+        data = _read(directory)
     if not data:
         return
     entries = {"primary": config.read(directory / "config.json", {}), **profiles.read_registry(directory)}
@@ -413,11 +546,15 @@ def reconcile_followed(directory, stop, attempts):
         for index, role in enumerate(chain.roles(chain.names(slot, old))):
             rule = tracking.get(role)
             source = data.get(rule["source"]) if rule else None
-            if (not source or _source_id(source) != rule["feed"] or rule["id"] in source["nodes"]
+            # A truncated inventory cannot prove that a node was removed.
+            if (not source or source.get("overflow") or _source_id(source) != rule["feed"] or rule["id"] in source["nodes"]
                     or stop.is_set()):
                 continue
             previous_nodes, _ = parse(chain.link_at(old, role).encode("utf-8"))
             if rule["id"] not in previous_nodes:
+                continue
+            guarded = source.get("refresh_on_failure") is True
+            if guarded and (updated != old or not watch.idle(directory, runtime, slot, old, role)):
                 continue
             last, stamp, offset = attempts.get((slot, role), (-RETRY, None, 0))
             now = time.monotonic()
@@ -427,8 +564,21 @@ def reconcile_followed(directory, stop, attempts):
             ips = chain.addresses(updated)
             avoid = set(ips[:index] + ips[index + 1:])
             best = _replacement(directory, old, role, rule, source, avoid, offset, stop)
-            if best:
+            if not best and guarded and not stop.is_set():
+                events.record("monitor", "subscriptions.rejected", False, slot, directory)
+            if best and not stop.is_set():
                 _, node, link, address = best
+                if guarded:
+                    # Only one speculative TUN per profile. Its result has
+                    # to be published by the owner before the next change.
+                    change = dict(role=role, node=node, address=address, revision=chain.revision(source))
+                    try:
+                        roles.replace_idle(slot, chain.revision(old), change, directory, runtime, stop)
+                    except (ValueError, OSError):
+                        events.record("monitor", "subscriptions.rejected", False, slot, directory)
+                    else:
+                        events.record("monitor", "subscriptions.replaced", True, slot, directory)
+                    break
                 updated = chain.with_node(updated, role, link, address)
                 next_tracking[role] = dict(rule, id=node)
         if updated == old or stop.is_set():
@@ -441,24 +591,27 @@ def reconcile_followed(directory, stop, attempts):
                 print("Узел подписки заменён после проверки VLESS. Профиль", slot, flush=True)
 
 
-def run_refreshes(stop, directory=config.BASE):
-    attempted, replacements = {}, {}
+def run_refreshes(stop, directory=config.BASE, runtime=config.RUN):
+    replacements = {}
     while not stop.is_set():
+        data = {}
         try:
             data = _read(directory)
+            refreshed = False
             for name, record in sorted(data.items()):
                 if stop.is_set():
                     break
-                now = time.monotonic()
-                if time.time() - record["updated"] < INTERVAL or now - attempted.get(name, -RETRY) < RETRY:
-                    continue
-                attempted[name] = now
-                try:
-                    _download(directory, name, record, record["url"], record["path"])
-                except (OSError, ValueError):
-                    print("Не удалось обновить подписку " + name, flush=True)
+                trigger = watch.due(directory, runtime, name, record)
+                if trigger:
+                    try:
+                        _refresh(directory, name, record, trigger)
+                    except (OSError, ValueError):
+                        events.record("monitor", "subscriptions.refresh", False, None, directory)
+                    else:
+                        refreshed = True
+                        events.record("monitor", "subscriptions.refresh", True, None, directory)
             if not stop.is_set():
-                reconcile_followed(directory, stop, replacements)
+                reconcile_followed(directory, stop, replacements, runtime, data=None if refreshed else data)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
             print("Не удалось обновить подписки или выбрать проверенную замену.", flush=True)
-        stop.wait(60)
+        stop.wait(15 if any(isinstance(row, dict) and row.get("refresh_on_failure") for row in data.values()) else 60)

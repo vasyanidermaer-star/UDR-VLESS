@@ -38,6 +38,26 @@ class Maintenance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 boot.require_units(self.base, self.units)
 
+    def test_handler_detection_is_read_only_and_never_promises_a_boot(self):
+        for state, expected in ((b"LoadState=not-found", "missing"),
+                                (b"LoadState=loaded\nUnitFileState=enabled\nActiveState=inactive", "enabled"),
+                                (b"LoadState=loaded\nUnitFileState=enabled\nActiveState=failed", "failed"),
+                                (b"LoadState=loaded\nUnitFileState=disabled", "disabled"),
+                                (b"LoadState=masked", "disabled"),
+                                (b"LoadState=loaded\nUnitFileState=static", "unknown"),
+                                (b"unknown", "unknown")):
+            with patch.object(boot.subprocess,"run", return_value=SimpleNamespace(stdout=state,returncode=0)) as run:
+                self.assertEqual(boot._handler(), expected)
+                self.assertEqual(run.call_args.args[0][:2], ["systemctl","show"])
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 3)
+        with patch.object(boot.subprocess, "run", side_effect=OSError):
+            self.assertEqual(boot._handler(), "unknown")
+        with patch.object(boot,"_handler",side_effect=AssertionError("lab must not inspect the host")):
+            view = boot.status(self.base,self.hook,self.link)
+            self.assertEqual(view["udm_boot"],"unknown")
+            self.assertEqual(view["recover_command"],"/data/udr-vless/udr-vless boot recover")
+            self.assertTrue(view["handler_required"])
+
     def test_hook_opt_in_and_explicit_remove(self):
         self.assertEqual(boot.status(self.base, self.hook, self.link)["hook"], "off")
         boot.configure(True, self.base, self.hook)

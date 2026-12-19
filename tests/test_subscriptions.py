@@ -237,6 +237,14 @@ class ReplacementTest(unittest.TestCase):
         self.assertEqual(verify.call_count, 2)
         self.assertNotIn("follow", versions.current(self.root, "primary"))
 
+    def test_truncated_compat_feed_never_triggers_replacement(self):
+        self.changed()
+        config.save(self.root / subscriptions.REGISTRY, {"demo": dict(self.record, compat="v2rayn", overflow=1)})
+        with patch.object(vps, "verify_link") as verify:
+            subscriptions.reconcile_followed(self.root, self.stop, {})
+            verify.assert_not_called()
+        self.assertEqual(versions.current(self.root, "primary"), self.initial)
+
     def test_country_label_priority_and_boundaries(self):
         for label, expected in (("DE-1", "DE"), ("Server NLish", None), ("Нидерланды 03", "NL"),
                                 ("Canada 🇳🇱", "NL"), ("United Kingdom", "GB"), ("PLATFORM", None)):
@@ -465,6 +473,51 @@ class ComparisonTest(unittest.TestCase):
             writer.assert_called_once_with(a, b, "primary", follow=True, single=False)
             direct.assert_not_called()
 
+    @patch.object(config, "check")
+    def test_country_winner_reverified_before_assigning_one_channel(self, check):
+        import ctl
+        self._configured()
+        args = ctl.argument_parser().parse_args(["subscriptions", "compare", "demo", "--country", "nl",
+                                               "--profile", "2", "--channel", "append", "--assign-best", "--follow"])
+        self.assertEqual(ctl.events.cli_action(args), "subscriptions.assign")
+        self.verify_link.side_effect = [730, 190, 201, 188]
+        result = tools.compare("demo", "2", args.country, channel="append", directory=self.root,
+                               assign_best=True, follow=True)
+        self.assertEqual(result["recommended"], self.selectors[2])
+        self.assertEqual(result["assignment"]["role"], "backup")
+        self.assertEqual(result["assignment"]["https_ms"], 188)
+        self.assertEqual(self.verify_link.call_count, 4)
+        after = versions.current(self.root, "2")
+        self.assertEqual(after["main"], self.base["main"])
+        self.assertEqual(after["backup"], self.lines[2])
+        self.assertEqual(after["follow"]["backup"]["country"], "NL")
+        self.assertNotIn("vless://", str(result))
+        self.assertNotIn("test-token", str(result))
+
+    def test_best_rejects_tcp_only_stale_or_failed_final_probe(self):
+        self._configured()
+        for options in (dict(tcp_only=True, channel="append"), dict(channel=None)):
+            with self.assertRaises(ValueError):
+                tools.compare("demo", "2", assign_best=True, directory=self.root, **options)
+        self.verify_link.assert_not_called()
+        self.verify_link.side_effect = [101, 100, 103, vps.LinkUnreachable("secret")]
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            tools.compare("demo", "2", channel="append", assign_best=True, directory=self.root)
+        self.assertEqual(versions.current(self.root, "2"), self.base)
+        self.verify_link.side_effect = vps.LinkUnreachable("secret")
+        result = tools.compare("demo", "2", channel="append", assign_best=True, directory=self.root)
+        self.assertIsNone(result["recommended"])
+        self.assertNotIn("assignment", result)
+        self.assertEqual(versions.current(self.root, "2"), self.base)
+        self.verify_link.side_effect = None
+        original = tools.assign
+        def changed(*args, **kw):
+            self.source(self.lines[:-1])
+            return original(*args, **kw)
+        with patch.object(tools, "assign", side_effect=changed), self.assertRaisesRegex(ValueError, "изменил"):
+            tools.compare("demo", "2", channel="append", assign_best=True, directory=self.root)
+        self.assertEqual(versions.current(self.root, "2"), self.base)
+
     def test_reserved_addresses_not_recommended_for_new_standby(self):
         self._configured()
         result = tools.compare("demo", "2", "NL", channel="append", directory=self.root)
@@ -608,6 +661,80 @@ class SubscriptionTest(unittest.TestCase):
         for raw in (b"", b"not a feed", b"a" * (subscriptions.MAX_BYTES + 1)):
             with self.subTest(size=len(raw)), self.assertRaises(ValueError):
                 subscriptions.parse(raw)
+
+    def test_limits_counts_and_compatibility_opt_in_survive_refresh(self):
+        lines = [MAIN.replace("main.", f"edge{i}.") + "NL West" for i in range(513)]
+        body = lambda n: ("\n".join(lines[:n]) + "\n" + lines[0] + "\nvmess://ignored").encode()
+        for n in (500, 512):
+            nodes, skipped = subscriptions.parse(body(n))
+            self.assertEqual((len(nodes), skipped), (n, 1))
+        with self.assertRaisesRegex(ValueError, "512"):
+            subscriptions.parse(body(513))
+        with (tempfile.TemporaryDirectory() as work, patch.object(config, "status", return_value={}),
+              patch.object(subscriptions, "fetch", return_value=body(513)) as fetch):
+            directory = Path(work)
+            expected = dict(name="example", nodes=500, skipped=1, duplicates=1, overflow=13, compat="v2rayn")
+            self.assertEqual(subscriptions.set_source("example", FEED, "direct-first", directory, compat="v2rayn"),
+                             expected)
+            self.assertEqual(subscriptions.refresh("example", directory), expected)
+            fetch.assert_called_with(FEED, None, "direct-first", compat="v2rayn")
+            row = subscriptions.list_nodes("example", directory=directory)["example"]
+            self.assertEqual(row["overflow"], 13)
+            self.assertEqual(row["duplicates"], 1)
+            self.assertEqual(row["nodes"][-1]["host"], "edge499.example")
+            self.assertNotIn("test-token", repr(row))
+            original = (directory / subscriptions.REGISTRY).read_bytes()
+            with self.assertRaisesRegex(ValueError, "512"):
+                subscriptions.set_source("example", FEED, "tunnel", directory)
+            self.assertEqual(original, (directory / subscriptions.REGISTRY).read_bytes())
+
+    @patch.object(subscriptions.routelists, "resolve_public", side_effect=["8.8.8.8", "9.9.9.9"])
+    @patch.object(subscriptions, "_curl")
+    def test_direct_first_explicit_user_agent_and_pinned_redirect(self, curl, resolve):
+        source = FEED.replace("example/", "example:8443/")
+        target = "https://cdn.example:9443/secret"
+        curl.side_effect = [None, target, RAW]
+        self.assertEqual(subscriptions.fetch(source, "vlex6", "direct-first", compat="v2rayn"), RAW)
+        first, retry, last = curl.call_args_list
+        self.assertNotIn("--interface", first.args[0])
+        self.assertIn("feed.example:8443:8.8.8.8", retry.args[0])
+        self.assertIn("cdn.example:9443:9.9.9.9", last.args[0])
+        self.assertEqual(last.args[1], target)
+        for call in (retry, last):
+            self.assertIn("if!vlex6", call.args[0])
+            self.assertIn(subscriptions.USER_AGENT, call.args[0])
+            for unwanted in ("secret", "test-token", "-L", "--location", "--insecure"):
+                self.assertNotIn(unwanted, repr(call.args[0]))
+
+    @patch.object(subscriptions.routelists, "resolve_public", return_value="8.8.8.8")
+    @patch.object(subscriptions, "_curl")
+    def test_unsafe_redirects_never_reach_a_second_request_or_change_the_route(self, curl, resolve):
+        for target in ("https://10.23.0.5/", "https://127.1/", "https://0x7f.0.0.1/",
+                       "https://u:pass@example.com/", "http://cdn.example/", "https://cdn.example:0/",
+                       "https://cdn.example:/", "https://cdn.example:65536/", "https://[::1]/",
+                       "https://cdn.example/\n--insecure", "https://cdn.example/#key", FEED):
+            curl.reset_mock()
+            curl.return_value = target
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "перенаправление") as error:
+                subscriptions.fetch(FEED, "vlmain", "auto", compat="v2rayn")
+            self.assertNotIn(target, str(error.exception))
+            curl.assert_called_once()
+        curl.reset_mock()
+        curl.return_value = "https://cdn.example/secret"
+        with self.assertRaisesRegex(ValueError, "совместимость"):
+            subscriptions.fetch(FEED, "vlmain", "tunnel")
+        self.assertNotIn(subscriptions.USER_AGENT, curl.call_args.args[0])
+        curl.reset_mock()
+        curl.side_effect = ["https://cdn.example/" + str(i) for i in range(4)]
+        with self.assertRaises(ValueError):
+            subscriptions.fetch(FEED, "vlmain", "tunnel", compat="v2rayn")
+        self.assertEqual(curl.call_count, 4)
+        curl.reset_mock()
+        with self.assertRaises(ValueError):
+            subscriptions.fetch(FEED, None, "tunnel", compat="v2rayn")
+        with self.assertRaises(ValueError):
+            subscriptions.fetch("https://cdn.example:8443/", "vlmain", "direct")
+        curl.assert_not_called()
 
     def test_redacted_inventory_selection_and_failed_refresh(self):
         with tempfile.TemporaryDirectory() as work:

@@ -37,8 +37,10 @@ UNAVAILABLE = "Контроллер не подтвердил сетевую п�
 
 
 def validate(action, fields):
-    if (not isinstance(action, str) or action not in FIELDS or not isinstance(fields, dict)
-            or set(fields) != FIELDS[action]):
+    if not isinstance(action, str) or action not in FIELDS or not isinstance(fields, dict):
+        raise ValueError("Неверная сетевая операция.")
+    options = subscriptions.source_options(fields) if action == "subscription-set" else {}
+    if set(fields) != FIELDS[action] | set(options):
         raise ValueError("Неверная сетевая операция.")
     if action == "wan-policy":
         return wan_panel.validate(fields)
@@ -70,7 +72,7 @@ def validate(action, fields):
         elif not isinstance(fields["node"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}/[0-9a-f]{24}", fields["node"]):
             raise ValueError("Проверьте параметры подписки.")
     if action in ("subscription-set", "subscription-refresh", "subscription-check", "verify-vps") and not all(
-            isinstance(value, str) and 0 < len(value) <= 8192 for value in fields.values()):
+            isinstance(fields[key], str) and 0 < len(fields[key]) <= 8192 for key in FIELDS[action]):
         raise ValueError("Неверные параметры сетевой операции.")
 
 
@@ -99,7 +101,8 @@ def execute(action, fields, progress, base):
         from . import support
         return support.cached("support", base)
     if action == "subscription-set":
-        subscriptions.set_source(fields["name"], fields["url"], fields["path"], base)
+        subscriptions.set_source(fields["name"], fields["url"], fields["path"], base,
+                                 **subscriptions.source_options(fields))
         return {}
     if action == "subscription-refresh":
         subscriptions.refresh(fields["name"], base)

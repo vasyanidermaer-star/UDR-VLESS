@@ -6,7 +6,7 @@ import subprocess
 import time
 
 from . import (bot_tools, chain, config, delivery, display, events, integrations, notify, profiles,
-               reports, roles, selftest, versions)
+               reports, roles, selftest)
 
 FILE = "telegram-commands.json"
 OFFSET = "telegram-offset.json"
@@ -142,18 +142,19 @@ def _status(data, control, labels=None, *, extended=False, group=False):
     return _view("\n".join(lines) or "Нет включённых профилей.", buttons)
 
 
-def _menu(slot, extras=()):
+def _menu(slot, extras=(), *, shared=False):
     return _view("Профиль " + slot, [
         [_button("Основной на 5 мин", "/temp " + slot + " main"),
          _button("Резерв на 5 мин", "/temp " + slot + " backup")],
         [_button("Основной до отказа", "/hold " + slot + " main"),
          _button("Резерв до отказа", "/hold " + slot + " backup")],
         [_button("Автовыбор", "/auto " + slot), _button("Поменять роли", "/swap " + slot)],
-        [_button("Перезапуск main", "/restart " + slot + " main"),
-         _button("Перезапуск backup", "/restart " + slot + " backup")],
+        *([[_button("Выбрать две роли", "/order " + slot)]] if extras else []),
+        *([] if shared else [[_button("Перезапуск main", "/restart " + slot + " main"),
+                             _button("Перезапуск backup", "/restart " + slot + " backup")]]),
         *[[_button(role + " на 5 мин", "/temp " + slot + " " + role),
            _button("До отказа", "/hold " + slot + " " + role),
-           _button("Перезапуск " + role, "/restart " + slot + " " + role)] for role in extras],
+           *([] if shared else [_button("Перезапуск " + role, "/restart " + slot + " " + role)])] for role in extras],
         [_button("Назад", "/status")]])
 
 
@@ -165,6 +166,10 @@ def _intent(parts):
         return "priority", args[0] if args else "primary", {"role": "auto", "seconds": 0}
     if name == "/swap" and len(args) <= 1:
         return "swap", args[0] if args else "primary", {}
+    if name == "/swap" and len(args) in (2, 3):
+        first, second = args[-2:]
+        if first in chain.ROLES and second in chain.ROLES and first != second:
+            return "swap", args[0] if len(args) == 3 else "primary", {"role": first, "target": second}
     if name in ("/switch", "/route", "/restart", "/hold", "/temp") and len(args) in (1, 2):
         slot, role = (args[0], args[1]) if len(args) == 2 else ("primary", args[0])
         if role in chain.ROLES:
@@ -197,14 +202,15 @@ class Bot:
         if access(self.base) != self.target:
             return _view("Настройки бота изменились.")
         action, slot, fields = pending["action"], pending["slot"], pending["fields"]
-        if slot is not None and roles.revision(versions.current(self.base, slot)) != pending["revision"]:
+        if slot is not None and roles.snapshot(self.base, slot)[1] != pending["revision"]:
             return _view("Профиль изменился. Повторите команду.")
         if action in ("restart", "priority"):
             integrations.operate("bot", action, fields, self.base, self.runtime)
         elif action == "swap":
             success = False
             try:
-                roles.swap(slot, pending["revision"], self.base, self.runtime)
+                roles.swap(slot, pending["revision"], self.base, self.runtime,
+                           rail=fields["rail"], assignment=(fields["role"], fields["target"]))
                 success = True
             finally:
                 events.record("bot", "swap", success, slot, self.base)
@@ -260,26 +266,72 @@ class Bot:
             slot, role = bot_tools.channel(parts[1:],self.base,self.runtime)
             title = f"Измерить скорость {slot} / {role} · Cloudflare, 2 потока, загрузка и отдача"
             return self._ask(chat,title,"speed",dict(profile=slot,role=role),slot,
-                             roles.revision(versions.current(self.base,slot)))
+                             roles.snapshot(self.base, slot)[1])
         raise ValueError("Используйте /help.")
 
-    def _prepare(self, chat, parts):
+    def _order(self, chat, parts):
+        if len(parts) not in (2, 4, 5) or parts[1] not in SLOTS:
+            raise ValueError("Используйте /order ID.")
+        slot = parts[1]
+        entry, rev = roles.snapshot(self.base, slot)
+        if not entry.get("enabled", True):
+            raise ValueError("Профиль выключен.")
+        if len(parts) > 2 and parts[-1] != rev[:16]:
+            return _view(roles.CHANGED)
+        if len(parts) == 5:
+            return self._prepare(chat, ["/swap", *parts[1:4]], expected=rev)
+        available = chain.roles(chain.names(slot, entry, base=self.base))
+        reserved = profiles.route_only(profiles.read_registry(self.base)) if slot == "primary" else set()
+        choices = [key for key in available if key not in reserved]
+        first = parts[2] if len(parts) == 4 else None
+        if first and first not in choices:
+            raise ValueError("Недоступная роль.")
+        labels = display.public(self.base).get(slot, {}).get("channels", {})
+        buttons = []
+        for role in choices:
+            if not any(other != role and (not entry.get("same_ip") or
+                       (other in chain.EXTRAS) == (role in chain.EXTRAS))
+                       for other in ([first] if first else choices)):
+                continue
+            command = " ".join(["/order", slot, *([first] if first else []), role, rev[:16]])
+            buttons.append([_button(" · ".join(filter(None, (role, labels.get(role)))), command)])
+        if not buttons:
+            return _view("В профиле нет доступной пары каналов.")
+        prompt = "Вторая роль для обмена с " + first if first else "Выберите первую роль"
+        return _view(prompt + " · " + slot, [*buttons, [_button("Назад", "/menu " + slot)]])
+
+    def _prepare(self, chat, parts, expected=None):
         action, slot, fields = _intent(parts)
         rev = None
         if slot is not None:
             slot = display.resolve(slot,self.base)
             if slot not in SLOTS:
                 raise ValueError("Неверный профиль.")
-            old = versions.current(self.base, slot)
+            old, rev = roles.snapshot(self.base, slot)
+            if expected is not None and rev != expected:
+                raise ValueError(roles.CHANGED)
             if slot != "primary" and not old.get("enabled"):
                 raise ValueError("Профиль выключен.")
-            if old.get("single") or (fields.get("role") not in (*chain.roles(chain.names(slot, old)), "auto", None)):
+            available = chain.roles(chain.names(slot, old, base=self.base))
+            if len(available) < 2 or fields.get("role") not in (*available, "auto", None):
                 raise ValueError("Для этого действия нужен доступный резерв или другой канал.")
-            rev = roles.revision(old)
+            if action == "swap":
+                fields.setdefault("role", "main")
+                fields.setdefault("target", "backup")
+                chain.exchanged(old, fields["role"], fields["target"])
+                if slot == "primary":
+                    for key in (fields["role"], fields["target"]):
+                        profiles.require_available_role(self.base, key)
+            if action == "restart" and "shared" in old:
+                raise ValueError("Перезапускайте общий канал в основном профиле.")
             fields.update(id=slot, rail=old["rail"])
         title = {"priority": "Изменить временный приоритет", "restart": "Перезапустить канал",
                  "swap": "Постоянно поменять роли серверов", "mute": "Изменить паузу этого чата"}[action]
         detail = " · ".join(str(x) for x in (slot, fields.get("role")) if x is not None)
+        if action == "swap":
+            detail += " ↔ " + fields["target"]
+            if "main" in (fields["role"], fields["target"]):
+                detail += " · изменится основной сервер"
         if fields.get("until_failure"):
             detail += " · до отказа или отмены"
         elif "seconds" in fields and fields.get("role") != "auto":
@@ -311,7 +363,7 @@ class Bot:
                 help_text += "\n/events, /clients, /selftest, /ip [ID] [канал], /domain сайт, /check сайт, /diag [ID] [канал]"
             if control:
                 help_text += ("\n/switch канал, /route ID канал, /hold [ID] канал до отказа, /temp [ID] канал на 5 минут,"
-                              " /auto [ID], /restart [ID] канал, /swap [ID], /mute минуты")
+                              " /auto [ID], /restart [ID] канал, /swap [ID] [роль1 роль2], /order ID, /mute минуты")
             if extended:
                 help_text += "\n/services, /restart (монитор), /speed [ID] [канал], /report"
             return _view(help_text)
@@ -351,12 +403,15 @@ class Bot:
             return _view("Доступен только просмотр.")
         if extended and (command in ("/speed","/services","/service","/report") or parts==["/restart"]):
             return self._extended(chat,parts)
+        if command == "/order":
+            return self._order(chat, parts)
         if command == "/menu" and len(parts) == 2 and parts[1] in SLOTS:
             slot = parts[1]
-            entry = versions.current(self.base, slot)
-            if entry.get("single"):
+            entry, _ = roles.snapshot(self.base, slot)
+            available = chain.roles(chain.names(slot, entry, base=self.base))
+            if len(available) < 2:
                 return _view("В профиле один канал. Добавьте резерв на UDR.")
-            return _menu(slot, chain.roles(chain.names(slot, entry))[2:])
+            return _menu(slot, available[2:], shared="shared" in entry)
         return self._prepare(chat, parts)
 
     def update(self, event, devices):

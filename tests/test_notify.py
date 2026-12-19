@@ -124,6 +124,24 @@ class NotificationsTest(unittest.TestCase):
                 delivery.send("ntfy", lan, event, ["br1", "eth0"])
             dns.assert_called_once_with("notify.example")
 
+    def test_subscription_alerts_are_rate_limited_per_profile_and_never_repeat_private_links(self):
+        notify.configure("telegram", fields("telegram"), self.root)
+        def record(action, ok, slot=None):
+            self.assertTrue(events.record("monitor", "subscriptions." + action, ok, slot, self.root))
+        record("refresh", True)
+        for _ in range(2):
+            record("refresh", False)
+            record("rejected", False, "primary")
+        record("rejected", False, "1")
+        record("replaced", True, "primary")
+        record("rejected", False, "primary")
+        record("rejected", False, "1")
+        jobs = config.read(self.root / notify.QUEUE)["jobs"]
+        self.assertEqual([(j["event"]["level"], j["event"]["profile"]) for j in jobs],
+                         [("warning",None), ("warning","primary"), ("warning","1"), ("ok","primary"), ("warning","primary")])
+        for value in (str(self.root), "12345678", TOKEN, "vless://", "https://"):
+            self.assertNotIn(value, str(jobs))
+
     def test_backup_failure_alerts_contain_no_paths_or_credentials(self):
         notify.configure("telegram", fields("telegram"), self.root)
         for action in ("backup.local", "backup.sftp", "backup.integrity"):

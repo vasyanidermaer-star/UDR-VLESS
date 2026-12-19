@@ -22,6 +22,27 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def verify_readme(text, release, repo):
+    """Check each installation example, including the offline one, without running it."""
+    ref = "release-" + release["version"]
+    raw = f"https://raw.githubusercontent.com/{repo}/{ref}/install.sh"
+    archive = f"https://github.com/{repo}/archive/refs/heads/{ref}.tar.gz"
+    pin = "echo '" + release["sha256"] + "  install.sh' | sha256sum -c -"
+    examples = 0
+    for block in re.findall(r"^```(?:sh|bash)\n(.*?)^```", text, re.S | re.M):
+        command = re.search(r"^\s*bash install\.sh\b", block, re.M)
+        if not command:
+            continue
+        examples += 1
+        require(pin in block[:command.start()], "Missing or stale README installer checksum")
+        urls = re.findall(r"https?://\S+/install\.sh\b", block)
+        if "curl " in block:
+            require(urls == [raw] and block.index(raw) < block.index(pin), "Unexpected README installer URL")
+        else:
+            require(archive in text and "tar -x" in block, "Unexpected README archive")
+    require(examples and raw in text and archive in text, "README lacks current installation examples")
+
+
 def verify_kit(root, lint):
     release = package.verify(root)
     script = (root / "install.sh").read_text(encoding="utf-8")
@@ -59,8 +80,7 @@ def verify_kit(root, lint):
         if arch == "amd64":
             require(repo_url + "v" + core_release.PIN + "/" + filename in workflow and
                     digest + "  $RUNNER_TEMP/xray.zip" in workflow, "Wrong CI Xray pin")
-    require("release-" + release["version"] in (root / "README.md").read_text(encoding="utf-8"),
-            "README does not link to the current release")
+    verify_readme((root / "README.md").read_text(encoding="utf-8"), release, repo)
     return release
 
 

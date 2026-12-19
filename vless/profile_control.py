@@ -110,7 +110,7 @@ def validate(action, fields):
     elif action == "priority":
         priority.validate(fields["role"], fields["seconds"], fields.get("until_failure", False))
     elif action in ("swap", "assign"):
-        if action == "assign" and (fields["role"] not in chain.ROLES or fields["target"] not in config.ROLES
+        if action == "assign" and (fields["role"] not in chain.ROLES or fields["target"] not in chain.ROLES
                                    or fields["role"] == fields["target"]):
             raise ValueError("Выберите другую роль канала.")
         if not isinstance(fields["current"], str) or not chain.HASH.fullmatch(fields["current"]):
