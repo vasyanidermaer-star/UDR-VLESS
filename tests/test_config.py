@@ -19,6 +19,18 @@ CFG = dict(rail="wgclt2", table=179, mark="0x21660000/0x3ffe0000", wan="eth3")
 XRAY = os.getenv("XRAY_BIN") or shutil.which("xray")
 
 
+def with_ipset(test):
+    """Provide the router's ipset prerequisite for policy tests without running ipset."""
+    which = shutil.which
+
+    def lookup(cmd, *args, **kwargs):
+        if cmd == "ipset":
+            return "/usr/sbin/ipset"
+        return which(cmd, *args, **kwargs)
+
+    return patch("shutil.which", new=lookup)(test)
+
+
 class Configuration(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_config import MAIN, BACKUP, CFG
+from test_config import MAIN, BACKUP, CFG, with_ipset
 from test_routing import query, answer
 from vless import (app_restore, chain, config, pin_routes, profiles, route_exits, route_sets,
                    routecheck, routeconfig as policy, routelists, routing, transfer)
@@ -47,6 +47,13 @@ class Destinations(unittest.TestCase):
             with self.subTest(bad=str(bad)[:80]),self.assertRaises(ValueError):
                 policy.normalize(dict(assignments=bad))
 
+    def test_missing_ipset_rejects_assignments_before_saving(self):
+        before = self.path.read_bytes()
+        with patch("shutil.which", return_value=None), self.assertRaisesRegex(ValueError, "ipset"):
+            config.update_routing(self.routes, self.base)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    @with_ipset
     def test_atomic_save_stale_targets_and_unrelated_legacy_edit(self):
         original = config.policy_etag(self.cfg)
         config.update_routing(self.routes, self.base, expected=original)
@@ -66,6 +73,7 @@ class Destinations(unittest.TestCase):
         config.update_routing({},self.base)
         self.assertNotIn("assignments",config.read(self.path)["routing"])
 
+    @with_ipset
     def test_export_and_rollback_preserve_local_bindings(self):
         config.update_routing(self.routes, self.base)
         with self.assertRaises(ValueError):
@@ -100,6 +108,7 @@ class Destinations(unittest.TestCase):
             self.assertIn(route_sets.name(DOMAIN,6)+" 2001:4860:4860::8888 timeout 144",restore.call_args.args[0])
         self.assertEqual(route_sets.name(row),route_sets.name(dict(row,target=CHANNEL)))
 
+    @with_ipset
     def test_profile_follows_active_server_pin_follows_identity(self):
         cfg = dict(self.cfg,_guard_confirmed=True,_exit_active="vlmain",_exit_live=["vlbackup","vlmain"])
         def resolve(target, entry):
@@ -122,6 +131,7 @@ class Destinations(unittest.TestCase):
         self.assertIsNone(resolve(CHANNEL,dict(cfg,rail="wgclt5")))
         self.assertEqual(len(set(map(pin_routes.binding,pin_routes.DEVICES))),72)
 
+    @with_ipset
     def test_bindings_cannot_claim_a_disabled_or_shared_server(self):
         row = dict(rail="wgclt3",mark="0x21680000/0x3ffe0000",table=180,wan="eth3",shared=["backup"],enabled=True)
         config.save(self.base / profiles.REGISTRY,{"1":row})

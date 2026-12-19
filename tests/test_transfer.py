@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from test_config import with_ipset
 from test_versions import MAIN, BACKUP, UUID, CFG
 from vless import chain, config, profiles, transfer, versions
 
@@ -173,6 +174,7 @@ class TransferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.review("settings",dict(sample,**change))
 
+    @with_ipset
     def test_public_json_maps_45_settings_and_labels_without_starting_services(self):
         from vless import accounting, exporter, settings_json, wan, wan_policy
         url = "https://local.example/secret"
@@ -298,6 +300,7 @@ class TransferTests(unittest.TestCase):
             self.commit(view, data)
         self.assertEqual(config.read(self.path), self.start)
 
+    @with_ipset
     def test_partial_json_and_compat_export_preserve_local_settings_and_drafts(self):
         from vless import rest_details, wan_policy
         draft = dict(traffic=False, metrics_port=0, metrics_compat=False, emergency_wan=False)

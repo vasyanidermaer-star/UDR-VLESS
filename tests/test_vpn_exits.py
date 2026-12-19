@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_config import MAIN, BACKUP, CFG
+from test_config import MAIN, BACKUP, CFG, with_ipset
 from vless import (app_restore, chain, config, monitor, pin_routes, reports, route_exits, route_sets,
                    routecheck, routeconfig as policy, routing, transfer)
 
@@ -184,6 +184,7 @@ class VpnExits(unittest.TestCase):
             status["missing"] = [SITE]
             self.assertEqual(check("10.80.1.2")["effective"],"blocked")
 
+    @with_ipset
     def test_rollback_and_portable_settings_cannot_silently_discard_site_rules(self):
         d = plan(selection(), selection(PEER,CHANNEL))
         config.update_routing(d, self.root)
