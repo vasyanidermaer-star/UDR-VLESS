@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from vless import bench, config
+from vless import bench, config, profiles
 
 
 class Benchmark(unittest.TestCase):
@@ -75,3 +75,19 @@ class Benchmark(unittest.TestCase):
             config.save(config.RUN / "state.json", dict(state, stamp=state["stamp"] - 50))
             with self.assertRaises(ValueError):
                 bench.snapshot("vlmain")
+
+    def test_secondary_worker_uses_registry_generation_and_own_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(config, RUN=Path(tmp), BASE=Path(tmp)):
+            registry = config.BASE / profiles.REGISTRY
+            config.save(registry, {"1": {"enabled": True}})
+            runtime = config.RUN / "profile-1"
+            runtime.mkdir()
+            state = {"pids": {"vlr1b": os.getpid()}, "stamp": time.monotonic(),
+                     "generation": registry.stat().st_mtime_ns}
+            config.save(runtime / "state.json", state)
+            identity, _ = bench.snapshot("vlr1b")
+            self.assertEqual(identity[2], registry.stat().st_mtime_ns)
+            state["generation"] -= 1
+            config.save(runtime / "state.json", state)
+            with self.assertRaises(ValueError):
+                bench.snapshot("vlr1b")
