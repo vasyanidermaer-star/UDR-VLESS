@@ -53,14 +53,46 @@ def _live(pair):
         dns = diagnostics.safe(diagnostics.dns_probe, name) is True
         doh = diagnostics.safe(diagnostics.doh_probe, name) is True
         address = diagnostics.safe(diagnostics.external_ip, name)
-        cfg, state, generation, _ = diagnostics.channel(role, slot)
-        if generation != before[2] or bench.snapshot(name)[0] != before:
+        cfg, state, generation, device = diagnostics.channel(role, slot)
+        if name != device or generation != before[2]:
+            raise ValueError
+        if slot == "primary" and (checks := diagnostics.resolver_checks(name, cfg)):
+            probe["resolvers"] = checks
+        if bench.snapshot(name)[0] != before:
             raise ValueError
         saved = chain.mtu_for(cfg, role)
         actual = state.get("mtu_actual", {}).get(name)
         return dict(**probe, udp_dns=dns, doh=doh, external_ip=bool(address), mtu_ok=saved == actual)
     except (OSError, ValueError, RuntimeError):
         return {"error": "channel_state"}
+
+
+RESOLVERS = {"primary": "Основной DoH", "secondary": "Резервный DoH"}
+DOH_PROBLEMS = {
+    "timeout": "истекло время ожидания", "tls": "ошибка TLS", "network": "сбой сети",
+    "response": "ошибка ответа DNS", "doh_http": "ошибка HTTP", "doh_limited": "HTTP 429",
+    "doh_unsupported": "нет поддержки HTTP/2", "servfail": "SERVFAIL",
+    "refused": "REFUSED", "truncated": "неполный ответ DNS",
+}
+
+
+def _resolvers(live):
+    """Project only fixed resolver roles, valid timings and known failure codes."""
+    rows = live.get("resolvers")
+    if not isinstance(rows, dict):
+        return {}
+    result = {}
+    for key in RESOLVERS:
+        row = rows.get(key)
+        if not isinstance(row, dict):
+            continue
+        ms, error = row.get("ms"), row.get("error")
+        if type(ms) is int and 0 < ms <= 60000 and error is None:
+            result[key] = dict(ms=ms, http2=row.get("http2") is True, error=None)
+        else:
+            result[key] = dict(ms=None, http2=False,
+                               error=error if error in diagnostics.DOH_ERRORS else "response")
+    return result
 
 
 def checks(report):
@@ -115,6 +147,8 @@ EXPLANATIONS = {
     "live_https": ("через канал не прошёл запрос HTTPS", "udr-vless ping"),
     "udp_dns": ("нет ответа UDP DNS через канал", "udr-vless probe"),
     "doh": ("нет ответа DNS-over-HTTPS через канал", "udr-vless probe"),
+    "doh_primary": ("основной сервер DoH не вернул верный ответ", "udr-vless selftest --full --explain"),
+    "doh_secondary": ("резервный сервер DoH не вернул верный ответ", "udr-vless selftest --full --explain"),
     "external_ip": ("нет подтверждения внешнего IPv4", "udr-vless ip"),
     "backup_digest": ("не удалось подтвердить SHA-256 копии", "udr-vless backup schedule check"),
     "backup_local": ("проверьте создание резервных копий", "udr-vless backup schedule status"),
@@ -137,7 +171,7 @@ def _issue(code, slot=None, role=None):
         command = COMMANDS.get(code, "udr-vless drift" if code in selftest.CHECKS
                                or code in ("pbr_reconcile", "effective_route") else "udr-vless events")
     if slot in chain.SLOTS and role in chain.ROLES:
-        if code in ("active_probe_failed", "standby_failed"):
+        if code in ("active_probe_failed", "standby_failed", "doh_primary", "doh_secondary"):
             command = "udr-vless probe " + role + " --profile " + slot
         elif code in ("live_https", "udp_dns", "doh", "external_ip", "mtu_ok"):
             command += " " + role + " --profile " + slot
@@ -182,6 +216,9 @@ def issues(report):
             for code in ("udp_dns", "doh", "external_ip", "mtu_ok"):
                 if not live[code]:
                     yield _issue(code, slot, role)
+            for resolver, sample in _resolvers(live).items():
+                if sample["error"]:
+                    yield _issue("doh_" + resolver, slot, role)
 
 
 def inspect(full=False):
@@ -234,6 +271,8 @@ def panel_report(*, full=True):
             tests["channels"][role] = dict(
                 **diagnostics.probe_fields(live),
                 **{key: live.get(key) is True for key in ("udp_dns", "doh", "external_ip", "mtu_ok")})
+            if samples := _resolvers(live):
+                tests["channels"][role]["resolvers"] = samples
         result[slot] = tests
     findings = report["findings"]
     advice = []
@@ -268,6 +307,10 @@ def explain(report):
             for key, label in (("udp_dns", "UDP DNS"), ("doh", "DoH"), ("external_ip", "IPv4"), ("mtu_ok", "MTU")):
                 parts.append(label + (" OK" if live.get(key) else " —"))
             lines.append(" · ".join(parts))
+            for resolver, sample in _resolvers(live).items():
+                protocol = "HTTP/2" if sample["http2"] else "HTTP/1.1"
+                value = DOH_PROBLEMS.get(sample["error"]) or f'{protocol} · {sample["ms"]} мс'
+                lines.append(f'  {RESOLVERS[resolver]} · {value}')
     if "system_checks" in report:
         if report["system_checks"].get("lan_tso") is not None:
             state = "отключён" if report["system_checks"]["lan_tso"] else "включён"

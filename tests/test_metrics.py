@@ -75,6 +75,48 @@ class TestMetrics(unittest.TestCase):
             config.save(run / "profile-1" / "state.json", state)
             self.assertFalse(metrics.snapshot(root, run)["profiles"]["1"]["ready"])
 
+    def test_doh_is_informational_and_only_reports_fresh_active_checks_without_addresses(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / "run"
+            run.mkdir()
+            path = root / "config.json"
+            config.save(path, {"main": "private-link"})
+            now = 200.0
+            sample = dict(ok=False, stamp=now-20, resolvers={
+                "primary": dict(ms=32, error=None, name="private-name"),
+                "secondary": dict(ms=None, error="doh_http", address="private-ip"),
+                "other": dict(ms=55)})
+            state = dict(generation=path.stat().st_mtime_ns, stamp=now, active="vlmain",
+                         latency={"vlmain": 150, "vlbackup": 210},
+                         quality={name: dict(doh=sample) for name in config.NAMES})
+            def read():
+                config.save(run / "state.json", state)
+                with patch.object(metrics.time, "monotonic", return_value=now):
+                    data = metrics.snapshot(root, run)
+                self.assertNotIn("private", json.dumps(data))
+                output = metrics.prometheus(data)
+                return data["profiles"]["primary"]["channels"]["main"], output
+            values, output = read()
+            self.assertTrue(values["up"])
+            self.assertFalse(values["doh_ok"])
+            self.assertTrue(values["doh_primary_ok"])
+            self.assertFalse(values["doh_secondary_ok"])
+            rows = [r for r in output.splitlines() if r.startswith("udr_vless_channel_doh_")]
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(all('profile="primary",role="main"' in r for r in rows))
+            self.assertIn('udr_vless_channel_doh_secondary_ok{profile="primary",role="main"} 0', rows)
+            self.assertEqual(values["doh_age_seconds"], 20)
+            sample.pop("resolvers")
+            values, output = read()
+            self.assertNotIn("udr_vless_channel_doh_primary_ok{", output)
+            self.assertIsNone(values["doh_secondary_ok"])
+            for stamp in (now-76, now+1, None, "invalid"):
+                sample["stamp"] = stamp
+                values, output = read()
+                self.assertIsNone(values["doh_ok"])
+                self.assertNotIn("udr_vless_channel_doh_ok{", output)
+
     def test_kill_switch_and_health_cannot_stay_green_across_revisions_or_missing_readings(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)

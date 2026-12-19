@@ -44,7 +44,9 @@ class ToolScope(unittest.TestCase):
     def test_dashboard_report_projects_only_known_fields_and_limits_response(self):
         from vless import localization, profile_control
         checks = dict(https_ms=333, https_total_ms=2333, failed_stages=["tls_certificate", "private", "private"],
-                      udp_dns=True, doh=False, mtu_ok=True, external_ip=True, address="private")
+                      udp_dns=True, doh=False, mtu_ok=True, external_ip=True, address="private",
+                      resolvers={"primary":dict(ms=150, error=None, http2=True, address="private"),
+                                 "secondary":dict(ms=True, error="private", http2="private"), "private":{}})
         row = dict(enabled=True, active="main", selected_route=True, effective_route=True, binding=True,
                    blackhole=True, guard_ipv4=True, guard_ipv6=True, host="private",
                    diagnosis=dict(channels={role: dict(live=checks) for role in (*chain.ROLES, "private")}))
@@ -60,6 +62,8 @@ class ToolScope(unittest.TestCase):
         sample = result["profiles"]["primary"]["channels"]["main"]
         self.assertEqual((sample["https_ms"], sample["https_total_ms"], sample["failed_stages"]),
                          (333, 2333, ["tls_certificate"]))
+        self.assertEqual(sample["resolvers"], {"primary": dict(ms=150, error=None, http2=True),
+                                               "secondary": dict(ms=None, error="response", http2=False)})
         self.assertLess(len(profile_control._line({"result":result})), profile_control.LIMIT)
         self.assertEqual([result["count"], len(result["findings"]), result["passed"], result["unknown"]],
                          [300, 12, 1, 1])
@@ -69,6 +73,23 @@ class ToolScope(unittest.TestCase):
             problem = localization.response(inspection._issue(code))
             self.assertNotRegex(problem["reason"], r"[А-Яа-яЁё]", code)
             self.assertNotEqual(problem["reason"], inspection._issue(code)["reason"])
+
+    def test_failed_configured_backup_overrides_healthy_generic_doh_and_primary(self):
+        live = dict(https_ms=10, udp_dns=True, doh=True, external_ip=True, mtu_ok=True, resolvers={
+            "primary": dict(ms=32, error=None, http2=False), "secondary": dict(ms=None, error="doh_unsupported")})
+        profile = dict(enabled=True, active="main", diagnosis={"causes": [], "channels": {"main": {"live": live}}})
+        report = dict(ok=True, system_issues=[], profiles={"primary": profile})
+        with patch.object(inspection.selftest, "report", return_value=report):
+            result = inspection.inspect()
+        self.assertFalse(result["ok"])
+        self.assertEqual([row["code"] for row in result["findings"]], ["doh_secondary"])
+        self.assertEqual(result["first"]["role"], "main")
+        with patch.object(inspection.selftest, "explain", return_value=""):
+            text = inspection.explain(result)
+        self.assertIn("Основной DoH · HTTP/1.1 · 32 мс", text)
+        self.assertIn("Резервный DoH · нет поддержки HTTP/2", text)
+        self.assertEqual(result["first"]["command"], "udr-vless probe main --profile primary")
+        self.assertEqual(set(inspection.DOH_PROBLEMS), set(inspection.diagnostics.DOH_ERRORS))
 
     def test_dashboard_report_rejects_configuration_changes(self):
         def changed(full=False):
@@ -292,6 +313,30 @@ class ToolScope(unittest.TestCase):
             with self.assertRaises(ValueError):
                 probes.compare_translate("main", "backup", "2", 1)
             self.assertEqual([x.args[0] for x in page.call_args_list], ["vlex1", "vlmain"])
+
+    def test_single_diagnosis_reports_configured_resolvers_in_combined_verdict(self):
+        cfg = dict(self.cfg, dns=dict(router=True))
+        path = self.root / "config.json"
+        config.save(path, cfg)
+        generation = path.stat().st_mtime_ns
+        state = {"mtu_actual": {"vlmain": 1400}}
+        with patch.object(bench, "snapshot", return_value=((1, 2, generation), 0)), \
+                patch.object(diagnostics, "channel", return_value=(cfg, state, generation, "vlmain")), \
+                patch.object(monitor, "timed_probe", return_value=(123, [], 123)), \
+                patch.object(diagnostics, "external_ip", return_value="192.0.2.5"), \
+                patch.object(diagnostics, "doh_probe", return_value=True), \
+                patch.object(diagnostics, "dns_probe", return_value=True), \
+                patch.object(diagnostics, "_timed_doh", side_effect=[(88, None), (None, "tls")]):
+            result = diagnostics.diagnose("main")
+        self.assertTrue(result["doh"])
+        self.assertFalse(diagnostics.probe_ok(result))
+        self.assertEqual(result["resolvers"]["primary"]["ms"], 88)
+        self.assertEqual(result["resolvers"]["secondary"]["error"], "tls")
+        result["resolvers"]["secondary"] = dict(ms=95, error=None, http2=True)
+        self.assertTrue(diagnostics.probe_ok(result))
+        del result["resolvers"]
+        self.assertTrue(diagnostics.probe_ok(result))
+        self.assertFalse(diagnostics.probe_ok(dict(result, doh=False)))
 
     def test_single_live_diagnosis_shows_failed_targets_without_extra_connections(self):
         with patch.object(bench, "snapshot", return_value=((1, 2, self.generation), 0)), \

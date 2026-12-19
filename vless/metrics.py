@@ -37,6 +37,10 @@ _CHANNEL = (
     ("probe_age_seconds", "channel_probe_age_seconds", "Age of the latest real HTTPS probe."),
     ("probe_fallbacks", "channel_probe_fallbacks", "Successful fallback HTTPS checks in the current window."),
     ("probe_deferred", "channel_probe_deferred_total", "Active checks deferred on inbound payload.", "counter"),
+    ("doh_ok", "channel_doh_ok", "Active channel passed all enabled background DoH checks."),
+    ("doh_age_seconds", "channel_doh_age_seconds", "Age of the active channel's last DoH check in seconds."),
+    ("doh_primary_ok", "channel_doh_primary_ok", "Configured primary DoH resolver answered correctly."),
+    ("doh_secondary_ok", "channel_doh_secondary_ok", "Configured backup DoH resolver answered correctly."),
     ("mtu_bytes", "channel_mtu_bytes", "Current tunnel MTU in bytes."),
     ("rx_bytes", "channel_receive_bytes_total", "Bytes received by the current tunnel interface.", "counter"),
     ("tx_bytes", "channel_transmit_bytes_total", "Bytes sent by the current tunnel interface.", "counter"),
@@ -112,6 +116,25 @@ def _state(path, generation, runtime):
     return {}
 
 
+def _doh(sample):
+    """Expose only current verdicts. Never include resolver names or addresses."""
+    result = dict(doh_ok=None, doh_age_seconds=None, doh_primary_ok=None, doh_secondary_ok=None)
+    stamp = _number(sample.get("stamp"))
+    if stamp is None or type(sample.get("ok")) is not bool:
+        return result
+    age = time.monotonic() - stamp
+    if not 0 <= age <= 75:
+        return result
+    result.update(doh_ok=sample["ok"], doh_age_seconds=round(age))
+    checks = _row(sample.get("resolvers"))
+    for key in ("primary", "secondary"):
+        probe = _row(checks.get(key))
+        if probe:
+            result["doh_" + key + "_ok"] = (probe.get("error") is None
+                                             and type(probe.get("ms")) is int and 0 < probe["ms"] <= 60000)
+    return result
+
+
 def _profile(enabled, state, names):
     active = state.get("active")
     telemetry = _row(state.get("telemetry"))
@@ -132,6 +155,7 @@ def _profile(enabled, state, names):
             "up": latency is not None,
             "latency_seconds": latency,
             "probe_duration_seconds": _number(quality.get("last_total_ms"), 1000),
+            **_doh(_row(quality.get("doh")) if enabled and active == name and latency is not None else {}),
             "mtu_bytes": _number(_row(state.get("mtu_actual")).get(name)),
             **{key: _number(row.get(key)) for key in ("rx_bytes", "tx_bytes", "rx_bps", "tx_bps")},
             "rss_bytes": _number(row.get("rss")),

@@ -232,9 +232,12 @@ details p {padding-left:16px}
 #doh-test .row {display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px 14px}
 #doh-test button {flex:none;border:1px solid var(--line);color:var(--focus-ink);background:var(--bg);padding-inline:13px}
 #doh-message {font-size:13px;overflow-wrap:anywhere}
-#doh-rounds {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:10px}
-#doh-rounds>div {display:grid;align-content:start;gap:6px;border-radius:9px;padding:12px;overflow-wrap:anywhere;background:var(--bg)}
-#doh-rounds span {font-size:13px;color:var(--dim)}
+#doh-rounds {display:grid;gap:14px}
+#doh-rounds strong {display:block;margin-bottom:8px;overflow-wrap:anywhere}
+.doh-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:10px}
+.doh-grid>div {display:grid;align-content:start;gap:6px;border-radius:9px;padding:12px;overflow-wrap:anywhere;background:var(--bg)}
+.doh-grid span {font-size:13px;color:var(--dim)}
+.doh-grid [data-ok="false"] span {color:inherit}
 .dns-switches {display:grid; gap:9px; margin-top:16px}
 .dns-toggle {display:flex; align-items:flex-start; gap:9px}
 .dns-toggle input {flex:none; width:18px; height:18px; accent-color:var(--blue)}

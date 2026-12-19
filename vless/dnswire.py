@@ -328,15 +328,19 @@ def bound_socket(name, ip, port, kind, deadline):
 
 
 def stream_query(name, ip, host, msg, mode, deadline):
-    port = {"udp": 53, "dot": 853, "doh": 443}[mode]
+    if mode == "doh":
+        pool = DoHPool()
+        try:
+            return pool.query(name, ip, host, msg, deadline)
+        finally:
+            pool.close()
+    port = {"udp": 53, "dot": 853}[mode]
     with bound_socket(name, ip, port, socket.SOCK_STREAM, deadline) as sock:
         if mode == "udp":
             return framed_query(sock, msg, deadline)
         sock.settimeout(remaining(deadline))
         with tls_context().wrap_socket(sock, server_hostname=host) as conn:
-            if mode == "dot":
-                return framed_query(conn, msg, deadline)
-            return _doh_exchange(conn, host, msg, deadline, keep_alive=False)[0]
+            return framed_query(conn, msg, deadline)
 
 
 class UpstreamError(ValueError):
@@ -344,6 +348,15 @@ class UpstreamError(ValueError):
     def __init__(self, reason):
         super().__init__("upstream DNS unavailable")
         self.reason = reason
+
+
+class _RequiresHTTP2(UpstreamError):
+    """The authenticated resolver explicitly rejected HTTP/1.1."""
+
+
+def _check_status(status):
+    if status != 200:
+        raise UpstreamError("doh_limited" if status == 429 else "doh_http")
 
 
 def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
@@ -358,8 +371,9 @@ def _doh_exchange(conn, host, msg, deadline, *, keep_alive):
     response = http.client.HTTPResponse(conn)
     try:
         response.begin()
-        if response.status != 200:
-            raise UpstreamError("doh_limited" if response.status == 429 else "doh_http")
+        if response.status in (426, 505):
+            raise _RequiresHTTP2("doh_http")
+        _check_status(response.status)
         if response.headers.get_content_type() != "application/dns-message":
             raise ValueError("unexpected DoH content type")
         length = response.length
@@ -416,12 +430,14 @@ class UnsentDoH(OSError):
 
 
 class DoHPool:
-    """Exclusive HTTP/1.1 connections per route and resolver, newest first on checkout."""
+    """Exclusive DoH connections per route and resolver, newest first on checkout."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.idle = {}
         self.in_flight = Counter()
+        self.negotiated = set()
+        self.http2 = self.http2_reused = 0
         self.closed = False
         self.reused = 0
         self.parallel_reused = 0
@@ -435,19 +451,34 @@ class DoHPool:
                 for _, conn in entries:
                     conn.close()
             self.idle.clear()
+            self.negotiated.clear()
 
     def status(self):
         with self.lock:
             return {"doh_reused": self.reused, "doh_preconnected": self.preconnected,
                     "doh_parallel_reused": self.parallel_reused,
+                    "doh_http2": self.http2, "doh_http2_reused": self.http2_reused,
                     "doh_idle": sum(map(len, self.idle.values()))}
+
+    def discard_idle(self, name):
+        """Expire cached sockets for one TUN. Never touch checked-out sockets."""
+        with self.lock:
+            for key in list(self.idle):
+                if key[0] == name:
+                    for _, conn in self.idle.pop(key):
+                        conn.close()
+
+    def _use_http2(self, key):
+        # Quad9 retired HTTP/1.1. Discover other resolvers only on an explicit
+        # protocol refusal, scoped to this route generation. Never change WAN DoH.
+        return key[0] in TUN_IP and (key[2] == "dns.quad9.net" or key in self.negotiated)
 
     def _prune(self, key, now):
         for route, entries in list(self.idle.items()):
             keep = []
             for item in entries:
                 until, conn = item
-                if until <= now or (route == key and not _idle_open(conn)):
+                if until <= now or (route == key and not self._use_http2(key) and not _idle_open(conn)):
                     conn.close()
                 else:
                     keep.append(item)
@@ -469,9 +500,11 @@ class DoHPool:
             del self.idle[key]
         return conn
 
-    def _keep(self, key, conn, *, warmed=False, expected=None):
+    def _keep(self, key, conn, *, warmed=False, expected=None, http2=False):
         with self.lock:
-            if self.closed or (warmed and (self._newest(key) is not expected or self.in_flight[key])):
+            if self.closed or self._use_http2(key) != http2:
+                return False
+            if warmed and (self._newest(key) is not expected or self.in_flight[key]):
                 return False
             # A, AAAA and HTTPS frequently arrive together. Keep the connections
             # already opened for them without issuing extra background queries.
@@ -489,7 +522,7 @@ class DoHPool:
         """Prepare TLS only. No DNS question is sent on a background connection."""
         key = (name, ip, host)
         with self.lock:
-            if self.closed:
+            if self.closed or self._use_http2(key):
                 return
             now = time.monotonic()
             self._prune(key, now)
@@ -516,6 +549,62 @@ class DoHPool:
             if not retained:
                 conn.close()
 
+    def _http2_exchange(self, key, conn, msg, deadline, parallel, *, attempted):
+        try:
+            from . import dohcurl
+        except ImportError as exc:
+            raise UpstreamError("doh_unsupported") from exc
+        name, ip, host = key
+        retained = False
+
+        def check():
+            with self.lock:
+                if self.closed:
+                    if not attempted:
+                        raise UnsentDoH("DNS route changed")
+                    raise OSError("DNS route changed")
+            remaining(deadline)
+
+        def connect():
+            check()
+            return bound_socket(name, ip, 443, socket.SOCK_STREAM, deadline)
+
+        def ready():
+            nonlocal attempted
+            check()
+            attempted = True
+
+        try:
+            check()
+            if conn is None:
+                conn = dohcurl.Connection()
+            status, mime, body, h2, reused = conn.post(ipv4(ip), hostname(host), msg, deadline,
+                                                      connect, ready, MAX_DNS)
+            _check_status(status)
+            if mime != b"application/dns-message":
+                raise ValueError("unexpected DoH content type")
+            validate_answer(msg, body)
+            with self.lock:
+                self.http2 += int(h2)
+                self.http2_reused += int(h2 and reused)
+                self.reused += int(reused)
+                self.parallel_reused += int(reused and parallel)
+            retained = self._keep(key, conn, http2=True)
+            return body
+        except dohcurl.Unavailable as exc:
+            raise UpstreamError("doh_unsupported") from exc
+        except ssl.SSLCertVerificationError:
+            raise
+        except OSError:
+            # A socket may have failed while an entirely unsent question was
+            # still connecting. Never hand off after an HTTP attempt or refusal.
+            if not attempted:
+                check()
+            raise
+        finally:
+            if conn is not None and not retained:
+                conn.close()
+
     def query(self, name, ip, host, msg, deadline):
         key = (name, ip, host)
         with self.lock:
@@ -525,7 +614,10 @@ class DoHPool:
             cached = self._take(key)
             parallel = bool(self.in_flight[key])
             self.in_flight[key] += 1
+            negotiate = self._use_http2(key)
         try:
+            if negotiate:
+                return self._http2_exchange(key, cached, msg, deadline, parallel, attempted=False)
             if cached is not None:
                 try:
                     answer = self._exchange(key, cached, msg, min(deadline, time.monotonic() + 1))
@@ -560,6 +652,21 @@ class DoHPool:
                     raise UnsentDoH("DNS route changed")
                 raise OSError("DNS route changed")
             return self._exchange(key, fresh, msg, deadline)
+        except _RequiresHTTP2:
+            if name not in TUN_IP or not ordinary(msg, *question(msg)):
+                raise
+            with self.lock:
+                if self.closed:
+                    raise OSError("DNS route changed") from None
+                if key not in self.negotiated:
+                    if len(self.negotiated) >= DOH_CAP:
+                        raise
+                    self.negotiated.add(key)
+                    for _, conn in self.idle.pop(key, ()):
+                        conn.close()
+            # Same endpoint, TUN and original deadline. Do not retry other HTTP
+            # errors, TLS failures, non-ordinary questions or a second refusal.
+            return self._http2_exchange(key, None, msg, deadline, parallel, attempted=True)
         finally:
             with self.lock:
                 self.in_flight[key] -= 1

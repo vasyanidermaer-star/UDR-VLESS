@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures import Future
 from unittest.mock import Mock, patch
 
-from vless import config, monitor, quality
+from vless import config, diagnostics, dohcurl, monitor, quality
 
 A, B = monitor.NAMES
 OPTIONS = config.COMPAT_CHECKS
@@ -109,6 +109,80 @@ class Quality(unittest.TestCase):
         self.assertEqual(tasks[-1][1], (B,))
         state.close()
         self.assertFalse(state.pending)
+
+    def test_background_uses_proxy_resolvers_once_and_distinguishes_backup_failure(self):
+        opts = dict(OPTIONS, network_interval=0)
+        pool = Mock()
+        pool.submit.side_effect = lambda *a: Future()
+        sampler = quality.Background()
+        self.addCleanup(sampler.close)
+        dns = dict(intercept=True, primary="8.8.8.8", primary_host="dns.google")
+        views = {A: {}, B: {}}
+        sampler.sample(pool, 0, opts, {A: 7, B: 8}, A, views, dns=dns)
+        self.assertEqual(pool.submit.call_count, 1)
+        fn, dev, snapshot, stop = pool.submit.call_args.args
+        self.assertEqual((fn, dev, snapshot), (quality.doh, A, dns))
+        self.assertIsNot(snapshot, dns)
+        dns["primary"] = "8.8.4.4"
+        with patch.object(diagnostics, "doh_probe") as generic, \
+                patch.object(diagnostics, "_timed_doh", side_effect=[(112, None), (None, "doh_http")]) as tests:
+            sample = fn(dev, snapshot, stop)
+            generic.assert_not_called()
+        self.assertEqual([x.args[0] for x in tests.call_args_list],
+                         [(A, "8.8.8.8", "dns.google"), (A, "9.9.9.9", "dns.quad9.net")])
+        self.assertFalse(sample["ok"])
+        self.assertEqual(sample["resolvers"]["primary"]["ms"], 112)
+        self.assertEqual(sample["resolvers"]["secondary"]["error"], "doh_http")
+        self.assertNotIn("dns.google", str(sample))
+        self.assertNotIn("8.8.8.8", str(sample))
+        sampler.pending[A, "doh"][0].set_result(sample)
+        sampler.sample(pool, 5, opts, {A: 7, B: 8}, A, views, dns=snapshot)
+        self.assertEqual(views[A]["doh"]["age_seconds"], 5)
+        self.assertFalse(views[B])
+        self.assertEqual(pool.submit.call_count, 1)
+        self.assertEqual(quality.verdict(views[A], opts, 5), (False, True, None))
+        views = {A: {}, B: {}}
+        sampler.sample(pool, 6, opts, {A: 9, B: 8}, A, views, dns=dns)
+        self.assertFalse(views[A])
+        self.assertEqual(pool.submit.call_count, 2)
+        task = sampler.pending[A, "doh"][0]
+        sampler.sample(pool, 7, opts, {A: 9, B: 8}, B, views, dns=dns)
+        self.assertTrue(task.cancelled())
+        self.assertEqual(pool.submit.call_args.args[1], B)
+        task, stop = sampler.pending[B, "doh"]
+        sampler.retire_doh(B, {B: {"doh": sample}})
+        self.assertTrue(task.cancelled())
+        self.assertTrue(stop.is_set())
+        self.assertFalse(sampler.pending)
+
+    def test_background_uses_one_probe_for_identical_endpoints_and_stops_before_next(self):
+        stop = threading.Event()
+        settings = dict(router=True, primary="9.9.9.9", primary_host="dns.quad9.net")
+        with patch.object(diagnostics, "doh_probe") as generic:
+            with patch.object(diagnostics, "_timed_doh", return_value=(18, None)) as exchange:
+                result = quality.doh(A, settings, stop)
+                self.assertEqual(list(result["resolvers"]), ["primary"])
+                self.assertTrue(result["ok"])
+                exchange.assert_called_once()
+            def retire(*args):
+                stop.set()
+                return 22, None
+            with patch.object(diagnostics, "_timed_doh", side_effect=retire) as exchange:
+                self.assertIsNone(quality.doh(A, dict(router=True), stop))
+                self.assertIsNone(quality.doh(A, dict(router=True), stop))
+                exchange.assert_called_once()
+            generic.assert_not_called()
+
+    def test_background_without_proxy_keeps_generic_check_only(self):
+        with patch.object(diagnostics, "_timed_doh") as exchange, \
+                patch.object(diagnostics, "doh_probe", return_value=True) as generic:
+            for name, cfg in ((A, None), (A, dict(router=True, mode="dot")), (A, dict(intercept=True,
+                              intercept_target="router")), ("vlr1m", dict(router=True))):
+                result = quality.doh(name, cfg, threading.Event())
+                self.assertTrue(result["ok"])
+                self.assertNotIn("resolvers", result)
+            self.assertEqual(generic.call_count, 4)
+            exchange.assert_not_called()
 
     def test_probe_targets_and_bounded_options(self):
         self.assertEqual(quality.targets(1), monitor.TARGETS[::-1])
@@ -227,7 +301,40 @@ class Quality(unittest.TestCase):
         sampler.sample(pool, 30, opts, {A:7}, None, {A:{}})
         self.assertEqual(pool.submit.call_args.args[3], quality.targets(targets)[::-1])
 
-    def test_third_target_is_pinned_and_counts_as_one_https_check(self):
+    def test_quad9_physical_and_secondary_get_use_the_pinned_socket_and_http_status(self):
+        import socket
+        import ssl
+        for name in (B, "vlr1m"):
+            with self.subTest(name=name), patch.object(dohcurl, "Connection") as factory, \
+                    patch("vless.monitor.socket.socket") as sockets, patch("vless.monitor._tls") as tls, \
+                    patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")):
+                sock = sockets.return_value.__enter__.return_value
+                client = factory.return_value
+                def get(ip, host, opened, deadline, ready):
+                    self.assertEqual((ip, host, opened), ("9.9.9.9", "dns.quad9.net", sock))
+                    ready()
+                    return 400
+                client.probe.side_effect = get
+                self.assertTrue(monitor.https_status(name, quality.QUAD9))
+                sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode()+b"\0")
+                sock.connect.assert_called_once_with(("9.9.9.9", 443))
+                client.close.assert_called_once_with()
+                def timeout(*args):
+                    args[-1]()
+                    raise TimeoutError()
+                for effect, expected in (([505], "http_status"), ([503], "http_status"),
+                                         (TimeoutError(), "tls_handshake"), (timeout, "http_exchange"),
+                                         (ssl.SSLCertVerificationError(), "tls_certificate")):
+                    client.probe.side_effect = effect
+                    self.assertEqual(monitor.probe_result(name, 5), (None, [expected]))
+                self.assertEqual(client.close.call_count, 6)
+                tls.assert_not_called()
+                self.assertTrue(monitor.https_status(name, quality.QUAD9, tls_only=True))
+                tls.return_value.wrap_socket.assert_called_once_with(sock, server_hostname="dns.quad9.net")
+                self.assertEqual(factory.call_count, 6)
+
+    @patch.object(dohcurl, "Connection", side_effect=dohcurl.Unavailable)
+    def test_third_target_is_pinned_and_counts_as_one_https_check(self, unavailable):
         import socket
         self.assertEqual(quality.targets(0), monitor.TARGETS)
         self.assertEqual(quality.targets(4), (*monitor.TARGETS, quality.QUAD9))

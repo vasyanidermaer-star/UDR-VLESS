@@ -70,12 +70,19 @@ class ProbeWindow:
         # Cumulative completed HTTPS checks. Never sum overlapping 20-probe windows.
         return [self.started, self.check_count, self.error_count, self.latency_sum, self.skipped]
 
+    def _recent_failures(self, now, count, stages):
+        last = list(self.errors)[-count:]
+        return (len(last) == count and all(failed and errors and set(errors) <= stages
+                and 0 <= now - when <= 45 for when, errors, failed in last))
+
+    def stale_connections(self, now):
+        """Two consecutive transport failures. No authority to change routes."""
+        return (self.failed == FAILS - 1 and self._recent_failures(
+            now, FAILS - 1, {"tcp_connect", "tls_handshake", "http_exchange"}))
+
     def offline(self, now):
         """Only recent end-to-end failures can authorize a borrowing profile."""
-        stages = {"tcp_connect", "tls_handshake", "http_exchange", "http_status"}
-        last = list(self.errors)[-FAILS:]
-        return (len(last) == FAILS and all(failed and errors and set(errors) <= stages
-                and 0 <= now - when <= 45 for when, errors, failed in last))
+        return self._recent_failures(now, FAILS, {"tcp_connect", "tls_handshake", "http_exchange", "http_status"})
 
     def stats(self, now):
         while self.samples and now - self.samples[0][0] > 120:
@@ -441,6 +448,23 @@ class _ProbeError(OSError):
         self.stage = stage
 
 
+def _quad9_status(ip, label, sock, deadline, ready):
+    # A bodyless GET normally receives 400. Quad9 now rejects HTTP/1.1
+    # altogether (505). Negotiate HTTP/2 without accepting a 5xx as healthy.
+    try:
+        from . import dohcurl
+    except ImportError:
+        return None
+    try:
+        client = dohcurl.Connection()
+    except dohcurl.Unavailable:
+        return None
+    try:
+        return 200 <= client.probe(ip, label, sock, deadline, ready) < 500
+    finally:
+        client.close()
+
+
 def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None, tls_only=False):
     """Check a literal destination on this TUN only. No proxy, DNS or redirects."""
     target = urlsplit(url)
@@ -479,6 +503,16 @@ def https_status(name, url, timeout=2, *, source6=None, mark6=None, server6=None
             sock.settimeout(remaining())
             sock.connect((ip, 443))
             stage = "tls_handshake"
+            if url == health.QUAD9 and not tls_only:
+                def ready():
+                    nonlocal stage
+                    stage = "http_exchange"
+                    remaining()
+                result = _quad9_status(ip, label, sock, deadline, ready)
+                if result is not None:
+                    return result
+                # A system without the optional library keeps the native
+                # check on this same, still unused socket.
             sock.settimeout(remaining())
             with _tls().wrap_socket(sock, server_hostname=label) as conn:
                 if tls_only:
@@ -1000,7 +1034,8 @@ def run(profile=None):
                 live = {n: (windows[n].started, t.child.pid) for n, t in tunnels.items()
                         if latency[n] is not None and t.child and t.child.poll() is None
                         and not (test_token or trial_job or proposal)}
-                observer.sample(background, now, limits, live, last_active, quality)
+                observer.sample(background, now, limits, live, last_active, quality,
+                                dns=cfg.get("dns") if primary else None)
                 reserved, shared_roles = set(), set()
                 registry_ok = True
                 if primary:
@@ -1132,13 +1167,18 @@ def run(profile=None):
                                                          if available.get(n) is not None and t.child is not None
                                                          and t.child.poll() is None and not test_token)),
                                                 active, ips, pbr_ok=pbr_ok)
+                        protected = (registry_ok and pbr_ok and guard is True and not
+                                     (order or installing or drill.receipt or was_wan))
+                        # Don't put a new POST on an idle socket of a failing
+                        # tunnel. The route and all in-flight exchanges stay put.
+                        expire_idle = (protected and active == last_active and active in measured
+                                       and windows[active].stale_connections(now)
+                                       and any(n != active and available.get(n) is not None for n in live))
                         # Only a verified hard failover may carry a DNS question
                         # that was still establishing TLS on the retired TUN.
-                        failover = (registry_ok and pbr_ok and guard is True and active in live
-                                    and policy.reason == "unavailable" and last_active in measured
-                                    and windows[last_active].offline(now)
-                                    and not (order or installing or drill.receipt or was_wan))
-                        dns_manager.reconcile(cfg, active, ips, failover=failover)
+                        failover = (protected and active in live and policy.reason == "unavailable"
+                                    and last_active in measured and windows[last_active].offline(now))
+                        dns_manager.reconcile(cfg, active, ips, failover=failover, expire_idle=expire_idle)
                 if cleanup_wan and not wan_until:
                     try:
                         if pbr_ok:
@@ -1150,6 +1190,7 @@ def run(profile=None):
                         problem = "Проверьте правила аварийного WAN."
                 if active != last_active or was_wan != bool(wan_until) or (active and pid != last_identity):
                     if last_active:
+                        observer.retire_doh(last_active, quality)
                         forget_ipv4(addresses[last_active], cfg,
                                     shared=(chain.role_for(names, last_active) in shared_roles or has_pins(cfg, profile)))
                     label = "WAN" if wan_until else active

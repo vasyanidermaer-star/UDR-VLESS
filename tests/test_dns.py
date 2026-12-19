@@ -190,6 +190,40 @@ class Policy(unittest.TestCase):
             self.assertTrue(current.closed)
             self.assertEqual(mgr.status()["doh_idle"], 0)
 
+    def test_stalled_path_expires_only_idle_connections_before_the_next_post(self):
+        mgr = dns.Manager()
+        cfg = dict(wan="eth3", mark="0x1", dns={"router": True})
+        live = ("vlmain", "1.1.1.1", "cloudflare-dns.com")
+        h2 = ("vlmain", "9.9.9.9", "dns.quad9.net")
+        wan = (("wan", "eth3"), "223.5.5.5", "dns.alidns.com")
+        with patch.object(socket, "if_nametoindex", return_value=12), \
+                patch.object(dns, "_sync"), patch.object(dns, "_destroy_set"), patch.object(mgr, "listeners"):
+            mgr.reconcile(cfg, "vlmain", [])
+            pool = mgr.doh
+            self.addCleanup(pool.close)
+            ready, backup, direct, busy = [Mock() for _ in range(4)]
+            for key, conn in ((live, ready), (h2, backup), (wan, direct), (live, busy)):
+                self.assertTrue(pool._keep(key, conn, http2=key == h2))
+            def exchange(conn, *args, **kwargs):
+                self.assertIs(conn, busy)
+                mgr.reconcile(cfg, "vlmain", [], expire_idle=True)
+                self.assertIs(pool, mgr.doh)
+                self.assertEqual(mgr.active, "vlmain")
+                self.assertIsNone(mgr.handoff)
+                self.assertFalse(pool.closed)
+                self.assertEqual(pool.status()["doh_idle"], 1)
+                ready.close.assert_called_once_with()
+                backup.close.assert_called_once_with()
+                direct.close.assert_not_called()
+                busy.close.assert_not_called()
+                return b"good", True
+            with patch.object(wire, "_idle_open", return_value=True), \
+                    patch.object(wire, "_doh_exchange", side_effect=exchange) as post:
+                self.assertEqual(pool.query(*live, b"example", time.monotonic() + 2), b"good")
+                post.assert_called_once()
+            self.assertEqual(pool.status()["doh_idle"], 2)
+            self.assertFalse(pool.in_flight)
+
     def test_dot_only_warns_until_bridge_is_available(self):
         mgr = dns.Manager()
         cfg = dict(wan="eth3", mark="0x1", dns={"block_dot": True})
@@ -443,6 +477,49 @@ class FirstDoHWrite(unittest.TestCase):
                 self.assertEqual((mgr.requests, mgr.failed, mgr.doh_handoffs, mgr.recovered), (1, 0, 1, 0))
                 self.assertNotIn("example", str(mgr.status()))
 
+    def test_http2_switch_retries_only_unsent_questions_and_never_ignores_certificate_failure(self):
+        from vless import dohcurl
+        self.cfg["dns"].update(primary="9.9.9.9", primary_host="dns.quad9.net")
+        for stage in ("connecting", "tls_lost", "certificate", "sent"):
+            with self.subTest(stage=stage):
+                mgr = self.manager()
+                msg = query("example.net")
+                sent = []
+
+                def post(ip, host, packet, deadline, connect, ready, limit):
+                    self.assertEqual((ip, host), ("9.9.9.9", "dns.quad9.net"))
+                    if mgr.active == "vlmain":
+                        if stage == "sent":
+                            ready()
+                            sent.append(mgr.active)
+                        mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                        if stage == "certificate":
+                            raise ssl.SSLCertVerificationError
+                        if stage == "tls_lost":
+                            raise ssl.SSLError
+                        if stage == "sent":
+                            raise OSError
+                        ready()
+                        self.fail("HTTP/2 write on retired route")
+                    ready()
+                    sent.append(mgr.active)
+                    return 200, b"application/dns-message", response(packet), True, False
+
+                with patch.object(dohcurl, "Connection") as connector:
+                    connector.return_value.post.side_effect = post
+                    answer = self.answer(mgr, msg)
+                if stage in ("connecting", "tls_lost"):
+                    self.assertEqual(answer, response(msg))
+                    self.assertEqual(sent, ["vlbackup"])
+                    self.assertEqual((mgr.failed, mgr.doh_handoffs), (0, 1))
+                    mgr.learn.assert_called_once_with(msg, answer)
+                else:
+                    self.assertEqual(answer, wire.error_reply(msg))
+                    self.assertEqual(sent, [] if stage == "certificate" else ["vlmain"])
+                    self.assertEqual((mgr.failed, mgr.doh_handoffs), (1, 0))
+                    mgr.learn.assert_not_called()
+                self.assertFalse(mgr.inflight)
+
     def test_manual_switch_new_policy_direct_dns_and_followup_switch_cancel(self):
         for case in ("manual", "down", "wan", "resolver", "access", "direct", "endpoints", "replacement",
                      "second", "stop", "expired", "firewall", "txt", "cert"):
@@ -490,8 +567,10 @@ class FirstDoHWrite(unittest.TestCase):
                 mgr.learn.assert_not_called()
 
     def test_never_repeat_an_attempted_post_even_after_idle_retry(self):
-        for case in ("written", "cached", "secondary"):
+        from vless import dohcurl
+        for case in ("written", "cached", "secondary", "secondary_h2"):
             with self.subTest(case=case):
+                self.cfg["dns"]["secondary_host"] = "backup.example" if case == "secondary" else "dns.quad9.net"
                 mgr, msg = self.manager(), query("example.net")
                 if case == "cached":
                     mgr.doh._keep(("vlmain", "1.1.1.1", "cloudflare-dns.com"), Mock())
@@ -508,10 +587,19 @@ class FirstDoHWrite(unittest.TestCase):
                         return response(packet), False
                     raise OSError("no response after a write")
 
+                def h2_post(ip, host, packet, deadline, connect, ready, limit):
+                    self.assertEqual(case, "secondary_h2")
+                    mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+                    ready()
+                    self.fail("attempted to write to a retired DoH endpoint")
+
                 with patch.object(wire, "_doh_connect", side_effect=dial), \
                         patch.object(wire, "_idle_open", return_value=True), \
+                        patch.object(dohcurl, "Connection") as h2, \
                         patch.object(wire, "_doh_exchange", side_effect=send) as post:
+                    h2.return_value.post.side_effect = h2_post
                     self.assertEqual(self.answer(mgr, msg), wire.error_reply(msg))
+                self.assertEqual(h2.return_value.post.call_count, int(case == "secondary_h2"))
                 post.assert_called_once()
                 self.assertEqual((mgr.failures["changed"], mgr.doh_handoffs), (1, 0))
                 mgr.learn.assert_not_called()
@@ -734,6 +822,7 @@ class ParallelQueries(unittest.TestCase):
 
     def test_doh_rate_limit_separate_from_other_http_and_malformed_replies(self):
         mgr, msg = self.manager, query()
+        mgr.settings = wire.normalize(dict(router=True, secondary_host="fallback.example"))
         for code, category in ((429, "doh_limited"), (503, "doh_http"), (200, "response")):
             reply = Mock(status=code)
             reply.headers.get_content_type.return_value = "text/plain"
@@ -1121,10 +1210,11 @@ class Transport(unittest.TestCase):
                                             else:
                                                 self.assertEqual(set(peer_ports[-3:]), ports)
                                                 self.assertEqual(sockets.call_count, opened)
-                                    self.assertEqual(pool.status(), {"doh_idle": 3, "doh_reused": 7,
+                                    self.assertEqual(pool.status(), {"doh_idle": 3, "doh_reused": 7, "doh_http2": 0,
+                                                                     "doh_http2_reused": 0,
                                                                      "doh_parallel_reused": 2, "doh_preconnected": 2})
                                     opened = sockets.call_count
-                                    with patch.object(diagnostics, "_doh_target", return_value=(pool_key, 4, 17)):
+                                    with patch.object(diagnostics, "_doh_target", return_value=((pool_key,), 4, 17)):
                                         report = diagnostics.doh_test()
                                     self.assertTrue(report["ok"], report)
                                     self.assertEqual(report["active"], "vlbackup")

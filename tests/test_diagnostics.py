@@ -16,7 +16,8 @@ class DoHTiming(unittest.TestCase):
         with patch.object(diagnostics, "channel") as channel, \
                 patch.object(diagnostics.dnswire, "DoHPool") as pool:
             channel.return_value = (self.cfg, self.state, 1, "vlmain")
-            self.assertEqual(diagnostics._doh_target(), (("vlmain", "1.1.1.1", "cloudflare-dns.com"), 1, 42))
+            keys = (("vlmain", "1.1.1.1", "cloudflare-dns.com"), ("vlmain", "9.9.9.9", "dns.quad9.net"))
+            self.assertEqual(diagnostics._doh_target(), (keys, 1, 42))
             for invalid in (dict(kill_switch=False), dict(pbr_ok=False), dict(active="eth3"), dict(active=None),
                             dict(dns={"error": "failed"}), dict(dns={"active": "vlbackup"}),
                             dict(mtu_test=True), dict(wan_until=99999), dict(pids={})):
@@ -33,9 +34,9 @@ class DoHTiming(unittest.TestCase):
         old = (self.cfg, self.state, 1, "vlmain")
         for changed in ((self.cfg, self.state, 2, "vlmain"),
                         (self.cfg, dict(self.state, pids={"vlmain": 99}), 1, "vlmain")):
-            with patch.object(diagnostics, "channel", side_effect=[old, old, changed]), \
+            with patch.object(diagnostics, "channel", side_effect=[old, old, old, changed]), \
                     patch.object(diagnostics.dnswire, "DoHPool") as pool, \
-                    patch.object(diagnostics, "_doh_sample", return_value=33) as measure:
+                    patch.object(diagnostics, "_doh_sample", return_value=(33, None)) as measure:
                 with self.assertRaisesRegex(ValueError, "изменились"):
                     diagnostics.doh_test()
                 self.assertEqual(measure.call_count, 3)
@@ -48,13 +49,79 @@ class DoHTiming(unittest.TestCase):
             result = diagnostics.doh_test()
         self.assertFalse(result["ok"])
         self.assertTrue(all(row["max_ms"] is None for row in result["rounds"]))
-        self.assertEqual(network.call_count, 9)
-        for call in network.call_args_list:
-            self.assertEqual(call.args[:3], ("vlmain", "1.1.1.1", "cloudflare-dns.com"))
+        self.assertFalse(result["primary_ok"])
+        self.assertFalse(result["secondary"]["ok"])
+        self.assertEqual(network.call_count, 18)
+        for index, call in enumerate(network.call_args_list):
+            target = ("1.1.1.1", "cloudflare-dns.com") if index < 9 else ("9.9.9.9", "dns.quad9.net")
+            self.assertEqual(call.args[:3], ("vlmain", *target))
             self.assertEqual(call.args[4], "doh")
             self.assertEqual(diagnostics.dnswire.question(call.args[3])[0][0], (b"translate", b"google", b"com"))
-        for value in ("private", "1.1.1.1", "cloudflare-dns.com"):
+        for value in ("private", "1.1.1.1", "cloudflare-dns.com", "9.9.9.9", "dns.quad9.net"):
             self.assertNotIn(value, str(result))
+
+    def test_reserved_failure_is_visible_even_with_nine_primary_successes(self):
+        def sample(key, kind, pool, start):
+            return (123, None) if key[1] == "1.1.1.1" else (None, "doh_unsupported")
+        with patch.object(diagnostics, "channel", return_value=(self.cfg, self.state, 1, "vlmain")), \
+                patch.object(diagnostics.dnswire.DoHPool, "warm"), \
+                patch.object(diagnostics, "_doh_sample", side_effect=sample) as send:
+            result = diagnostics.doh_test()
+        self.assertTrue(result["primary_ok"])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["secondary"]["ok"])
+        self.assertEqual(send.call_count, 18)
+        self.assertEqual([x["max_ms"] for x in result["rounds"]], [123] * 3)
+        for row in result["secondary"]["rounds"]:
+            self.assertIsNone(row["max_ms"])
+            self.assertEqual(row["errors"], dict(A="doh_unsupported", AAAA="doh_unsupported", HTTPS="doh_unsupported"))
+
+    def test_deduplicates_user_resolvers_by_pair_not_by_address_alone(self):
+        settings = dict(router=True, primary="9.9.9.9", primary_host="dns.quad9.net")
+        cfg = dict(self.cfg, dns=settings)
+        with patch.object(diagnostics, "channel", return_value=(cfg, self.state, 1, "vlmain")), \
+                patch.object(diagnostics.dnswire.DoHPool, "warm"), \
+                patch.object(diagnostics, "_doh_sample", return_value=(7, None)) as send:
+            data = diagnostics.doh_test()
+            self.assertTrue(data["ok"])
+            self.assertIsNone(data["secondary"])
+            self.assertEqual(send.call_count, 9)
+            settings["secondary_host"] = "other.example"
+            self.assertTrue(diagnostics.doh_test()["secondary"]["ok"])
+            self.assertEqual(send.call_count, 27)
+
+    def test_independent_probes_on_eligible_tunnels_and_no_untrusted_addresses_in_report(self):
+        wire = diagnostics.dnswire
+        with patch.object(wire, "query_upstream", side_effect=[wire.UpstreamError("doh_http"),
+                                                               wire.UpstreamError("private")]) as send:
+            self.assertFalse(diagnostics.resolver_checks("eth3", self.cfg))
+            self.assertFalse(diagnostics.resolver_checks("vlr1b", self.cfg))
+            self.assertFalse(diagnostics.resolver_checks("vlmain", {}))
+            self.assertFalse(diagnostics.resolver_checks("vlmain", {"dns": {"router": True, "mode": "dot"}}))
+            self.assertFalse(diagnostics.resolver_checks("vlmain", {"dns": {"intercept": True, "intercept_target":"router"}}))
+            send.assert_not_called()
+            result = diagnostics.resolver_checks("vlex1", self.cfg)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual([c.args[:2] for c in send.call_args_list], [("vlex1","1.1.1.1"), ("vlex1","9.9.9.9")])
+            self.assertIsNot(send.call_args_list[0].kwargs["doh_pool"], send.call_args_list[1].kwargs["doh_pool"])
+            for c in send.call_args_list:
+                self.assertTrue(c.kwargs["doh_pool"].closed)
+                self.assertEqual(wire.question(c.args[3])[0], ((b"example", b"com"), 1, 1))
+        self.assertEqual(result["primary"]["error"], "doh_http")
+        self.assertEqual(result["secondary"]["error"], "response")
+        for value in ("private", "1.1.1.1", "9.9.9.9", "cloudflare", "quad9"):
+            self.assertNotIn(value, str(result))
+
+    def test_switch_before_backup_retires_test_without_using_old_route(self):
+        target = (self.cfg, self.state, 1, "vlmain")
+        changed = (self.cfg, self.state, 2, "vlmain")
+        with patch.object(diagnostics, "channel", side_effect=[target] * 8 + [changed]), \
+                patch.object(diagnostics.dnswire.DoHPool, "warm") as warm, \
+                patch.object(diagnostics, "_doh_sample", return_value=(12, None)) as send:
+            with self.assertRaisesRegex(ValueError, "изменились"):
+                diagnostics.doh_test()
+            self.assertEqual(send.call_count, 9)
+            warm.assert_called_once()
 
     def test_cli_reports_incomplete_measurement(self):
         import argparse

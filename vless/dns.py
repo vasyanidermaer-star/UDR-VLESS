@@ -275,7 +275,7 @@ class Manager:
         self.requests = self.failed = self.recovered = self.coalesced = 0
         self.failures = dict(inactive=0, activation=0, changed=0, timeout=0, tls=0,
                              network=0, response=0, routing=0, servfail=0, refused=0,
-                             truncated=0, doh_limited=0, doh_http=0)
+                             truncated=0, doh_limited=0, doh_http=0, doh_unsupported=0)
         self.inflight = {}
         self.opening = self.handoff = None
         self.doh_handoffs = 0
@@ -527,7 +527,7 @@ class Manager:
             thread.start()
             self.servers[(iface, proto)] = server, thread
 
-    def reconcile(self, cfg, active, ips, *, preparing=False, failover=False):
+    def reconcile(self, cfg, active, ips, *, preparing=False, failover=False, expire_idle=False):
         d = wire.normalize(cfg.get("dns"))
         enabled = d["router"] or d["cloud"] or d["intercept"] or d["block_dot"]
         if not enabled and not self.initialized:
@@ -577,6 +577,8 @@ class Manager:
                 self.active = None
                 self.doh.close()
                 self.doh = wire.DoHPool()
+            elif expire_idle and active in wire.TUN_IP and d["mode"] == "doh":
+                self.doh.discard_idle(active)
             self.wan = wan
             self.tun_index = tun_index
             self.settings = d

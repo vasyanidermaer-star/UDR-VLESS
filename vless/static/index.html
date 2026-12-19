@@ -526,6 +526,7 @@
               <details class="probe-settings">
                 <summary>Серии TLS и фоновые проверки</summary>
                 <p class="small">В режиме совместимости каждые 30 с проверяются три адреса. Если в трёх сериях подряд не ответили хотя бы два адреса, возможен переход на исправный канал. Удержание по качеству длится 120 с, возврат требует 600 с стабильности. Сбой DoH не меняет маршрут.</p>
+                <p class="small">Если DNS-прокси использует DoH, фоновая проверка запрашивает оба настроенных сервера. В остальных случаях она проверяет 1.1.1.1.</p>
                 <div class="row"><button id="checks-compat" class="quiet" type="button">Заполнить для совместимости</button>
                 <button id="checks-classic" class="quiet" type="button">Вернуть исходные пороги</button></div>
                 <div id="network-fields" class="tuning-grid"></div>
@@ -925,7 +926,7 @@
                 <button id="doh-run" class="quiet" type="button" disabled>Проверить DoH</button>
                 <span id="doh-message" role="status"></span>
               </div>
-              <p class="dns-note">UDR отправит три серии параллельных DNS-запросов к translate.google.com через активный VLESS и основной DoH-сервер. A, AAAA и HTTPS — типы DNS-записей. Время серии равно самому долгому запросу. Замер использует отдельные соединения.</p>
+              <p class="dns-note">UDR проверит основной и резервный DoH через активный VLESS. Для каждого сервера он выполнит три серии параллельных запросов A, AAAA и HTTPS к translate.google.com. Время серии равно самому долгому запросу. Если IP и имя TLS совпадают, достаточно одной проверки.</p>
               <div id="doh-rounds"></div>
             </div>
             <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>

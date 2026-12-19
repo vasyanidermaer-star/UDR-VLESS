@@ -81,8 +81,10 @@ def client(address, source, proto, port, domain, startup):
         print("TIMEOUT")
 
 
-def router(client_ns):
+def router(client_ns, cert=None):
     from vless import cloud_dns, dns, pbr
+    if cert:
+        os.environ["SSL_CERT_FILE"] = cert
     scratch = tempfile.TemporaryDirectory()
     cloud_dns.RUN = Path(scratch.name)
     manager = dns.Manager()
@@ -171,6 +173,8 @@ def router(client_ns):
         ask(None, "SERVFAIL")
         ask(client_ns, WAN_ANSWER, "10.77.0.11")
         print("Active channel switch and no WAN fallback for selected DNS OK", flush=True)
+        if cert:
+            doh_network(manager, cfg, apply, ask, client_ns)
         cfg["dns"].update(cloud=True, cloud_ip="203.0.113.53")
         apply("vlmain")
         ask(None, MAIN_ANSWER, name="www.ui.com")
@@ -209,6 +213,39 @@ def router(client_ns):
         manager.close()
         dns.cleanup()
         scratch.cleanup()
+
+
+def doh_network(manager, cfg, apply, ask, client_ns):
+    """Both physical channels reach the same resolver IP via different interfaces."""
+    previous = cfg["dns"]
+    baseline = manager.status()
+    cfg["dns"] = dict(previous, mode="doh", primary_host="resolver.example", secondary_host="dns.quad9.net")
+    try:
+        # The primary explicitly rejects these questions. The configured
+        # secondary must answer on the same TUN and reuse that connection.
+        for active, answer in (("vlmain", MAIN_ANSWER), ("vlbackup", BACKUP_ANSWER)):
+            apply(active)
+            ask(client_ns, answer, "10.77.0.10", name="fallback.example")
+            ask(client_ns, answer, "10.77.0.10", "tcp", name="fallback.example")
+            ask(None, answer, name="fallback.example")
+            state = manager.status()
+            assert state["doh_http2"] == 3 and state["doh_http2_reused"] == 2, state
+        state = manager.status()
+        assert state["recovered"] == baseline["recovered"] + 6, state
+        assert state["failed"] == baseline["failed"], state
+        # An explicit HTTP/1.1 refusal on a custom primary permits one
+        # protocol upgrade, not a change of resolver.
+        ask(None, BACKUP_ANSWER, name="ordinary.example")
+        assert manager.status()["recovered"] == state["recovered"]
+        assert manager.status()["doh_http2"] == 4
+        ask(None, "SERVFAIL", name="reject.example")
+        assert manager.status()["failures"]["doh_http"] == baseline["failures"]["doh_http"] + 1
+        apply(None)
+        ask(client_ns, "SERVFAIL", "10.77.0.10", name="fallback.example")
+        assert manager.status()["doh_idle"] == 0
+        print("DoH HTTP/2: bound main/backup, real UDP/TCP and router failover, reuse, fail-closed OK", flush=True)
+    finally:
+        cfg["dns"] = previous
 
 
 def separate_cloud(manager, cfg, ask):
@@ -285,14 +322,33 @@ def run():
             ip(space, "addr", "add", address, "dev", name)
             ip(space, "link", "set", name, "up")
             ns(space, "sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % name)
+    def expect(proc, line, label):
+        processes.append(proc)
+        ready, _, _ = select.select([proc.stdout], [], [], 12)
+        response = proc.stdout.readline().strip() if ready else "startup timed out"
+        if response != line:
+            if proc.poll() is not None:
+                response += " " + proc.stdout.read(1024)
+            raise RuntimeError(f"{label} fixture did not start: {response[:1100]}")
+
     def start(space, address, marker, port=53):
         proc = subprocess.Popen(["ip", "netns", "exec", space, PYTHON, SCRIPT, "server",
                                  address, marker, str(port)], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
-        processes.append(proc)
-        ready, _, _ = select.select([proc.stdout], [], [], 5)
-        if not ready or proc.stdout.readline().strip() != "READY":
-            raise RuntimeError("DNS test server did not start")
+        expect(proc, "READY", "DNS")
+
+    def start_doh(folder):
+        cert, key = folder / "cert", folder / "key"
+        command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=dns.quad9.net", "-addext", "subjectAltName=DNS:dns.quad9.net,DNS:resolver.example",
+                "-keyout", str(key), "-out", str(cert), capture=True)
+        for space, role in ((m, "main"), (b, "backup")):
+            fixture = str(Path(SCRIPT).with_name("doh_fixture.mjs"))
+            proc = subprocess.Popen(["ip", "netns", "exec", space, "node", fixture, str(cert), str(key),
+                                     str(folder / role), role], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            expect(proc, "443", "DoH")
+        return str(cert)
     try:
         for space in (r,c,m,b,w):
             command("ip", "netns", "add", space)
@@ -317,7 +373,9 @@ def run():
         start(w,"192.0.2.53",WAN_ANSWER)
         start(w,"192.0.2.53",WAN_ANSWER,853)
         start(r,"10.77.0.1",LOCAL_ANSWER)
-        command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,timeout=200)
+        with tempfile.TemporaryDirectory() as folder:
+            tls = [start_doh(Path(folder))] if shutil.which("node") and shutil.which("openssl") else []
+            command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,*tls,timeout=200)
     finally:
         for proc in processes:
             proc.terminate()
@@ -342,4 +400,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "client":
         client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup")
     elif sys.argv[1] == "router":
-        router(sys.argv[2])
+        router(*sys.argv[2:])

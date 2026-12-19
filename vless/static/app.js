@@ -724,12 +724,14 @@ function showDNS(data) {
     const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
       ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
       ["ответов DoH через новый канал", dohActive ? state.doh_handoffs : null],
+      ["ответов по HTTP/2", dohActive ? state.doh_http2 : null],
+      ["повторно по HTTP/2", dohActive ? state.doh_http2_reused : null],
       ["до готовности DNS при запуске, мс", state.startup_ms], ["максимальное ожидание, мс", state.wait_max_ms],
       ["не дождались канала", causes.activation],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
       ["TLS", causes.tls], ["сбой сети", causes.network], ["ошибка ответа DNS", causes.response],
       ["SERVFAIL", causes.servfail], ["REFUSED", causes.refused], ["неполный ответ DNS", causes.truncated],
-      ["HTTP 429", causes.doh_limited], ["другие ошибки HTTP", causes.doh_http],
+      ["HTTP 429", causes.doh_limited], ["другие ошибки HTTP", causes.doh_http], ["нет поддержки HTTP/2", causes.doh_unsupported],
       ["ошибка правил", causes.routing]];
     for (const [label, value] of counters) {
       if (Number.isInteger(value) && value > 0) status.textContent += " · " + label + " " + value;
@@ -1538,6 +1540,7 @@ function showTool(job) {
         lines.push(names[role] + " · HTTPS " + (probe.https_ms == null ? "×" : probe.https_ms + " мс") + timingDetail(probe) +
           " · UDP DNS " + verdict(probe.udp_dns) + " · DoH " + verdict(probe.doh) +
           " · IPv4 " + verdict(probe.external_ip) + " · MTU " + verdict(probe.mtu_ok));
+        for (const line of resolverLines(probe.resolvers)) lines.push("  " + line);
       }
     }
   }
@@ -1552,6 +1555,7 @@ function showTool(job) {
   }
   if (r && job.kind === "diagnose") lines.push("HTTPS: " + (r.https_ms == null ? "ошибка" : r.https_ms + " мс") + timingDetail(r),
     "UDP DNS: " + (r.udp_dns ? "OK" : "нет подтверждения"), "DoH · " + (r.doh ? "OK" : "нет подтверждения"),
+    ...resolverLines(r.resolvers),
     "Внешний IPv4: " + (r.external_ip || "не получен"), "MTU · " + (r.mtu ?? "—") + (r.mtu_ok ? " · OK" : " · проверьте настройку"));
   if (r && job.kind === "ping") {
     lines.push("HTTPS · " + r.received + " из " + r.samples_ms.length,
@@ -2364,6 +2368,18 @@ function startupLabel(sample) {
   return sample?.source === "queued" ? "В очереди" : sample?.source === "starting" ? "Запускается" : "";
 }
 
+function resolverLines(resolvers) {
+  const lines = [];
+  for (const [key,label] of [["primary","Основной DoH"],["secondary","Резервный DoH"]]) {
+    const row = resolvers?.[key];
+    if (!row) continue;
+    const protocol = row.http2 ? "HTTP/2" : "HTTP/1.1";
+    const value = row.error ? dohProblem(row.error) : protocol + " · " + row.ms + " мс";
+    lines.push(label + " · " + value);
+  }
+  return lines;
+}
+
 function probeSummary(sample) {
   if (!sample) return "";
   const n = sample.network, d = sample.doh;
@@ -2371,7 +2387,8 @@ function probeSummary(sample) {
     n && (n.valid ? "Серия TLS " + n.failed + "/" + n.samples + " · " + n.loss_pct + "%" +
       (n.median_ms == null ? "" : " · " + n.median_ms + " мс") : "Нет достоверной серии TLS"),
     sample.bad_series ? "Плохих серий подряд" + " " + sample.bad_series : "",
-    d && ("DoH " + (d.ok ? "OK" : "Ошибка") + " · " + d.ms + " мс · " + d.age_seconds + " с назад")
+    d && ((d.resolvers ? resolverLines(d.resolvers).join(" · ") :
+      "DoH " + (d.ok ? "OK" : "Ошибка") + " · " + d.ms + " мс") + " · " + d.age_seconds + " с назад")
   ].filter(Boolean);
   if (!sample.samples) return extras.join(" · ");
   const detail = probeStages(sample.stages), retries = probeStages(sample.fallback_stages);
@@ -7163,6 +7180,40 @@ el("rt-check").onclick=async()=>{
     out.textContent=d.domain+" · "+(d.active||"нет активного канала")+"\n"+(rows.join("\n")||"DNS не вернул IPv4")+"\n"+d.note;
   }catch(e){out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };
+function dohProblem(code) {
+  const messages = {timeout:"истекло время", tls:"TLS", network:"сбой сети", response:"ошибка ответа DNS",
+    doh_http:"ошибка HTTP", doh_limited:"HTTP 429", doh_unsupported:"нет поддержки HTTP/2",
+    servfail:"SERVFAIL", refused:"REFUSED", truncated:"неполный ответ DNS"};
+  return Object.hasOwn(messages, code) ? messages[code] : "ошибка ответа DNS";
+}
+
+function dohGroup(label, rounds) {
+  const group = document.createElement("div");
+  const heading = document.createElement("strong"), grid = document.createElement("div");
+  grid.className = "doh-grid";
+  const ms = value => Number.isFinite(value) ? value + " мс" : "—";
+  const kinds = ["A", "AAAA", "HTTPS"];
+  const total = rounds.length * kinds.length;
+  const count = rounds.reduce((n, r) => n + kinds.filter(k => Number.isFinite(r.samples[k])).length, 0);
+  const h2 = rounds.reduce((n, r) => n + (r.http2 || 0), 0);
+  const protocol = !count ? "" : h2 === total ? " · HTTP/2" : h2 ? " · HTTP/2 × " + h2 : " · HTTP/1.1";
+  heading.textContent = label + " · " + count + " / " + total + protocol;
+  heading.dataset.ok = String(count === total);
+  group.append(heading, grid);
+  rounds.forEach((row, i) => {
+    const card = document.createElement("div");
+    const title = document.createElement("b"), detail = document.createElement("span");
+    const used = document.createElement("span");
+    if (row.max_ms == null) card.dataset.ok = "false";
+    title.textContent = "Серия " + (i + 1) + " · " + ms(row.max_ms);
+    detail.textContent = kinds.map(k => k + " " + (row.errors?.[k] ? dohProblem(row.errors[k]) : ms(row.samples[k]))).join(" · ");
+    used.textContent = "Готовые соединения · " + row.reused + " / 3";
+    card.append(title, detail, used);
+    grid.append(card);
+  });
+  return group;
+}
+
 function clearDoHTest() {
   el("doh-rounds").replaceChildren();
   el("doh-message").textContent = "";
@@ -7191,18 +7242,9 @@ el("doh-run").onclick = async () => {
   try {
     const data = await api("dns/test", {});
     if (!data || !session || session !== token || binding !== el("doh-test").dataset.binding) return;
-    const ms = value => Number.isFinite(value) ? value + " мс" : "—";
-    const cards = data.rounds.map((row, i) => {
-      const card = document.createElement("div");
-      const title = document.createElement("b"), detail = document.createElement("span");
-      const used = document.createElement("span");
-      title.textContent = "Серия " + (i + 1) + " · " + ms(row.max_ms);
-      detail.textContent = ["A","AAAA","HTTPS"].map(k => k + " " + ms(row.samples[k])).join(" · ");
-      used.textContent = "Готовые соединения · " + row.reused + " / 3";
-      card.append(title, detail, used);
-      return card;
-    });
-    el("doh-rounds").replaceChildren(...cards);
+    const groups = [dohGroup("Основной DoH", data.rounds)];
+    if (data.secondary) groups.push(dohGroup("Резервный DoH", data.secondary.rounds));
+    el("doh-rounds").replaceChildren(...groups);
     output.dataset.ok = String(data.ok);
     output.textContent = data.active + " · " + new Date(data.time*1000).toLocaleTimeString(locale) + " · " +
       (data.ok ? "Получены все ответы." : "Часть запросов завершилась ошибкой.");

@@ -183,6 +183,26 @@ class FailureHistoryTest(unittest.TestCase):
 
 
 class QualityWindowTest(unittest.TestCase):
+    def test_idle_socket_warning_is_earlier_and_stricter_than_failover(self):
+        for bad in ("tcp_connect", "tls_handshake", "http_exchange"):
+            window = monitor.ProbeWindow()
+            window.observe(2, None, [bad])
+            self.assertFalse(window.stale_connections(2))
+            window.observe(9, None, ["tcp_connect", bad])
+            self.assertTrue(window.stale_connections(9))
+            self.assertFalse(window.offline(9))
+            self.assertFalse(window.stale_connections(48))
+            window.observe(16, None, [bad])
+            self.assertFalse(window.stale_connections(16))
+            self.assertTrue(window.offline(16))
+        for partial in (["http_status"], ["tls_certificate"], ["tun_socket"], [], ["tcp_connect", "http_status"]):
+            window = monitor.ProbeWindow()
+            window.observe(2, None, partial)
+            window.observe(9, None, ["tcp_connect"])
+            self.assertFalse(window.stale_connections(9))
+            window.observe(16, 110, ["tls_handshake"])
+            self.assertFalse(window.stale_connections(16))
+
     def test_only_real_samples_and_short_lived_history(self):
         window = monitor.ProbeWindow()
         for i in range(22):

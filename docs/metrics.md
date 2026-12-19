@@ -24,6 +24,21 @@ scrape_configs:
 
 `udr_vless_profile_ready` показывает, получен ли свежий снимок для текущих настроек. `udr_vless_channel_up` отражает результат последней пробы, а `udr_vless_channel_active` указывает выбранный канал. `udr_vless_channel_probe_failure_streak` содержит число неудачных проб подряд. В JSON ему соответствует `probe_failure_streak` внутри канала. Счётчики байтов начинаются заново при создании туннеля. Для графиков скорости используйте `rate()` на счётчиках или показатели `udr_vless_channel_receive_bits_per_second` и `udr_vless_channel_transmit_bits_per_second`.
 
+<a id="doh-metrics"></a>
+
+### Фоновые проверки DoH
+
+Включите [ежеминутную проверку](channels.md#doh-check), чтобы видеть состояние DNS активного канала отдельно от доступности VLESS. Поля JSON находятся в `profiles.<профиль>.channels.<роль>`. В Prometheus перед именем поля ставится `udr_vless_channel_`. Метки `profile` и `role` указывают профиль и канал.
+
+| Поле JSON | Что показывает |
+|---|---|
+| `doh_ok` | Все проверенные серверы ответили корректно. Для профиля без DoH-прокси это результат одной пробы 1.1.1.1. |
+| `doh_age_seconds` | Сколько секунд прошло с начала пробы. |
+| `doh_primary_ok` | Результат проверки основного сервера DoH-прокси. |
+| `doh_secondary_ok` | Результат проверки отдельного резервного сервера. |
+
+В Prometheus успеху соответствует 1, сбою 0. Если проба отключена, сервер отсутствует, канал сменился или результат старше 75 секунд, в JSON будет `null`, в Prometheus значение пропускается. Имена и IP серверов DNS в метрики не попадают. Ошибка резерва при работающем основном сервере видна по сочетанию `doh_primary_ok=1` и `doh_secondary_ok=0`.
+
 ### Состояние системы и Kill Switch
 
 В `/api/v1/status` и `/api/metrics` поле `profiles.primary.kill_switch` относится к основному профилю. Для других профилей после `profiles` укажите номер. В Prometheus используйте `udr_vless_kill_switch{profile="primary"}`.

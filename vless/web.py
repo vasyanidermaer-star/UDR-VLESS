@@ -1393,8 +1393,7 @@ class _Panel(ThreadingHTTPServer):
             else:
                 result = measure(confirm=True)
             ok, message = True, "Тест завершён."
-            if kind == "diagnose" and (result["https_ms"] is None or not all(result.get(field) for field in
-                                         ("udp_dns", "doh", "external_ip", "mtu_ok"))):
+            if kind == "diagnose" and not diagnostics.probe_ok(result):
                 ok, message = False, "Не все сетевые проверки прошли."
             elif kind in ("selftest", *tool_control.panel_checks.CHECKS) and not result["ok"]:
                 ok, message = False, "Самопроверка выявила замечания."

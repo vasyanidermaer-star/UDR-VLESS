@@ -1008,7 +1008,7 @@ def argument_parser():
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--off", action="store_true")
     modes.add_argument("--config", type=Path, metavar="JSON_FILE")
-    modes.add_argument("--test-doh", action="store_true", help="Измерить три серии DNS-запросов к translate.google.com")
+    modes.add_argument("--test-doh", action="store_true", help="Проверить основной и резервный DoH по трём сериям запросов к translate.google.com")
     p = sub.add_parser("set")
     check_options(p)
     p.add_argument("--mtu", type=int)
@@ -1706,8 +1706,7 @@ def dispatch(args):
             role, _ = probes.selected(args.role, args.profile)
             result = channel_tools.diagnose(role, args.profile)
             result.update(profile=args.profile, role=role, external_ip=bool(result["external_ip"]))
-            result["ok"] = result["https_ms"] is not None and all(
-                result[k] for k in ("udp_dns", "doh", "external_ip", "mtu_ok"))
+            result["ok"] = channel_tools.probe_ok(result)
         elif args.cmd == "ping" and (args.target is not None or args.method):
             from vless import path_tools
             role = args.role if args.role != "active" else probes.selected("active", args.profile)[0]

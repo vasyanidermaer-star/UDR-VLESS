@@ -96,7 +96,7 @@ function api(path) {
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
       failures:{inactive:0, activation:1, changed:1, timeout:3, servfail:11, refused:12, truncated:2,
-        doh_limited:6,doh_http:7}, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4,
+        doh_limited:6,doh_http:7,doh_unsupported:2}, doh_http2:35,doh_http2_reused:32, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4,
       startup_ms:3467, wait_max_ms:3150,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
@@ -452,7 +452,10 @@ const server = createServer((req, res) => {
         samples:{A:ms-12,AAAA:ms,HTTPS:ms-3}, max_ms:ms, reused:i ? 3 : 1
       }));
       res.writeHead(200, {"Content-Type":"application/json"});
-      res.end(JSON.stringify({ok:true,active:"vlmain",domain:"translate.google.com",rounds,time:1799917200}));
+      const secondary = {ok:true,rounds:[801,204,192].map((ms,i) => ({
+        samples:{A:ms-9,AAAA:ms-2,HTTPS:ms}, max_ms:ms, http2:3, reused:i ? 3 : 0
+      }))};
+      res.end(JSON.stringify({ok:true,active:"vlmain",domain:"translate.google.com",rounds,primary_ok:true,secondary,time:1799917200}));
     });
     return;
   }
@@ -627,7 +630,9 @@ const server = createServer((req, res) => {
           findings:[{profile:"1",role:"backup",reason:"<img>",command:"udr-vless probe backup --profile 1"}],
           profiles:{"1":{binding:true, route:true, blackhole:true, guard_ipv4:true, guard_ipv6:false, native_mode:"ipv6",
             channels:{backup:{https_ms:123, https_total_ms:2123, failed_stages:["tls_certificate"],
-                              udp_dns:true, doh:false, external_ip:true, mtu_ok:true}}}}}};
+                              udp_dns:true, doh:false, external_ip:true, mtu_ok:true, resolvers:{
+                                primary:{ms:178,http2:true,error:null},
+                                secondary:{ms:null,http2:false,error:"doh_unsupported"}}}}}}}};
       } else {
         assert.deepEqual(JSON.parse(body), {kind:"switch-check", profile:"primary"});
         readiness = {ok:true, kind:"switch-check", profile:"primary", confirmation:"a".repeat(32),
@@ -1362,9 +1367,19 @@ async function verify({call, ev, errors}) {
     await wait(() => ev("el('tool-result').textContent.includes('udr-vless probe backup --profile 1')"), "first issue");
     assert.ok(await ev("el('tool-result').textContent.includes('DoH ×') && !el('tool-result').querySelector('img')"));
     assert.ok(await ev("el('tool-result').textContent.includes('2123') && el('tool-result').textContent.includes('TLS')"));
+    const resolvers = await ev("el('tool-result').textContent");
+    assert.ok(resolvers.includes((lang === "ru" ? "Основной DoH" : "Primary DoH") + " · HTTP/2 · 178"));
+    assert.ok(resolvers.includes(lang === "ru" ? "Резервный DoH · нет поддержки HTTP/2" : "Backup DoH · HTTP/2 unavailable"));
     const exception = (lang === "ru" ? "Исключение UniFi" : "UniFi exception") + " · IPv6";
     const detail = await ev("el('tool-result').textContent");
     assert.ok(detail.includes("Kill Switch IPv4 OK · IPv6 ×") && detail.includes(exception), detail);
+    const diagnosis = await ev(`(() => {
+      showTool({ok:false, kind:"diagnose", result:{https_ms:112,udp_dns:true,doh:true,mtu_ok:true,mtu:1400,
+        resolvers:{primary:{http2:true,ms:178},secondary:{error:"doh_unsupported"}}}});
+      return el("tool-result").textContent;
+    })()`);
+    assert.ok(diagnosis.includes((lang === "ru" ? "Основной DoH" : "Primary DoH") + " · HTTP/2 · 178"));
+    assert.ok(diagnosis.includes(lang === "ru" ? "Резервный DoH · нет поддержки HTTP/2" : "Backup DoH · HTTP/2 unavailable"));
     const guard = await ev(`(() => {
       showTool({ok:false, kind:"guard-check", result:{checks:{configuration:true}, profiles:{
         primary:{checks:{guard_ipv4:true,guard_ipv6:false},channels:{},native_mode:"ipv6"}}}});
@@ -1789,9 +1804,17 @@ async function verify({call, ev, errors}) {
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "из них параллельно 37" : "including concurrent requests 37"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "свободных соединений 3" : "idle connections 3"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ответов по HTTP/2 35" : "HTTP/2 responses 35"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "повторно по HTTP/2 32" : "over reused HTTP/2 connections 32"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "нет поддержки HTTP/2 2" : "HTTP/2 unavailable 2"));
     await click("#doh-run");
-    await wait(() => ev("!busy && el('doh-rounds').childElementCount===3"), "three DoH rounds");
-    assert.ok(await ev("el('doh-rounds').lastElementChild.textContent.includes('179') && el('doh-message').dataset.ok==='true'"));
+    await wait(() => ev("!busy && el('doh-rounds').childElementCount===2"), "both DoH resolvers");
+    const headings = await ev("[...el('doh-rounds').querySelectorAll('strong')].map(e=>e.textContent)");
+    assert.deepEqual(headings, [(lang === "ru" ? "Основной DoH" : "Primary DoH") + " · 9 / 9 · HTTP/1.1",
+                                (lang === "ru" ? "Резервный DoH" : "Backup DoH") + " · 9 / 9 · HTTP/2"]);
+    assert.equal(await ev("el('doh-rounds').querySelectorAll('.doh-grid>div').length"), 6);
+    assert.ok(await ev("dohGroup('test',[{max_ms:null,samples:{A:4,AAAA:5,HTTPS:null},errors:{HTTPS:'doh_limited'},reused:1}]).textContent.includes('HTTP 429')"));
+    assert.ok(await ev("el('doh-rounds').lastElementChild.textContent.includes('192') && el('doh-message').dataset.ok==='true'"));
     assert.ok(await ev("el('doh-rounds').lastElementChild.textContent.includes('3 / 3')"));
     assert.ok(await ev("el('doh-rounds').firstElementChild.textContent.includes('1 / 3')"));
     for (const width of [320,375,721,1250]) {
@@ -1830,6 +1853,11 @@ async function verify({call, ev, errors}) {
     await click("#checks-classic");
     assert.ok(await ev("el('tuning-apply').disabled && !tuningDirty.size"));
     assert.ok(await ev("probeSummary({network:{valid:true,samples:5,failed:2,loss_pct:40,median_ms:132},doh:{ok:false,ms:98,age_seconds:3}}).includes('40%')"));
+    const bgDoh = await ev("probeSummary({doh:{ok:false,ms:300,age_seconds:17,resolvers:{" +
+      "primary:{ms:183,http2:true},secondary:{ms:null,error:'doh_http'}}}})");
+    assert.ok(bgDoh.includes(lang === "ru" ? "Основной DoH · HTTP/2 · 183" : "Primary DoH · HTTP/2 · 183"));
+    assert.ok(bgDoh.includes(lang === "ru" ? "Резервный DoH · ошибка HTTP" : "Backup DoH · HTTP error"));
+    assert.ok(bgDoh.includes("17") && !bgDoh.includes("300") && !bgDoh.includes("null"));
     for (const width of [320,750,1250]) {
       await viewport(width);
       assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/quality/" + width);

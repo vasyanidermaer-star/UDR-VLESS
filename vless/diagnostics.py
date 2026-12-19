@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import secrets
 import socket
+import ssl
 import statistics
 import struct
 import subprocess
@@ -98,19 +99,64 @@ DOH_NOT_READY = "Дождитесь включения DoH, активного �
 DOH_CHANGED = "Во время проверки DoH канал или настройки изменились. Повторите замер."
 
 
+DOH_ERRORS = ("timeout", "tls", "network", "response", "doh_http", "doh_limited", "doh_unsupported",
+              "servfail", "refused", "truncated")
+
+
+def _resolver_keys(name, settings):
+    if (name not in dnswire.TUN_IP or settings["mode"] != "doh" or not
+            (settings["router"] or settings["intercept"] and settings["intercept_target"] == "proxy")):
+        return ()
+    return tuple(dict.fromkeys((name, settings[k], settings[k + "_host"]) for k in ("primary", "secondary")))
+
+
 def _doh_target():
     from . import wan
     cfg, state, generation, _ = channel("main")
     active = state.get("active")
-    d = dnswire.normalize(cfg.get("dns"))
+    keys = _resolver_keys(active, dnswire.normalize(cfg.get("dns")))
     resolver = state.get("dns") or {}
-    enabled = d["router"] or (d["intercept"] and d["intercept_target"] == "proxy")
     pid = state.get("pids", {}).get(active)
-    if (not enabled or d["mode"] != "doh" or not active or active not in chain.names("primary", cfg)
-            or active not in dnswire.TUN_IP or not pid or resolver.get("active") != active
+    if (not keys or active not in chain.names("primary", cfg) or not pid or resolver.get("active") != active
             or resolver.get("error") or state.get("mtu_test") or wan.protection(state) is not True):
         raise ValueError(DOH_NOT_READY)
-    return (active, d["primary"], d["primary_host"]), generation, pid
+    return keys, generation, pid
+
+
+def _timed_doh(key, msg, pool, valid):
+    begin = time.monotonic()
+    try:
+        answer = dnswire.query_upstream(*key, msg, "doh", doh_pool=pool)
+        if not valid(answer):
+            return None, "response"
+        return max(1, round(1000 * (time.monotonic() - begin))), None
+    except dnswire.UpstreamError as exc:
+        return None, exc.reason if exc.reason in DOH_ERRORS else "response"
+    except TimeoutError:
+        return None, "timeout"
+    except ssl.SSLError:
+        return None, "tls"
+    except (OSError, http.client.HTTPException):
+        return None, "network"
+    except (ValueError, struct.error):
+        return None, "response"
+
+
+def resolver_checks(name, cfg, *, stop=None):
+    """One example.com A per unique configured server, on DNS-capable TUNs only."""
+    results = {}
+    keys = _resolver_keys(name, dnswire.normalize(cfg.get("dns")))
+    for role, key in zip(("primary", "secondary"), keys):
+        if stop is not None and stop.is_set():
+            return {}
+        msg = _question()
+        pool = dnswire.DoHPool()
+        try:
+            ms, error = _timed_doh(key, msg, pool, lambda answer: _answer(msg, answer))
+            results[role] = dict(ms=ms, error=error, http2=bool(pool.http2))
+        finally:
+            pool.close()
+    return results
 
 
 def _doh_sample(key, kind, pool, start):
@@ -118,47 +164,56 @@ def _doh_sample(key, kind, pool, start):
     msg = (secrets.token_bytes(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0)
            + b"\x09translate\x06google\x03com\x00" + struct.pack("!HH", kind, 1))
     start.wait(3)
-    begin = time.monotonic()
-    try:
-        answer = dnswire.query_upstream(*key, msg, "doh", doh_pool=pool)
+
+    def valid(answer):
         # A domain may legitimately have no AAAA or HTTPS record. For A require
         # an actual public result for the question or its CNAME target.
-        if dnswire.validate_answer(msg, answer) & 0x020f or kind == 1 and not dnswire.cloud_answers(answer):
-            return None
-        return max(1, round(1000 * (time.monotonic() - begin)))
-    except (OSError, ValueError, struct.error, http.client.HTTPException):
-        return None
+        return not dnswire.validate_answer(msg, answer) & 0x020f and (kind != 1 or dnswire.cloud_answers(answer))
+    return _timed_doh(key, msg, pool, valid)
 
 
-def doh_test():
-    """Three parallel DNS bursts using a private pool on the current VLESS TUN."""
-    target = _doh_target()
-    key = target[0]
+def _doh_rounds(target, key, executor):
     pool = dnswire.DoHPool()
     rounds = []
     try:
+        if _doh_target() != target:
+            raise ValueError(DOH_CHANGED)
         # Match the controller's single initial TLS warm-up. Never consume a
         # socket belonging to an actual LAN client, even during a route change.
         pool.warm(*key)
-        with ThreadPoolExecutor(3) as executor:
-            for _ in range(3):
-                if _doh_target() != target:
-                    raise ValueError(DOH_CHANGED)
-                before = pool.reused
-                gate = threading.Barrier(3)
-                jobs = {label: executor.submit(_doh_sample, key, kind, pool, gate)
-                        for label, kind in DOH_TEST_TYPES}
-                samples = {label: job.result() for label, job in jobs.items()}
-                if _doh_target() != target:
-                    raise ValueError(DOH_CHANGED)
-                elapsed = max(samples.values()) if None not in samples.values() else None
-                rounds.append(dict(samples=samples, max_ms=elapsed, reused=pool.reused - before))
-    except threading.BrokenBarrierError:
-        raise ValueError("Не удалось запустить параллельную проверку DoH.") from None
+        for _ in range(3):
+            if _doh_target() != target:
+                raise ValueError(DOH_CHANGED)
+            before, h2 = pool.reused, pool.http2
+            gate = threading.Barrier(3)
+            jobs = {label: executor.submit(_doh_sample, key, kind, pool, gate)
+                    for label, kind in DOH_TEST_TYPES}
+            results = {label: job.result() for label, job in jobs.items()}
+            if _doh_target() != target:
+                raise ValueError(DOH_CHANGED)
+            samples = {label: row[0] for label, row in results.items()}
+            errors = {label: row[1] for label, row in results.items() if row[1]}
+            elapsed = None if errors else max(samples.values())
+            rounds.append(dict(samples=samples, max_ms=elapsed, reused=pool.reused - before,
+                               http2=pool.http2 - h2, errors=errors))
     finally:
         pool.close()
-    return dict(ok=all(r["max_ms"] is not None for r in rounds), active=key[0],
-                domain="translate.google.com", rounds=rounds, time=int(time.time()))
+    return dict(ok=all(r["max_ms"] is not None for r in rounds), rounds=rounds)
+
+
+def doh_test():
+    """Three parallel bursts per resolver. Never hide a failed server by falling back."""
+    target = _doh_target()
+    keys = target[0]
+    try:
+        with ThreadPoolExecutor(3) as executor:
+            results = [_doh_rounds(target, key, executor) for key in keys]
+    except threading.BrokenBarrierError:
+        raise ValueError("Не удалось запустить параллельную проверку DoH.") from None
+    # Keep the original top-level fields for consumers that know one resolver.
+    return dict(ok=all(r["ok"] for r in results), active=keys[0][0], domain="translate.google.com",
+                rounds=results[0]["rounds"], primary_ok=results[0]["ok"],
+                secondary=results[1] if len(results) > 1 else None, time=int(time.time()))
 
 
 def dns_probe(name):
@@ -225,6 +280,12 @@ def probe_details(name):
     return probe_fields(dict(https_ms=ms, https_total_ms=elapsed, failed_stages=stages))
 
 
+def probe_ok(result):
+    return (result.get("https_ms") is not None
+            and all(result.get(field) for field in ("udp_dns", "doh", "external_ip", "mtu_ok"))
+            and all(row.get("ms") and not row.get("error") for row in result.get("resolvers", {}).values()))
+
+
 def diagnose(role, profile="primary"):
     if ref := shared.probe_ref(profile, role):
         result = diagnose(ref.owner_role)
@@ -232,17 +293,23 @@ def diagnose(role, profile="primary"):
         return result
     name = name_for(role, profile)
     identity, _ = bench.snapshot(name)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    proxy = config.read(config.BASE / "config.json", {}).get("dns") if profile == "primary" else None
+    with ThreadPoolExecutor(max_workers=5) as pool:
         jobs = [pool.submit(safe, f, name) for f in (probe_details, dns_probe, doh_probe, external_ip)]
+        resolvers = pool.submit(resolver_checks, name, {"dns": proxy}) if proxy else None
         probe, dns, doh, ip = [job.result() for job in jobs]
+        checks = resolvers.result() if resolvers else {}
     if bench.snapshot(name)[0] != identity:
         raise ValueError("Туннель изменился во время диагностики.")
     cfg, state, generation, _ = channel(role, profile)
     if identity[2] != generation:
         raise ValueError("Туннель изменился во время диагностики.")
     mtu = state.get("mtu_actual", {}).get(name)
-    return dict(**(probe or probe_fields({})), udp_dns=dns is True, doh=doh is True, external_ip=ip,
-                mtu=mtu, mtu_ok=mtu == chain.mtu_for(cfg, role))
+    result = dict(**(probe or probe_fields({})), udp_dns=dns is True, doh=doh is True, external_ip=ip,
+                  mtu=mtu, mtu_ok=mtu == chain.mtu_for(cfg, role))
+    if checks:
+        result["resolvers"] = checks
+    return result
 
 
 def upload(name, ip, mib, timeout=90):

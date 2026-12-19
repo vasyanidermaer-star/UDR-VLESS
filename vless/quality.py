@@ -86,14 +86,23 @@ def series(name, count, target, stop):
                 median_ms=round(statistics.median(timings)) if timings else None)
 
 
-def doh(name):
-    from .diagnostics import doh_probe
+def doh(name, settings=None, stop=None):
+    """Check the actual DoH pair when the active tunnel serves the DNS proxy."""
+    from .diagnostics import doh_probe, resolver_checks
     start = time.monotonic()
+    checks = {}
     try:
-        ok = bool(doh_probe(name))
+        if settings:
+            checks = resolver_checks(name, {"dns": settings}, stop=stop)
+        if stop is not None and stop.is_set():
+            return None
+        ok = all(not v["error"] for v in checks.values()) if checks else bool(doh_probe(name))
     except (ValueError, OSError, subprocess.SubprocessError):
         ok = False
-    return dict(ok=ok, ms=max(1, round(1000 * (time.monotonic() - start))))
+    result = dict(ok=ok, ms=max(1, round(1000 * (time.monotonic() - start))))
+    if checks:
+        result["resolvers"] = checks
+    return result
 
 
 class Background:
@@ -117,7 +126,12 @@ class Background:
         for key in list(self.identity):
             self._drop(key)
 
-    def sample(self, pool, now, options, devices, active, views):
+    def retire_doh(self, name, views):
+        """Do not show the previous active channel's sample after a switch."""
+        self._drop((name, "doh"))
+        views.get(name, {}).pop("doh", None)
+
+    def sample(self, pool, now, options, devices, active, views, *, dns=None):
         # The identity includes the config window and Xray PID. Device names
         # can survive reconfiguration and cannot establish sample ownership.
         desired = {}
@@ -154,7 +168,7 @@ class Background:
                 continue
             stop = threading.Event()
             if kind == "doh":
-                job = pool.submit(doh, name)
+                job = pool.submit(doh, name, dns.copy(), stop) if dns else pool.submit(doh, name)
             else:
                 urls = targets(options["check_target"])
                 count = options["network_samples"]
