@@ -197,13 +197,25 @@ function checkSite(url) {
   if (url !== site && !/^http:\/\/127\.0\.0\.1:\d+\/[a-z]*$/.test(url)) throw Error("target");
 }
 
-export async function openingPair(session, url=site, deadlineMs=30000, returning=false) {
+async function timedVisit(session, url, deadlineMs, returning, timeline, phase) {
+  // Wall clock for matching router events only. Durations still come from
+  // Navigation Timing and performance.now(), even when the clock is adjusted.
+  if (!timeline) return visit(session, url, deadlineMs, returning);
+  const interval = timeline[phase] = {start_unix_ms:Date.now()};
+  try {
+    return await visit(session, url, deadlineMs, returning);
+  } finally {
+    interval.end_unix_ms = Date.now();
+  }
+}
+
+export async function openingPair(session, url=site, deadlineMs=30000, returning=false, timeline) {
   checkSite(url);
   const row = {};
   await session.call("Page.enable");
   for (const phase of ["cold","warm"]) {
     try {
-      row[phase] = await visit(session, url, deadlineMs, returning);
+      row[phase] = await timedVisit(session, url, deadlineMs, returning, timeline, phase);
     } catch (error) {
       row[phase] = {error:error instanceof VisitError ? error.message : "browser"};
       break; // a revisit requires a successful first load
@@ -212,16 +224,16 @@ export async function openingPair(session, url=site, deadlineMs=30000, returning
   return row;
 }
 
-export async function measurePath({proxy, tcp, returning=false}, url=site, deadlineMs=30000) {
+export async function measurePath({proxy, tcp, returning=false, timeline}, url=site, deadlineMs=30000) {
   checkSite(url);
   let preparation;
   const prepare = async session => {
     await session.call("Page.enable");
-    const first = await visit(session, url, deadlineMs);
+    const first = await timedVisit(session, url, deadlineMs, false, timeline, "prepare");
     preparation = {declined:first.consent};
   };
   try {
-    const pair = await withChrome(client => openingPair(client, url, deadlineMs, returning),
+    const pair = await withChrome(client => openingPair(client, url, deadlineMs, returning, timeline),
       {proxy, tcp, prepare:returning ? prepare : undefined});
     return returning ? {preparation, ...pair} : pair;
   } catch (error) {
@@ -253,6 +265,12 @@ export function summarize(rows) {
       for (const key of ["first_byte_ms","html_ms","paint_ms","interactive_ms","input_ms","load_ms",
                          "consent_seen_ms","consent_load_ms","after_consent_ms","before_document_ms","total_input_ms","total_load_ms"]) {
         metrics[key] = median(successes.map(r => r[key]));
+      }
+      // A cached lookup, reused connection or proxy may not expose this phase.
+      for (const stage of ["dns", "tcp", "tls"]) {
+        const times = successes.map(r => r[stage + "_ms"]).filter(Number.isFinite);
+        metrics[stage + "_ms"] = median(times);
+        metrics[stage + "_samples"] = times.length;
       }
       const gaps = successes.filter(hasInputGap).map(r => r.input_gap_ms);
       metrics.input_gap_ms = median(gaps);
@@ -317,9 +335,10 @@ async function main(argv) {
   for (let i=0; i<options.runs; i++) {
     for (const mode of order(options.modes, i)) {
       if (!options.json) console.error("Серия " + (i + 1) + "/" + options.runs + " · " + mode);
+      const timeline = options.json ? {} : undefined;
       const pair = await measurePath({proxy:mode === "socks5" ? options.proxy : null,
-        tcp:mode === "tcp", returning:options.returning});
-      rows.push({mode, run:i+1, ...pair});
+        tcp:mode === "tcp", returning:options.returning, timeline});
+      rows.push({mode, run:i+1, timeline, ...pair});
     }
   }
   const summary = summarize(rows), comparisons = paired(rows);
@@ -335,6 +354,13 @@ async function main(argv) {
       "Первый байт":s.first_byte_ms ?? "—", "HTML":s.html_ms ?? "—",
       "Отрисовка":s.paint_ms ?? "—", "Поле ввода":s.input_ms ?? "—", "Загрузка":s.load_ms ?? "—",
       "Ошибки":s.errors.join(", ") || "—"
+    })));
+    console.log("Этапы соединения · медиана в мс и число открытий с измеримым этапом");
+    const timing = (sample, stage) => sample[stage + "_samples"]
+      ? sample[stage + "_ms"] + " (" + sample[stage + "_samples"] + "/" + sample.passed + ")" : "—";
+    console.table(summary.map(s => ({
+      "Путь":s.mode, "Открытие":s.phase === "cold" ? "первое" : "повторное",
+      DNS:timing(s,"dns"), TCP:timing(s,"tcp"), TLS:timing(s,"tls")
     })));
     if (declined) console.log("Профилей с отказом от необязательных cookie — " + declined + ".");
     console.log("От начала перехода с учётом промежуточных страниц · медианы, мс");

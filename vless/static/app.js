@@ -721,6 +721,7 @@ function showDNS(data) {
   if (!state?.error && data.running && enabled && state?.failures) {
     const causes = state.failures;
     const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
+      ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
       ["TLS", causes.tls], ["сбой сети", causes.network], ["ошибка ответа DNS", causes.response],
       ["ошибка правил", causes.routing]];
@@ -1330,7 +1331,7 @@ function showTuning(data, setup) {
 const mbps = v => typeof v === "number" ? (v/1e6).toFixed(2) + " Мбит/с" : "—";
 const mibText = v => typeof v === "number" ? (v/1048576).toFixed(1) + " МиБ" : "—";
 function showMetrics(data) {
-  const t = data.telemetry, history = data.history || [];
+  const t = data.telemetry;
   el("vlbackup-rates").closest(".metric").hidden = Boolean(data.single);
   el("metrics").hidden = !data.rail;
   const stats = [];
@@ -1361,13 +1362,23 @@ function showMetrics(data) {
     }
     el(graph+"-scale").textContent = "Шкала 0–" + mbps(maximum) + " · до 120 отсчётов";
   }
+  el("switch-history").textContent = switchText(data.history);
+}
+
+function switchText(history) {
   const reason = {emergency:"аварийный WAN без VLESS", loss:"ошибки HTTPS", network:"серии TLS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
     temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала", test:"проверка переключения",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
-  el("switch-history").textContent = history.slice().reverse().map(e =>
-    new Date(e.time * 1000).toLocaleString(locale) + "  " + (e.from || "нет") + " → " +
-      (e.to || "блок") + " · " + (reason[e.reason] || e.preferred)
-  ).join("\n") || "Нет событий.";
+  const end = (device, role, fallback) => device && names[role] ? names[role] + " (" + device + ")" : device || fallback;
+  return (history || []).slice(-50).reverse().map(e => {
+    const header = new Date(e.time * 1000).toLocaleString(locale) + "  " + end(e.from, e.from_role, "нет") +
+      " → " + end(e.to, e.to_role, "блок") + " · " + (reason[e.reason] || e.preferred || "—");
+    if (e.reason !== "unavailable" || !e.outage) return header;
+    const stages = probeStages(e.outage.stages);
+    return header + "\n  " + "Неудачных проверок подряд" + " " + e.outage.checks +
+      " · " + "длительность серии" + " " + e.outage.span_ms + " мс" +
+      (stages.length ? " · " + stages.join(", ") : "");
+  }).join("\n") || "Нет событий.";
 }
 let toolTargets = {}, switchPreview = null;
 const localChecks = ["quick","audit","guard-check","self-check","subnets-check"];
@@ -2314,6 +2325,10 @@ async function changePrimaryPriority(clear, restart = false, approval = null) {
   }
 }
 
+function probeStages(data) {
+  return Object.entries(data || {}).map(([k,n]) => (stageNames[k] || "прочее") + " × " + n);
+}
+
 function probeSummary(sample) {
   if (!sample) return "";
   const n = sample.network, d = sample.doh;
@@ -2324,8 +2339,7 @@ function probeSummary(sample) {
     d && ("DoH " + (d.ok ? "OK" : "Ошибка") + " · " + d.ms + " мс · " + d.age_seconds + " с назад")
   ].filter(Boolean);
   if (!sample.samples) return extras.join(" · ");
-  const breakdown = data => Object.entries(data || {}).map(([k,n]) => (stageNames[k] || "прочее") + " × " + n);
-  const detail = breakdown(sample.stages), retries = breakdown(sample.fallback_stages);
+  const detail = probeStages(sample.stages), retries = probeStages(sample.fallback_stages);
   return "Ошибки HTTPS " + sample.failed + " из " + sample.samples + " (" + sample.loss_pct + "%)" +
     (sample.source === "rx" ? " · идёт трафик, проба " + sample.age_seconds + " с назад" : "") +
     (detail.length ? " · сбои по целям — " + detail.join(", ") : "") +
@@ -2424,6 +2438,7 @@ el("display-form").onsubmit=event=>{
 };
 
 function showProfileSelection() {
+  el("profile-switches").open = false;
   const row = selectedProfile();
   el("profile-share").checked = Boolean(row?.shared);
   el("profile-only").checked = Boolean(row?.only);
@@ -2441,6 +2456,8 @@ function showProfileSelection() {
   showProfileState(row);
 }
 function showProfileState(row) {
+  el("profile-switches").hidden = !row?.history?.length;
+  el("profile-switch-history").textContent = row?.history?.length ? switchText(row.history) : "";
   el("profile-samples").textContent = Object.keys(names).filter(role => probeSummary(row?.quality?.[role]))
     .map(role => channelName(el("profile-id").value, role) + " · " + probeSummary(row.quality[role])).join(" / ");
   el("profile-status").textContent = row

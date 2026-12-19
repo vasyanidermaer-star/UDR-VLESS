@@ -45,7 +45,9 @@ const directVersion = "1".repeat(64), vpnVersion = "2".repeat(64);
 let rejectHold = false, assignmentDemo = null, rejectAssignment = false, holdAssignment = false, replyAssignment;
 const assignmentsPosted = [];
 const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:true, kill_switch:false,
-                         latency_ms:{main:312, backup:351}},
+                         latency_ms:{main:312, backup:351},
+                         history:[{time:100,from:"vlr1b",to:"vlr1m",reason:"unavailable",from_role:"backup",to_role:"main",
+                           outage:{checks:3,span_ms:14000,stages:{tls_handshake:4,tcp_connect:2}}}]},
                   "2": {rail:"wgclt3", enabled:false}};
 const totals = {main:72, backup:3, blocked:0, unknown:0, up_pct:100, rx:512, tx:1200, switches:2};
 let role = "admin", setup = false, logins = 0, pendingQr, delaySupport = false, pendingSupport;
@@ -93,7 +95,7 @@ function api(path) {
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
     dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
-      failures:{inactive:0, changed:1, timeout:3}, recovered:8, coalesced:12,
+      failures:{inactive:0, changed:1, timeout:3}, recovered:8, coalesced:12, waited:7, resumed:6,
       doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
   if (path === "/api/routing/vpn-subnets") return assignmentDemo?.noVpns ? {subnets:[]} : {subnets:[
@@ -1343,6 +1345,12 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("timingDetail({https_ms:null,failed_stages:['tcp_connect','http_status']," +
       "https_total_ms:2500}).includes('2500')"));
     assert.equal(await ev("timingDetail({https_ms:123})"),"");
+    const switched = await ev("switchText([{time:100,from:'vlex1',to:'vlmain',from_role:'main',to_role:'backup'," +
+      "reason:'unavailable',outage:{checks:3,span_ms:14000,stages:{tls_handshake:6}}}])");
+    assert.ok(switched.includes("(vlex1)") && switched.includes("(vlmain)") && switched.includes("TLS × 6"), switched);
+    assert.ok(switched.includes(lang === "ru" ? "Неудачных проверок подряд 3" : "Consecutive failed checks 3"), switched);
+    assert.ok(switched.includes(lang === "ru" ? "длительность серии 14000" : "elapsed time 14000"), switched);
+    assert.ok(await ev("!switchText([{time:100,from:'vlmain',to:'vlbackup',reason:'preferred'}]).includes('undefined')"));
     readiness = null;
     assert.deepEqual(writes.splice(0), ["/api/tools/start","/api/tools/start"]);
     await ev("el('tool-profile').value='primary';el('tool-kind').value='path-ping';toolButtons();el('tool-role').value='backup';toolButtons()");
@@ -1709,6 +1717,8 @@ async function verify({call, ev, errors}) {
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
     assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ожидали готовности канала 7" : "waited for the tunnel 7"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "получили ответ после ожидания 6" : "answered after waiting 6"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответил запасной DNS 8" : "resolved by fallback DNS 8"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "истекло время 3" : "timed out 3"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
@@ -1920,6 +1930,8 @@ async function verify({call, ev, errors}) {
     await loaded("routing");
     await ev("el('profiles-panel').open=true");
     await wait(() => ev("!el('profile-fields').disabled && el('profile-id').value==='1'"),"profile ready");
+    assert.ok(await ev("!el('profile-switches').hidden && el('profile-switch-history').textContent.includes('TLS × 4')"));
+    await ev("el('profile-switches').open=true");
     await click("#profile-backup-draft");
     await edit("draft-raw",sample);
     await click("#link-check");
@@ -1937,6 +1949,7 @@ async function verify({call, ev, errors}) {
     assert.deepEqual(writes.splice(0), ["/api/profiles/swap"]);
     await ev("delete window.confirm");
     await ev("el('profile-id').value='3';el('profile-id').dispatchEvent(new Event('change'))");
+    assert.ok(await ev("!el('profile-switches').open && el('profile-switches').hidden && !el('profile-switch-history').textContent"));
     await click("#profile-share");
     assert.ok(await ev("el('profile-main').disabled && el('profile-main-draft').closest('[hidden]') !== null"));
     await click("#profile-shared-order>div:first-child button:nth-of-type(2)");

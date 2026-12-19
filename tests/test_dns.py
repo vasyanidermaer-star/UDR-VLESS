@@ -204,6 +204,123 @@ class Policy(unittest.TestCase):
                                 for c in sync.call_args_list for s in c.args[1]))
 
 
+class Activation(unittest.TestCase):
+    def setUp(self):
+        self.mgr = dns.Manager()
+        self.cfg = dict(wan="eth3", mark="0x1", dns={"router": True})
+        for owner, name in ((socket, "if_nametoindex"), (dns, "_sync"), (dns, "_destroy_set"),
+                            (dns.cloud_dns, "sync"), (self.mgr, "listeners")):
+            item = patch.object(owner, name, return_value=17 if name == "if_nametoindex" else None)
+            item.start()
+            self.addCleanup(item.stop)
+        upstream = patch.object(wire, "query_upstream", side_effect=lambda *a, **_: response(a[3]))
+        self.upstream = upstream.start()
+        self.addCleanup(upstream.stop)
+        self.mgr.reconcile(self.cfg, None, [], preparing=True)
+        self.pool = ThreadPoolExecutor(max_workers=5)
+        self.addCleanup(self.pool.shutdown)
+        self.addCleanup(self.mgr.close)
+
+    def start(self, msg, iface="lo", source="127.0.0.1"):
+        before = self.mgr.status()["waited"]
+        task = self.pool.submit(self.mgr.answer, msg, iface, source)
+        until = time.monotonic() + 1
+        while self.mgr.status()["waited"] == before and not task.done() and time.monotonic() < until:
+            time.sleep(.005)
+        self.assertEqual(self.mgr.waited, before + 1)
+        self.assertFalse(task.done())
+        self.upstream.assert_not_called()
+        return task
+
+    def test_only_confirmed_activation_releases_ordinary_questions(self):
+        msg = query("example.net")
+        task = self.start(msg)
+        self.mgr.reconcile(self.cfg, "vlex1", [])
+        self.assertEqual(task.result(1), response(msg))
+        self.assertEqual(self.upstream.call_args.args[0], "vlex1")
+        self.assertIs(self.upstream.call_args.kwargs["doh_pool"], self.mgr.doh)
+        self.assertIsNone(self.mgr.opening)
+        self.assertEqual((self.mgr.requests, self.mgr.waited, self.mgr.resumed, self.mgr.failed), (1, 1, 1, 0))
+
+    def test_route_transition_blocks_until_rules_commit(self):
+        self.mgr.reconcile(self.cfg, "vlmain", [])
+        started, release = threading.Event(), threading.Event()
+
+        def sync(*_):
+            started.set()
+            self.assertTrue(release.wait(2))
+
+        msg = query()
+        with patch.object(dns, "_sync", side_effect=sync):
+            change = self.pool.submit(self.mgr.reconcile, self.cfg, "vlbackup", [])
+            try:
+                self.assertTrue(started.wait(1))
+                task = self.start(msg)
+            finally:
+                release.set()
+            change.result(1)
+        self.assertEqual(task.result(1), response(msg))
+        self.assertEqual(self.upstream.call_args.args[0], "vlbackup")
+
+    def test_error_outage_stop_new_scope_and_replaced_policy_wake_without_egress(self):
+        msg = query()
+        for case in ("firewall", "down", "stop", "resolver", "endpoints", "missing-tun", "ali"):
+            with self.subTest(case=case):
+                self.mgr.reconcile(self.cfg, None, [], preparing=True)
+                task = self.start(msg)
+                if case == "stop":
+                    self.mgr.close()
+                elif case == "firewall":
+                    with patch.object(dns, "_sync", side_effect=RuntimeError("test")):
+                        self.mgr.reconcile(self.cfg, "vlmain", [])
+                elif case == "resolver":
+                    self.mgr.reconcile(dict(self.cfg, dns=dict(router=True, mode="udp")), "vlmain", [])
+                elif case == "endpoints":
+                    self.mgr.protect_endpoints(["192.0.2.1"])
+                    self.mgr.reconcile(self.cfg, "vlmain", [])
+                elif case == "missing-tun":
+                    with patch.object(socket, "if_nametoindex", side_effect=OSError()):
+                        self.mgr.reconcile(self.cfg, "vlmain", [])
+                elif case == "ali":
+                    self.mgr.use_ali = lambda _: True
+                    self.mgr.reconcile(self.cfg, "vlmain", [])
+                else:
+                    self.mgr.reconcile(self.cfg, None, [])
+                self.assertEqual(task.result(1), wire.error_reply(msg))
+                self.assertIsNone(self.mgr.opening)
+                self.upstream.assert_not_called()
+                self.assertEqual(self.mgr.resumed, 0)
+
+    def test_revoked_client_permission_discards_question(self):
+        cfg = dict(self.cfg, dns=dict(intercept=True, clients="192.168.84.50"))
+        with patch.object(dns, "bridge_names", return_value=["br0"]):
+            self.mgr.reconcile(cfg, None, [], preparing=True)
+            task = self.start(query(), "br0", "192.168.84.50")
+            cfg["dns"]["clients"] = "192.168.84.51"
+            self.mgr.reconcile(cfg, "vlmain", [])
+        self.assertIsNone(task.result(1))
+        self.upstream.assert_not_called()
+
+    def test_timeout_and_confirmed_outage_have_no_late_requests(self):
+        msg = query()
+        with patch.object(dns, "ACTIVATION_WAIT", .02):
+            self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+        self.mgr.reconcile(self.cfg, None, [])
+        self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+        self.mgr.reconcile(self.cfg, "vlmain", [])
+        self.assertEqual((self.mgr.waited, self.mgr.resumed, self.mgr.failed), (1, 0, 2))
+        self.upstream.assert_not_called()
+
+    def test_cloud_extended_question_and_denied_clients_never_wait(self):
+        msg = query(qtype=16)
+        self.assertEqual(self.mgr.answer(msg, "lo", "127.0.0.1"), wire.error_reply(msg))
+        self.assertIsNone(self.mgr.answer(query(), "br0", "192.168.84.50"))
+        self.mgr.settings = wire.normalize(dict(router=True, cloud=True, cloud_domains="ui.com"))
+        self.assertEqual(self.mgr.answer(query(), "lo", "127.0.0.1"), wire.error_reply(query()))
+        self.assertEqual(self.mgr.waited, 0)
+        self.upstream.assert_not_called()
+
+
 class ParallelQueries(unittest.TestCase):
     def setUp(self):
         self.manager = dns.Manager()

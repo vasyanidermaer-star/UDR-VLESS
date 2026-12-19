@@ -534,7 +534,7 @@ def refresh_lists(directory=BASE):
 
 
 def status(directory=BASE, runtime=RUN):
-    from . import priority, traffic_mode
+    from . import events, priority, traffic_mode
 
     path = directory / "config.json"
     try:
@@ -554,7 +554,7 @@ def status(directory=BASE, runtime=RUN):
                preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
                temporary_priority=priority.public(priority.current(runtime, current, time.monotonic(), cfg)) if fresh else None,
                telemetry=state.get("telemetry") if fresh else None,
-               history=state.get("history", []) if fresh else [],
+               history=events.switches(state.get("history")) if fresh else [],
                dns=dnswire.normalize(cfg.get("dns")),
                dns_status=state.get("dns") if fresh else None,
                routing=routeconfig.normalize(cfg.get("routing")),

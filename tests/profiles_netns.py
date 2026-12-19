@@ -122,6 +122,11 @@ def scenario():
                         and status["active"] == expected):
                     if reason is not None:
                         assert status["history"][-1]["reason"] == reason, status["history"]
+                        if reason == "unavailable":
+                            decision = status["history"][-1]
+                            assert decision["outage"]["checks"] == 3, decision
+                            assert decision["outage"]["stages"] == {"tcp_connect": 3}, decision
+                            assert decision["from_role"] in chain.ROLES, decision
                     if expected is not None:
                         assert f"default dev {expected} " in cmd("ip", "-4", "route", "show", "table", "179")
                         assert selftest._lookup(ROUTE, expected)

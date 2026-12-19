@@ -244,8 +244,9 @@ class Session:
             if self.previous:
                 monitor.forget_ipv4(self.addresses[self.previous], cfg, shared=True)
             why = policy.reason or "routing"
-            self.history = (self.history + [{"time": int(time.time()), "from": "WAN" if self.was_wan else self.previous,
-                                            "to": "WAN" if lease else active, "reason": why}])[-50:]
+            entry = events.switch_entry(names, "WAN" if self.was_wan else self.previous,
+                                        "WAN" if lease else active, why, source["quality"])
+            self.history = (self.history + [entry])[-50:]
             target = "wan" if lease else chain.role_for(names, active) or "blocked"
             events.record("monitor", "switch." + target + "." + why, bool(active or lease), self.slot, self.base)
             self.previous, self.was_wan = active, bool(lease)

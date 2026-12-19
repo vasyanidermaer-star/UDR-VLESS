@@ -1,4 +1,5 @@
 """Root-only isolated Linux network integration. No traffic leaves test namespaces."""
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import os
 from pathlib import Path
@@ -104,7 +105,21 @@ def router(client_ns):
             print(command("ss","-lunpt",capture=True), flush=True)
         assert got == expected, (ns, source, protocol, port, name, got, expected)
     try:
-        apply("vlmain")
+        # Exercise real redirected packets, including TCP framing. Both arrive
+        # before the first route, and must get an answer only from the chosen TUN.
+        manager.reconcile(cfg, None, [], preparing=True)
+        with ThreadPoolExecutor(max_workers=2) as visitors:
+            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10"),
+                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp")]
+            deadline = time.monotonic() + 3
+            while manager.status()["waited"] < 2 and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert manager.status()["waited"] == 2 and not any(t.done() for t in tasks), manager.status()
+            apply("vlmain")
+            for task in tasks:
+                task.result(5)
+        assert manager.status()["resumed"] == 2 and manager.status()["failed"] == 0
+        print("Startup UDP and TCP questions released through the confirmed TUN", flush=True)
         assert manager.status()["listeners"] == ["br7", "lo"]
         # Inspect actual iptables -S output with both rule owners active.
         # Neither should replace already correct rules on the next tick.

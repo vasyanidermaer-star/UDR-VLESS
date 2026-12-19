@@ -305,7 +305,7 @@ def remove(profile, *, rail=None):
 
 
 def status(directory=None, runtime=None):
-    from . import priority, wan, chain
+    from . import events, priority, wan, chain
 
     directory = config.BASE if directory is None else directory
     runtime = config.RUN if runtime is None else runtime
@@ -354,6 +354,8 @@ def status(directory=None, runtime=None):
         result[profile]["quality"] = ({role: state.get("quality", {}).get(name)
                                         for role, name in zip(chain.ROLES, names)}
                                        if fresh and entry["enabled"] else {})
+        if fresh and entry["enabled"] and (history := events.switches(state.get("history"))):
+            result[profile]["history"] = history
         request = priority.current(worker, generation, time.monotonic(), entry) if fresh and entry["enabled"] else None
         result[profile]["temporary_priority"] = priority.public(request)
     return result

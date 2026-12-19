@@ -616,6 +616,10 @@
               <p class="small">Приём от 16384 байт позволяет отложить проверку активного канала до указанного срока. Нулевой порог приёма или включённые пороги HTTPS требуют проверки каждый цикл.</p>
               <p id="profile-status"></p>
               <p id="profile-samples"></p>
+              <details id="profile-switches" class="tuning" hidden>
+                <summary>Последние переключения (до 50, за текущий запуск)</summary>
+                <pre id="profile-switch-history"></pre>
+              </details>
               <div class="row actions tuning-actions">
                 <button type="button" class="quiet" id="profile-refresh">Обновить список</button>
                 <button type="button" class="quiet" id="profile-quality" disabled>Сохранить пороги</button>

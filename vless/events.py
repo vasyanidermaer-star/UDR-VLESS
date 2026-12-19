@@ -25,6 +25,56 @@ xray update wan-fallback forwarding-guard traffic-mode ipv6 chain security/unban
 KINDS = ("service", "install", "update", "audit", "event")
 
 
+# This more detailed switch history lives only in the worker's runtime state.
+# Persistent events, notifications and operation names keep their old schema.
+REASONS = ("available", "unavailable", "quality", "loss", "network", "preferred",
+           "temporary", "manual", "restart", "test", "routing", "emergency")
+STAGES = ("tun_socket", "tcp_connect", "tls_handshake", "tls_certificate",
+          "http_exchange", "http_status", "tunnel_setup", "probe_unknown")
+
+
+def switch_entry(names, previous, target, reason, quality, preferred=None):
+    """Freeze the order at the time of the decision, before any future swaps."""
+    from . import chain
+    row = {"time": int(time.time()), "from": previous, "to": target, "reason": reason}
+    if preferred is not None:
+        row["preferred"] = preferred
+    for key in ("from", "to"):
+        role = chain.role_for(names, row[key])
+        if role:
+            row[key + "_role"] = role
+    if reason == "unavailable":
+        outage = quality.get(previous, {}).get("outage")
+        if outage:
+            row["outage"] = outage
+    return row
+
+
+def switches(history):
+    """Only public identifiers, durations and stage counts from the last 50 switches."""
+    from . import chain
+    result = []
+    for item in history[-50:] if isinstance(history, list) else ():
+        if (not isinstance(item, dict) or type(item.get("time")) is not int or not 0 <= item["time"] < 2**35
+                or item.get("reason") not in REASONS or any(
+                    item.get(k) not in (None, "WAN") and not chain.allowed(item[k]) for k in ("from", "to"))):
+            continue
+        row = {key: item.get(key) for key in ("time", "from", "to", "reason")}
+        for key in ("from_role", "to_role", "preferred"):
+            if item.get(key) in chain.ROLES or (key == "preferred" and item.get(key) == "auto"):
+                row[key] = item[key]
+        outage = item.get("outage")
+        if (item["reason"] == "unavailable" and isinstance(outage, dict)
+                and type(outage.get("checks")) is int and 1 <= outage["checks"] <= 20
+                and type(outage.get("span_ms")) is int and 0 <= outage["span_ms"] <= 120000
+                and isinstance(outage.get("stages"), dict)):
+            stages = {k: v for k, v in outage["stages"].items()
+                      if k in STAGES and type(v) is int and 0 < v <= 100}
+            row["outage"] = dict(checks=outage["checks"], span_ms=outage["span_ms"], stages=stages)
+        result.append(row)
+    return result
+
+
 def _valid(item):
     return (isinstance(item, dict) and set(item) == {"time", "origin", "operation", "ok", "profile"}
             and type(item["time"]) is int and 0 <= item["time"] < 2**35

@@ -92,6 +92,13 @@ class ProbeWindow:
         data["fallbacks"] = sum(bool(stages) and not failed for t, stages, failed in self.errors if now - t <= 120)
         data["fallback_stages"] = dict(Counter(stage for t, stages, failed in self.errors
                                                 if not failed and now - t <= 120 for stage in stages))
+        # A previous loss or an unsuccessful first target followed by a
+        # successful retry must not be blamed for a later hard failover.
+        if self.failed >= FAILS and source == "https":
+            last = list(self.errors)[-FAILS:]
+            if len(last) == FAILS and 0 <= now - last[0][0] <= 120:
+                reasons = Counter(stage for _, stages, _ in last for stage in stages if stage in events.STAGES)
+                data["outage"] = dict(checks=FAILS, span_ms=round((now - last[0][0]) * 1000), stages=dict(reasons))
         data["last_total_ms"] = self.last_total_ms if self.samples else None
         data["last_fallback"] = bool(self.samples and self.failures and self.observed_ms is not None)
         return data
@@ -777,7 +784,8 @@ def run(profile=None):
                             print("PBR ещё не готов.", exc, flush=True)
                     # Refresh endpoint exclusions before starting/restarting Xray.
                     if dns_manager:
-                        dns_manager.reconcile(cfg, last_active, ips)
+                        dns_manager.reconcile(cfg, last_active, ips,
+                                              preparing=bool(cfg.get("main") and not last_active))
                 latency = dict.fromkeys(names)
                 probe_failures = {}
                 test_token = None
@@ -984,9 +992,9 @@ def run(profile=None):
                                     shared=(chain.role_for(names, last_active) in shared_roles or has_pins(cfg, profile)))
                     label = "WAN" if wan_until else active
                     print("Активный канал", label or "отсутствует", flush=True)
-                    history.append({"time": int(time.time()), "from": "WAN" if was_wan else last_active, "to": label,
-                                    "preferred": role,
-                                    "reason": (policy.reason or "routing") if pbr_ok else "routing"})
+                    why = (policy.reason or "routing") if pbr_ok else "routing"
+                    history.append(events.switch_entry(names, "WAN" if was_wan else last_active,
+                                                       label, why, quality, role))
                     history = history[-50:]
                     target = "wan" if wan_until else (chain.role_for(names, active) or "blocked")
                     events.record("monitor", "switch." + target + "." + history[-1]["reason"],

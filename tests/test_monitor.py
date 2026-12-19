@@ -144,6 +144,41 @@ class LatencyFailoverTest(unittest.TestCase):
         self.assertEqual(self.choose(1700, 100, 50, limit=900), MAIN)
 
 
+class FailureHistoryTest(unittest.TestCase):
+    def test_only_the_decisive_failed_checks_are_snapshotted(self):
+        window = monitor.ProbeWindow()
+        window.observe(0, None, ["tunnel_setup"])
+        window.observe(5, 720, ["http_status"])
+        for moment in (10, 15, 20):
+            window.observe(moment, None, ["tls_handshake", "http_exchange"])
+        before = window.details(24, "https")
+        self.assertEqual(before["outage"], dict(checks=3, span_ms=14000, stages={"tls_handshake":3, "http_exchange":3}))
+        self.assertIn("tunnel_setup", before["stages"])
+        self.assertNotIn("outage", window.details(24, "backoff"))
+        names = ("vlex1", BACKUP, MAIN)
+        quality = {names[0]:before}
+        event = monitor.events.switch_entry(names, names[0], BACKUP, "unavailable", quality, "auto")
+        self.assertEqual((event["from_role"], event["to_role"]), ("main", "backup"))
+        for why in ("test", "loss", "network", "manual", "restart", "temporary", "routing", "preferred"):
+            self.assertNotIn("outage", monitor.events.switch_entry(names, names[0], BACKUP, why, quality))
+        self.assertNotIn("outage", window.details(155, "https"))
+        window.observe(160, 30, [])
+        self.assertNotIn("outage", window.details(161, "https"))
+        self.assertEqual(monitor.events.switches([event])[0]["outage"]["stages"]["http_exchange"], 3)
+        self.assertEqual(event["from_role"], "main")
+
+    def test_public_switch_history_bounds_and_old_records(self):
+        row = {"time": 20, "from": "vlr1b", "to": None, "reason": "unavailable"}
+        self.assertEqual(monitor.events.switches([row]), [row])
+        detail = dict(checks=3, span_ms=14900, stages={"tcp_connect":5, "untrusted":1, "tun_socket":-2})
+        extra = dict(row, from_role="backup", preferred="private", outage=detail, raw="private")
+        items = [None, {}, dict(row, reason="private"), dict(row, to="192.0.2.1"), extra]
+        history = monitor.events.switches(items)
+        self.assertEqual(history, [dict(row, from_role="backup", outage=dict(detail, stages={"tcp_connect":5}))])
+        self.assertEqual(len(monitor.events.switches([row] * 51)), 50)
+        self.assertFalse(monitor.events.switches({"not": "an array"}))
+
+
 class QualityWindowTest(unittest.TestCase):
     def test_only_real_samples_and_short_lived_history(self):
         window = monitor.ProbeWindow()

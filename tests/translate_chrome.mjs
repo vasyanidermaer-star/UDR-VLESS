@@ -30,11 +30,13 @@ assert.equal(new Set(Array.from({length:6}, (_, i) => order(options.modes, i).jo
 assert.deepEqual(order(options.modes.slice(0,2),1), ["socks5","direct"]);
 const [cold,warm] = summarize([
   {mode:"direct", cold:{error:"consent"}},
-  {mode:"direct", cold:{load_ms:400, paint_ms:null, protocol:"h2"}, warm:{load_ms:90}},
-  {mode:"direct", cold:{load_ms:250, paint_ms:101, protocol:"h2"}, warm:{error:"network"}}
+  {mode:"direct", cold:{load_ms:400, paint_ms:null, protocol:"h2", tcp_ms:11, tls_ms:450}, warm:{load_ms:90}},
+  {mode:"direct", cold:{load_ms:250, paint_ms:101, protocol:"h2", tcp_ms:null, tls_ms:220}, warm:{error:"network"}}
 ]);
 assert.deepEqual([cold.load_ms,cold.paint_ms,cold.total,cold.passed], [325,101,3,2]);
 assert.deepEqual(warm.errors, ["skipped","network"]);
+assert.deepEqual([cold.dns_ms,cold.dns_samples,cold.tcp_ms,cold.tcp_samples,cold.tls_ms,cold.tls_samples],
+  [null,0,11,1,335,2]);
 assert.equal(warm.load_ms, 90);
 assert.equal(warm.paint_ms, null);
 assert.deepEqual(paired([
@@ -224,7 +226,16 @@ try {
     assert.deepEqual(await openingPair(session, home + "/error", 8000), {cold:{error:"http_503"}});
     assert.deepEqual(await openingPair(session, home + "/hidden", 2000), {cold:{error:"no_input"}});
   });
-  const restored = await measurePath({returning:true}, home + "/returning", 8000);
+  const timeline = {}, start = Date.now();
+  const restored = await measurePath({returning:true, timeline}, home + "/returning", 8000);
+  assert.deepEqual(Object.keys(timeline), ["prepare","cold","warm"]);
+  let previous = start;
+  for (const interval of Object.values(timeline)) {
+    assert.deepEqual(Object.keys(interval), ["start_unix_ms","end_unix_ms"]);
+    assert.ok(previous <= interval.start_unix_ms && interval.start_unix_ms <= interval.end_unix_ms);
+    previous = interval.end_unix_ms;
+  }
+  assert.ok(previous <= Date.now());
   assert.deepEqual(restored.preparation, {declined:false});
   assert.equal(restored.cold.http, 200);
   assert.equal(restored.warm.http, 200);
@@ -233,8 +244,11 @@ try {
   assert.notEqual(sockets[0], sockets[1]);
   // One resource in preparation, one after the restart. The revisit uses cache.
   assert.equal(cachedResources, 2);
-  assert.deepEqual(await measurePath({returning:true}, home + "/error", 8000),
+  const failed = {};
+  assert.deepEqual(await measurePath({returning:true, timeline:failed}, home + "/error", 8000),
     {cold:{error:"prepare_http_503"}});
+  assert.deepEqual(Object.keys(failed), ["prepare"]);
+  assert.ok(failed.prepare.end_unix_ms >= failed.prepare.start_unix_ms);
   const fresh = await measurePath({}, home + "/returning", 8000);
   assert.equal(fresh.cold.http, 200);
   assert.equal(cookies[3], "");

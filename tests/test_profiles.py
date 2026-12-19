@@ -54,11 +54,13 @@ class ProfileTest(unittest.TestCase):
             state = root / "profile-1"
             state.mkdir()
             values = dict(active="vlr1b", pbr_ok=True, kill_switch=True, stamp=20, generation=generation,
-                          latency={"vlr1m": 122, "vlr1b": 0, "other": 69})
+                          latency={"vlr1m": 122, "vlr1b": 0, "other": 69},
+                          history=[{"time": 12, "from": "vlr1m", "to": "vlr1b", "reason": "unavailable"}])
             with patch.object(profiles.time, "monotonic", return_value=25):
                 config.save(state / "state.json", values)
                 row = profiles.status(root, root)["1"]
                 self.assertEqual(row["latency_ms"], {"main": 122, "backup": 0})
+                self.assertEqual(row["history"], values["history"])
                 self.assertTrue(row["active_ok"])
                 self.assertIs(row["kill_switch"], True)
                 for changed in (dict(stamp=-100), dict(generation=generation-1)):
@@ -67,6 +69,7 @@ class ProfileTest(unittest.TestCase):
                     self.assertEqual(row["latency_ms"], {"main": None, "backup": None})
                     self.assertFalse(row["active_ok"])
                     self.assertIsNone(row["kill_switch"])
+                    self.assertNotIn("history", row)
 
     def test_quality_setting_is_scoped_to_one_profile(self):
         with tempfile.TemporaryDirectory() as work:

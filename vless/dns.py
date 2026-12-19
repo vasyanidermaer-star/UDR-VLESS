@@ -18,6 +18,7 @@ from . import chain, cloud_dns, dnswire as wire, pbr, routeconfig
 TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
 NO_BRIDGE = "No eligible UniFi LAN bridge."
+ACTIVATION_WAIT = 2.5
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
 EGRESS = ("iptables", "mangle", "POSTROUTING")
 TUN_SOURCE = "198.18.253.0/25"
@@ -259,6 +260,8 @@ class Manager:
         self.requests = self.failed = self.recovered = self.coalesced = 0
         self.failures = dict(inactive=0, changed=0, timeout=0, tls=0, network=0, response=0, routing=0)
         self.inflight = {}
+        self.opening = None
+        self.waited = self.resumed = 0
         self.doh = wire.DoHPool()
         self.doh_changed = threading.Event()
         self.error = None
@@ -341,6 +344,12 @@ class Manager:
             if result.returncode:
                 raise ValueError("UniFi routing set update failed")
 
+    def _publish(self, pool=None):
+        """Wake only unsent questions from this activation, under the manager lock."""
+        if self.opening is not None:
+            self.opening.set_result(pool)
+            self.opening = None
+
     def answer(self, msg, iface, source):
         try:
             q, end = wire.question(msg)
@@ -351,18 +360,39 @@ class Manager:
                 return None
             self.requests += 1
             d, active, wan, doh = self.settings, self.active, self.wan, self.doh
+            opening = self.opening if not active else None
         special = d["cloud"] and iface == "lo" and wire.cloud_question(q, d)
         if iface == "lo" and not d["router"] and not special:
             return wire.error_reply(msg, code=5)
+        simple = not special and wire.shareable(msg, q, end)
+        delayed = simple and opening is not None
+        if delayed:
+            # Only the existing 32 handler slots can wait. No DNS packet has left
+            # the UDR yet. An established flow is never replayed on another TUN.
+            with self.lock:
+                self.waited += 1
+            try:
+                ready = opening.result(timeout=ACTIVATION_WAIT)
+            except WaitTimeout:
+                ready = None
+            with self.lock:
+                if not self.allowed(iface, source):
+                    return None
+                if ready is self.doh and self.settings == d and self.wan == wan:
+                    active, doh = self.active, ready
         endpoints = [(d["primary"], d["primary_host"]), (d["secondary"], d["secondary_host"])]
         if special:
             endpoints.insert(0, (d["cloud_ip"], d["cloud_host"]))
         target = active
-        if not special and wan and self.use_ali and self.use_ali(q):
-            target = ("wan", wan)
-            endpoints = [("223.5.5.5", "dns.alidns.com"), ("223.6.6.6", "dns.alidns.com")]
+        if active and not special and wan and self.use_ali and self.use_ali(q):
+            # A deferred question may use only the newly confirmed tunnel.
+            if delayed:
+                active = target = None
+            else:
+                target = ("wan", wan)
+                endpoints = [("223.5.5.5", "dns.alidns.com"), ("223.6.6.6", "dns.alidns.com")]
         mode = "doh" if target != active else d["mode"]
-        requester = (iface, source) if not special and target == active and wire.shareable(msg, q, end) else None
+        requester = (iface, source) if simple and target == active else None
 
         def current():
             return self.doh is doh and self.active == active and self.settings == d and self.wan == wan
@@ -392,6 +422,8 @@ class Manager:
                             break
                         if index:
                             self.recovered += 1
+                        if delayed:
+                            self.resumed += 1
                     return answer
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     cause = "routing"
@@ -414,7 +446,7 @@ class Manager:
             thread.start()
             self.servers[(iface, proto)] = server, thread
 
-    def reconcile(self, cfg, active, ips):
+    def reconcile(self, cfg, active, ips, *, preparing=False):
         d = wire.normalize(cfg.get("dns"))
         enabled = d["router"] or d["cloud"] or d["intercept"] or d["block_dot"]
         if not enabled and not self.initialized:
@@ -447,6 +479,13 @@ class Manager:
             changed = (self.settings != d or self.active != active or self.tun_index != tun_index
                        or self.wan != wan or self.bridges != bridges
                        or self.protected != protected or self.error not in (None, NO_BRIDGE))
+            # Start waiting only while a specific route is being prepared. A
+            # confirmed outage, new DNS policy or new LAN scope cancels all waiters.
+            if (self.settings != d or self.wan != wan or self.bridges != bridges
+                    or self.protected != protected or not (preparing or active)):
+                self._publish()
+            if self.opening is None and (preparing or (active and changed)):
+                self.opening = Future()
             # Do not interrupt ordinary DNS on every unchanged monitor tick.
             if changed:
                 self.active = None
@@ -500,6 +539,8 @@ class Manager:
                 _destroy_set()
             with self.lock:
                 self.active = active
+                if active or not preparing:
+                    self._publish(self.doh if active in wire.TUN_IP and tun_index else None)
                 self.error = NO_BRIDGE if needs_lan and not bridges else None
                 if changed:
                     self.doh_changed.set()
@@ -507,6 +548,7 @@ class Manager:
         except (OSError, RuntimeError, ValueError) as exc:
             with self.lock:
                 self.active = None
+                self._publish()
                 self.error = "DNS rules/listener failed: " + str(exc)[:180]
             # Keep existing rules/listeners; no direct upstream fallback.
             # Monitor will retry. Do not stop PBR or other tunnel traffic.
@@ -516,6 +558,8 @@ class Manager:
         # Remove newly resolved endpoint IPs before any Xray reconnect.
         with self.lock:
             added = set(ips) - self.protected
+            if added:
+                self._publish()
             self.protected.update(ips)
             if self.settings["cloud"] and added:
                 for ip in added:
@@ -527,6 +571,7 @@ class Manager:
     def close(self):
         with self.lock:
             self.active = None
+            self._publish()
             self.doh.close()
             self.doh_changed.set()
         self.listeners(set())
@@ -536,4 +581,5 @@ class Manager:
             return {"active": self.active, "listeners": sorted({key[0] for key in self.servers}),
                     "requests": self.requests, "failed": self.failed, "failures": self.failures.copy(),
                     "recovered": self.recovered, "coalesced": self.coalesced,
+                    "waited": self.waited, "resumed": self.resumed,
                     "error": self.error or self.cloud_wait, **self.doh.status()}

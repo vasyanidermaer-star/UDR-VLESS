@@ -224,7 +224,7 @@ details p {padding-left:16px}
 .traffic-chart .axis {stroke:var(--line)}
 .rx-line {stroke:#2084ee}.tx-line {stroke:#d69b24}
 .rx-key {color:#2084ee}.tx-key {color:#bd871d}.chart-key {display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-#tool-result,#switch-history {white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}
+#tool-result,#switch-history,#profile-switch-history {white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 ui-monospace,monospace}
 #tool-result:empty {display:none}
 @media(max-width:720px){.tuning-grid{grid-template-columns:1fr}}
 

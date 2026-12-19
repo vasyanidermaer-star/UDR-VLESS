@@ -2,6 +2,10 @@
 
 UI = {
     "объединено запросов": "coalesced lookups",
+    "Неудачных проверок подряд": "Consecutive failed checks",
+    "длительность серии": "elapsed time",
+    "ожидали готовности канала": "waited for the tunnel",
+    "получили ответ после ожидания": "answered after waiting",
     "ответил запасной DNS": "resolved by fallback DNS",
     "без канала": "no active channel",
     "смена маршрута": "route changed",
