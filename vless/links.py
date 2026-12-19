@@ -141,7 +141,7 @@ def parse_vless(link):
     }
 
 
-def parse_pair(main, backup):
+def parse_pair(main, backup, *, same_ip=False):
     """The caller must also check the two resolved IPv4 addresses."""
     servers = []
     for role, link in (("Основной", main), ("Резервный", backup)):
@@ -149,7 +149,11 @@ def parse_pair(main, backup):
             servers.append(parse_vless(link))
         except ValueError as exc:
             raise ValueError(f"{role} сервер. {exc}") from None
-    if servers[0]["host"] == servers[1]["host"]:
+    if same_ip is True:
+        if (servers[0]["host"] != servers[1]["host"] or not servers[0]["host"].replace(".", "").isdigit()
+                or servers[0]["port"] == servers[1]["port"]):
+            raise ValueError("Для одного сервера укажите одинаковый числовой IPv4 и два разных порта VLESS.")
+    elif servers[0]["host"] == servers[1]["host"]:
         raise ValueError("Укажите разные адреса основного и резервного серверов")
     return tuple(servers)
 
