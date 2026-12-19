@@ -302,6 +302,90 @@ class FirmwareTest(unittest.TestCase):
         self.assertEqual(self.health.call_count, 2)
         self.assertEqual(self.journal(), [("firmware.restored", True)])
 
+    def test_wait_for_enabled_profiles_without_holding_install_lock(self):
+        self.check()
+        self.lose(MAIN, WEB)
+        config.save(self.base / "config.json", {})
+        config.save(self.base / "profiles.json", {"1": {"enabled": True}, "2": {"enabled": False}})
+        waited = []
+
+        def late_profile(seconds):
+            if seconds != 1:
+                return
+            with core._lock(self.base / "install.lock"):
+                self.assertEqual(firmware.status(self.base)["phase"], "checking")
+                self.assertEqual(self.health.call_count, 1)
+                waited.append(seconds)
+                if len(waited) == 1:
+                    config.save(self.runtime / "state.json", {})
+                elif len(waited) == 3:
+                    (self.runtime / "profile-1").mkdir()
+                    config.save(self.runtime / "profile-1/state.json", {})
+
+        self.sleep.side_effect = late_profile
+        with patch.object(firmware, "versions", return_value=NEW):
+            self.assertEqual(firmware.recover(*self.args)["confirmed"], NEW)
+        self.assertEqual(waited, [1, 1, 1])
+        self.assertEqual(self.health.call_count, 2)
+        self.assertEqual(self.journal(), [("firmware.restored", True)])
+
+    def test_late_reports_do_not_bypass_selftest_or_wait_forever(self):
+        self.check()
+        config.save(self.base / "config.json", {})
+        self.report["ok"] = False
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                if not missing:
+                    config.save(self.runtime / "state.json", {"active": "vlmain"})
+                self.lose(MAIN)
+                self.sleep.reset_mock()
+                with patch.object(firmware, "versions", return_value=NEW):
+                    result = firmware.recover(*self.args)
+                self.assertEqual((result["phase"], result["confirmed"], result["problem"]),
+                                 ("retry", OS, "selftest"))
+                self.assertEqual(sum(call.args == (1,) for call in self.sleep.call_args_list),
+                                 2 * firmware.SETTLE if missing else 0)
+        self.assertEqual(self.journal(), [("firmware.failed", False)])
+
+    def test_watcher_stops_during_startup_grace_without_reporting_failure(self):
+        self.check()
+        config.save(self.base / "config.json", {})
+        self.check(NEW, defer=True)
+        delays = []
+
+        def wait(seconds):
+            delays.append(seconds)
+            return seconds == 1
+
+        stop = SimpleNamespace(wait=wait, is_set=lambda: 1 in delays)
+        with patch.object(firmware, "versions") as lookup:
+            firmware._watch(stop, *self.args)
+            lookup.assert_not_called()
+        self.assertEqual(delays, [firmware.STARTUP, 1])
+        self.assertEqual(self.health.call_count, 1)
+        self.assertEqual(firmware.status(self.base)["phase"], "checking")
+        self.assertFalse(self.journal())
+
+    def test_watcher_observes_peer_confirmation_during_startup_grace(self):
+        self.check()
+        config.save(self.base / "config.json", {})
+        self.check(NEW, defer=True)
+        delays = []
+
+        def wait(seconds):
+            delays.append(seconds)
+            if seconds == 1:
+                with core._lock(self.base / "install.lock"):
+                    self.check(NEW)
+            return seconds == firmware.PERIOD
+
+        stop = SimpleNamespace(wait=wait, is_set=lambda: False)
+        with patch.object(firmware, "versions", return_value=NEW):
+            firmware._watch(stop, *self.args)
+        self.assertEqual(delays, [firmware.STARTUP, 1, firmware.PERIOD])
+        self.assertEqual(self.health.call_count, 2)
+        self.assertEqual(self.journal(), [("firmware.restored", True)])
+
     def test_concurrent_configuration_edit_is_not_a_failed_recovery(self):
         self.check()
         with core._lock(self.base / ".config.lock"), self.assertRaises(core.LockBusy):

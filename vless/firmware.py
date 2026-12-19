@@ -168,6 +168,32 @@ def check(base, runtime, units, link, *, defer=False, explicit=False, observed=N
     return state
 
 
+def _await_reports(base, runtime, stop=None):
+    """Allow late workers to publish their first report, outside install.lock.
+
+    The files are just a scheduling hint. Only the normal selftest can accept
+    a version. Never postpone a retry after an actual failed check.
+    """
+    from . import profiles
+    try:
+        if status(base)["phase"] != "checking" or not (base / "config.json").is_file():
+            return
+        reports = [runtime / "state.json"]
+        for slot, profile in profiles.read_registry(base).items():
+            if profile.get("enabled"):
+                reports.append(runtime / ("profile-" + slot) / "state.json")
+        for _ in range(2 * SETTLE):
+            if all(p.is_file() for p in reports) or status(base)["phase"] != "checking":
+                return
+            if stop is None:
+                time.sleep(1)
+            elif stop.wait(1):
+                return
+    except ERRORS:
+        # check() handles invalid installations and reports the failure.
+        return
+
+
 def recover(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LINK):
     """Explicit one-shot recovery via SSH, even when both services are gone."""
     with core._lock(base / "install.lock"):
@@ -177,6 +203,7 @@ def recover(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LI
     # The newly started primary may have finished, or be carrying out the
     # very same verification. Never hold the installer lock over this wait.
     time.sleep(SETTLE)
+    _await_reports(base, runtime)
     for attempt in range(11):
         try:
             with core._lock(base / "install.lock"):
@@ -210,6 +237,10 @@ def _watch(stop, base, runtime, units, link):
     delay = STARTUP
     while not stop.wait(delay):
         try:
+            if delay in (STARTUP, SETTLE):
+                _await_reports(base, runtime, stop)
+                if stop.is_set():
+                    break
             observed = versions()
             if stop.is_set():
                 return

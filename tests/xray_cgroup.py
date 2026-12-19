@@ -1,4 +1,4 @@
-"""Two real Xray TUN processes under a transient systemd unit, without a WAN."""
+"""Four real Xray TUN processes under a transient systemd unit, without a WAN."""
 import json
 import re
 import socket
@@ -19,10 +19,13 @@ def start(name, root):
     argv = worker.command(worker.BINARY, path)
     assert Path(argv[2]).name == "xray_worker.py"
     # Inject only the disposable unit name and pinned test binary in the child.
-    process = subprocess.Popen([*argv[:2], __file__, str(worker.BINARY), str(path)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        until = time.monotonic() + 10
+    return subprocess.Popen([*argv[:2], __file__, str(worker.BINARY), str(path)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def verify_clients(clients):
+    until = time.monotonic() + 10
+    for name, process in clients.items():
         while not Path("/sys/class/net", name, "flags").exists():
             assert process.poll() is None and time.monotonic() < until, "Xray TUN did not appear"
             time.sleep(.05)
@@ -30,10 +33,8 @@ def start(name, root):
         assert usage["memory_limit_bytes"] == 192 * worker.MIB
         assert 0 < usage["memory_current_bytes"] < 192 * worker.MIB and usage["oom_kills"] == 0
         assert Path("/proc", str(process.pid), "exe").samefile(worker.BINARY)
-        return process
-    except BaseException:
-        stop(process)
-        raise
+        assert all(not worker.usage(n, process.pid) for n in clients if n != name)
+    assert worker._member("self", "supervisor")
 
 
 def stop(process):
@@ -47,22 +48,24 @@ def verify():
     assert not Path("/proc/net/route").read_text().splitlines()[1:]
     assert all(not int(Path("/sys/class/net", name, "flags").read_text(), 16) & 1
                for _, name in socket.if_nameindex() if name != "lo")
-    assert not any(Path("/sys/class/net", name).exists() for name in ("vlmain", "vlbackup"))
+    names = ("vlmain", "vlbackup", "vlr1m", "vlr1b")
+    assert not any(Path("/sys/class/net", name).exists() for name in names)
     with tempfile.TemporaryDirectory() as work:
-        main = start("vlmain", Path(work))
+        clients = {}
         try:
-            for _ in range(2):
-                backup = start("vlbackup", Path(work))
-                try:
-                    assert not worker.usage("vlbackup", main.pid)
-                    assert not worker.usage("vlmain", backup.pid)
-                    assert worker._member("self", "supervisor")
-                finally:
-                    stop(backup)
-                assert main.poll() is None and worker.usage("vlmain", main.pid)["oom_kills"] == 0
+            # Start both profiles together, including the first time the
+            # supervisor needs to delegate the memory controller.
+            for name in names:
+                clients[name] = start(name, Path(work))
+            verify_clients(clients)
+            stop(clients["vlbackup"])
+            clients["vlbackup"] = start("vlbackup", Path(work))
+            verify_clients(clients)
         finally:
-            stop(main)
-    print("Two isolated Xray TUNs with VLESS, independent 192 MiB limits and standby restart verified.")
+            for proc in clients.values():
+                if proc.poll() is None:
+                    stop(proc)
+    print("Four parallel Xray TUNs with VLESS, independent 192 MiB limits and standby restart verified.")
 
 
 if __name__ == "__main__":

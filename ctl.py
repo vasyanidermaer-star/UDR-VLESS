@@ -16,9 +16,33 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vless import chain, bench, config, monitor, pbr, vps, web, dns, routing, routecheck, profile_control, profiles, subscriptions, selftest, metrics, wantrace, versions, clients, dashboard, events, accounting, access, certificates, integrations, mqtt, reports, notify, bot
-from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, guard_policy, wan as emergency
+from vless import config, events, profiles
 from vless.config import BASE, read, save
+
+
+def _service_args(argv):
+    """Recognize only the exact, fixed service invocations. All other calls
+    (including help, invalid IDs and extra arguments) use the full parser.
+    """
+    if argv in (["run"], ["panel"]):
+        return argparse.Namespace(cmd=argv[0])
+    if len(argv) == 2 and argv[0] == "run-profile" and argv[1] in profiles.IDS:
+        return argparse.Namespace(cmd="run-profile", id=argv[1])
+    return None
+
+
+# A cold boot can start eight extra interpreters. Keep the same root check,
+# event filtering, worker lock and dispatch without building the entire CLI.
+_SERVICE = _service_args(sys.argv[1:]) if __name__ == "__main__" else None
+if _SERVICE is None:
+    from vless import chain, bench, pbr, vps, dns, routing, routecheck, profile_control, subscriptions, selftest
+    from vless import metrics, wantrace, versions, clients, dashboard, accounting, access, certificates
+    from vless import integrations, mqtt, reports, notify, bot
+    from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, guard_policy, wan as emergency
+if _SERVICE is None or _SERVICE.cmd == "panel":
+    from vless import web
+if _SERVICE is None or _SERVICE.cmd != "panel":
+    from vless import monitor
 
 
 def service(*args):
@@ -1001,7 +1025,7 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     os.umask(0o077)
-    args = argument_parser().parse_args()
+    args = _SERVICE or argument_parser().parse_args()
     if os.geteuid() != 0:
         raise ValueError("Запустите от root на UDR.")
     operation = events.cli_action(args)

@@ -2,46 +2,61 @@
 
 Only the systemd monitor enters the supervisor group. On older UniFi builds,
 manual runs and non-delegated test services retain the direct Xray launch.
+Keep this entry point small. Every client starts a fresh interpreter on ARM.
 """
 
 import os
-import re
 import sys
-from pathlib import Path
+from os.path import join
 
 
-ROOT = Path("/sys/fs/cgroup")
-PROC = Path("/proc")
+ROOT = "/sys/fs/cgroup"
+PROC = "/proc"
 UNIT = "system.slice/udr-vless.service"
-BINARY = Path("/data/udr-vless/xray")
+BINARY = "/data/udr-vless/xray"
 MIB = 1024 * 1024
+_RESERVES = tuple("e" + str(i) for i in range(1, 7))
+_DEVICES = {"vlmain", "vlbackup", *("vlex" + str(i) for i in range(1, 7))}
+_DEVICES.update("vlr" + str(i) + role for i in range(1, 9) for role in ("m", "b", *_RESERVES))
 
 
 def _limit():
     value = os.environ.get("UDR_XRAY_MEMORY_MIB", "0")
-    if not re.fullmatch(r"[0-9]{1,4}", value):
+    if len(value) > 4 or not value.isascii() or not value.isdigit():
         return None
     size = int(value)
     return size * MIB if 192 <= size <= 4096 else None
 
 
+def _read(path):
+    with open(path, encoding="ascii") as f:
+        return f.read()
+
+
+def _write(path, value):
+    # Only existing kernel control files can be updated.
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(value)
+
+
 def _member(pid, group):
-    return (PROC / str(pid) / "cgroup").read_text().strip() == "0::/" + UNIT + "/" + group
+    return _read(join(PROC, str(pid), "cgroup")).strip() == "0::/" + UNIT + "/" + group
 
 
 def _group(name):
-    if not re.fullmatch(r"vl(?:main|backup|ex[1-6]|r[1-8](?:[mb]|e[1-6]))", name):
+    if name not in _DEVICES:
         raise ValueError("Invalid channel")
     return "xray-" + name
 
 
 def command(binary, path):
     direct = [str(binary), "run", "-c", str(path)]
-    if binary != BINARY or not _limit():
+    if str(binary) != str(BINARY) or not _limit():
         return direct
     try:
         if _member("self", "supervisor"):
-            return [sys.executable, "-IB", str(Path(__file__).absolute()), str(path)]
+            return [sys.executable, "-ISB", os.path.abspath(__file__), str(path)]
     except OSError:
         pass
     return direct
@@ -51,24 +66,27 @@ def enter(name):
     limit = _limit()
     if not limit or not _member("self", "supervisor"):
         return False
-    parent = ROOT / UNIT
+    parent = join(ROOT, UNIT)
     group = _group(name)
-    if "memory" not in (parent / "cgroup.controllers").read_text().split():
+    if "memory" not in _read(join(parent, "cgroup.controllers")).split():
         return False
-    subtree = parent / "cgroup.subtree_control"
-    if "memory" not in subtree.read_text().split():
-        subtree.write_text("+memory")
-    child = parent / group
-    child.mkdir(exist_ok=True)
-    members = child / "cgroup.procs"
-    if child.is_symlink() or members.read_text().strip():
+    subtree = join(parent, "cgroup.subtree_control")
+    if "memory" not in _read(subtree).split():
+        _write(subtree, "+memory")
+    child = join(parent, group)
+    try:
+        os.mkdir(child)
+    except FileExistsError:
+        pass
+    members = join(child, "cgroup.procs")
+    if os.path.islink(child) or not os.path.isdir(child) or _read(members).strip():
         return False
-    cap = child / "memory.max"
-    cap.write_text(str(limit))
-    if cap.read_text().strip() != str(limit):
+    cap = join(child, "memory.max")
+    _write(cap, str(limit))
+    if _read(cap).strip() != str(limit):
         return False
     # Zero always means the caller. Never move an arbitrary PID from a parent.
-    members.write_text("0")
+    _write(members, "0")
     return _member("self", group)
 
 
@@ -76,17 +94,17 @@ def usage(name, pid):
     group = _group(name)
     if not _member(pid, group):
         return {}
-    child = ROOT / UNIT / group
-    limit = int((child / "memory.max").read_text())
-    current = int((child / "memory.current").read_text())
-    counters = dict(line.split() for line in (child / "memory.events").read_text().splitlines())
+    child = join(ROOT, UNIT, group)
+    limit = int(_read(join(child, "memory.max")))
+    current = int(_read(join(child, "memory.current")))
+    counters = dict(line.split() for line in _read(join(child, "memory.events")).splitlines())
     return dict(memory_limit_bytes=limit, memory_current_bytes=current,
                 oom_kills=int(counters.get("oom_kill", "0")))
 
 
 def run(path):
     try:
-        enter(path.stem)
+        enter(os.path.splitext(os.path.basename(path))[0])
     except (OSError, ValueError):
         # Cgroup support is optional. Only report limits verified from procfs.
         pass
@@ -94,4 +112,4 @@ def run(path):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]))
+    run(sys.argv[1])

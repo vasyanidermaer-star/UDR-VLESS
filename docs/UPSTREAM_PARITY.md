@@ -1,4 +1,4 @@
-# Возможности UDR-Amnezia в UDR-VLESS 1.6.0-rc.84
+# Возможности UDR-Amnezia в UDR-VLESS 1.6.0-rc.85
 
 Сверка с [каталогом UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia/blob/v1.16.1/docs/FEATURES.md), [историей изменений](https://github.com/stebasha/UDR-Amnezia/blob/v1.16.1/CHANGELOG.md) и исходным кодом до версии 1.16.1. Единственный клиентский VPN-транспорт — Xray/VLESS.
 

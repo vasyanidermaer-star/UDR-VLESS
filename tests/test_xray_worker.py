@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,7 @@ class WorkerTests(unittest.TestCase):
         (directory / "cgroup").write_text("0::/" + worker.UNIT + "/" + leaf + "\n")
 
     def test_only_declared_channels_inside_service(self):
+        self.assertEqual(worker._DEVICES, {chain.device(slot, role) for slot in chain.SLOTS for role in chain.ROLES})
         for slot in chain.SLOTS:
             for role in chain.ROLES:
                 name = chain.device(slot, role)
@@ -45,10 +47,10 @@ class WorkerTests(unittest.TestCase):
 
     def test_manual_disabled_or_incompatible_execution_keeps_direct_command(self):
         cmd = worker.command(worker.BINARY, self.cfg)
-        self.assertEqual(cmd, [sys.executable, "-IB", str(Path(worker.__file__).absolute()), str(self.cfg)])
+        self.assertEqual(cmd, [sys.executable, "-ISB", str(Path(worker.__file__).absolute()), str(self.cfg)])
         direct = [str(worker.BINARY), "run", "-c", str(self.cfg)]
         self.assertEqual(worker.command(Path("/tmp/test"), self.cfg)[0], "/tmp/test")
-        for value in ("0", "", "-1", "128", "4097", "2048MiB"):
+        for value in ("0", "", "-1", "128", "4097", "2048MiB", "0192 ", "٠١٩٢", "192\n", "00192"):
             with patch.dict(os.environ, UDR_XRAY_MEMORY_MIB=value):
                 self.assertEqual(worker.command(worker.BINARY, self.cfg), direct)
                 self.assertFalse(worker.enter("vlmain"))
@@ -87,6 +89,42 @@ class WorkerTests(unittest.TestCase):
                 worker.run(self.cfg)
                 enter.assert_called_once_with("vlmain")
                 launch.assert_called_once_with(worker.BINARY, [str(worker.BINARY), "run", "-c", str(self.cfg)])
+
+    def test_limit_must_use_existing_control_file_and_never_follow_a_link(self):
+        cap = self.child / "memory.max"
+        cap.unlink()
+        with self.assertRaises(FileNotFoundError):
+            worker.enter("vlmain")
+        self.assertFalse(cap.exists())
+        marker = self.root / "unchanged"
+        marker.write_text("unchanged")
+        cap.symlink_to(marker)
+        with self.assertRaises(OSError):
+            worker.enter("vlmain")
+        self.assertEqual(marker.read_text(), "unchanged")
+        self.assertEqual((self.child / "cgroup.procs").read_text(), "")
+
+    def test_cold_launch_does_not_import_optional_python_modules(self):
+        # A separate interpreter really starts up per TUN. Check its isolated
+        # entry point with a synthetic cgroup and intercept the final exec.
+        code = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+before = set(sys.modules)
+import xray_worker as worker
+worker.PROC, worker.ROOT, path = sys.argv[2:5]
+calls = []
+os.execv = lambda *a: calls.append(a)
+worker.run(path)
+assert calls == [(worker.BINARY, [worker.BINARY, "run", "-c", path])]
+assert not ({"site", "re", "pathlib"} & (set(sys.modules) - before))
+assert sys.flags.no_site and sys.flags.isolated and sys.flags.dont_write_bytecode
+"""
+        cmd = worker.command(worker.BINARY, self.cfg)
+        subprocess.run([*cmd[:2], "-c", code, str(Path(cmd[2]).parent),
+                        str(worker.PROC), str(worker.ROOT), str(self.cfg)], check=True, timeout=10)
+        self.assertEqual((self.child / "memory.max").read_text(), str(192 * 1024**2))
+        self.assertEqual((self.child / "cgroup.procs").read_text(), "0")
 
     def test_usage_must_match_process_and_never_uses_unverified_default(self):
         self.member(123, "xray-vlmain")
