@@ -12,15 +12,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vless import links, xray_worker as worker  # noqa: E402
 
 
-def start(name, root):
+def config(name):
     server = links.parse_vless("vless://11111111-2222-3333-4444-555555555555@a.test:443?security=tls")
-    path = root / (name + ".json")
-    path.write_text(json.dumps(links.xray_conf(name, server, "192.0.2.1", 1400, "lo")))
-    argv = worker.command(worker.BINARY, path)
+    return links.xray_conf(name, server, "192.0.2.1", 1400, "lo")
+
+
+def client_command(path, command=worker.command):
+    argv = command(worker.BINARY, path)
     assert Path(argv[2]).name == "xray_worker.py"
+    # Use the original worker command even when a test delays the launcher.
     # Inject only the disposable unit name and pinned test binary in the child.
-    return subprocess.Popen([*argv[:2], __file__, str(worker.BINARY), str(path)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return [*argv[:2], __file__, str(worker.BINARY), str(path)]
+
+
+def start(name, root):
+    path = root / (name + ".json")
+    path.write_text(json.dumps(config(name)))
+    return subprocess.Popen(client_command(path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def verify_clients(clients):
@@ -40,6 +48,41 @@ def verify_clients(clients):
 def stop(process):
     process.terminate()
     process.wait(timeout=5)
+
+
+def delayed_start(root):
+    """The same delayed Xray may start cold, but must not block a healthy peer."""
+    import threading
+    from unittest.mock import patch
+    from vless import monitor
+
+    configured = threading.Event()
+    main, backup = [monitor.Tunnel(n, root, startup_done=configured) for n in (monitor.MAIN, monitor.BACKUP)]
+    try:
+        # Keep the real process, cgroup, TUN and link configuration. Only
+        # delay the test executable before entering the worker.
+        with patch.object(worker, "command", lambda _, path: [*client_command(path), "delay"]):
+            main.ensure(config(main.name))
+            assert configured.is_set() and main.actual_mtu() == 1400
+            active = main.child
+            verify_clients({main.name: active})
+            try:
+                backup.ensure(config(backup.name))
+            except RuntimeError as err:
+                assert "Нет интерфейса" in str(err)
+            else:
+                raise AssertionError("Cold timeout extended to a standby restart")
+            assert backup.child is None and not backup.dev.exists()
+            assert not (root / (backup.name + ".json")).exists()
+        with patch.object(worker, "command", lambda _, path: client_command(path)):
+            backup.ensure(config(backup.name))
+        assert main.child is active and active.poll() is None
+        verify_clients({main.name: active, backup.name: backup.child})
+    finally:
+        backup.close()
+        main.close()
+    assert not main.dev.exists() and not backup.dev.exists()
+    print("Delayed cold TUN, bounded standby wait and clean retry verified.")
 
 
 def verify():
@@ -65,6 +108,7 @@ def verify():
             for proc in clients.values():
                 if proc.poll() is None:
                     stop(proc)
+        delayed_start(Path(work))
     print("Four parallel Xray TUNs with VLESS, independent 192 MiB limits and standby restart verified.")
 
 
@@ -75,7 +119,10 @@ if __name__ == "__main__":
         raise SystemExit("A private delegated test unit is required")
     worker.UNIT = match.group(1)
     worker.BINARY = Path(sys.argv[1]).resolve(strict=True)
-    if len(sys.argv) == 3:
+    if len(sys.argv) in (3, 4):
+        if len(sys.argv) == 4:
+            assert sys.argv[3] == "delay"
+            time.sleep(7)
         worker.run(Path(sys.argv[2]))
     else:
         verify()

@@ -3,8 +3,9 @@ import math
 import os
 import socket
 import ssl
+import threading
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from vless import monitor
 from vless.monitor import BACKUP, MAIN, Failover
@@ -395,6 +396,120 @@ class ProbeTest(unittest.TestCase):
                 patch.object(monitor, "probe_result") as probe, patch("builtins.print"):
             self.assertEqual(tunnel.measure({}), (None, ["tunnel_setup"], None))
         probe.assert_not_called()
+
+
+class TunnelStartupTest(unittest.TestCase):
+    def setUp(self):
+        self.done = threading.Event()
+        self.now = 0
+        self.tunnel = monitor.Tunnel(MAIN, startup_done=self.done)
+        self.tunnel.dev = Mock()
+        self.cfg = {"inbounds": [{"settings": {"mtu": 1400}}]}
+        self.child = Mock()
+        self.child.poll.return_value = None
+        self.child.pid = 901
+        self.visible = 20
+        self.tunnel.dev.exists.side_effect = lambda: self.now >= self.visible
+        self.tunnel.runtime = MagicMock()
+
+        def advance(delta):
+            self.now = round(self.now + delta, 3)
+
+        def mock(obj, name, **options):
+            manager = patch.object(obj, name, **options)
+            self.addCleanup(manager.stop)
+            return manager.start()
+
+        self.sleep = mock(monitor.time, "sleep", side_effect=advance)
+        mock(monitor.time, "monotonic", side_effect=lambda: self.now)
+        mock(monitor, "save")
+        mock(monitor.xray_worker, "command", return_value=["xray"])
+        mock(monitor.subprocess, "Popen", return_value=self.child)
+        self.setup = mock(monitor.subprocess, "run")
+
+    def test_slow_initial_process_becomes_ready_before_https(self):
+        self.visible = 6.4
+        with patch.object(monitor, "timed_probe", return_value=(66, [], 74)) as probe:
+            self.assertEqual(self.tunnel.measure(self.cfg), (66, [], 74))
+        self.assertEqual(self.now, 6.4)
+        self.assertTrue(self.done.is_set())
+        self.assertEqual(self.setup.call_count, 3)
+        self.assertEqual(self.tunnel.config, self.cfg)
+        self.child.terminate.assert_not_called()
+        probe.assert_called_once_with(MAIN)
+
+    def test_first_configured_peer_ends_extra_wait(self):
+        before = self.sleep.side_effect
+
+        def step(dt):
+            before(dt)
+            if self.now >= 5.2:
+                self.done.set()
+
+        self.sleep.side_effect = step
+        with self.assertRaisesRegex(RuntimeError, "Нет интерфейса"):
+            self.tunnel.ensure(self.cfg)
+        self.assertEqual(self.now, 5.2)
+        self.child.terminate.assert_called_once()
+        self.assertIsNone(self.tunnel.child)
+        self.setup.assert_not_called()
+
+    def test_regular_deadline_when_profile_has_started(self):
+        self.done.set()
+        with self.assertRaisesRegex(RuntimeError, "Нет интерфейса"):
+            self.tunnel.ensure(self.cfg)
+        self.assertEqual(self.now, 4)
+        self.child.terminate.assert_called_once()
+        self.setup.assert_not_called()
+
+    def test_stalled_cold_start_is_bounded_and_never_appears_healthy(self):
+        with patch.object(monitor, "timed_probe") as probe, patch("builtins.print"):
+            self.assertEqual(self.tunnel.measure(self.cfg), (None, ["tunnel_setup"], None))
+        self.assertEqual(self.now, 16)
+        self.assertFalse(self.done.is_set())
+        self.child.terminate.assert_called_once()
+        self.assertIsNone(self.tunnel.child)
+        probe.assert_not_called()
+
+    def test_failed_process_does_not_consume_extra_time(self):
+        self.child.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "не запустился"):
+            self.tunnel.ensure(self.cfg)
+        self.assertFalse(self.done.is_set())
+        self.assertIsNone(self.tunnel.child)
+        self.sleep.assert_not_called()
+
+    def test_only_complete_tun_setup_closes_startup_window(self):
+        self.visible = 1.5
+        self.setup.side_effect = OSError("ip link")
+        with self.assertRaises(OSError):
+            self.tunnel.ensure(self.cfg)
+        self.assertFalse(self.done.is_set())
+        self.assertIsNone(self.tunnel.child)
+        self.child.terminate.assert_called_once()
+
+    def test_isolated_call_without_startup_context_keeps_original_deadline(self):
+        self.tunnel.startup_done = None
+        with self.assertRaisesRegex(RuntimeError, "Нет интерфейса"):
+            self.tunnel.ensure(self.cfg)
+        self.assertEqual(self.now, 4)
+        self.child.terminate.assert_called_once()
+
+    def test_retry_after_a_failed_start_still_has_extra_time(self):
+        self.child.poll.return_value = 1
+        with self.assertRaises(RuntimeError):
+            self.tunnel.ensure(self.cfg)
+        self.child.poll.return_value = None
+        self.visible = 7
+        self.tunnel.ensure(self.cfg)
+        self.assertEqual(self.now, 7)
+        self.assertTrue(self.done.is_set())
+        self.tunnel.close()
+        self.visible = 30
+        with self.assertRaisesRegex(RuntimeError, "Нет интерфейса"):
+            self.tunnel.ensure(self.cfg)
+        self.assertEqual(self.now, 11)
+        self.assertTrue(self.done.is_set())
 
 
 class RefreshTest(unittest.TestCase):

@@ -17,12 +17,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, dns as dns_control, routing, routecheck, priority, profile_control, profiles, subscriptions
+from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, priority, profiles
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
 MAIN, BACKUP = NAMES
 INTERVAL = 5
 FAILS = 3
+TUN_TIMEOUT = 4
+INITIAL_TUN_TIMEOUT = 16
 TARGETS = ("https://1.1.1.1/cdn-cgi/trace", "https://8.8.8.8/")
 
 
@@ -427,12 +429,13 @@ def probe(name):
 
 
 class Tunnel:
-    def __init__(self, name, runtime=RUN, address=None):
+    def __init__(self, name, runtime=RUN, address=None, *, startup_done=None):
         self.name = name
         self.runtime = runtime
         self.address = address or TUN_IP[name]
         self.child = self.config = None
         self.dev = Path("/sys/class/net") / name
+        self.startup_done = startup_done
 
     def close(self):
         if self.child and self.child.poll() is None:
@@ -445,6 +448,21 @@ class Tunnel:
         if self.child:
             (self.runtime / (self.name + ".json")).unlink(missing_ok=True)
         self.child = self.config = None
+
+    def _wait_for_tun(self):
+        # On cold start many Xray processes share the CPU. Give the first
+        # interface in this profile extra time, but never hold a configured
+        # sibling back for a stalled standby. HTTPS still decides availability.
+        begin = time.monotonic()
+        while True:
+            if self.child.poll() is not None:
+                raise RuntimeError(self.name + " не запустился. Проверьте Xray и /dev/net/tun.")
+            if self.dev.exists():
+                return
+            cold = self.startup_done is not None and not self.startup_done.is_set()
+            if time.monotonic() - begin >= (INITIAL_TUN_TIMEOUT if cold else TUN_TIMEOUT):
+                raise RuntimeError("Нет интерфейса " + self.name)
+            time.sleep(.1)
 
     def ensure(self, config):
         if (self.child and self.child.poll() is None and config == self.config
@@ -460,20 +478,15 @@ class Tunnel:
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                       stdin=subprocess.DEVNULL)
         try:
-            for _ in range(40):
-                if self.child.poll() is not None:
-                    raise RuntimeError(self.name + " не запустился. Проверьте Xray и /dev/net/tun.")
-                if self.dev.exists():
-                    break
-                time.sleep(.1)
-            else:
-                raise RuntimeError("Нет интерфейса " + self.name)
+            self._wait_for_tun()
             mtu = config["inbounds"][0]["settings"]["mtu"]
             for args in (["ip", "-4", "addr", "replace", self.address + "/32", "dev", self.name],
                          ["ip", "link", "set", "dev", self.name, "mtu", str(mtu), "up"],
                          ["sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % self.name]):
                 subprocess.run(args, check=True, timeout=4)
             self.config = config
+            if self.startup_done is not None:
+                self.startup_done.set()
         except Exception:
             self.close()
             raise
@@ -609,8 +622,10 @@ def run(profile=None):
     os.umask(0o077)
     stop = threading.Event()
     shutdown = threading.Event()
+    startup_done = threading.Event()
 
     def terminate(*_):
+        startup_done.set()
         shutdown.set()
         stop.set()
 
@@ -628,6 +643,7 @@ def run(profile=None):
     counter = mqtt_worker = report_worker = export_worker = None
     if primary:
         from . import direct_rules, firmware, traffic_mode, wan_guard
+        from . import dns as dns_control, routing, routecheck, profile_control, subscriptions
         from . import accounting, backup_remote, backup_schedule, backup_telegram, mqtt, reports, notify, bot, maintenance, tool_control
 
         # A previous process may have died without revoking its kernel lease.
@@ -661,7 +677,7 @@ def run(profile=None):
         _background(backup_telegram.run_scheduled, stop, BASE, RUN)
         threading.Thread(target=maintenance.watch, args=(stop, BASE), daemon=True).start()
     path = BASE / ("config.json" if primary else profiles.REGISTRY)
-    tunnels = {name: Tunnel(name, runtime, addresses[name]) for name in names}
+    tunnels = {name: Tunnel(name, runtime, addresses[name], startup_done=startup_done) for name in names}
     generation = cfg = last_active = last_error = None
     dns = pending = None
     policy = Failover(names)
@@ -734,7 +750,8 @@ def run(profile=None):
                             six.close(cfg)
                         for stale in set(names) - set(next_names):
                             tunnels[stale].close()
-                        tunnels = {n: tunnels.get(n) or Tunnel(n, runtime, next_addresses[n]) for n in next_names}
+                        tunnels = {n: tunnels.get(n) or Tunnel(n, runtime, next_addresses[n], startup_done=startup_done)
+                                   for n in next_names}
                         current = policy.active
                         # Editing a different standby must not withdraw a healthy extra TUN.
                         keep_extra = (current in names[2:] and current in next_names[2:]

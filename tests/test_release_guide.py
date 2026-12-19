@@ -18,12 +18,50 @@ class Examples(unittest.TestCase):
         return check_release.check_command(command, self.parser, self.options)
 
     def test_service_arguments_are_exactly_the_public_parser_values(self):
-        for command in [["run"], ["panel"], *[["run-profile", p] for p in ctl.profiles.IDS]]:
+        for command in [["boot", "recover"], ["run"], ["panel"], *[["run-profile", p] for p in ctl.profiles.IDS]]:
             with self.subTest(command=command):
                 self.assertEqual(ctl._service_args(command), self.parser.parse_args(command))
         for command in ([], ["status"], ["run", "--help"], ["panel", "start"], ["run-profile"],
+                        ["boot", "recover", "x"], ["boot", "recover", "--help"], ["boot", "status"],
                         ["run-profile", "9"], ["run-profile", "../1"], ["run-profile", "1", "2"]):
             self.assertIsNone(ctl._service_args(command))
+
+    def test_manual_recovery_uses_same_checked_dispatch_without_starting_the_panel(self):
+        code = """
+import argparse, os, runpy, sys
+from unittest.mock import patch
+path = sys.argv[1]
+sys.path.insert(0, os.path.dirname(path))
+from vless import firmware
+sys.argv = [path, 'boot', 'recover']
+with patch.object(firmware, 'recover') as recover, patch.object(os, 'geteuid') as uid, \\
+     patch.object(argparse, 'ArgumentParser', side_effect=AssertionError('unexpected parser')), \\
+     patch('vless.events.record') as record:
+    uid.return_value = 1000
+    try:
+        runpy.run_path(path, run_name='__main__')
+    except SystemExit as exc:
+        assert 'root' in str(exc)
+    else:
+        raise AssertionError('missing root check')
+    recover.assert_not_called()
+    uid.return_value = 0
+    recover.return_value = {'phase': 'retry'}
+    try:
+        runpy.run_path(path, run_name='__main__')
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError('accepted failed recovery')
+    recover.assert_called_once_with()
+    recover.return_value = {'phase': 'ready'}
+    runpy.run_path(path, run_name='__main__')
+    assert recover.call_count == 2
+    assert [c.args for c in record.call_args_list] == [('cli', 'boot.recover', False), ('cli', 'boot.recover', True)]
+    assert 'vless.web' not in sys.modules
+"""
+        subprocess.run([sys.executable, "-IB", "-c", code, ctl.__file__], check=True, timeout=30,
+                       stdout=subprocess.DEVNULL)
 
     def test_service_path_keeps_permissions_and_worker_lock_without_building_cli(self):
         # Exercise the actual __main__ path without starting any service or
@@ -35,6 +73,7 @@ path = sys.argv[1]
 sys.path.insert(0, os.path.dirname(path))
 from vless import monitor, profiles
 assert 'vless.web' not in sys.modules
+assert all('vless.'+m not in sys.modules for m in ('subscriptions', 'profile_control', 'routecheck', 'routing', 'dns'))
 sys.argv = [path, 'run-profile', '8']
 with patch.object(profiles, 'worker_lock') as lock, patch.object(monitor, 'run') as start, \\
      patch.object(argparse, 'ArgumentParser', side_effect=AssertionError('unexpected parser')):

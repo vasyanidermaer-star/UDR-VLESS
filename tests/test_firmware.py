@@ -1,4 +1,5 @@
 """Isolated firmware transitions, power loss and post-restore checks."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -301,6 +302,49 @@ class FirmwareTest(unittest.TestCase):
             self.assertEqual(firmware.recover(*self.args)["confirmed"], NEW)
         self.assertEqual(self.health.call_count, 2)
         self.assertEqual(self.journal(), [("firmware.restored", True)])
+
+    def test_manual_recovery_shares_a_slow_peer_result_without_double_checking(self):
+        self.check()
+        for ok, phase in ((True, "ready"), (False, "retry")):
+            with self.subTest(ok=ok), ExitStack() as peer, patch.object(firmware, "versions", return_value=NEW):
+                self.lose(MAIN)
+                self.report["ok"] = ok
+                self.health.reset_mock()
+                waited = []
+
+                def slow_peer(seconds):
+                    if seconds == firmware.SETTLE:
+                        peer.enter_context(core._lock(self.base / "install.lock"))
+                    elif seconds == 1:
+                        waited.append(seconds)
+                        if len(waited) == 13:
+                            self.check(NEW)
+                            peer.close()
+
+                self.sleep.side_effect = slow_peer
+                result = firmware.recover(*self.args)
+                self.assertEqual(len(waited), 13)
+                self.assertEqual(result["phase"], phase)
+                self.assertEqual(result, firmware.status(self.base))
+                self.health.assert_called_once_with(self.base, self.runtime)
+        self.assertEqual(self.journal(), [("firmware.restored", True), ("firmware.failed", False)])
+
+    def test_manual_recovery_cannot_wait_forever_or_confirm_an_unfinished_peer(self):
+        self.check()
+        self.lose(MAIN)
+        with ExitStack() as peer, patch.object(firmware, "versions", return_value=NEW):
+            def busy(seconds):
+                if seconds == firmware.SETTLE:
+                    peer.enter_context(core._lock(self.base / "install.lock"))
+
+            self.sleep.side_effect = busy
+            with self.assertRaises(core.LockBusy):
+                firmware.recover(*self.args)
+            self.assertEqual(sum(call.args == (1,) for call in self.sleep.call_args_list), 40)
+        result = firmware.status(self.base)
+        self.assertEqual((result["phase"], result["confirmed"]), ("checking", OS))
+        self.assertEqual(self.health.call_count, 1)
+        self.assertFalse(self.journal())
 
     def test_wait_for_enabled_profiles_without_holding_install_lock(self):
         self.check()

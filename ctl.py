@@ -21,9 +21,11 @@ from vless.config import BASE, read, save
 
 
 def _service_args(argv):
-    """Recognize only the exact, fixed service invocations. All other calls
+    """Recognize exact service and manual recovery invocations. All other calls
     (including help, invalid IDs and extra arguments) use the full parser.
     """
+    if argv == ["boot", "recover"]:
+        return argparse.Namespace(cmd="boot", action="recover")
     if argv in (["run"], ["panel"]):
         return argparse.Namespace(cmd=argv[0])
     if len(argv) == 2 and argv[0] == "run-profile" and argv[1] in profiles.IDS:
@@ -41,7 +43,7 @@ if _SERVICE is None:
     from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, guard_policy, wan as emergency
 if _SERVICE is None or _SERVICE.cmd == "panel":
     from vless import web
-if _SERVICE is None or _SERVICE.cmd != "panel":
+if _SERVICE is None or _SERVICE.cmd in ("run", "run-profile"):
     from vless import monitor
 
 

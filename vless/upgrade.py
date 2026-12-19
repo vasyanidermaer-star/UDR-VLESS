@@ -17,7 +17,7 @@ import time
 # Also invoked as a script from the verified staged application.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vless import update_log
-from vless import events, storage, wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan, web
+from vless import events, storage, wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan
 
 STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
          "web.crt", "web-network.json", "modules.json", "exporter.json", "update-channel.json", "ssh-login.json", "rail.conf", "ssh", "route-lists.json", "route-exits.json", "geo-url-cn.json", "routes-refresh.json",
@@ -99,11 +99,11 @@ def backup_dir(base):
 
 def validate(base, stage):
     """Check existing config and auth without changing anything."""
-    from vless import backup_remote, backup_schedule, ipv6, chain, modules, exporter, login_screen, display
+    from vless import backup_remote, backup_schedule, ipv6, chain, modules, exporter, login_screen, display, web_network
 
     access.records(base)
     web_sessions.policy(base)
-    web.web_network.read(base)
+    web_network.read(base)
     certificates.read(base)
     integrations.records(base)
     modules.read(base)
@@ -170,7 +170,7 @@ def validate(base, stage):
         if not auth.exists():
             raise ValueError("Отсутствует web.auth. Задайте пароль командой passwd; обновление отменено.")
         if (not isinstance(panel, dict) or set(panel) != {"bind", "port"}
-                or not web._local(panel["bind"]) or type(panel["port"]) is not int
+                or not web_network.local(panel["bind"]) or type(panel["port"]) is not int
                 or not 1024 <= panel["port"] <= 65535):
             raise ValueError("Некорректен web.json. Обновление отменено.")
         # Verify certificate/key pair without regenerating or rotating it.

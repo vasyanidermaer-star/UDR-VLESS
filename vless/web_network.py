@@ -6,11 +6,18 @@ from . import access, chain, config, core, dnswire, web_sessions
 
 FILE = "web-network.json"
 PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")
-RANGES = tuple(ipaddress.IPv4Network(net) for net in (*PRIVATE, "100.64.0.0/10"))
+_LISTEN = tuple(ipaddress.IPv4Network(net) for net in PRIVATE)
+RANGES = (*_LISTEN, ipaddress.IPv4Network("100.64.0.0/10"))
 INVALID = "Укажите от 1 до 32 частных подсетей IPv4 и до 16 дополнительных имён панели без порта."
 LOCKOUT = "Текущий адрес или имя панели отсутствует в новом списке. Доступ не изменён."
 STALE = "Настройки сети панели изменились. Обновите список."
 DEFAULT = {"allow":list(PRIVATE), "hosts":[]}
+
+
+def local(address):
+    """The listener is restricted to RFC 1918 and loopback, even for CGNAT clients."""
+    ip = ipaddress.IPv4Address(address)
+    return any(ip in net for net in _LISTEN)
 
 
 def _host(value):

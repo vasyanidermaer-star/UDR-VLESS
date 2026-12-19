@@ -1,4 +1,4 @@
-# Возможности UDR-Amnezia в UDR-VLESS 1.6.0-rc.85
+# Возможности UDR-Amnezia в UDR-VLESS 1.6.0-rc.86
 
 Сверка с [каталогом UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia/blob/v1.16.1/docs/FEATURES.md), [историей изменений](https://github.com/stebasha/UDR-Amnezia/blob/v1.16.1/CHANGELOG.md) и исходным кодом до версии 1.16.1. Единственный клиентский VPN-транспорт — Xray/VLESS.
 
@@ -38,7 +38,7 @@
 | Сценарий | Что подтверждают тесты |
 |---|---|
 | Установка, обновление и возврат | [Установщик](../tests/test_installer.py), [обновление со старых выпусков](../tests/upgrade_integration.py), [восстановление](../tests/test_boot.py), [смена версии UniFi и прерванная регистрация](../tests/test_firmware.py) и [удаление](../tests/test_uninstall.py). Проверки используют копии каталогов, служб и настроек. Сверяются пароль и, для поддерживаемых версий, действующий сеанс. |
-| Правила и переключение | [Два профиля](../tests/profiles_netns.py), [пробный порядок каналов](../tests/test_roles.py), [раздельная память Xray и перезапуск резерва](../tests/xray_cgroup.py), [перенос маршрута](../tests/netfilter_netns.py) и [прохождение пакетов](../tests/routing_netns.py). Проверяются отказ ядра, прерывание переключения, выбор резерва, возврат, потеря обоих каналов, исключения, аварийный WAN и исчезновение маршрутов к VPN-клиентам. |
+| Правила и переключение | [Два профиля](../tests/profiles_netns.py), [пробный порядок каналов](../tests/test_roles.py), [раздельная память Xray, медленный старт TUN и перезапуск резерва](../tests/xray_cgroup.py), [перенос маршрута](../tests/netfilter_netns.py) и [прохождение пакетов](../tests/routing_netns.py). Проверяются отказ ядра, прерывание переключения, выбор резерва, возврат, потеря обоих каналов, исключения, аварийный WAN и исчезновение маршрутов к VPN-клиентам. |
 | IPv6 и DNS | [HTTPS через настоящий Xray](../tests/ipv6_netns.py), [проверка привязки](../tests/test_ipv6.py) и [перехват DNS](../tests/dns_netns.py). В сетевых пространствах имён используются тестовые клиенты, серверы и интерфейсы. |
 | Трафик UDR и правила доступа | [Переподключение локальных соединений](../tests/router_reconnect_netns.py), [ограничения WAN](../tests/wan_filter_netns.py), [политики LAN](../tests/test_routing.py) и [имена из UniFi Network](../tests/test_controller.py). Вместо доступа к базе владельца тестовый HTTPS-сервер отвечает с закреплённым сертификатом. |
 | VLESS и подписки | [HTTPS-загрузка и перенаправления](../tests/subscriptions_netns.py), [проверка автозамены](../tests/test_subscription_watch.py), [разбор ссылок](../tests/test_links.py), [импорт и правка](../tests/link_editor.mjs), [сравнение без выдачи секретов](../tests/test_link_review.py), [подписки и выбор замены](../tests/test_subscriptions.py), [история](../tests/test_versions.py), [один сервер](../tests/test_single.py) и [цепочки резервов](../tests/test_chain.py). Конфигурации проверяются закреплённой версией Xray. |

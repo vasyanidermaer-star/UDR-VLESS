@@ -15,6 +15,7 @@ from . import boot, config, core, events, package, selftest, upgrade
 FILE = "firmware.json"
 VERSION = re.compile(r"[0-9][0-9a-zA-Z.+~:_-]{0,95}")
 STARTUP, PERIOD, SETTLE = 20, 900, 20
+PEER_WAIT = 40
 ERRORS = (OSError, ValueError, RuntimeError, TypeError, RecursionError, KeyError, AttributeError, OverflowError)
 
 
@@ -204,7 +205,10 @@ def recover(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LI
     # very same verification. Never hold the installer lock over this wait.
     time.sleep(SETTLE)
     _await_reports(base, runtime)
-    for attempt in range(11):
+    # A peer may need to validate nine profiles while holding install.lock.
+    # Only the post-registration pass waits for it. Never take a missing
+    # report or a busy lock as success, or sleep inside the lock.
+    for attempt in range(PEER_WAIT + 1):
         try:
             with core._lock(base / "install.lock"):
                 current = _read(base)
@@ -212,7 +216,7 @@ def recover(base=config.BASE, runtime=config.RUN, units=boot.UNITS, link=boot.LI
                     return current
                 return check(base, runtime, units, link, explicit=True)
         except core.LockBusy:
-            if attempt == 10:
+            if attempt == PEER_WAIT:
                 raise
             time.sleep(1)
 

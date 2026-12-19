@@ -1,7 +1,6 @@
 """Небольшая локальная HTTPS-панель для управления туннелями UDR-VLESS."""
 
 import hmac
-import ipaddress
 import json
 import os
 import secrets
@@ -21,18 +20,13 @@ _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascr
            "/totp.js": ("totp.js", "text/javascript"),
            "/link_editor.js": ("link_editor.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
-_LOCAL = tuple(ipaddress.ip_network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
 _HISTORY = {"/channels/history": (1, False), **{
     f"/channels/history/{days}{suffix}": (days, bool(suffix))
     for days in (1, 7, 30) for suffix in ("", ".csv")}}
 _COOKIE = "__Host-udr-vless"
 
 
-def _local(address):
-    ip = ipaddress.IPv4Address(address)
-    return any(ip in net for net in _LOCAL)
-
-
+_local = web_network.local
 _digest = access.digest
 _Auth = access.Auth
 
