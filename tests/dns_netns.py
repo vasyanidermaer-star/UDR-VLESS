@@ -1,19 +1,22 @@
 """Root-only isolated Linux network integration. No traffic leaves test namespaces."""
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import dns, dnswire as wire
+from vless import dnswire as wire
 
 SCRIPT = str(Path(__file__).resolve())
 PYTHON = sys.executable
@@ -57,11 +60,11 @@ def server(address, marker, port):
         tcp.serve_forever()
 
 
-def client(address, source, proto, port, domain):
+def client(address, source, proto, port, domain, startup):
     msg = query(domain)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as sock:
-            sock.settimeout(2)
+            sock.settimeout(8 if startup else 2)
             if source != "-":
                 sock.bind((source, 0))
             sock.connect((address, port))
@@ -78,7 +81,12 @@ def client(address, source, proto, port, domain):
         print("TIMEOUT")
 
 
-def router(client_ns):
+def router(client_ns, cert=None):
+    from vless import cloud_dns, dns, pbr
+    if cert:
+        os.environ["SSL_CERT_FILE"] = cert
+    scratch = tempfile.TemporaryDirectory()
+    cloud_dns.RUN = Path(scratch.name)
     manager = dns.Manager()
     cfg = dict(wan="wan0", mark="0x1234/0xffffffff", table=179,
                dns=dict(router=True, intercept=True, block_dot=True, clients="10.77.0.10",
@@ -88,10 +96,11 @@ def router(client_ns):
         state = manager.status()
         if state["error"]:
             raise AssertionError(state)
-    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com"):
+    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com", *, startup=False):
         prefix = ["ip", "netns", "exec", ns] if ns else []
         got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
-                      str(port), name, capture=True, timeout=8).strip()
+                      str(port), name, "startup" if startup else "normal",
+                      capture=True, timeout=14 if startup else 8).strip()
         if got != expected:
             print("DNS status at failure:", manager.status(), flush=True)
             for table, chain in (("nat","OUTPUT"),("nat","PREROUTING"),("filter","INPUT"),("filter","OUTPUT")):
@@ -99,8 +108,41 @@ def router(client_ns):
             print(command("ss","-lunpt",capture=True), flush=True)
         assert got == expected, (ns, source, protocol, port, name, got, expected)
     try:
-        apply("vlmain")
+        # Exercise real redirected packets, including TCP framing. Both arrive
+        # before the first route, and must get an answer only from the chosen TUN.
+        manager.reconcile(cfg, None, [], preparing=True)
+        with ThreadPoolExecutor(max_workers=2) as visitors:
+            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10", startup=True),
+                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp", startup=True)]
+            deadline = time.monotonic() + 5
+            while manager.status()["waited"] < 2 and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert manager.status()["waited"] == 2 and not any(t.done() for t in tasks), manager.status()
+            # Emulate a slower router, beyond the normal route-change window.
+            time.sleep(dns.ACTIVATION_WAIT + .5)
+            assert not any(t.done() for t in tasks), manager.status()
+            apply("vlmain")
+            for task in tasks:
+                task.result(5)
+        assert manager.status()["resumed"] == 2 and manager.status()["failed"] == 0
+        assert manager.status()["wait_max_ms"] >= 2900 and manager.status()["startup_ms"] >= 2900
+        print("Startup UDP and TCP questions released through the confirmed TUN",
+              manager.status()["startup_ms"], "ms", flush=True)
         assert manager.status()["listeners"] == ["br7", "lo"]
+        # Inspect actual iptables -S output with both rule owners active.
+        # Neither should replace already correct rules on the next tick.
+        pbr._firewall(cfg, "vlmain")
+        apply("vlmain")
+        def forward():
+            return command("iptables", "-t", "mangle", "-S", "FORWARD", capture=True)
+        before = forward()
+        assert before.index(dns.TAG) < before.index("TCPMSS"), before
+        pbr._firewall(cfg, "vlmain")
+        assert forward() == before
+        apply("vlmain")
+        assert forward() == before
+        pbr._firewall(cfg, None, remove=True)
+        print("DNS and PBR share mangle/FORWARD without replacing rules", flush=True)
         ask(client_ns, MAIN_ANSWER, "10.77.0.10")
         ask(client_ns, MAIN_ANSWER, "10.77.0.10", "tcp")
         ask(client_ns, WAN_ANSWER, "10.77.0.11")
@@ -110,6 +152,19 @@ def router(client_ns):
         ask(client_ns, "TIMEOUT", "10.77.0.10", port=853)
         ask(client_ns, WAN_ANSWER, "10.77.0.11", port=853)
         print("Scoped UDP/TCP interception, local DNS preservation, router OUTPUT and DoT block OK", flush=True)
+        mac = command("ip","-n",client_ns,"-o","link","show","eth0",capture=True).split("link/ether ")[1].split()[0]
+        cfg["dns"]["mac_exempt"] = True
+        for choice in ("vpn", "direct"):
+            cfg["routing"] = {"devices": mac + " " + choice + "\n02:11:22:33:44:55 vpn"}
+            apply("vlmain")
+            ask(client_ns, WAN_ANSWER, "10.77.0.10")
+            ask(client_ns, WAN_ANSWER, "10.77.0.10", "tcp")
+            ask(client_ns, "TIMEOUT", "10.77.0.10", port=853)
+        cfg["routing"] = {"devices": "02:11:22:33:44:55 direct"}
+        apply("vlmain")
+        ask(client_ns, MAIN_ANSWER, "10.77.0.10")
+        cfg["dns"]["mac_exempt"] = False
+        print("MAC bypass for explicit VPN and direct devices, no DoT bypass: OK", flush=True)
         apply("vlbackup")
         ask(client_ns, BACKUP_ANSWER, "10.77.0.10")
         ask(None, BACKUP_ANSWER)
@@ -118,6 +173,8 @@ def router(client_ns):
         ask(None, "SERVFAIL")
         ask(client_ns, WAN_ANSWER, "10.77.0.11")
         print("Active channel switch and no WAN fallback for selected DNS OK", flush=True)
+        if cert:
+            doh_network(manager, cfg, apply, ask, client_ns)
         cfg["dns"].update(cloud=True, cloud_ip="203.0.113.53")
         apply("vlmain")
         ask(None, MAIN_ANSWER, name="www.ui.com")
@@ -127,11 +184,22 @@ def router(client_ns):
         assert dns.UISET in command("iptables", "-t", "mangle", "-S", "OUTPUT", capture=True)
         assert dns.UISET in command("iptables", "-t", "filter", "-S", "OUTPUT", capture=True)
         print("UniFi cloud DNS answer learned in kernel ipset; mark and guard installed", flush=True)
+        cfg["dns"]["cloud_domains"] = "other.example"
+        apply("vlmain")
+        current = dns._cloud_set(dns.normalized(cfg["dns"]))
+        assert current != dns.UISET
+        assert dns.UISET not in command("ipset", "list", "-n", capture=True).splitlines()
+        assert MAIN_ANSWER not in command("ipset", "list", current, capture=True)
+        ask(None, MAIN_ANSWER, name="www.other.example")
+        command("ipset", "test", current, MAIN_ANSWER)
+        print("Changing cloud domains retires old addresses and learns fresh answers", flush=True)
         cfg["dns"].update(cloud=False, intercept_target="router")
         apply("vlmain")
         ask(client_ns, LOCAL_ANSWER, "10.77.0.10")
         assert manager.status()["listeners"] == ["lo"]
         print("Original dnsmasq interception target OK", flush=True)
+        if shutil.which("dnsmasq"):
+            separate_cloud(manager, cfg, ask)
         cfg["dns"] = {}
         apply(None)
         ask(client_ns, WAN_ANSWER, "10.77.0.10")
@@ -139,11 +207,100 @@ def router(client_ns):
         for key in dns.CHAINS:
             tool, table, chain = key
             assert dns.TAG not in command(tool, "-t", table, "-S", chain, capture=True)
-        assert dns.UISET not in command("ipset", "list", "-n", capture=True)
+        assert not dns._cloud_sets()
         print("Disable restores original DNS path and removes only project rules", flush=True)
     finally:
         manager.close()
         dns.cleanup()
+        scratch.cleanup()
+
+
+def doh_network(manager, cfg, apply, ask, client_ns):
+    """Both physical channels reach the same resolver IP via different interfaces."""
+    previous = cfg["dns"]
+    baseline = manager.status()
+    cfg["dns"] = dict(previous, mode="doh", primary_host="resolver.example", secondary_host="dns.quad9.net")
+    try:
+        # The primary explicitly rejects these questions. The configured
+        # secondary must answer on the same TUN and reuse that connection.
+        for active, answer in (("vlmain", MAIN_ANSWER), ("vlbackup", BACKUP_ANSWER)):
+            apply(active)
+            ask(client_ns, answer, "10.77.0.10", name="fallback.example")
+            ask(client_ns, answer, "10.77.0.10", "tcp", name="fallback.example")
+            ask(None, answer, name="fallback.example")
+            state = manager.status()
+            assert state["doh_http2"] == 3 and state["doh_http2_reused"] == 2, state
+        state = manager.status()
+        assert state["recovered"] == baseline["recovered"] + 6, state
+        assert state["failed"] == baseline["failed"], state
+        # An explicit HTTP/1.1 refusal on a custom primary permits one
+        # protocol upgrade, not a change of resolver.
+        ask(None, BACKUP_ANSWER, name="ordinary.example")
+        assert manager.status()["recovered"] == state["recovered"]
+        assert manager.status()["doh_http2"] == 4
+        ask(None, "SERVFAIL", name="reject.example")
+        assert manager.status()["failures"]["doh_http"] == baseline["failures"]["doh_http"] + 1
+        apply(None)
+        ask(client_ns, "SERVFAIL", "10.77.0.10", name="fallback.example")
+        assert manager.status()["doh_idle"] == 0
+        print("DoH HTTP/2: bound main/backup, real UDP/TCP and router failover, reuse, fail-closed OK", flush=True)
+    finally:
+        cfg["dns"] = previous
+
+
+def separate_cloud(manager, cfg, ask):
+    from vless import cloud_dns, dns
+    folder = cloud_dns.RUN / "dnsmasq.dns.conf.d"
+    folder.mkdir(mode=0o755)
+    procs = []
+    def launch():
+        child = subprocess.Popen(["dnsmasq", "--no-daemon", "--no-hosts", "--no-resolv", "--bind-interfaces",
+                                  "--listen-address=127.0.0.1", "--port=18553", "--cache-size=0", "--user=root",
+                                  "--group=root", "--conf-file=/dev/null", "--conf-dir=" + str(folder),
+                                  "--server=192.0.2.53"])
+        procs.append(child)
+        (cloud_dns.RUN / "dnsmasq-main.pid").write_text(str(child.pid))
+        for _ in range(80):
+            assert child.poll() is None
+            try:
+                socket.create_connection(("127.0.0.1",18553),timeout=.1).close()
+                return
+            except OSError:
+                time.sleep(.05)
+        raise AssertionError("test dnsmasq unavailable")
+    def retire():
+        procs[-1].terminate()
+        procs[-1].wait(timeout=4)
+    try:
+        launch()
+        cfg["dns"] = dict(cloud=True, mode="udp", cloud_ip="203.0.113.53",
+                          primary="203.0.113.53", secondary="203.0.113.53")
+        manager.reconcile(cfg, "vlmain", [])
+        assert manager.status()["error"] == cloud_dns.PENDING, manager.status()
+        retire()
+        launch()
+        manager.reconcile(cfg, "vlmain", [])
+        assert not manager.status()["error"], manager.status()
+        for proto in ("udp","tcp"):
+            ask(None, WAN_ANSWER, protocol=proto, address="127.0.0.1", port=18553, name="notui.com")
+            ask(None, MAIN_ANSWER, protocol=proto, address="127.0.0.1", port=18553, name="www.ui.com")
+        ask(None, WAN_ANSWER, address="192.0.2.53")
+        command("ipset", "test", dns.UISET, MAIN_ANSWER)
+        manager.reconcile(cfg, None, [])
+        ask(None, "SERVFAIL", address="127.0.0.1", port=18553, name="www.ui.com")
+        ask(None, WAN_ANSWER, address="127.0.0.1", port=18553, name="other.example")
+        cfg["dns"] = {}
+        manager.reconcile(cfg, None, [])
+        assert not (folder / cloud_dns.NAME).exists()
+        retire()
+        launch()
+        manager.reconcile(cfg, None, [])
+        assert not manager.status()["error"], manager.status()
+        ask(None, WAN_ANSWER, address="127.0.0.1", port=18553, name="www.ui.com")
+        print("Selective UniFi DNS with a real dnsmasq, ordinary DNS, fail-closed, cleanup: OK", flush=True)
+    finally:
+        if procs and procs[-1].poll() is None:
+            retire()
 
 
 def run():
@@ -165,14 +322,33 @@ def run():
             ip(space, "addr", "add", address, "dev", name)
             ip(space, "link", "set", name, "up")
             ns(space, "sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % name)
+    def expect(proc, line, label):
+        processes.append(proc)
+        ready, _, _ = select.select([proc.stdout], [], [], 12)
+        response = proc.stdout.readline().strip() if ready else "startup timed out"
+        if response != line:
+            if proc.poll() is not None:
+                response += " " + proc.stdout.read(1024)
+            raise RuntimeError(f"{label} fixture did not start: {response[:1100]}")
+
     def start(space, address, marker, port=53):
         proc = subprocess.Popen(["ip", "netns", "exec", space, PYTHON, SCRIPT, "server",
                                  address, marker, str(port)], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
-        processes.append(proc)
-        ready, _, _ = select.select([proc.stdout], [], [], 5)
-        if not ready or proc.stdout.readline().strip() != "READY":
-            raise RuntimeError("DNS test server did not start")
+        expect(proc, "READY", "DNS")
+
+    def start_doh(folder):
+        cert, key = folder / "cert", folder / "key"
+        command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=dns.quad9.net", "-addext", "subjectAltName=DNS:dns.quad9.net,DNS:resolver.example",
+                "-keyout", str(key), "-out", str(cert), capture=True)
+        for space, role in ((m, "main"), (b, "backup")):
+            fixture = str(Path(SCRIPT).with_name("doh_fixture.mjs"))
+            proc = subprocess.Popen(["ip", "netns", "exec", space, "node", fixture, str(cert), str(key),
+                                     str(folder / role), role], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            expect(proc, "443", "DoH")
+        return str(cert)
     try:
         for space in (r,c,m,b,w):
             command("ip", "netns", "add", space)
@@ -197,7 +373,9 @@ def run():
         start(w,"192.0.2.53",WAN_ANSWER)
         start(w,"192.0.2.53",WAN_ANSWER,853)
         start(r,"10.77.0.1",LOCAL_ANSWER)
-        command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,timeout=100)
+        with tempfile.TemporaryDirectory() as folder:
+            tls = [start_doh(Path(folder))] if shutil.which("node") and shutil.which("openssl") else []
+            command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,*tls,timeout=200)
     finally:
         for proc in processes:
             proc.terminate()
@@ -220,6 +398,6 @@ if __name__ == "__main__":
     elif sys.argv[1] == "server":
         server(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     elif sys.argv[1] == "client":
-        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6])
+        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup")
     elif sys.argv[1] == "router":
-        router(sys.argv[2])
+        router(*sys.argv[2:])
