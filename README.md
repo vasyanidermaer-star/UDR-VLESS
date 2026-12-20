@@ -1,19 +1,20 @@
 # UDR-VLESS для UniFi Dream Router и UDR7
 
-UDR-VLESS направляет трафик выбранных устройств через Xray. Единственный клиентский VPN-транспорт — VLESS. Начните с одной ссылки `vless://` или [своего VPS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/vps.md). Если добавите резервный VLESS, роутер переключится на него при отказе основного.
+UDR-VLESS направляет трафик выбранных устройств через Xray. Единственный клиентский VPN-транспорт — VLESS. Начните с одной ссылки `vless://` или [своего VPS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/vps.md). Если добавите резервный VLESS, роутер переключится на него при отказе основного.
 
-**[1.6.0-rc.89](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.6.0-rc.89) · релиз-кандидат** · [Изменения](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/CHANGELOG.md) · [GitHub Actions](https://github.com/vasyanidermaer-star/UDR-VLESS/actions?query=branch%3Arelease-1.6.0-rc.89) · [ZIP](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.89.zip) · [TAR.GZ](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.89.tar.gz)
+**[1.6.0-rc.90](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.6.0-rc.90) · релиз-кандидат** · [Изменения](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/CHANGELOG.md) · [GitHub Actions](https://github.com/vasyanidermaer-star/UDR-VLESS/actions?query=branch%3Arelease-1.6.0-rc.90) · [ZIP](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.90.zip) · [TAR.GZ](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.90.tar.gz)
 
 [Установка](#установка-с-веб-панелью) · [Обновление](#обновление-существующего-udr-vless) · [SSH и SOCKS5](#другие-способы-установки) · [Выбор выхода](#как-выбрать-выход) · [Проверка](#проверка-и-обслуживание)
 
-Команды ниже устанавливают **1.6.0-rc.89**. Для стабильной версии **[1.5.3](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.5.3)** из `main` используйте [отдельную инструкцию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.5.3/README.md#установка-с-веб-панелью).
+Команды ниже устанавливают **1.6.0-rc.90**. Для стабильной версии **[1.5.3](https://github.com/vasyanidermaer-star/UDR-VLESS/tree/release-1.5.3)** из `main` используйте [отдельную инструкцию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.5.3/README.md#установка-с-веб-панелью).
 
 ## Что можно настроить
 
-- **До девяти профилей UniFi** с одним или несколькими каналами VLESS, до восьми на профиль. Для независимого резерва используйте разные серверы. Поддерживаются и [разные порты одного IPv4](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/channels.md#one-ip).
-- **Смена основного и резервного на лету.** В **Обзоре** нажмите **Назначить основным** или **Назначить резервным**. Серверы сразу поменяются местами без перезапуска Xray. Для временного выбора нажмите **Активировать**. В профиле от трёх каналов можно [поменять два резерва](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/channels.md#hot-roles), оставив трафик на действующем сервере.
-- **[Сравнение двух каналов](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/operations.md#translate-compare)** на одном IPv4 Google Переводчика. Вы увидите время до первого байта и получения HTML. Маршрут устройств останется прежним.
-- **[Подписки VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/channels.md#sub-compare)** с подбором по стране, проверкой HTTPS и заменой исчезнувших узлов по разрешению владельца.
+- **До девяти профилей UniFi** с одним или несколькими каналами VLESS, до восьми на профиль. Для независимого резерва используйте разные серверы. Поддерживаются и [разные порты одного IPv4](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/channels.md#one-ip).
+- **Смена основного и резервного на лету.** В **Обзоре** нажмите **Назначить основным** или **Назначить резервным**. Серверы сразу поменяются местами без перезапуска Xray. Для временного выбора нажмите **Активировать**. В профиле от трёх каналов можно [поменять два резерва](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/channels.md#hot-roles), оставив трафик на действующем сервере.
+- **[Сравнение двух каналов](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/operations.md#translate-compare)** на одном IPv4 Google Переводчика. Вы увидите время до первого байта и получения HTML. Маршрут устройств останется прежним.
+- **[Резервные копии с паролем](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/backup.md#manual-password)** вручную и по расписанию. Проверить поддержку на своей прошивке можно командой `udr-vless backup capabilities`.
+- **[Подписки VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/channels.md#sub-compare)** с подбором по стране, проверкой HTTPS и заменой исчезнувших узлов по разрешению владельца.
 - **Отдельный выход в интернет** для домена, страны, списка IP, удалённой сети Site-to-Site или одного VPN-клиента. Можно выбрать профиль с автоматическим переключением, роль, конкретный VLESS или прямой выход через WAN.
 
 <details>
@@ -25,7 +26,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 
 ## Перед установкой
 
-Для установки по SSH подключитесь к UDR как `root` из локальной сети. Понадобятся UniFi OS с systemd, ARM64, `/dev/net/tun`, Python 3.9+ и минимум 85 МиБ свободного места в `/data`. [Все требования и подготовка UniFi](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/guide.md#перед-установкой).
+Для установки по SSH подключитесь к UDR как `root` из локальной сети. Понадобятся UniFi OS с systemd, ARM64, `/dev/net/tun`, Python 3.9+ и минимум 85 МиБ свободного места в `/data`. [Все требования и подготовка UniFi](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/guide.md#перед-установкой).
 
 **Скопируйте нужный блок целиком.** Он сверит SHA-256 установщика перед запуском. Установщик сам скачает и проверит файлы UDR-VLESS. Если GitHub недоступен с роутера, используйте [локальный архив](#другие-способы-установки).
 
@@ -40,8 +41,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.89/install.sh
-  echo 'aae8e3e2c15f85e7242973708a72f6bdda4ad81792f8de9f410fe7f3c2f00117  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.90/install.sh
+  echo '0e256c40c33d53f6495971b83dfc1f8bcee26545d683fd96f94ff5c387f7c302  install.sh' | sha256sum -c -
   bash install.sh --web 192.168.10.1 --port 4443
 )
 ```
@@ -53,11 +54,11 @@ UDR-VLESS направляет трафик выбранных устройст�
 
 ## Обновление существующего UDR-VLESS
 
-Перед обновлением сохраните [резервную копию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/backup.md). При перезапуске служб соединения могут ненадолго прерваться. Выберите **один** способ.
+Перед обновлением сохраните [резервную копию](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/backup.md). При перезапуске служб соединения могут ненадолго прерваться. Выберите **один** способ.
 
-**В панели** откройте **Настройки → Обновление UDR-VLESS**, выберите **Включая релиз-кандидаты** (`candidate`), нажмите **Сверить версию** и **Проверить комплект**. Проверьте номер выпуска и [SHA-256 установщика](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/install.sh.sha256), затем подтвердите обновление.
+**В панели** откройте **Настройки → Обновление UDR-VLESS**, выберите **Включая релиз-кандидаты** (`candidate`), нажмите **Сверить версию** и **Проверить комплект**. Проверьте номер выпуска и [SHA-256 установщика](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/install.sh.sha256), затем подтвердите обновление.
 
-**По SSH** можно обновиться до `1.6.0-rc.89`, в том числе с `1.5.3`. Флаг `--update` сохраняет настройки, ссылки VLESS, адрес панели и пароль администратора. Указывать `--web` или `--port` при обновлении не нужно.
+**По SSH** можно обновиться до `1.6.0-rc.90`, в том числе с `1.5.3`. Флаг `--update` сохраняет настройки, ссылки VLESS, адрес панели и пароль администратора. Указывать `--web` или `--port` при обновлении не нужно.
 
 ```bash
 (
@@ -66,13 +67,13 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.89/install.sh
-  echo 'aae8e3e2c15f85e7242973708a72f6bdda4ad81792f8de9f410fe7f3c2f00117  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.90/install.sh
+  echo '0e256c40c33d53f6495971b83dfc1f8bcee26545d683fd96f94ff5c387f7c302  install.sh' | sha256sum -c -
   bash install.sh --update
 )
 ```
 
-Если после обновления UniFi OS исчезли обе службы, а каталог `/data/udr-vless` сохранился, выполните по SSH `/data/udr-vless/udr-vless boot recover`. Для запуска через `/data/on_boot.d` нужен работающий обработчик. Посмотрите [порядок восстановления служб](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/maintenance.md#сверка-и-восстановление). [Проверка версии и откат UDR-VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/updates.md#локальный-откат).
+Если после обновления UniFi OS исчезли обе службы, а каталог `/data/udr-vless` сохранился, выполните по SSH `/data/udr-vless/udr-vless boot recover`. Для запуска через `/data/on_boot.d` нужен работающий обработчик. Посмотрите [порядок восстановления служб](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/maintenance.md#сверка-и-восстановление). [Проверка версии и откат UDR-VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/updates.md#локальный-откат).
 
 ## Другие способы установки
 
@@ -88,8 +89,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.89/install.sh
-  echo 'aae8e3e2c15f85e7242973708a72f6bdda4ad81792f8de9f410fe7f3c2f00117  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.90/install.sh
+  echo '0e256c40c33d53f6495971b83dfc1f8bcee26545d683fd96f94ff5c387f7c302  install.sh' | sha256sum -c -
   bash install.sh
 )
 ```
@@ -109,8 +110,8 @@ UDR-VLESS направляет трафик выбранных устройст�
   trap 'rm -f -- "$work/install.sh" && rmdir -- "$work"' EXIT
   cd "$work"
   curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 12 --proxy "$PROXY" --noproxy '' -o install.sh \
-    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.89/install.sh
-  echo 'aae8e3e2c15f85e7242973708a72f6bdda4ad81792f8de9f410fe7f3c2f00117  install.sh' | sha256sum -c -
+    https://raw.githubusercontent.com/vasyanidermaer-star/UDR-VLESS/release-1.6.0-rc.90/install.sh
+  echo '0e256c40c33d53f6495971b83dfc1f8bcee26545d683fd96f94ff5c387f7c302  install.sh' | sha256sum -c -
   bash install.sh --proxy "$PROXY" --web 192.168.10.1 --port 4443
 )
 ```
@@ -120,7 +121,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 <details>
 <summary>Из локального архива или с предварительной проверкой</summary>
 
-Скачайте на компьютер [TAR.GZ 1.6.0-rc.89](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.89.tar.gz). Скопируйте его на UDR как `/tmp/udr-vless.tar.gz`. Для установки без доступа к GitHub также скопируйте [Xray 26.11.9 для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) в `/tmp/Xray-linux-arm64-v8a.zip`.
+Скачайте на компьютер [TAR.GZ 1.6.0-rc.90](https://github.com/vasyanidermaer-star/UDR-VLESS/archive/refs/heads/release-1.6.0-rc.90.tar.gz). Скопируйте его на UDR как `/tmp/udr-vless.tar.gz`. Для установки без доступа к GitHub также скопируйте [Xray 26.11.9 для ARM64](https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-arm64-v8a.zip) в `/tmp/Xray-linux-arm64-v8a.zip`.
 
 Распакуйте комплект и выполните проверку, подставив LAN-адрес UDR. `--dry-run` не запускает установку.
 
@@ -128,7 +129,7 @@ UDR-VLESS направляет трафик выбранных устройст�
 work=$(mktemp -d /tmp/udr-kit.XXXXXXXX) &&
 tar -xzf /tmp/udr-vless.tar.gz --no-same-owner --strip-components=1 -C "$work" &&
 cd "$work" &&
-echo 'aae8e3e2c15f85e7242973708a72f6bdda4ad81792f8de9f410fe7f3c2f00117  install.sh' | sha256sum -c - &&
+echo '0e256c40c33d53f6495971b83dfc1f8bcee26545d683fd96f94ff5c387f7c302  install.sh' | sha256sum -c - &&
 bash install.sh --verify &&
 bash install.sh --dry-run --web 192.168.10.1 --port 4443
 ```
@@ -156,7 +157,7 @@ bash install.sh --dry-run --web 192.168.10.1 --port 4443
 | Без профиля · WAN | Напрямую через провайдера. |
 | По общим правилам | Индивидуальное назначение снимается. |
 
-Для [доменов](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/policy.md#exit-routing) нужен DNS роутера через VLESS или перехват DNS в UDR-VLESS. Для [Site-to-Site](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/policy.md#vpn-exits) удалённая сторона должна направить нужный интернет-трафик IPv4 на этот UDR. Маршруты между площадками сохраняются.
+Для [доменов](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/policy.md#exit-routing) нужен DNS роутера через VLESS или перехват DNS в UDR-VLESS. Для [Site-to-Site](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/policy.md#vpn-exits) удалённая сторона должна направить нужный интернет-трафик IPv4 на этот UDR. Маршруты между площадками сохраняются.
 
 <details>
 <summary>Показать выбор VLESS для двух удалённых подсетей</summary>
@@ -165,7 +166,7 @@ bash install.sh --dry-run --web 192.168.10.1 --port 4443
 
 </details>
 
-**Временно пустить весь трафик напрямую** можно в **Обзор → Весь трафик напрямую**. Подтвердите действие паролем администратора. В этом режиме для управляемых профилей отключаются VLESS, Kill Switch и защита DNS UDR-VLESS. Для возврата нажмите **Включить VPN**. [Подробнее о прямом режиме](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/operations.md#direct-wan).
+**Временно пустить весь трафик напрямую** можно в **Обзор → Весь трафик напрямую**. Подтвердите действие паролем администратора. В этом режиме для управляемых профилей отключаются VLESS, Kill Switch и защита DNS UDR-VLESS. Для возврата нажмите **Включить VPN**. [Подробнее о прямом режиме](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/operations.md#direct-wan).
 
 ## Проверка и обслуживание
 
@@ -178,37 +179,37 @@ udr-vless selftest --full --explain
 udr-vless drift
 ```
 
-При включённом DoH для роутера или DNS-прокси проверьте оба сервера через **DNS → Проверить DoH** или `udr-vless dns --test-doh`. [Проверка резерва и HTTP/2](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/guide.md#dns-parallel) покажет, работает ли Quad9 через выбранный VLESS.
+При включённом DoH для роутера или DNS-прокси проверьте оба сервера через **DNS → Проверить DoH** или `udr-vless dns --test-doh`. [Проверка резерва и HTTP/2](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/guide.md#dns-parallel) покажет, работает ли Quad9 через выбранный VLESS.
 
 Сравните внешний IP на тестовом устройстве и на устройстве вне правила UniFi. Отдельно проверьте DNS и IPv6. Для интерактивного управления по SSH выполните `udr-vless dashboard`.
 
 Сравнить два сервера можно в разделе **Инструменты → Google Переводчик · сравнить каналы** или по SSH командой `udr-vless translate main --compare backup`. UDR выполнит четыре пары загрузок HTML через выбранные VLESS на одном адресе Google. Порядок каналов и маршрут устройств сохранятся.
 
-Если сайты открываются медленно, [сравните прямой путь и SOCKS5 в Chrome](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/guide.md#если-сайт-быстрее-через-socks5) с компьютера, включённого в нужное правило UniFi.
+Если сайты открываются медленно, [сравните прямой путь и SOCKS5 в Chrome](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/guide.md#если-сайт-быстрее-через-socks5) с компьютера, включённого в нужное правило UniFi.
 
 ## Руководства
 
-[Автономное руководство](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/index.html) открывается в браузере с диска. В одном файле собраны инструкция, снимки панели и поиск по командам и настройкам. Для загрузки обновлений и открытия внешних ссылок понадобится сеть.
+[Автономное руководство](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/index.html) открывается в браузере с диска. В одном файле собраны инструкция, снимки панели и поиск по командам и настройкам. Для загрузки обновлений и открытия внешних ссылок понадобится сеть.
 
 | Задача | Где искать |
 |---|---|
-| Установка, PBR, DNS, [проверка DoH](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/guide.md#dns-parallel), GeoIP, MTU и скорость | [Настройка UDR](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/guide.md) |
-| Один сервер, резервы, [сравнение узлов подписки](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/channels.md#sub-compare), приоритеты | [Каналы VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/channels.md) |
-| Свой сервер, аудит, защита SSH, замена ключей и обновление | [Управление VPS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/vps.md) |
-| IPv6, аварийный WAN, правила для трафика UDR | [Политики маршрутизации](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/policy.md) |
-| Входящие соединения, порты и ограничение доступа | [Безопасность WAN](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/SECURITY.md) |
-| Панель, права, TOTP, журналы, тесты сети, учёт по MAC | [Диагностика и доступ](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/operations.md) |
-| Экспорт, расписание, проверка и восстановление | [Резервные копии](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/backup.md) |
-| REST, Prometheus, MQTT и Home Assistant | [Интеграции](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/metrics.md) |
-| Telegram, ntfy, вебхуки и отчёты | [Уведомления](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/notifications.md) |
-| Проверка, обновление и откат | [UDR-VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/updates.md) · [Xray](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/xray.md) |
-| Мастер, восстановление после прошивки, удаление | [Обслуживание](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/maintenance.md) |
-| Сравнение с UDR-Amnezia 1.16.1 | [Результат по этапам](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/PARITY_PROGRESS.md) · [Исходный аудит](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/PARITY_AUDIT.md) · [HTTP, настройки и CLI в rc.72](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/PARITY_MAP.md) |
+| Установка, PBR, DNS, [проверка DoH](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/guide.md#dns-parallel), GeoIP, MTU и скорость | [Настройка UDR](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/guide.md) |
+| Один сервер, резервы, [сравнение узлов подписки](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/channels.md#sub-compare), приоритеты | [Каналы VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/channels.md) |
+| Свой сервер, аудит, защита SSH, замена ключей и обновление | [Управление VPS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/vps.md) |
+| IPv6, аварийный WAN, правила для трафика UDR | [Политики маршрутизации](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/policy.md) |
+| Входящие соединения, порты и ограничение доступа | [Безопасность WAN](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/SECURITY.md) |
+| Панель, права, TOTP, журналы, тесты сети, учёт по MAC | [Диагностика и доступ](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/operations.md) |
+| Экспорт, расписание, проверка и восстановление | [Резервные копии](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/backup.md) |
+| REST, Prometheus, MQTT и Home Assistant | [Интеграции](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/metrics.md) |
+| Telegram, ntfy, вебхуки и отчёты | [Уведомления](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/notifications.md) |
+| Проверка, обновление и откат | [UDR-VLESS](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/updates.md) · [Xray](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/xray.md) |
+| Мастер, восстановление после прошивки, удаление | [Обслуживание](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/maintenance.md) |
+| Сравнение с UDR-Amnezia 1.16.1 | [Результат по этапам](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/PARITY_PROGRESS.md) · [Исходный аудит](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/PARITY_AUDIT.md) · [HTTP, настройки и CLI в rc.72](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/PARITY_MAP.md) |
 
 ## Что проверено
 
-В предыдущих версиях на UDR7 с UniFi OS 6.1.7 проверены два профиля PBR с основным и резервным Xray, обновление с сохранением настроек, веб-панель, аудит правил, UDP DNS, HTTPS и загрузка Google Переводчика. Тесты отказов, смены ролей и восстановления выполняются в изолированных сетях. [Матрица возможностей](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/UPSTREAM_PARITY.md) содержит [ссылки на тесты](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/UPSTREAM_PARITY.md#как-проверяется-паритет) и условия проверки внешних подключений владельца.
+В предыдущих версиях на UDR7 с UniFi OS 6.1.7 проверены два профиля PBR с основным и резервным Xray, обновление с сохранением настроек, веб-панель, аудит правил, UDP DNS, HTTPS и загрузка Google Переводчика. Тесты отказов, смены ролей и восстановления выполняются в изолированных сетях. [Матрица возможностей](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/UPSTREAM_PARITY.md) содержит [ссылки на тесты](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/UPSTREAM_PARITY.md#как-проверяется-паритет) и условия проверки внешних подключений владельца.
 
 ## Происхождение
 
-UDR-VLESS — самостоятельный форк [UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с [историей исходного проекта](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). [Сравнение возможностей](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.89/docs/PARITY_PROGRESS.md).
+UDR-VLESS — самостоятельный форк [UDR-Amnezia](https://github.com/stebasha/UDR-Amnezia) с [историей исходного проекта](https://github.com/stebasha/UDR-Amnezia/commit/df194559db2be103a5d3a8519e31730e7d45d9f3). [Сравнение возможностей](https://github.com/vasyanidermaer-star/UDR-VLESS/blob/release-1.6.0-rc.90/docs/PARITY_PROGRESS.md).
