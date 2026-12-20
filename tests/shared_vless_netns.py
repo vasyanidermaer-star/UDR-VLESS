@@ -24,7 +24,7 @@ import time
 from unittest.mock import patch
 
 from ipv6_netns import CFG, ID, PY, Probe, run
-from vless import config, ipv6, monitor, path_tools, pbr, profiles, quality, shared, wan
+from vless import config, dnswire, ipv6, monitor, path_tools, pbr, profiles, quality, shared, wan
 
 SCRIPT = str(Path(__file__).resolve())
 V4 = "1.1.1.1"
@@ -40,7 +40,9 @@ def ns(name, *args):
 
 
 def destinations(root, marker):
-    class LocalSite(http.server.HTTPServer):
+    # A TLS-only path probe sends no HTTP request. Xray may keep its server
+    # socket open while a separate HTTPS check is already awaiting a reply.
+    class LocalSite(http.server.ThreadingHTTPServer):
         def server_bind(self):
             # Avoid any reverse lookup of fixture addresses.
             socketserver.TCPServer.server_bind(self)
@@ -379,7 +381,10 @@ def routing(root, lan, sites):
             args = dict(profile="1", role=role, direct=False, method="auto", count=1, target=address)
             response = path_tools.run("path-ping", args)
             assert response["ok"] and response["results"][role]["method"] == "tcp_tls", response
-        assert monitor.https_status("vlbackup", quality.QUAD9)
+        # Reproduce the overlap even if this Xray build forwards EOF immediately.
+        with dnswire.bound_socket("vlbackup", "9.9.9.9", 443, socket.SOCK_STREAM, time.monotonic() + 2) as raw:
+            with tls.wrap_socket(raw, server_hostname="dns.quad9.net"):
+                assert monitor.https_status("vlbackup", quality.QUAD9)
         for dev in config.NAMES:
             sample = quality.series(dev, 3, quality.targets(4), threading.Event())
             assert sample["valid"] and sample["failed"] == 1, (dev, sample)
