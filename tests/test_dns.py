@@ -955,24 +955,53 @@ class DoHConnections(unittest.TestCase):
         stale.close.assert_called_once()
         self.assertFalse(self.pool.in_flight)
 
-    def test_idle_limit_three_per_route_and_eight_overall(self):
-        # Exercise eviction order with three resolvers and two routes.
-        groups = [self.key, ("vlbackup", *self.key[1:]), ("vlmain", "1.1.1.1", "dns.example")]
-        links = [Mock() for i in range(10)]
-        for conn in links[:4]:
-            self.assertTrue(self.pool._keep(groups[0], conn))
+    def test_retain_six_active_tun_three_wan_and_eight_overall(self):
+        wan = (("wan", "eth3"), *self.key[1:])
+        links = [Mock() for _ in range(11)]
+        for conn in links[:7]:
+            self.assertTrue(self.pool._keep(self.key, conn))
         links[0].close.assert_called_once_with()
-        self.assertEqual(self.pool.status()["doh_idle"], 3)
-        for group, conn in zip([groups[1]] * 3 + [groups[2]] * 3, links[4:]):
-            self.assertTrue(self.pool._keep(group, conn))
+        self.assertEqual(self.pool.status()["doh_idle"], 6)
+        for conn in links[7:]:
+            self.assertTrue(self.pool._keep(wan, conn))
         self.assertEqual(self.pool.status()["doh_idle"], 8)
+        self.assertEqual(len(self.pool.idle[wan]), 3)
         links[1].close.assert_called_once_with()
-        for conn in links[2:]:
+        links[7].close.assert_called_once_with()
+        for conn in links[2:7] + links[8:]:
             conn.close.assert_not_called()
+        self.pool.discard_idle("vlmain")
+        self.assertEqual(self.pool.status()["doh_idle"], 3)
         self.pool.close()
         self.assertEqual(self.pool.status()["doh_idle"], 0)
         for conn in links:
             conn.close.assert_called_once_with()
+
+    def test_two_domains_reuse_all_six_sockets_and_track_parallel_demand(self):
+        barrier = threading.Barrier(6, timeout=5)
+
+        def post(conn, host, msg, deadline, *, keep_alive):
+            barrier.wait()
+            return response(msg), True
+
+        links = [Mock() for _ in range(6)]
+        with patch.object(wire, "_idle_open", return_value=True), \
+                patch.object(wire, "_doh_connect", side_effect=links) as connect, \
+                patch.object(wire, "_doh_exchange", side_effect=post), ThreadPoolExecutor(6) as pool:
+            for wave in range(2):
+                messages = [query(f"{prefix}{wave}.example", qtype=k)
+                            for prefix in ("page", "static") for k in (1, 28, 65)]
+                jobs = [pool.submit(self.pool.query, *self.key, q, time.monotonic() + 6) for q in messages]
+                self.assertEqual([job.result() for job in jobs], [response(q) for q in messages])
+                self.assertEqual(connect.call_count, 6)
+                counts = self.pool.status()
+                self.assertEqual(counts["doh_peak_in_flight"], 6)
+                self.assertEqual(counts["doh_idle"], 6)
+                self.assertEqual(counts["doh_new"], 6)
+                self.assertEqual(counts["doh_parallel_new"], 5)
+                self.assertEqual(counts["doh_reused"], 6 * wave)
+                self.assertEqual(counts["doh_parallel_reused"], 5 * wave)
+        self.assertFalse(self.pool.in_flight)
 
     @patch.object(wire, "_idle_open", return_value=True)
     def test_separate_by_tun_address_and_name_including_wan(self, ready):
@@ -1211,7 +1240,8 @@ class Transport(unittest.TestCase):
                                                 self.assertEqual(set(peer_ports[-3:]), ports)
                                                 self.assertEqual(sockets.call_count, opened)
                                     self.assertEqual(pool.status(), {"doh_idle": 3, "doh_reused": 7, "doh_http2": 0,
-                                                                     "doh_http2_reused": 0,
+                                                                     "doh_http2_reused": 0, "doh_new": 3,
+                                                                     "doh_parallel_new": 2, "doh_peak_in_flight": 3,
                                                                      "doh_parallel_reused": 2, "doh_preconnected": 2})
                                     opened = sockets.call_count
                                     with patch.object(diagnostics, "_doh_target", return_value=((pool_key,), 4, 17)):

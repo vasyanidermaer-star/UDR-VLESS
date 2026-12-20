@@ -15,7 +15,6 @@ from . import chain, config, netfilter, pbr, router_policy as router, routeconfi
 MAX_BATCH = 8
 MAX_LOOKUPS = 96
 _LIMIT = 4 * 1024 * 1024
-_TUPLE = re.compile(r"\bsrc=([0-9.]+) dst=([0-9.]+) sport=([0-9]{1,5}) dport=([0-9]{1,5})\b")
 _SAFE = frozenset((22, 53, 67, 68, 123, 4433, 4443, 853))
 _STALE = "Правила или соединения изменились. Повторите предварительную проверку."
 _NO_PATH = "Проверьте активные профили и правила трафика UDR."
@@ -54,7 +53,7 @@ def _conntrack(text, sources, skip):
             continue
         if "[UNREPLIED]" in terms or any(x.startswith("zone=") and x != "zone=0" for x in terms):
             continue
-        pairs = _TUPLE.findall(line)
+        pairs = netfilter.IPV4_TUPLE.findall(line)
         if len(pairs) != 2:
             continue
         (src, dst, sport, dport), reply = pairs

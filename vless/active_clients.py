@@ -2,7 +2,7 @@
 from collections import Counter
 import time
 
-from . import chain, clients, config, metrics, pbr, routecheck, router_reconnect
+from . import chain, clients, config, metrics, netfilter, pbr, routecheck, router_reconnect
 
 MAX_GROUPS = 256
 
@@ -62,7 +62,7 @@ def _counts(text, peers, routes):
             continue
         if any(t.startswith("zone=") and t != "zone=0" for t in terms):
             continue
-        pairs = router_reconnect._TUPLE.findall(line)
+        pairs = netfilter.IPV4_TUPLE.findall(line)
         if len(pairs) != 2:
             continue
         (src, dst, _, dport), (server, address, sport, _) = pairs

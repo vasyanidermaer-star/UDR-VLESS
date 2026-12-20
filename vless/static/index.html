@@ -1308,7 +1308,7 @@
           <details class="box tuning" id="copies-panel">
             <summary>Резервные копии и расписание</summary>
             <p>Для расписания выберите сертификат CMS или отдельный пароль для файлов .udrbak. UDR проверяет копии после записи. Сохраните пароль или ключ CMS отдельно от роутера. Восстановление выполняется по SSH.</p>
-            <p id="copies-crypto" hidden>Для расписания с паролем нужен python3-cryptography с поддержкой X25519.</p>
+            <p id="copies-crypto" hidden>Для расписания с паролем нужны X25519 и HKDF в python3-cryptography или OpenSSL 3.</p>
             <p id="copies-info" class="mtu-details"></p>
             <div class="row actions tuning-actions">
               <button type="button" class="quiet" id="copies-refresh">Обновить сведения</button>
@@ -1390,7 +1390,7 @@
                     <label id="archives-password-label">Пароль администратора<input type="password" id="archives-password" maxlength="256" autocomplete="current-password"></label>
                   </div>
                   <label id="archives-pem">Публичный сертификат получателя PEM<input type="file" id="archives-recipient" accept=".crt,.pem,.cer"></label>
-                  <p id="archives-crypto" hidden>Для создания и проверки копий с паролем нужен python3-cryptography на роутере. По-прежнему доступны копии CMS.</p>
+                  <p id="archives-crypto" hidden>Для копий с паролем нужен python3-cryptography или OpenSSL 3 с AES-256-GCM. Доступны копии CMS с сертификатом.</p>
                   <div id="archives-secret" hidden>
                     <p>Пароль архива передаётся по HTTPS на роутер только для этой операции. Не используйте пароль панели. Разовые копии не отправляются автоматически.</p>
                     <div class="tuning-grid">

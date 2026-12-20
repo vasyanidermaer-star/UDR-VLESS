@@ -72,6 +72,12 @@ def compatible(base, version):
             raise ValueError("Перед откатом снимите назначения выходов для доменов, списков и стран.")
         if any(cfg.get("tun_order") for cfg in entries):
             raise ValueError("Перед откатом верните исходный порядок интерфейсов VLESS.")
+    if (package.number("1.6.0-rc.74") <= package.number(version) < package.number("1.6.0-rc.90")
+            and "keybox" in config.read(base / config.BACKUP_SCHEDULE, {})):
+        from . import backup_password
+        support = backup_password.capabilities()
+        if support["aes256_gcm"] != "python3-cryptography" or support["x25519_hkdf"] != "python3-cryptography":
+            raise ValueError("В этом выпуске расписание .udrbak требует python3-cryptography. Сохраните архивы отдельно и выключите расписание перед откатом.")
     if package.number(version) < package.number("1.6.0-rc.74"):
         from . import guard_policy, integrations, notify, wan
         if guard_policy.records(base):

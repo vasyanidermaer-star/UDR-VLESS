@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from . import chain, cloud_dns, dnswire as wire, pbr, routeconfig
+from . import chain, cloud_dns, dns_flows, dnswire as wire, pbr
 
 TAG = "udr-vless-dns."
 LEGACY_UISET = "UDRVLESS_UI4"
@@ -23,7 +23,7 @@ ACTIVATION_WAIT = 2.5
 LOOKUP_WAIT = 3.25
 OUTPUT_FILTER = ("iptables", "filter", "OUTPUT")
 EGRESS = ("iptables", "mangle", "POSTROUTING")
-TUN_SOURCE = "198.18.253.0/25"
+TUN_SOURCE = wire.TUN_SOURCE
 PORT = wire.PORT
 CHAINS = (
     ("iptables", "filter", "INPUT"),
@@ -77,19 +77,23 @@ def _specs(cfg, d, bridges, active, protected, *, retiring=()):
                 "-p %s --dport 53 -m addrtype ! --dst-type LOCAL -j DROP" % proto)
     if d["intercept"] or d["block_dot"]:
         # These hooks share built-in chains with UniFi. A broad RETURN here
-        # would skip unrelated rules. Exclude the MACs on our two rules only.
-        omit = ""
-        if d["intercept"] and d["mac_exempt"]:
-            devices = routeconfig.device_map((cfg.get("routing") or {}).get("devices", ""))
-            omit = "".join(" -m mac ! --mac-source " + mac.upper() for mac in sorted(devices))
+        # would skip unrelated rules. Exclude MACs only on our DNS rules.
+        devices = dns_flows.exemptions(cfg, d)
+        omit = "".join(" -m mac ! --mac-source " + mac.upper() for mac in sorted(devices))
         for iface in bridges:
             for net in wire.scopes(d):
                 src = "-i %s -s %s" % (iface, net)
                 for proto in ("udp", "tcp"):
                     if d["intercept"]:
                         if proxy_clients:
-                            inp.append("%s -p %s --dport %d -m conntrack --ctstate DNAT "
-                                       "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT))
+                            inp.append("%s -p %s --dport %d%s -m conntrack --ctstate DNAT "
+                                       "--ctorigdstport 53 -j ACCEPT" % (src, proto, PORT, omit))
+                            # Never send stale DNS redirects to dnsmasq when
+                            # proxy interception is required. Explicit local
+                            # DNS has no DNAT and remains available.
+                            if proto == "udp":
+                                inp.append("%s -p udp --dport 53%s -m conntrack --ctstate DNAT "
+                                           "--ctorigdstport 53 -j DROP" % (src, omit))
                         nat.append("%s -p %s --dport 53%s -m addrtype ! --dst-type LOCAL "
                                    "-j REDIRECT --to-ports %d" % (src, proto, omit, PORT if proxy_clients else 53))
                         # NAT-ed DNS is local INPUT, never forwarded.
@@ -286,6 +290,7 @@ class Manager:
         self.error = None
         self.cloud_wait = None
         self.initialized = False
+        self.flows = dns_flows.Refresh()
 
     def allowed(self, iface, source):
         try:
@@ -541,10 +546,12 @@ class Manager:
             self.initialized = True
             self.error = None
             self.settings = d
+            self.flows.apply(dns_flows.Policy(False))
             return
         if not enabled and self.initialized and not self.servers and not any(
                 self.settings[x] for x in ("router", "cloud", "intercept", "block_dot")) and not self.error and not self.cloud_wait:
             self.settings = d
+            self.flows.apply(dns_flows.Policy(False))
             return
         needs_lan = d["intercept"] or d["block_dot"]
         bridges = bridge_names(cfg["wan"]) if needs_lan else []
@@ -639,6 +646,7 @@ class Manager:
                 if changed:
                     self.doh_changed.set()
             self.initialized = True
+            self.flows.apply(dns_flows.Policy.from_settings(cfg, d, bridges))
         except (OSError, RuntimeError, ValueError) as exc:
             with self.lock:
                 self.active = None
@@ -678,4 +686,5 @@ class Manager:
                     "recovered": self.recovered, "coalesced": self.coalesced, "doh_handoffs": self.doh_handoffs,
                     "waited": self.waited, "resumed": self.resumed,
                     "startup_ms": self.startup_ms, "wait_max_ms": self.wait_max_ms,
+                    "udp_refreshed": self.flows.updated, "udp_refresh_incomplete": self.flows.incomplete,
                     "error": self.error or self.cloud_wait, **self.doh.status()}

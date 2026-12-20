@@ -663,6 +663,8 @@ def argument_parser():
     backups = sub.add_parser("backup", help="Зашифрованные резервные копии настроек")
     actions_backup = backups.add_subparsers(dest="backup_action", required=True)
 
+    actions_backup.add_parser("capabilities", help="Проверить поддержку ручных копий и расписания с паролем")
+
     def protection_options(command):
         protection = command.add_mutually_exclusive_group(required=True)
         protection.add_argument("--recipient", type=Path)
@@ -1204,6 +1206,10 @@ def dispatch(args):
                          archive=getattr(args, "archive", None), via=getattr(args, "via", "auto"))
         print(value["current"]["version"] if args.action == "version" else json.dumps(value, indent=2))
     elif args.cmd == "backup":
+        if args.backup_action == "capabilities":
+            from vless import backup_password
+            print(json.dumps(backup_password.capabilities(), ensure_ascii=False))
+            return
         from_remote = args.backup_action == "remote" and args.remote_action == "restore"
         passphrase = None
         if getattr(args, "archive_password", False):
@@ -1211,6 +1217,8 @@ def dispatch(args):
                 raise ValueError("Укажите пароль архива или сертификат и ключ получателя.")
             from vless import backup_password
             backup_password._crypto()
+            if args.backup_action == "schedule":
+                backup_password._exchange()
             passphrase = secret("Отдельный пароль архива  ")
             if args.backup_action in ("export", "schedule") and passphrase != secret("Повторите пароль архива  "):
                 raise ValueError("Пароли архива не совпадают.")

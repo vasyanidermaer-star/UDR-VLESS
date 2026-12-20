@@ -37,7 +37,7 @@ class ScheduledBackup(unittest.TestCase):
                        capture_output=True, check=True)
         return cert, key
 
-    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    @unittest.skipUnless(backup_password.schedule_available(), "password scheduling support")
     def test_portable_scheduled_password_without_saved_passphrase_or_original_router(self):
         from vless import archives, backup_panel, app_restore
         password = "only the owner knows this пароль"
@@ -98,7 +98,7 @@ class ScheduledBackup(unittest.TestCase):
         self.assertEqual(schedule.settings(destination), plan)
         self.assertEqual(archives.inspect(standalone, None, None, password, other)["files"], 2)
 
-    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    @unittest.skipUnless(backup_password.schedule_available(), "password scheduling support")
     def test_scheduled_key_rotation_corruption_and_failed_readback_preserve_good_files(self):
         password = "my strong passphrase"
         schedule.configure_password(password, 1, 1, **self.options)
@@ -127,6 +127,59 @@ class ScheduledBackup(unittest.TestCase):
             data[i] ^= 1
             with self.assertRaises(ValueError):
                 backup_password.unseal(bytes(data), password)
+
+    @unittest.skipUnless(backup_password.schedule_available(), "password scheduling support")
+    def test_rollback_requires_support_for_an_active_password_schedule(self):
+        from vless import app_restore
+        prior = "1.6.0-rc.89"
+        schedule.configure_password("test archive password", 24, 2, **self.options)
+        plan = schedule.settings(self.base)
+        for aes, exchange in (("OpenSSL 3", "OpenSSL 3"), ("python3-cryptography", "OpenSSL 3"), (None, None)):
+            support = dict(aes256_gcm=aes, x25519_hkdf=exchange)
+            with patch.object(backup_password, "capabilities", return_value=support):
+                app_restore.compatible(self.base, "1.6.0-rc.90")
+                with self.assertRaisesRegex(ValueError, "python3-cryptography"):
+                    app_restore.compatible(self.base, prior)
+        self.assertEqual(schedule.settings(self.base), plan)
+        old = dict(aes256_gcm="python3-cryptography", x25519_hkdf="python3-cryptography")
+        with patch.object(backup_password, "capabilities", return_value=old):
+            app_restore.compatible(self.base, prior)
+        schedule.disable(**self.options)
+        with patch.object(backup_password, "capabilities", side_effect=AssertionError):
+            app_restore.compatible(self.base, prior)
+            schedule.configure(self.cert, 24, 2, **self.options)
+            app_restore.compatible(self.base, prior)
+
+    def _same_timestamp(self):
+        from vless import archives
+        first_ns = time.time_ns()
+        with patch.object(backup_check, "time_ns", return_value=first_ns), patch.object(schedule, "secrets") as nonce:
+            nonce.token_hex.side_effect = ["f" * 12, "b" * 12, "a" * 12]
+            first, second, third = [schedule.run_now(**self.options) for _ in range(3)]
+        self.assertFalse(first.exists())
+        self.assertEqual(second.stat().st_mtime_ns, first_ns + 1)
+        self.assertEqual(third.stat().st_mtime_ns, first_ns + 2)
+        self.assertEqual(schedule.verify(**self.options)["sha256"], backup_check.expected(third))
+        self.assertEqual([path for _, path, _ in archives._rows(self.base)], [third, second])
+        self.assertIsNone(schedule.run_now(force=False, **self.options))
+
+    def test_latest_cms_verification_when_timestamps_tie(self):
+        schedule.configure(self.cert, 24, 2, **self.options)
+        self._same_timestamp()
+
+    @unittest.skipUnless(backup_password.schedule_available(), "password scheduling support")
+    def test_latest_password_verification_when_timestamps_tie(self):
+        schedule.configure_password("test archive password", 24, 2, **self.options)
+        self._same_timestamp()
+
+    def test_failure_to_stamp_never_publishes_or_rotates(self):
+        schedule.configure(self.cert, 24, 1, **self.options)
+        original = schedule.run_now(**self.options)
+        listing = set(original.parent.iterdir())
+        with patch.object(backup_check.os, "utime", side_effect=OSError), self.assertRaises(RuntimeError):
+            schedule.run_now(**self.options)
+        self.assertEqual(set(original.parent.iterdir()), listing)
+        self.assertEqual(schedule.verify(**self.options)["sha256"], backup_check.expected(original))
 
     def test_schedule_due_retention_and_unpackable_archive(self):
         combined = self.root / "combined.pem"

@@ -119,7 +119,7 @@ def _tar(base):
         return output.getvalue()
 
 
-def export(destination, recipient, base=config.BASE, *, verify=False, password=None, keybox=None):
+def export(destination, recipient, base=config.BASE, *, verify=False, password=None, keybox=None, previous_ns=None):
     from . import backup_check
     if (sum(x is not None for x in (recipient, password, keybox)) != 1
             or verify and password is not None or not verify and keybox is not None):
@@ -129,9 +129,9 @@ def export(destination, recipient, base=config.BASE, *, verify=False, password=N
     try:
         with os.fdopen(fd, "wb") as stream:
             if keybox is not None:
-                backup_check.seal_password(stream, Path(temp), destination, keybox, _tar(base))
+                backup_check.seal_password(stream, Path(temp), destination, keybox, _tar(base), previous_ns)
             elif verify:
-                backup_check.seal(stream, Path(temp), destination, recipient, _tar(base))
+                backup_check.seal(stream, Path(temp), destination, recipient, _tar(base), previous_ns)
             else:
                 if password is None:
                     cipher = _openssl(["-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER", "-recip", str(recipient)],

@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import tempfile
+from time import time_ns
 from pathlib import Path
 
 from . import backup, upgrade
@@ -61,7 +62,21 @@ def checked_data(archive, *, require_receipt=True, password_format=None):
     return data, actual
 
 
-def _seal(stream, temporary, recipient, plain, key, certificate):
+def _stage(stream, cipher, previous_ns):
+    stream.write(cipher)
+    stream.flush()
+    fd = stream.fileno()
+    # Linux may give several new files the same coarse mtime. The scheduler,
+    # catalogue and delivery queues all order archives by st_mtime_ns. Stamp
+    # the private inode before fsync and before publishing either file.
+    now = time_ns()
+    if previous_ns is not None and 0 <= previous_ns - now < 1_000_000_000:
+        now = previous_ns + 1
+    os.utime(fd, ns=(os.fstat(fd).st_atime_ns, now))
+    os.fsync(fd)
+
+
+def _seal(stream, temporary, recipient, plain, key, certificate, previous_ns):
     path = "/proc/self/fd/" + str(key)
     try:
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -75,9 +90,7 @@ def _seal(stream, temporary, recipient, plain, key, certificate):
                               "-recip", str(recipient), "-recip", str(certificate)], plain)
     if not backup._auth_cms(cipher) or len(cipher) > backup.MAX_ARCHIVE + 16384:
         raise ValueError(INVALID)
-    stream.write(cipher)
-    stream.flush()
-    os.fsync(stream.fileno())
+    _stage(stream, cipher, previous_ns)
     digest = hashlib.sha256(cipher).digest()
     del cipher
     # Compare the complete envelope as well as the decrypted payload. The GCM
@@ -92,23 +105,21 @@ def _seal(stream, temporary, recipient, plain, key, certificate):
     return digest.hex()
 
 
-def seal(stream, temporary, destination, recipient, plain):
+def seal(stream, temporary, destination, recipient, plain, previous_ns=None):
     # The key has no filesystem name, even if the worker is interrupted.
     with tempfile.TemporaryDirectory(prefix="udr-backup-check-") as work:
         key = os.memfd_create("udr-cms-check", os.MFD_CLOEXEC)
         try:
-            digest = _seal(stream, temporary, recipient, plain, key, Path(work) / "check.pem")
+            digest = _seal(stream, temporary, recipient, plain, key, Path(work) / "check.pem", previous_ns)
         finally:
             os.close(key)
     record(destination, digest)
 
 
-def seal_password(stream, temporary, destination, keybox, plain):
+def seal_password(stream, temporary, destination, keybox, plain, previous_ns=None):
     from . import backup_password
     cipher, key = backup_password.scheduled(plain, keybox)
-    stream.write(cipher)
-    stream.flush()
-    os.fsync(stream.fileno())
+    _stage(stream, cipher, previous_ns)
     digest = hashlib.sha256(cipher).digest()
     del cipher
     written = _read(temporary, backup.MAX_ARCHIVE + 16384)

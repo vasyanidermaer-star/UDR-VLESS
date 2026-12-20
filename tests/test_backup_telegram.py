@@ -293,7 +293,7 @@ class TelegramBackup(unittest.TestCase):
                                                         filename, cipher)])
         self.assertEqual(tg.status(self.base)["pending"], 0)
         from vless import backup_password
-        if backup_password.available():
+        if backup_password.schedule_available():
             schedule.configure_password("owner-only password", 24, 2, **self.opts)
             self.assertFalse(tg.status(self.base)["enabled"])
             self.enable()

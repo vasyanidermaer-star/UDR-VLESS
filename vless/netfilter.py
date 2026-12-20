@@ -12,6 +12,7 @@ import time
 
 TOOLS = ("iptables", "ip6tables")
 TABLES = ("filter", "mangle", "nat")
+IPV4_TUPLE = re.compile(r"\bsrc=([0-9.]+) dst=([0-9.]+) sport=([0-9]{1,5}) dport=([0-9]{1,5})\b")
 _views = ContextVar("netfilter_views", default=None)
 
 

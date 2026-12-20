@@ -60,13 +60,13 @@ def server(address, marker, port):
         tcp.serve_forever()
 
 
-def client(address, source, proto, port, domain, startup):
+def client(address, source, proto, port, domain, startup, sport):
     msg = query(domain)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as sock:
             sock.settimeout(8 if startup else 2)
             if source != "-":
-                sock.bind((source, 0))
+                sock.bind((source, sport))
             sock.connect((address, port))
             if proto == "udp":
                 sock.sendall(msg)
@@ -96,10 +96,11 @@ def router(client_ns, cert=None):
         state = manager.status()
         if state["error"]:
             raise AssertionError(state)
-    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com", *, startup=False):
+    def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com",
+            *, startup=False, sport=0):
         prefix = ["ip", "netns", "exec", ns] if ns else []
         got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
-                      str(port), name, "startup" if startup else "normal",
+                      str(port), name, "startup" if startup else "normal", str(sport),
                       capture=True, timeout=14 if startup else 8).strip()
         if got != expected:
             print("DNS status at failure:", manager.status(), flush=True)
@@ -152,17 +153,19 @@ def router(client_ns, cert=None):
         ask(client_ns, "TIMEOUT", "10.77.0.10", port=853)
         ask(client_ns, WAN_ANSWER, "10.77.0.11", port=853)
         print("Scoped UDP/TCP interception, local DNS preservation, router OUTPUT and DoT block OK", flush=True)
+        reused_udp(manager, cfg, apply, ask, client_ns)
+        ask(client_ns, MAIN_ANSWER, "10.77.0.10", sport=26057)
         mac = command("ip","-n",client_ns,"-o","link","show","eth0",capture=True).split("link/ether ")[1].split()[0]
         cfg["dns"]["mac_exempt"] = True
         for choice in ("vpn", "direct"):
             cfg["routing"] = {"devices": mac + " " + choice + "\n02:11:22:33:44:55 vpn"}
             apply("vlmain")
-            ask(client_ns, WAN_ANSWER, "10.77.0.10")
+            ask(client_ns, WAN_ANSWER, "10.77.0.10", sport=26057)
             ask(client_ns, WAN_ANSWER, "10.77.0.10", "tcp")
             ask(client_ns, "TIMEOUT", "10.77.0.10", port=853)
         cfg["routing"] = {"devices": "02:11:22:33:44:55 direct"}
         apply("vlmain")
-        ask(client_ns, MAIN_ANSWER, "10.77.0.10")
+        ask(client_ns, MAIN_ANSWER, "10.77.0.10", sport=26057)
         cfg["dns"]["mac_exempt"] = False
         print("MAC bypass for explicit VPN and direct devices, no DoT bypass: OK", flush=True)
         apply("vlbackup")
@@ -213,6 +216,73 @@ def router(client_ns, cert=None):
         manager.close()
         dns.cleanup()
         scratch.cleanup()
+
+
+def reused_udp(manager, cfg, apply, ask, ns):
+    """Reuse the same source ports across policy changes, even on a busy gateway."""
+    from unittest.mock import patch
+
+    client, other, gateway = "10.77.0.10", "10.77.0.11", "10.77.0.1"
+    def lan(answer):
+        ask(ns, answer, client, sport=26053)
+    def router(answer):
+        ask(None, answer, "192.0.2.1", sport=26054)
+    def original(port):
+        return command("conntrack", "-L", "-f", "ipv4", "-p", "udp",
+                       "--orig-port-src", str(port), "--orig-port-dst", "53", capture=True)
+
+    d = cfg["dns"]
+    apply("vlmain")
+    lan(MAIN_ANSWER)
+    ask(ns, WAN_ANSWER, other, sport=26055)
+    ask(ns, LOCAL_ANSWER, client, address=gateway, sport=26056)
+    router(MAIN_ANSWER)
+    count = manager.status()["udp_refreshed"]
+    d.update(intercept_target="router")
+    apply("vlmain")
+    assert manager.status()["udp_refreshed"] > count
+    assert not original(26053) and all(original(p) for p in (26054, 26055, 26056))
+    lan(LOCAL_ANSWER)
+    d.update(intercept_target="proxy")
+    with patch("vless.dns_flows._run", side_effect=FileNotFoundError):
+        apply("vlmain")
+        assert manager.status()["udp_refresh_incomplete"]
+        lan("TIMEOUT")  # old dnsmasq redirect must not answer for a proxy client
+        ask(ns, LOCAL_ANSWER, client, address=gateway, sport=26056)
+    apply("vlmain")
+    assert not manager.status()["udp_refresh_incomplete"]
+    lan(MAIN_ANSWER)
+    # Exercise both UDR OUTPUT and LAN PREROUTING, including a real WAN SNAT.
+    snat = ["POSTROUTING", "-s", client, "-o", "wan0", "-p", "udp", "--dport", "53", "-j", "MASQUERADE"]
+    command("iptables", "-t", "nat", "-A", *snat)
+    try:
+        router(MAIN_ANSWER)
+        d.update(intercept=False, router=False)
+        apply("vlmain")
+        lan(WAN_ANSWER)
+        router(WAN_ANSWER)
+        assert "dst=192.0.2.1 sport=53" in original(26053)
+        d.update(intercept=True, router=True)
+        apply("vlmain")
+        lan(MAIN_ANSWER)
+        router(MAIN_ANSWER)
+        d["clients"] = other
+        apply("vlmain")
+        lan(WAN_ANSWER)
+        ask(ns, MAIN_ANSWER, other, sport=26055)
+        d["clients"] = client
+        apply("vlmain")
+        lan(MAIN_ANSWER)
+        ask(ns, WAN_ANSWER, other, sport=26055)
+    finally:
+        command("iptables", "-t", "nat", "-D", *snat)
+    count = manager.status()["udp_refreshed"]
+    apply("vlbackup")
+    lan(BACKUP_ANSWER)
+    apply("vlmain")
+    assert manager.status()["udp_refreshed"] == count
+    print("Fixed UDP ports follow proxy, dnsmasq, off, WAN SNAT, LAN scope and router OUTPUT. "
+          "Missing conntrack fails closed. Unaffected flows preserved.", flush=True)
 
 
 def doh_network(manager, cfg, apply, ask, client_ns):
@@ -398,6 +468,6 @@ if __name__ == "__main__":
     elif sys.argv[1] == "server":
         server(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     elif sys.argv[1] == "client":
-        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup")
+        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup", int(sys.argv[8]))
     elif sys.argv[1] == "router":
         router(*sys.argv[2:])

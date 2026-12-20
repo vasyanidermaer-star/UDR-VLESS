@@ -148,7 +148,7 @@ class Removal(unittest.TestCase):
         row = archives._password_once(self.base, "private test pass")
         return self.base / "backups/manual" / row["name"]
 
-    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    @unittest.skipUnless(backup_password.schedule_available(), "password scheduling support")
     def test_purge_archives_has_distinct_explicit_consent_and_no_remote_effect(self):
         manual = self.manual_copy()
         options = dict(base=self.base, runtime=self.root)
@@ -184,7 +184,7 @@ class Removal(unittest.TestCase):
         self.assertEqual(foreign.read_bytes(), b"keep")
         self.assertTrue(orphan.exists() and linked.is_symlink() and outside.is_file())
 
-    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    @unittest.skipUnless(backup_password.available(), "password archive support")
     def test_changed_archive_or_receipt_invalidates_purge_before_stopping_services(self):
         path = self.manual_copy()
         receipt = backup_check.receipt(path)
@@ -202,7 +202,7 @@ class Removal(unittest.TestCase):
         self.remove(purge=True, preview=False, include_archives=True, code=retry["code"])
         self.assertTrue(path.exists() and receipt.exists())
 
-    @unittest.skipUnless(backup_password.available(), "requires python3-cryptography")
+    @unittest.skipUnless(backup_password.available(), "password archive support")
     def test_archive_replaced_during_cleanup_aborts_and_restarts(self):
         path = self.manual_copy()
         view = self.remove(purge=True, include_archives=True)

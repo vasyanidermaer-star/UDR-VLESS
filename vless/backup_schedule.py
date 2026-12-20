@@ -213,19 +213,20 @@ def status(*, base=config.BASE, runtime=config.RUN):
             "last_error": config.read(runtime / INTEGRITY, {}) or config.read(runtime / ERROR, {}) or None}
 
 
-def _create(base, directory, plan):
+def _create(base, directory, plan, previous_ns=None):
     date = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     stem = f"udr-{plan['fingerprint']}-{date}-{secrets.token_hex(6)}"
     if "keybox" in plan:
         from . import backup_password
         destination = directory / (stem + ".udrbak")
-        backup.export(destination, None, base, verify=True, keybox=backup_password.decode_box(plan))
+        backup.export(destination, None, base, verify=True, keybox=backup_password.decode_box(plan),
+                      previous_ns=previous_ns)
         return destination
     destination = directory / (stem + ".cms")
     with tempfile.TemporaryDirectory(prefix="udr-backup-recipient-") as work:
         cert = Path(work) / "recipient.pem"
         cert.write_text(plan["recipient"], encoding="ascii")
-        backup.export(destination, cert, base, verify=True)
+        backup.export(destination, cert, base, verify=True, previous_ns=previous_ns)
     return destination
 
 
@@ -274,7 +275,7 @@ def run_now(*, base=config.BASE, runtime=config.RUN, force=True, expected=None):
             combined = pending | chat
             if sum(path.name in combined for _, path in archives) >= plan["keep"]:
                 raise ValueError("Очереди доставки достигли лимита копий. Сначала завершите отправку.")
-            destination = _create(base, _directory(base, create=True), plan)
+            destination = _create(base, _directory(base, create=True), plan, archives[0][0] if archives else None)
         except OSError:
             error = RuntimeError("Не удалось записать копию. Проверьте свободное место и права каталога.")
             _record_error(base, runtime, error)

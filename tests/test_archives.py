@@ -1,6 +1,5 @@
 """Catalogue ownership, authenticated downloads and round-trip restore on a blank fixture."""
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -10,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from vless import archives, backup, backup_check, backup_panel, backup_remote, backup_schedule, config, profile_control
+from vless import archives, backup, backup_check, backup_panel, backup_password, backup_remote, backup_schedule, config, profile_control
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CMS required")
@@ -36,7 +35,6 @@ class Archives(unittest.TestCase):
         return backup_panel.apply(fields, **self.options)
 
     def test_password_actions_require_an_explicit_separate_secret_and_never_schedule_it(self):
-        from vless import backup_password
         args = dict(action="once-password", expected="off", confirm=True)
         for secret in (None, [], 123, "   too short   ", "a"*257, "x"*14+"\n", "\ud800"*12):
             with self.assertRaises(ValueError):
@@ -54,7 +52,7 @@ class Archives(unittest.TestCase):
         self.assertIsNone(backup.download_type(b"plaintext"))
         self.assertIsNone(backup.download_type(backup_password.MAGIC))
 
-    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional password backup library")
+    @unittest.skipUnless(backup_password.available(), "password archive support")
     def test_manual_password_download_roundtrip_and_authenticated_inspection(self):
         phrase = "test only пароль архива"
         common = dict(expected="off", confirm=True)

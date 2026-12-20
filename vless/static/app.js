@@ -721,11 +721,15 @@ function showDNS(data) {
     " · запросов: " + (state.requests ?? 0) + " · ошибок: " + (state.failed ?? 0);
   if (!state?.error && data.running && enabled && state?.failures) {
     const causes = state.failures;
-    const counters = [["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
+    const counters = [["обновлено записей UDP/53", state.udp_refreshed],
+      ["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
       ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
       ["ответов DoH через новый канал", dohActive ? state.doh_handoffs : null],
       ["ответов по HTTP/2", dohActive ? state.doh_http2 : null],
       ["повторно по HTTP/2", dohActive ? state.doh_http2_reused : null],
+      ["ответов DoH через новое соединение", dohActive ? state.doh_new : null],
+      ["из них при параллельных запросах", dohActive ? state.doh_parallel_new : null],
+      ["максимум одновременных запросов к одному DoH", dohActive ? state.doh_peak_in_flight : null],
       ["до готовности DNS при запуске, мс", state.startup_ms], ["максимальное ожидание, мс", state.wait_max_ms],
       ["не дождались канала", causes.activation],
       ["без канала", causes.inactive], ["смена маршрута", causes.changed], ["истекло время", causes.timeout],
@@ -736,6 +740,10 @@ function showDNS(data) {
     for (const [label, value] of counters) {
       if (Number.isInteger(value) && value > 0) status.textContent += " · " + label + " " + value;
     }
+  }
+  if (!state?.error && data.running && state?.udp_refresh_incomplete) {
+    status.dataset.ok = "false";
+    status.textContent += " · " + "Не все прежние пути DNS удалось обновить. Если запрос завис, повторите его через новое соединение.";
   }
   if (!state?.error && data.running && dohActive && Number.isInteger(state?.doh_parallel_reused)) {
     status.textContent += " · DoH · запросов по готовому TLS " + state.doh_reused +
@@ -3866,6 +3874,9 @@ function resetArchives() {
   for (const id of ["count","info","command","result","destination"]) el("archives-" + id).textContent = "";
   archiveButtons();
 }
+function canInspectPassword(item) {
+  return item?.password_format && item.sha256 && (item.manual || copiesView?.can_schedule_udrbak);
+}
 function archiveButtons() {
   const view = archiveView, selected = archiveSelected(), blocked = occupied() || !view || !copiesView;
   el("archives-refresh").disabled = occupied() || !copiesView;
@@ -3877,7 +3888,7 @@ function archiveButtons() {
     const option = item.value;
     item.disabled = option === "verify-file" ? !selected :
       option === "once-password" ? !view?.password_available :
-      option === "inspect-password" ? !view?.password_available || !selected?.password_format || !selected.sha256 :
+      option === "inspect-password" ? !view?.password_available || !canInspectPassword(selected) :
       option === "download" ? !selected?.sha256 :
       option === "delete-file" ? !selected?.sha256 || selected.waiting :
       option.startsWith("sftp-") && !["sftp-set","sftp-key"].includes(option) && !view?.target;
@@ -3970,7 +3981,7 @@ el("archives-form").onsubmit = async event => {
   try {
     if (["verify-file","download","delete-file","inspect-password"].includes(action)) fields.id=item.id;
     if (["once-password","inspect-password"].includes(action)) {
-      if (!view.password_available || (action==="inspect-password" && !item?.password_format)) return;
+      if (!view.password_available || (action==="inspect-password" && !canInspectPassword(item))) return;
       if (phrase.trim().length<12 || phrase.trim()===password.trim()) throw new Error("Для архива нужен отдельный пароль от 12 символов.");
       if (action==="once-password" && phrase!==repeat) throw new Error("Пароли архива не совпадают.");
       fields.passphrase=phrase;
@@ -4045,6 +4056,7 @@ function copiesButtons() {
   for (const option of operation.options) {
     option.disabled = option.value !== "set" && !enabled;
     if (option.value === "set-password") option.disabled = !copiesView?.can_schedule_udrbak;
+    if (option.value === "run" && copiesView?.format === "udrbak" && !copiesView.can_schedule_udrbak) option.disabled = true;
     if (option.value === "telegram-on") option.disabled = !enabled || !tg?.ready || tg.enabled;
     if (option.value === "telegram-off") option.disabled = !tg?.enabled && !tg?.paused;
   }
@@ -4077,6 +4089,9 @@ function showCopies(data) {
     "Следующая копия" + " · " + (data.latest ? stamp(data.next_due) : "в течение минуты"),
     (data.format === "udrbak" ? ".udrbak · SHA-256" : "Сертификат SHA-256") + " · " + data.recipient_sha256
   ] : ["Расписание выключено."];
+  const support = data.udrbak_support;
+  if (support?.manual) lines.push("Ручные копии .udrbak" + " · " + support.aes256_gcm);
+  if (support?.scheduled) lines.push("Расписание .udrbak" + " · " + support.x25519_hkdf);
   if (data.failed || data.overdue) lines.push("Ошибка или задержка копирования. Проверьте расписание и место на диске.");
   if (data.remote.enabled) lines.push("Доставлено по SFTP" + " · " + data.remote.delivered + " · " + "В очереди" + " " + data.remote.pending);
   if (data.remote.failed) lines.push("SFTP не подтвердил копию. Проверьте очередь по SSH.");
@@ -4093,7 +4108,8 @@ function showCopies(data) {
   el("copies-info").dataset.ok = issue ? "false" : "";
   el("copies-hours").value = data.hours || 24;
   el("copies-keep").value = data.keep || 7;
-  el("copies-action").value = data.enabled ? "run" : "set";
+  const canRun = data.enabled && (data.format !== "udrbak" || data.can_schedule_udrbak);
+  el("copies-action").value = canRun ? "run" : "set";
   copiesButtons();
   if (el("archives-panel").open) loadArchives(0);
 }

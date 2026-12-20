@@ -1,4 +1,3 @@
-import importlib.util
 import io
 import os
 from pathlib import Path
@@ -74,7 +73,7 @@ class BackupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             backup.inspect(self.archive, self.cert, self.key, "unit-test-only", self.base)
 
-    @unittest.skipUnless(importlib.util.find_spec("cryptography"), "optional password backup library")
+    @unittest.skipUnless(backup_password.available(), "password archive support")
     def test_manual_password_only_is_authenticated_and_not_a_scheduled_cms(self):
         destination = self.root / "manual.udrbak"
         phrase = "Фраза для копии № 1"
@@ -132,7 +131,12 @@ class BackupTest(unittest.TestCase):
             with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
                 parser.parse_args(["backup", "schedule", "set", *invalid])
         request = parser.parse_args(["backup", "schedule", "set", "--password", "--hours", "18"])
-        with patch.object(backup_password, "_crypto"), patch.object(ctl.backup_schedule, "configure_password") as save:
+        with patch.object(backup_password, "_crypto"), patch.object(backup_password, "_exchange", side_effect=ValueError("X25519")), \
+                patch.object(ctl, "secret") as secret, self.assertRaisesRegex(ValueError, "X25519"):
+            ctl.dispatch(request)
+        secret.assert_not_called()
+        with patch.object(backup_password, "_crypto"), patch.object(backup_password, "_exchange"), \
+                patch.object(ctl.backup_schedule, "configure_password") as save:
             with patch.object(ctl, "secret", side_effect=["one", "two"]), self.assertRaisesRegex(ValueError, "не совпадают"):
                 ctl.dispatch(request)
             save.assert_not_called()

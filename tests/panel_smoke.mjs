@@ -97,8 +97,8 @@ function api(path) {
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
       failures:{inactive:0, activation:1, changed:1, timeout:3, servfail:11, refused:12, truncated:2,
         doh_limited:6,doh_http:7,doh_unsupported:2}, doh_http2:35,doh_http2_reused:32, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4,
-      startup_ms:3467, wait_max_ms:3150,
-      doh_reused:101, doh_parallel_reused:37, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
+      startup_ms:3467, wait_max_ms:3150, udp_refreshed:9, udp_refresh_incomplete:false,
+      doh_reused:101, doh_parallel_reused:37, doh_new:24, doh_parallel_new:17, doh_peak_in_flight:6, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
   if (path === "/api/routing/vpn-subnets") return assignmentDemo?.noVpns ? {subnets:[]} : {subnets:[
     {cidr:"10.8.0.0/24",interface:"wgsrv1",kind:"wireguard"},
@@ -135,7 +135,8 @@ function api(path) {
       channels:[{...base,...main,role:"main",mtu:1400},{...base,...backup,role:"backup",mtu:1380},
         {...base,...last,time:1799999998,role:"backup",mtu:1321,version:"channel-older"}]};
   }
-  if (path === "/api/backup") return {enabled:false,revision:"off",remote:{enabled:false},telegram:{enabled:false},can_schedule_udrbak:true};
+  if (path === "/api/backup") return {enabled:false,revision:"off",remote:{enabled:false},telegram:{enabled:false},
+    can_schedule_udrbak:true,udrbak_support:{manual:true,scheduled:true,aes256_gcm:"OpenSSL 3",x25519_hkdf:"OpenSSL 3"}};
   if (path === "/api/logs") return logView;
   if (path === "/api/channels/history") return dayView;
   if (["/api/channels/history/7","/api/channels/history/30"].includes(path)) {
@@ -387,7 +388,7 @@ const server = createServer((req, res) => {
       assert.ok(["check","verify"].includes(body.operation) && !("password" in body));
       if (body.operation === "verify") assert.equal(body.commit,"c".repeat(40));
       updateFixture.job = {...body, version:"1.6.0-rc.74", sha256:"b".repeat(64), commit:"c".repeat(40), ci:"success", ready:true, ok:true,
-        ref:"refs/heads/feat/test", notes:"<i>Notes</i>"};
+        ref:"refs/heads/feat/test", notes:"<i>Notes</i>\n"+"b".repeat(128)};
       res.end(JSON.stringify({running:true}));
     });
     return;
@@ -678,6 +679,18 @@ async function verify({call, ev, errors}) {
   const loaded = name => wait(() => ev(page + "==='page-" + name + "' && !document.getElementById('logout').hidden"), name);
   const viewport = width => call("Emulation.setDeviceMetricsOverride",
     {width, height:880, deviceScaleFactor:1, mobile:width<600});
+  async function checkWrappedText(id) {
+    const ref = JSON.stringify(id);
+    const original = await ev("el("+ref+").textContent");
+    assert.ok(original.length >= 64, id);
+    for (const width of [320,360,600]) {
+      await viewport(width);
+      const sizes = await ev("(()=>{const e=el("+ref+");return [document.documentElement.scrollWidth,e.clientWidth,e.scrollWidth,e.textContent]})()");
+      assert.ok(sizes[0] <= width && sizes[1] > 0 && sizes[2] <= sizes[1], id+"/"+width+": "+sizes.slice(0,3));
+      assert.equal(sizes[3], original);
+    }
+    await viewport(1280);
+  }
   async function visit(path, expected) {
     await call("Page.navigate", {url:"about:blank"});
     await wait(() => ev("location.href==='about:blank'"),"separate role context");
@@ -1513,7 +1526,10 @@ async function verify({call, ev, errors}) {
     await click("#update-check");
     await wait(()=>ev("!updateBusy && !el('update-verify').disabled && el('update-kit').textContent.includes('c'.repeat(40))"), "branch CI commit");
     assert.ok(await ev("!el('update-notes').hidden && el('update-kit').textContent.includes('refs/heads/feat/test')" +
-      " && el('update-notes-text').textContent==='<i>Notes</i>' && !el('update-notes-text').childElementCount"));
+      " && el('update-notes-text').textContent==='<i>Notes</i>\\n'+'b'.repeat(128) && !el('update-notes-text').childElementCount"));
+    await click("#update-notes summary");
+    await checkWrappedText("update-notes-text");
+    await click("#update-notes summary");
     await click("#update-verify");
     await wait(()=>ev("!updateBusy && !el('update-apply').disabled"),"branch verification");
     await ev("el('update-password').value='fixture';el('update-branch').value='feat/new';el('update-branch').oninput()");
@@ -1789,6 +1805,7 @@ async function verify({call, ev, errors}) {
     await click("[data-page=dns]");
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
+    assert.ok(dnsReuse.includes(lang === "ru" ? "обновлено записей UDP/53 9" : "UDP/53 entries refreshed 9"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответов DoH через новый канал 4" : "DoH responses via the new tunnel 4"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ожидали готовности канала 7" : "waited for the tunnel 7"));
@@ -1804,6 +1821,9 @@ async function verify({call, ev, errors}) {
     assert.ok(dnsReuse.includes(lang === "ru" ? "запросов по готовому TLS 101" : "requests over reused TLS 101"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "из них параллельно 37" : "including concurrent requests 37"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "свободных соединений 3" : "idle connections 3"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ответов DoH через новое соединение 24" : "DoH responses over new connections 24"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "из них при параллельных запросах 17" : "of which concurrent 17"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "максимум одновременных запросов к одному DoH 6" : "peak concurrent requests to one DoH resolver 6"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответов по HTTP/2 35" : "HTTP/2 responses 35"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "повторно по HTTP/2 32" : "over reused HTTP/2 connections 32"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "нет поддержки HTTP/2 2" : "HTTP/2 unavailable 2"));
@@ -1821,6 +1841,9 @@ async function verify({call, ev, errors}) {
       await viewport(width);
       assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/doh/" + width);
     }
+    const pending = await ev("showDNS({...latest, dns:{}, dns_status:{...latest.dns_status,udp_refresh_incomplete:true}});[el('dns-status').dataset.ok,el('dns-status').textContent]");
+    assert.equal(pending[0], "false");
+    assert.ok(pending[1].includes(lang === "ru" ? "Не все прежние пути DNS" : "Some old DNS paths"));
     await ev("showDNS({...latest,kill_switch:false});dnsButtons()");
     assert.ok(await ev("el('doh-run').disabled && !el('doh-rounds').childElementCount"));
     await ev("showDNS({...latest,dns:{...latest.dns,mode:'dot'}})");
@@ -2197,11 +2220,21 @@ async function verify({call, ev, errors}) {
     await loaded("settings");
     await click("#copies-panel summary");
     await wait(()=>ev("!!copiesView"), "backup status");
+    assert.ok(await ev("el('copies-info').textContent.split('OpenSSL 3').length===3 && el('copies-crypto').hidden"));
+    await ev("window.allCopies=copiesView;showCopies({...copiesView,enabled:true,format:'udrbak',remote:{},can_schedule_udrbak:false,udrbak_support:{manual:true,scheduled:false,aes256_gcm:'OpenSSL 3',x25519_hkdf:null}})");
+    assert.ok(await ev("!el('copies-crypto').hidden && el('copies-info').textContent.split('OpenSSL 3').length===2 && el('copies-action').value==='set'"));
+    assert.ok(await ev("['run','set-password'].every(key=>[...el('copies-action').options].find(o=>o.value===key).disabled)"));
+    assert.ok(await ev("canInspectPassword({manual:true,sha256:'demo',password_format:true}) && !canInspectPassword({manual:false,sha256:'demo',password_format:true})"));
+    await ev("showCopies(window.allCopies);delete window.allCopies");
     await click("#archives-panel summary");
     await wait(()=>ev("!!archiveSelected()"), "encrypted archive list");
     await click("#archives-submit");
     await wait(()=>ev("!busy && el('archives-result').dataset.ok==='true'"), "selected SHA-256");
     assert.ok(await ev("el('archives-command').textContent.includes('backup inspect /data/udr-vless/backups/manual/')"));
+    await click("#archives-owner summary");
+    await checkWrappedText("archives-command");
+    await click("#archives-owner summary");
+    await checkWrappedText("archives-result");
     await ev("el('archives-action').value='download';el('archives-action').onchange();window.confirm=()=>true");
     await edit("archives-password","panel-test");
     await click("#archives-submit");
@@ -2231,6 +2264,7 @@ async function verify({call, ev, errors}) {
     await click("#archives-submit");
     await wait(()=>ev("!busy && archiveSelected()?.inspected?.files===5"),"verify password backup");
     assert.equal(passwordBackups,callsBefore+2);
+    await checkWrappedText("archives-result");
     assert.ok(await ev("!el('archives-password').value && !el('archive-key').value && !document.body.innerText.includes('archive-test-pass')"));
     await ev("el('archives-action').value='sftp-set';el('archives-action').onchange();delete window.confirm");
     await viewport(320);

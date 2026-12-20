@@ -124,8 +124,8 @@ class OffsiteBackup(unittest.TestCase):
                          and shutil.which("prlimit"), "OpenSSH SFTP components required")
     def test_scheduled_password_survives_sftp_verification_rotation_and_restore(self):
         from vless import backup_password
-        if not backup_password.available():
-            self.skipTest("requires python3-cryptography")
+        if not backup_password.schedule_available():
+            self.skipTest("password scheduling support")
         password = "scheduled offsite sample"
         schedule.configure_password(password, 1, 2, **self.options)
         target = self.base / "incoming"

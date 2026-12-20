@@ -83,7 +83,8 @@ def status(base, runtime):
             "remote": {k: remote[k] for k in ("enabled", "pending", "delivered", "rotation") if k in remote}}
     view["remote"]["failed"] = bool(remote.get("last_error"))
     view["telegram"] = backup_telegram.status(base)
-    view["can_schedule_udrbak"] = backup_password.schedule_available()
+    view["udrbak_support"] = backup_password.capabilities()
+    view["can_schedule_udrbak"] = view["udrbak_support"]["scheduled"]
     if local["enabled"]:
         view["format"] = "udrbak" if local.get("password_format") else "cms"
         view.update({key: local[key] for key in ("hours", "keep", "recipient_sha256", "copies", "latest",

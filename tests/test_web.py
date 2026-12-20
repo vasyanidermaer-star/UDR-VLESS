@@ -1097,11 +1097,15 @@ class TestHTTPS(unittest.TestCase):
                            dict(hours=True), dict(keep=0), dict(recipient="unwanted")):
                 self.assertEqual(self.call(path, dict(schedule, **change))[0], 400)
             code, data = self.call(path, schedule)
+            if not backup_password.schedule_available():
+                self.assertEqual(code, 400, data)
+                return
             self.assertEqual(code, 200, data)
             self.assertNotIn(phrase.encode(), data)
             self.assertNotIn(b"keybox", data)
             view = json.loads(data)
             self.assertEqual(view["format"], "udrbak")
+            self.assertEqual(view["udrbak_support"], backup_password.capabilities())
             run = dict(action="run", confirm=True, expected=view["revision"], password=password)
             self.assertEqual(self.call(path, run)[0], 200)
             item = next(r for r in json.loads(self.call(path, dict(action="catalog", expected=view["revision"], page=0))[1])["items"]

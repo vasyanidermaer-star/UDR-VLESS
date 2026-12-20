@@ -14,8 +14,10 @@ import time
 
 MAX_DNS = 65535
 PORT = 1053
+TUN_SOURCE = "198.18.253.0/25"
 DOH_IDLE = 60
 DOH_PER_ROUTE = 3
+DOH_TUN_BURST = 6
 DOH_CAP = 8
 DOH_WARM_INTERVAL = 5
 DOH_REFRESH = 7
@@ -41,7 +43,7 @@ def ipv4(value):
     except ValueError:
         raise ValueError("DNS: нужен корректный IPv4-адрес.") from None
     if (ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local
-            or ip.is_reserved or ip in ipaddress.IPv4Network("198.18.253.0/25")):
+            or ip.is_reserved or ip in ipaddress.IPv4Network(TUN_SOURCE)):
         raise ValueError("DNS: недопустимый IPv4-адрес.")
     return str(ip)
 
@@ -439,8 +441,8 @@ class DoHPool:
         self.negotiated = set()
         self.http2 = self.http2_reused = 0
         self.closed = False
-        self.reused = 0
-        self.parallel_reused = 0
+        self.reused = self.parallel_reused = 0
+        self.fresh = self.parallel_fresh = self.peak_in_flight = 0
         self.preconnected = 0
         self.next_warm = 0
 
@@ -456,9 +458,21 @@ class DoHPool:
     def status(self):
         with self.lock:
             return {"doh_reused": self.reused, "doh_preconnected": self.preconnected,
-                    "doh_parallel_reused": self.parallel_reused,
+                    "doh_parallel_reused": self.parallel_reused, "doh_new": self.fresh,
+                    "doh_parallel_new": self.parallel_fresh, "doh_peak_in_flight": self.peak_in_flight,
                     "doh_http2": self.http2, "doh_http2_reused": self.http2_reused,
                     "doh_idle": sum(map(len, self.idle.values()))}
+
+    def _answered(self, parallel, reused, http2=False):
+        with self.lock:
+            self.http2 += int(http2)
+            self.http2_reused += int(http2 and reused)
+            if reused:
+                self.reused += 1
+                self.parallel_reused += int(parallel)
+            else:
+                self.fresh += 1
+                self.parallel_fresh += int(parallel)
 
     def discard_idle(self, name):
         """Expire cached sockets for one TUN. Never touch checked-out sockets."""
@@ -506,9 +520,11 @@ class DoHPool:
                 return False
             if warmed and (self._newest(key) is not expected or self.in_flight[key]):
                 return False
-            # A, AAAA and HTTPS frequently arrive together. Keep the connections
-            # already opened for them without issuing extra background queries.
-            if len(self.idle.get(key, ())) >= DOH_PER_ROUTE:
+            # Two browser origins can each have A, AAAA and HTTPS in flight.
+            # Only retain the extra TUN sockets after real traffic. Background
+            # warming and WAN never increase an idle group past three.
+            limit = DOH_TUN_BURST if key[0] in TUN_IP and not warmed else DOH_PER_ROUTE
+            if len(self.idle.get(key, ())) >= limit:
                 self._take(key, 0).close()
             elif sum(map(len, self.idle.values())) >= DOH_CAP:
                 oldest = min(self.idle, key=lambda route: self.idle[route][0][0])
@@ -584,11 +600,7 @@ class DoHPool:
             if mime != b"application/dns-message":
                 raise ValueError("unexpected DoH content type")
             validate_answer(msg, body)
-            with self.lock:
-                self.http2 += int(h2)
-                self.http2_reused += int(h2 and reused)
-                self.reused += int(reused)
-                self.parallel_reused += int(reused and parallel)
+            self._answered(parallel, reused, h2)
             retained = self._keep(key, conn, http2=True)
             return body
         except dohcurl.Unavailable as exc:
@@ -614,6 +626,7 @@ class DoHPool:
             cached = self._take(key)
             parallel = bool(self.in_flight[key])
             self.in_flight[key] += 1
+            self.peak_in_flight = max(self.peak_in_flight, self.in_flight[key])
             negotiate = self._use_http2(key)
         try:
             if negotiate:
@@ -627,10 +640,7 @@ class DoHPool:
                         if self.closed:
                             raise
                 else:
-                    with self.lock:
-                        self.reused += 1
-                        if parallel:
-                            self.parallel_reused += 1
+                    self._answered(parallel, True)
                     return answer
             try:
                 fresh = _doh_connect(key, deadline)
@@ -651,7 +661,9 @@ class DoHPool:
                 if cached is None:
                     raise UnsentDoH("DNS route changed")
                 raise OSError("DNS route changed")
-            return self._exchange(key, fresh, msg, deadline)
+            answer = self._exchange(key, fresh, msg, deadline)
+            self._answered(parallel, False)
+            return answer
         except _RequiresHTTP2:
             if name not in TUN_IP or not ordinary(msg, *question(msg)):
                 raise
