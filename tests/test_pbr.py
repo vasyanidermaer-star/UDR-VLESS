@@ -1,10 +1,11 @@
 """Проверки PBR без root и без изменений маршрутов машины, запускающей тесты."""
+import json
 import shlex
 import subprocess
 import unittest
 from unittest.mock import patch
 
-from vless import pbr
+from vless import dns, pbr
 
 
 RULE = "32504:\tfrom all fwmark 0x21540000/0x3ffe0000 lookup 178.wgclt1\n"
@@ -20,6 +21,7 @@ class Router:
         self.rules = "0: from all lookup local\n" + RULE + "32766: from all lookup main\n"
         self.wan = "eth3"
         self.routes = ["default dev wgclt1 metric 37", "192.168.1.0/24 dev br0"]
+        self.second_routes = ["default dev wgclt2 metric 37"]
         self.chains = {FILTER: [("-j", "UBIOS_FORWARD")], V6: [("-j", "UBIOS_FORWARD")]}
         self.changes = []
         self.block = "6"
@@ -29,25 +31,28 @@ class Router:
             return self.rules
         if args == ("ip", "-4", "route", "get", "1.1.1.1"):
             return "1.1.1.1 via 192.0.2.1 dev %s table 201.%s" % (self.wan, self.wan)
-        if args == ("ip", "-4", "-N", "route", "show", "table", "178"):
-            return "\n".join(self.routes)
+        if args[:6] == ("ip", "-4", "-N", "route", "show", "table"):
+            return "\n".join({"178": self.routes, "179": self.second_routes}[args[6]])
         if args[0] == "ip":
             assert args[:3] == ("ip", "-4", "route")
-            assert args[-4:] == ("proto", "196", "table", "178")
+            assert args[-4:-1] == ("proto", "196", "table")
+            table = args[-1]
+            routes = {"178": self.routes, "179": self.second_routes}[table]
             self.changes.append(args)
             if args[4:6] == ("blackhole", "default"):
                 assert args[6:8] == ("metric", "6")
                 line = self.block + " default proto 196 metric 6"
             else:
-                assert args[4:6] == ("default", "dev") and args[6] in ("vlmain", "vlbackup")
+                names = {"178": ("vlmain", "vlbackup"), "179": ("vlr1m", "vlr1b")}
+                assert args[4:6] == ("default", "dev") and args[6] in names[table]
                 assert args[7:9] == ("metric", "5")
                 line = "default dev %s proto 196 scope 253 metric 5" % args[6]
-            if args[3] == "add":
-                assert line not in self.routes
-                self.routes.append(line)
+            if args[3] in ("add", "append"):
+                assert line not in routes
+                routes.append(line)
             else:
                 assert args[3] == "del"
-                self.routes.remove(line)
+                routes.remove(line)
             return ""
         assert args[0] in ("iptables", "ip6tables") and args[1:4] == ("-w", "3", "-t")
         cmd, table, action, chain = args[0], args[4], args[5], args[6]
@@ -57,12 +62,19 @@ class Router:
                              [shlex.join(("-A", chain) + r) for r in entries])
         self.changes.append(args)
         if action == "-I":
-            assert args[7] == "1"
-            entries.insert(0, args[8:])
+            if (cmd, table, chain) != ("iptables", "mangle", "FORWARD"):
+                assert args[7] == "1"
+            index = int(args[7]) - 1
+            assert 0 <= index <= len(entries)
+            entries.insert(index, args[8:])
         else:
             assert action == "-D"
             entries.remove(args[7:])
         return ""
+
+    def commit(self, tool, table, operations):
+        for line in operations:
+            self.run(tool, "-w", "3", "-t", table, *shlex.split(line))
 
     def has_route(self, dev):
         return any(line.startswith("default dev %s " % dev) for line in self.routes)
@@ -77,6 +89,81 @@ class PBRTest(unittest.TestCase):
         patcher = patch.object(pbr, "_run", self.r.run)
         patcher.start()
         self.addCleanup(patcher.stop)
+        commit = patch.object(pbr.netfilter, "commit", self.r.commit)
+        commit.start()
+        self.addCleanup(commit.stop)
+
+    @patch.object(pbr.netfilter, "can_reject", return_value=True)
+    def test_vision_rejects_only_with_active_mark_and_route(self, available):
+        link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com&flow=xtls-rprx-vision"
+        cfg = dict(CFG, main=link % "192.0.2.2", backup=(link % "192.0.2.3") + "-udp443")
+        for dev, active6 in (("vlmain", None), ("vlmain", "vlmain"), ("vlbackup", "vlbackup"), (None, None)):
+            pbr.reconcile(cfg, dev, active6=active6)
+            self.assertTrue(pbr.kill_switch(cfg, dev, active6=active6))
+            for key, selected in ((FILTER, dev), (V6, active6)):
+                rules = self.r.chains[key]
+                rejected = [item for item in rules if "REJECT" in item]
+                self.assertEqual(len(rejected), int(selected == "vlmain"))
+                if rejected:
+                    self.assertEqual(rejected[0], rules[0])
+                    spec = pbr.split_comment(list(rules[0]))[1]
+                    self.assertEqual(spec, ["-o", "vlmain", "-p", "udp", "-m", "mark", "--mark", CFG["mark"],
+                                            "-m", "udp", "--dport", "443", "-j", "REJECT", "--reject-with",
+                                            pbr.netfilter.UNREACHABLE[key[0]]])
+            self.r.changes.clear()
+            pbr.reconcile(cfg, dev, active6=active6)
+            self.assertFalse(self.r.changes)
+        self.assertNotIn("_vision", cfg)
+        available.return_value = False
+        pbr.reconcile(cfg, "vlmain", active6="vlmain")
+        self.assertTrue(pbr.kill_switch(cfg, "vlmain", active6="vlmain"))
+        self.assertFalse(any("REJECT" in r for k in (FILTER, V6) for r in self.r.chains[k]))
+
+    @patch.object(pbr.netfilter, "can_reject", return_value=True)
+    def test_vision_uses_the_selected_link_including_extra_standbys(self, available):
+        link = "vless://12345678-1234-1234-1234-123456789abc@%s:443?security=tls&sni=example.com"
+        cfg = dict(CFG, main=link % "192.0.2.2", backup=link % "192.0.2.3",
+                   standbys=[dict(link=link % "192.0.2.4" + "&flow=xtls-rprx-vision", ip="192.0.2.4", mtu=1400)])
+        names = ("vlr1m", "vlr1b", "vlr1e1")
+        for dev in (*names, None, pbr.WAN):
+            binding = pbr.firewall_policy(cfg, dev, names)
+            self.assertEqual(binding.get("_vision"), dev if dev == "vlr1e1" else None)
+            self.assertNotIn("vless://", str(binding))
+            rules = pbr.firewall_rules(binding, dev, names)[0][3]
+            self.assertEqual(any("REJECT" in spec for _, spec in rules), dev == "vlr1e1")
+        available.assert_called_once_with("iptables")
+        single = dict(CFG, main=cfg["standbys"][0]["link"], single=True)
+        self.assertEqual(pbr.firewall_policy(single, "vlmain", ("vlmain",))["_vision"], "vlmain")
+
+    def test_second_profile_fails_over_without_changing_primary(self):
+        self.r.rules += MORE
+        route = pbr.detect("wgclt2")
+        names = ("vlr1m", "vlr1b")
+        pbr.reconcile(CFG, "vlmain")
+        primary = self.r.routes[:]
+        pbr.reconcile(route, "vlr1m", names)
+        second = self.r.second_routes[:]
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        pbr.reconcile(route, "vlr1m", names)
+        self.assertEqual(self.r.changes, [])
+        self.assertEqual(self.r.routes, primary)
+        self.assertEqual(self.r.second_routes, second)
+        pbr.reconcile(route, "vlr1b", names)
+        self.assertTrue(any("dev vlr1b" in row for row in self.r.second_routes))
+        pbr.reconcile(route, None, names)
+        self.assertTrue(any("default proto 196 metric 6" in row for row in self.r.second_routes))
+        self.assertTrue(any(route["mark"] in row and "DROP" in row for row in self.r.chains[FILTER]))
+        self.assertEqual(self.r.routes, primary)
+        pbr.cleanup(route, names)
+        self.assertEqual(self.r.routes, primary)
+        self.assertEqual(self.r.second_routes, ["default dev wgclt2 metric 37"])
+        self.assertTrue(self.r.guarded())
+
+    def test_rejects_overlapping_marks_with_different_masks(self):
+        self.r.rules += MORE.replace("0x21520000/0x3ffe0000", "0x21500000/0x3ff00000")
+        with self.assertRaises(RuntimeError):
+            pbr.detect("wgclt1")
 
     def test_detect(self):
         self.assertEqual(pbr.detect(), CFG)
@@ -94,6 +181,17 @@ class PBRTest(unittest.TestCase):
         self.r.wan = "vlmain"
         with self.assertRaises(RuntimeError):
             pbr.detect()
+
+    def test_only_global_default_capable_rules_are_eligible(self):
+        for suffix in (" suppress_prefixlength 0", " suppress_ifgroup 5", " goto 34000"):
+            self.r.rules = RULE.rstrip() + suffix
+            self.assertFalse(pbr.rails())
+            with self.assertRaises(RuntimeError):
+                pbr.detect("wgclt1")
+            self.assertTrue(pbr.rail_in_use(CFG))
+        self.r.rules = RULE.rstrip() + " proto static\n" + MORE.replace("from all", "from 192.0.2.0/24")
+        self.assertEqual(pbr.rails(), ["wgclt1"])
+        self.assertEqual(pbr.detect(), CFG)
 
     def test_refuse_bad_input_before_changes(self):
         for table in (0, -1, 253, 254, 255, "main", True, 2**32):
@@ -135,6 +233,64 @@ class PBRTest(unittest.TestCase):
         pbr.cleanup(CFG)
         self.assertFalse(self.r.changes)
 
+    def test_route_handover_keeps_old_path_on_rejection_or_disappearing_candidate(self):
+        pbr._routes(CFG, "vlmain")
+        prior = list(self.r.routes)
+        for reject in (True, False):
+            def refuse(*args):
+                if args[:4] == ("ip", "-4", "route", "append"):
+                    if reject:
+                        raise RuntimeError("kernel rejected")
+                    return ""
+                return self.r.run(*args)
+            with patch.object(pbr, "_run", side_effect=refuse), self.assertRaises(RuntimeError):
+                pbr._routes(CFG, "vlbackup")
+            self.assertEqual(self.r.routes, prior)
+        self.r.changes.clear()
+        pbr._routes(CFG, "vlbackup")
+        self.assertEqual([(args[3], args[6]) for args in self.r.changes], [("append", "vlbackup"), ("del", "vlmain")])
+        self.assertEqual(pbr.inspect_defaults(CFG, pbr.TUNNELS), (True, ["vlbackup"]))
+
+    def test_kill_switch_checks_defaults_and_both_guard_bodies_read_only(self):
+        for active in (None, "vlmain", "vlbackup"):
+            pbr.reconcile(CFG, active, active6=active)
+            self.r.changes.clear()
+            self.assertIs(pbr.kill_switch(CFG, active, active6=active), True)
+            self.assertIs(pbr.kill_switch(CFG, pbr.WAN), False)
+            if active:
+                self.assertIs(pbr.kill_switch(CFG, active), False)
+            for family in (FILTER, V6):
+                rows = self.r.chains[family]
+                rows.insert(0, ("-j", "ACCEPT"))
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+                rows.pop(0)
+                guard = next(i for i, row in enumerate(rows) if row[-1] == "DROP")
+                original = rows[guard]
+                rows[guard] = (*original[:-1], "ACCEPT")
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+                rows[guard] = original
+                self.assertIs(pbr.kill_switch(CFG, active, active6=active), True)
+            self.r.routes.remove("6 default proto 196 metric 6")
+            self.assertIs(pbr.kill_switch(CFG, active, active6=active), False)
+            self.assertEqual(self.r.changes, [])
+        with patch.object(pbr, "_run", side_effect=RuntimeError):
+            self.assertIsNone(pbr.kill_switch(CFG, None))
+
+    def test_repairs_changed_body_with_same_comment_and_duplicates(self):
+        pbr.reconcile(CFG, "vlmain")
+        chain = self.r.chains[FILTER]
+        expected = [r[4:] for r in chain]
+        chain[2] = chain[2][:-1] + ("ACCEPT",)
+        chain.insert(0, chain[0])
+        pbr.reconcile(CFG, "vlmain")
+        self.assertEqual([r[4:] for r in chain], expected)
+        chain[2] = chain[2][:-1] + ("ACCEPT",)
+        pbr.reconcile(CFG, "vlmain")
+        self.assertTrue(self.r.guarded())
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        self.assertEqual(self.r.changes, [])
+
     def test_unifi_rebuild(self):
         self.r.block = "blackhole"
         pbr.reconcile(CFG, "vlmain")
@@ -146,6 +302,31 @@ class PBRTest(unittest.TestCase):
         self.assertTrue(self.r.has_route("vlmain"))
         self.assertEqual(self.r.chains[FILTER][3:], [("-j", "OTHER"), ("-j", "UBIOS_FORWARD")])
         self.assertIn("DROP", self.r.chains[V6][0])
+
+    def test_dns_forward_precedes_mss_across_unifi_rebuilds(self):
+        chain = ("iptables", "mangle", "FORWARD")
+        specs = ["-i br0 -p %s --dport 53 -j DROP" % proto for proto in ("udp", "tcp")]
+        dns._sync(chain, specs)
+        entries = self.r.chains[chain]
+        for pos in (0, 1, 2, 4):
+            with self.subTest(pos=pos):
+                other = ("-j", "UBIOS_%d" % pos)
+                entries.insert(pos, other)
+                pbr.reconcile(CFG, "vlmain")
+                dns._sync(chain, specs)
+                self.assertEqual([r[-1] for r in entries[:2]], ["DROP", "DROP"])
+                self.assertTrue(all("TCPMSS" in r for r in entries[2:6]))
+                self.assertIn(other, entries[6:])
+                self.assertTrue(self.r.guarded())
+                self.r.changes.clear()
+                pbr.reconcile(CFG, "vlmain")
+                dns._sync(chain, specs)
+                self.assertFalse(self.r.changes)
+        dns._sync(chain, [])
+        self.r.changes.clear()
+        pbr.reconcile(CFG, "vlmain")
+        self.assertFalse(self.r.changes)
+        self.assertTrue(all("TCPMSS" in r for r in entries[:4]))
 
     def test_profile_drift(self):
         pbr.reconcile(CFG, "vlmain")
@@ -172,6 +353,24 @@ class PBRTest(unittest.TestCase):
         self.assertTrue(self.r.guarded())
         pbr.cleanup(CFG)
         self.assertEqual(self.r.routes, initial)
+
+
+class KernelRouteTest(unittest.TestCase):
+    def test_only_exact_router_address_can_skip_the_first_route_probe(self):
+        cfg = {"table": 179, "mark": "0x200000/0x3ffe0000"}
+        local = dict(type="2", dst="192.0.2.1", table="255", dev="wan0")
+        expected = dict(dst="default", table="179", protocol=pbr.PROTO, dev="vlmain", metric=pbr.METRIC)
+        with patch.object(pbr, "_run", side_effect=[json.dumps([r]) for r in (local, expected)]) as cmd:
+            self.assertTrue(pbr.effective_route(cfg, "vlmain"))
+            self.assertIn("198.51.100.1", cmd.call_args.args)
+        for bad in (dict(local, type="6"), dict(local, table=179), dict(local, dst="192.0.2.0/24"),
+                    dict(expected, dev="wan0"), dict(expected, table=254), dict(expected, type="blackhole")):
+            with patch.object(pbr, "_run", return_value=json.dumps([bad])) as cmd:
+                self.assertFalse(pbr.effective_route(cfg, "vlmain"))
+                self.assertEqual(cmd.call_count, 1)
+        with patch.object(pbr, "_run", side_effect=[json.dumps([r]) for r in
+                          (local, dict(local, dst="198.51.100.1"))]):
+            self.assertFalse(pbr.effective_route(cfg, "vlmain"))
 
 
 class CommandTest(unittest.TestCase):
