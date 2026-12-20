@@ -481,6 +481,31 @@ class Upgrade(unittest.TestCase):
                                               via="tunnel", base=self.base, commit=HEAD, expected_ref=app_release.REF + CURRENT)
         self.assertTrue(app_jobs.last(self.base)["ok"])
 
+    def test_panel_rollback_reports_only_fixed_compatibility_advice_before_stopping_services(self):
+        from vless import localization
+        self.command("apply", sha256=self.sum)
+        self.calls.clear()
+        state = self.command()
+        query = dict(operation="rollback", expected=state["installed"], channel="candidate", **state["previous"])
+        config.save(self.base / "config.json", {"private":"not for the panel", "dns":{"doh_backoff":True}})
+
+        def launch():
+            with patch.object(app_jobs.subprocess, "run") as process:
+                app_jobs.launch(query, self.base)
+            return process.call_args[0][0][-6:]
+
+        self.assertEqual(app_jobs.worker(*launch(), base=self.base), 1)
+        result = app_jobs.last(self.base)
+        self.assertFalse(result["running"] or result["ok"])
+        self.assertEqual(result["message"], "Перед откатом выключите временный переход на резервный DoH в настройках DNS.")
+        self.assertIn("backup DoH", localization.response(result)["message"])
+        task = launch()
+        with patch.object(updates, "run", side_effect=ValueError("not for the panel")):
+            self.assertEqual(app_jobs.worker(*task, base=self.base), 1)
+        self.assertNotIn("not for the panel", str(app_jobs.last(self.base)))
+        self.assertFalse(self.calls)
+        self.assertEqual(self.command()["installed"], state["installed"])
+
     def test_rollback_checks_interface_binding_compatibility_before_any_restart(self):
         path = self.base / "config.json"
         config.save(path, {"routing": {"extra_subnets": "10.8.0.0/24"}})

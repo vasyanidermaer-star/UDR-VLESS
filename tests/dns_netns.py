@@ -1,6 +1,7 @@
 """Root-only isolated Linux network integration. No traffic leaves test namespaces."""
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
+import json
 import os
 from pathlib import Path
 import secrets
@@ -60,11 +61,11 @@ def server(address, marker, port):
         tcp.serve_forever()
 
 
-def client(address, source, proto, port, domain, startup, sport):
+def client(address, source, proto, port, domain, slow, sport):
     msg = query(domain)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM) as sock:
-            sock.settimeout(8 if startup else 2)
+            sock.settimeout(8 if slow else 2)
             if source != "-":
                 sock.bind((source, sport))
             sock.connect((address, port))
@@ -97,11 +98,11 @@ def router(client_ns, cert=None):
         if state["error"]:
             raise AssertionError(state)
     def ask(ns, expected, source="-", protocol="udp", address="192.0.2.53", port=53, name="example.com",
-            *, startup=False, sport=0):
+            *, slow=False, sport=0):
         prefix = ["ip", "netns", "exec", ns] if ns else []
         got = command(*prefix, PYTHON, SCRIPT, "client", address, source, protocol,
-                      str(port), name, "startup" if startup else "normal", str(sport),
-                      capture=True, timeout=14 if startup else 8).strip()
+                      str(port), name, "slow" if slow else "normal", str(sport),
+                      capture=True, timeout=14 if slow else 8).strip()
         if got != expected:
             print("DNS status at failure:", manager.status(), flush=True)
             for table, chain in (("nat","OUTPUT"),("nat","PREROUTING"),("filter","INPUT"),("filter","OUTPUT")):
@@ -113,8 +114,8 @@ def router(client_ns, cert=None):
         # before the first route, and must get an answer only from the chosen TUN.
         manager.reconcile(cfg, None, [], preparing=True)
         with ThreadPoolExecutor(max_workers=2) as visitors:
-            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10", startup=True),
-                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp", startup=True)]
+            tasks = [visitors.submit(ask, client_ns, MAIN_ANSWER, "10.77.0.10", slow=True),
+                     visitors.submit(ask, None, MAIN_ANSWER, "-", "tcp", slow=True)]
             deadline = time.monotonic() + 5
             while manager.status()["waited"] < 2 and time.monotonic() < deadline:
                 time.sleep(.01)
@@ -314,8 +315,79 @@ def doh_network(manager, cfg, apply, ask, client_ns):
         ask(client_ns, "SERVFAIL", "10.77.0.10", name="fallback.example")
         assert manager.status()["doh_idle"] == 0
         print("DoH HTTP/2: bound main/backup, real UDP/TCP and router failover, reuse, fail-closed OK", flush=True)
+
+        # The primary accepts TLS but then stays silent. Allow the full 3s
+        # transport deadline only on the two intentionally slow requests.
+        cfg["dns"]["doh_backoff"] = True
+        apply("vlmain")
+        before = manager.status()
+        for proto in ("udp", "tcp"):
+            ask(client_ns, MAIN_ANSWER, "10.77.0.10", proto, name="silent.example", slow=True)
+        slow = manager.status()
+        assert slow["doh_paused"] == 1 and slow["recovered"] == before["recovered"] + 2, slow
+        for proto in ("udp", "tcp"):
+            ask(client_ns, MAIN_ANSWER, "10.77.0.10", proto, name="silent.example")
+        fast = manager.status()
+        assert fast["doh_pauses"] == before["doh_pauses"] + 1 and fast["doh_backup_answers"] == 2, fast
+        assert fast["recovered"] == slow["recovered"] and fast["failed"] == before["failed"], fast
+        apply(None)
+        ask(client_ns, "SERVFAIL", "10.77.0.10", name="silent.example")
+        assert manager.status()["doh_paused"] == 0
+        print("Silent DoH primary: two timeouts, fast UDP/TCP via the same TUN and fail-closed on loss OK", flush=True)
     finally:
         cfg["dns"] = previous
+
+
+def selected_doh(cert):
+    """Use synthetic monitor files, real interfaces, TLS and three independent request logs."""
+    from test_links import MAIN, WS
+    from vless import config, diagnostics, profiles
+    os.environ["SSL_CERT_FILE"] = cert
+    trace = Path(cert).parent
+    with tempfile.TemporaryDirectory() as work:
+        config.BASE = root = Path(work)
+        config.RUN = run = root / "run"
+        for slot in ("1", "2"):
+            (run / ("profile-" + slot)).mkdir(parents=True)
+        dns = dict(mode="doh", router=True, primary="203.0.113.53", secondary="203.0.113.53",
+                   primary_host="dns.quad9.net", secondary_host="dns.quad9.net")
+        owner = dict(main=MAIN, backup=WS, dns=dns)
+        config.save(root / "config.json", owner)
+        config.save(root / profiles.REGISTRY, {"1": dict(main=WS, backup=MAIN, enabled=True),
+                                               "2": dict(shared=["backup", "main"], enabled=True)})
+        owner_generation = (root / "config.json").stat().st_mtime_ns
+        generation = (root / profiles.REGISTRY).stat().st_mtime_ns
+        # The test process stands in for Xray in the monitor PID check.
+        devices = {"vlmain": os.getpid(), "vlbackup": os.getpid()}
+        def refresh():
+            state = dict(stamp=time.monotonic(), pbr_ok=True, kill_switch=True)
+            config.save(run / "state.json", dict(state, active="vlmain", pids=devices,
+                         dns={"active":"vlmain"}, generation=owner_generation))
+            config.save(run / "profile-1/state.json", dict(state, active="vlr1m",
+                         pids={"vlr1b":os.getpid()}, generation=generation))
+            config.save(run / "profile-2/state.json", dict(state, active="vlmain", pids=devices,
+                         generation=generation, shared=True, shared_order=["backup", "main"],
+                         owner_generation=owner_generation))
+
+        def counts():
+            result = {}
+            for role in ("main", "backup", "second"):
+                path = trace / role
+                rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+                result[role] = sum(row[0] == 2 and row[3] == "translate" for row in rows)
+            return result
+
+        for slot, role, name, server in (("1", "backup", "vlr1b", "second"),
+                                         ("2", "main", "vlbackup", "backup"),
+                                         ("primary", "main", "vlmain", "main")):
+            refresh()
+            expected = counts()
+            expected[server] += 9
+            result = diagnostics.doh_test(profile=slot, role=role)
+            assert result["ok"] and result["tested"] == name and result["active"] == "vlmain", result
+            assert result["profile_active"] == (slot == "primary") and result["secondary"] is None, result
+            assert counts() == expected, (counts(), expected)
+        print("DoH selection: separate standby, shared owner and main each received exactly 9 HTTP/2 requests", flush=True)
 
 
 def separate_cloud(manager, cfg, ask):
@@ -375,7 +447,7 @@ def separate_cloud(manager, cfg, ask):
 
 def run():
     token = secrets.token_hex(3)
-    r, c, m, b, w = ["uv-" + token + "-" + x for x in "rcmbw"]
+    r, c, m, b, w, s = ["uv-" + token + "-" + x for x in "rcmbws"]
     processes, interfaces, namespaces = [], [], []
     def ns(ns, *args):
         return command("ip", "netns", "exec", ns, *args)
@@ -412,7 +484,13 @@ def run():
         command("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                 "-subj", "/CN=dns.quad9.net", "-addext", "subjectAltName=DNS:dns.quad9.net,DNS:resolver.example",
                 "-keyout", str(key), "-out", str(cert), capture=True)
-        for space, role in ((m, "main"), (b, "backup")):
+        command("ip", "netns", "add", s)
+        namespaces.append(s)
+        ip(s, "link", "set", "lo", "up")
+        link(r,"vlr1b","198.18.253.4/32",s,"eth0","203.0.113.53/32",5)
+        ip(r,"route","add","203.0.113.53/32","dev","vlr1b","scope","link","metric","15")
+        ip(s,"route","add","198.18.253.4/32","dev","eth0","scope","link")
+        for space, role in ((m, "main"), (b, "backup"), (s, "second")):
             fixture = str(Path(SCRIPT).with_name("doh_fixture.mjs"))
             proc = subprocess.Popen(["ip", "netns", "exec", space, "node", fixture, str(cert), str(key),
                                      str(folder / role), role], stdout=subprocess.PIPE,
@@ -446,6 +524,8 @@ def run():
         with tempfile.TemporaryDirectory() as folder:
             tls = [start_doh(Path(folder))] if shutil.which("node") and shutil.which("openssl") else []
             command("ip","netns","exec",r,PYTHON,SCRIPT,"router",c,*tls,timeout=200)
+            if tls:
+                command("ip","netns","exec",r,PYTHON,SCRIPT,"selected",*tls,timeout=75)
     finally:
         for proc in processes:
             proc.terminate()
@@ -468,6 +548,8 @@ if __name__ == "__main__":
     elif sys.argv[1] == "server":
         server(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     elif sys.argv[1] == "client":
-        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "startup", int(sys.argv[8]))
+        client(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7] == "slow", int(sys.argv[8]))
     elif sys.argv[1] == "router":
         router(*sys.argv[2:])
+    elif sys.argv[1] == "selected":
+        selected_doh(sys.argv[2])

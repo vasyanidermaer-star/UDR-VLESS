@@ -1,5 +1,6 @@
 """Small bounded DNS wire transport: IPv4, TCP/UDP, DoT, RFC 8484 DoH."""
 from collections import Counter
+from dataclasses import dataclass
 import functools
 import http.client
 import ipaddress
@@ -25,7 +26,7 @@ TUN_IP = {"vlmain": "198.18.253.1", "vlbackup": "198.18.253.2",
           **{"vlex" + str(i + 1): "198.18.253." + str(32 + i) for i in range(6)}}
 DEFAULT = {
     "intercept": False, "intercept_target": "proxy", "clients": "", "router": False, "block_dot": False,
-    "mac_exempt": False,
+    "mac_exempt": False, "doh_backoff": False,
     "mode": "doh", "primary": "1.1.1.1", "primary_host": "cloudflare-dns.com",
     "secondary": "9.9.9.9", "secondary_host": "dns.quad9.net",
     "cloud": False, "cloud_domains": "ui.com", "cloud_ip": "9.9.9.9",
@@ -82,7 +83,7 @@ def normalize(value=None):
     if not isinstance(value, dict) or set(value) - set(DEFAULT):
         raise ValueError("DNS: неизвестные параметры.")
     d = dict(DEFAULT, **value)
-    for k in ("intercept", "router", "block_dot", "cloud", "mac_exempt"):
+    for k in ("intercept", "router", "block_dot", "cloud", "mac_exempt", "doh_backoff"):
         if type(d[k]) is not bool:
             raise ValueError("DNS: переключатели должны быть логическими.")
     if d["intercept_target"] not in ("proxy", "router"):
@@ -106,8 +107,9 @@ def normalize(value=None):
 def stored(value):
     """Keep inactive optional fields out of files read by previous releases."""
     data = normalize(value)
-    if not data["mac_exempt"]:
-        data.pop("mac_exempt")
+    for option in ("mac_exempt", "doh_backoff"):
+        if not data[option]:
+            data.pop(option)
     return data
 
 
@@ -306,13 +308,40 @@ def tls_context():
     return ctx
 
 
+@dataclass(frozen=True)
+class ProbeTun:
+    """One diagnostic path. Production DNS still accepts only its own TUN names."""
+    slot: str
+    name: str
+    index: int
+
+    def source(self):
+        from . import chain
+        _, sources = chain.layout(self.slot, count=chain.LIMIT)
+        if self.name not in sources or self.index <= 0:
+            raise ValueError("invalid test TUN")
+        self.check()
+        return sources[self.name]
+
+    def check(self):
+        if socket.if_nametoindex(self.name) != self.index:
+            raise OSError("test TUN changed")
+
+
+def _tunnel(name):
+    return isinstance(name, ProbeTun) or name in TUN_IP
+
+
 def bound_socket(name, ip, port, kind, deadline):
+    probe = name if isinstance(name, ProbeTun) else None
     # Direct DoH is restricted to the configured WAN and the two AliDNS endpoints.
     if (isinstance(name, tuple) and len(name) == 2 and name[0] == "wan"
             and ip in ("223.5.5.5", "223.6.6.6") and port == 443 and kind == socket.SOCK_STREAM):
         name, source = name[1], "0.0.0.0"
         if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name) or name in TUN_IP:
             raise ValueError("invalid WAN")
+    elif probe and port == 443 and kind == socket.SOCK_STREAM:
+        name, source = probe.name, probe.source()
     elif name in TUN_IP:
         source = TUN_IP[name]
     else:
@@ -320,6 +349,8 @@ def bound_socket(name, ip, port, kind, deadline):
     sock = socket.socket(socket.AF_INET, kind)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode("ascii") + b"\0")
+        if probe:
+            probe.check()
         sock.bind((source, 0))
         sock.settimeout(remaining(deadline))
         sock.connect((ip, port))
@@ -485,7 +516,7 @@ class DoHPool:
     def _use_http2(self, key):
         # Quad9 retired HTTP/1.1. Discover other resolvers only on an explicit
         # protocol refusal, scoped to this route generation. Never change WAN DoH.
-        return key[0] in TUN_IP and (key[2] == "dns.quad9.net" or key in self.negotiated)
+        return _tunnel(key[0]) and (key[2] == "dns.quad9.net" or key in self.negotiated)
 
     def _prune(self, key, now):
         for route, entries in list(self.idle.items()):
@@ -523,7 +554,7 @@ class DoHPool:
             # Two browser origins can each have A, AAAA and HTTPS in flight.
             # Only retain the extra TUN sockets after real traffic. Background
             # warming and WAN never increase an idle group past three.
-            limit = DOH_TUN_BURST if key[0] in TUN_IP and not warmed else DOH_PER_ROUTE
+            limit = DOH_TUN_BURST if _tunnel(key[0]) and not warmed else DOH_PER_ROUTE
             if len(self.idle.get(key, ())) >= limit:
                 self._take(key, 0).close()
             elif sum(map(len, self.idle.values())) >= DOH_CAP:
@@ -665,7 +696,7 @@ class DoHPool:
             self._answered(parallel, False)
             return answer
         except _RequiresHTTP2:
-            if name not in TUN_IP or not ordinary(msg, *question(msg)):
+            if not _tunnel(name) or not ordinary(msg, *question(msg)):
                 raise
             with self.lock:
                 if self.closed:

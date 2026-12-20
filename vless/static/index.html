@@ -904,6 +904,8 @@
                 <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>
                 <label class="dns-toggle"><input type="checkbox" id="dns-block_dot"><span>Блокировать сторонние DoT/DoQ устройств (TCP/UDP 853)</span></label>
                 <p class="dns-note">DoH на порту 443 этим не блокируется. При пустом списке клиентов дополнительно блокируется внешний IPv6 DNS/DoT на LAN; для заданных IPv4-сетей IPv6 проверьте отдельно.</p>
+                <label class="dns-toggle"><input type="checkbox" id="dns-doh_backoff" aria-describedby="dns-backoff-note"><span>Временно переходить на резервный DoH</span></label>
+                <p class="dns-note" id="dns-backoff-note">После двух тайм-аутов подряд и двух ответов резерва он будет первым для этого источника в течение 15 секунд. Если резерв откажет, прокси сразу проверит основной сервер. Только для обычных запросов A, AAAA и HTTPS через VLESS.</p>
                 <label class="dns-toggle"><input type="checkbox" id="dns-mac_exempt"><span>Не перехватывать DNS на порту 53 для устройств с правилом MAC</span></label>
                 <p class="dns-note">Действует для VPN и прямого выхода. Блокировка DoT и маршрут самого устройства сохраняются.</p>
                 <label class="dns-toggle"><input type="checkbox" id="dns-cloud"><span>Отдельный DNS и маршрутизация HTTPS облака UniFi</span></label>
@@ -922,11 +924,12 @@
             </div>
             <div id="dns-status" class="dns-note" role="status"></div>
             <div id="doh-test" hidden>
+              <label>Канал для проверки DoH<select id="doh-channel" disabled></select></label>
               <div class="row">
                 <button id="doh-run" class="quiet" type="button" disabled>Проверить DoH</button>
                 <span id="doh-message" role="status"></span>
               </div>
-              <p class="dns-note">UDR проверит основной и резервный DoH через активный VLESS. Для каждого сервера он выполнит три серии параллельных запросов A, AAAA и HTTPS к translate.google.com. Время серии равно самому долгому запросу. Если IP и имя TLS совпадают, достаточно одной проверки.</p>
+              <p class="dns-note">UDR проверит оба сервера DoH через выбранный VLESS без переключения устройств. Для каждого сервера он выполнит три серии параллельных запросов A, AAAA и HTTPS к translate.google.com. Показано время самого долгого запроса серии. Серверы с одинаковыми IP и именем TLS проверяются один раз.</p>
               <div id="doh-rounds"></div>
             </div>
             <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
@@ -997,6 +1000,13 @@
                   <button type="button" class="quiet" id="boot-copy">Копировать команду</button>
                   <span id="boot-copy-status" role="status"></span>
                 </div>
+                <p>До обновления проверьте адрес UDR и сохраните команды SSH на компьютере. В файле TXT нет паролей и ключей.</p>
+                <form id="boot-note" class="row" autocomplete="off" novalidate>
+                  <label>Частный IPv4 роутера<input id="boot-host" type="text" spellcheck="false" required></label>
+                  <label>Порт SSH<input id="boot-port" inputmode="numeric" value="22" required></label>
+                  <button type="submit" class="quiet" id="boot-save">Сохранить памятку</button>
+                </form>
+                <span id="boot-note-status" role="status"></span>
               </section>
               <section id="services-view" hidden>
                 <h3>Службы UDR-VLESS</h3>

@@ -4,7 +4,8 @@ import { createSecureServer } from "node:http2";
 import { readFileSync, appendFileSync } from "node:fs";
 
 const [cert, key, trace, role] = process.argv.slice(2);
-if (role && role !== "main" && role !== "backup") throw Error("invalid test namespace");
+const sources = new Map([["main","198.18.253.1"],["backup","198.18.253.2"],["second","198.18.253.4"]]);
+if (role && !sources.has(role)) throw Error("invalid test namespace");
 const server = createSecureServer({cert:readFileSync(cert), key:readFileSync(key), allowHTTP1:true});
 server.on("sessionError", () => {});
 server.on("request", async (req, res) => {
@@ -27,7 +28,7 @@ server.on("request", async (req, res) => {
     res.writeHead(400).end();
     return;
   }
-  if (role && req.socket.remoteAddress !== (role === "main" ? "198.18.253.1" : "198.18.253.2")) {
+  if (role && req.socket.remoteAddress !== sources.get(role)) {
     res.writeHead(403).end();
     return;
   }
@@ -36,6 +37,8 @@ server.on("request", async (req, res) => {
     res.writeHead(code, {location:"/other"}).end();
     return;
   }
+  // A silent, authenticated primary. No DNS response, close or HTTP error.
+  if (role && mode === "silent" && req.socket.servername === "resolver.example") return;
   if (protocol === 1 && mode === "fallback") {
     res.writeHead(503).end();
     return;

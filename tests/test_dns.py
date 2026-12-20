@@ -39,7 +39,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(default["mode"], "doh")
         for bad in ({"mode": "bad"}, {"primary": "127.0.0.1"}, {"primary": "198.18.253.1"},
                     {"router": 1}, {"cloud": True, "cloud_domains": ""}, {"clients": "0.0.0.0/0"},
-                    {"mac_exempt": 1},
+                    {"mac_exempt": 1}, {"doh_backoff": 1},
                     {"primary_host": "bad\r\nHost: x"}, {"secondary": "ff00::1"},
                     {"encrypted_ips": "1.1.1.1"}, {"command": "evil"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -424,6 +424,28 @@ class Activation(unittest.TestCase):
 
 
 class FirstDoHWrite(unittest.TestCase):
+    def test_timeout_preference_does_not_follow_a_route_or_policy_change(self):
+        self.cfg["dns"]["doh_backoff"] = True
+        mgr = self.manager()
+        msg = query()
+        for change in ("tunnel", "policy", "tunnel_index"):
+            with patch.object(wire, "query_upstream", side_effect=[TimeoutError(), response(msg)] * 2):
+                for _ in range(2):
+                    self.assertEqual(self.answer(mgr, msg), response(msg))
+            self.assertEqual(mgr.status()["doh_paused"], 1)
+            mgr.reconcile(self.cfg, mgr.active, [])
+            self.assertEqual(mgr.status()["doh_paused"], 1)
+            if change == "tunnel":
+                mgr.reconcile(self.cfg, "vlbackup", [], failover=True)
+            elif change == "policy":
+                self.cfg["dns"]["primary"] = "1.0.0.1"
+                mgr.reconcile(self.cfg, mgr.active, [])
+            else:
+                socket.if_nametoindex.side_effect = lambda _: 27
+                mgr.reconcile(self.cfg, mgr.active, [])
+            self.assertEqual(mgr.status()["doh_paused"], 0)
+
+
     def setUp(self):
         for owner, name in ((socket, "if_nametoindex"), (dns, "_sync"), (dns, "_destroy_set"),
                             (dns.cloud_dns, "sync"), (dns.Manager, "listeners")):
@@ -704,6 +726,147 @@ class FirstDoHWrite(unittest.TestCase):
             self.assertEqual(post.call_count, int(case == "routing"))
             self.assertEqual(mgr.failures["changed" if case == "switch" else case], 1)
             self.assertEqual((mgr.failed, mgr.doh_handoffs), (1, 0))
+
+
+class DoHBackoff(unittest.TestCase):
+    def setUp(self):
+        mgr = self.mgr = dns.Manager()
+        mgr.active = "vlmain"
+        mgr.settings = wire.normalize(dict(router=True, intercept=True, doh_backoff=True))
+        mgr.bridges = ["br0", "br1"]
+        self.addCleanup(mgr.close)
+        self.msg = query("test.example")
+        self.source = "192.168.10.11"
+
+    def ask(self, results, expected, *, source=None, iface="br0", msg=None):
+        msg = msg or self.msg
+        answers = [response(msg) if r is True else r for r in results]
+        with patch.object(wire, "query_upstream", side_effect=answers) as upstream:
+            reply = self.mgr.answer(msg, iface, source or self.source)
+        self.assertEqual([c.args[1] for c in upstream.call_args_list], expected)
+        if True in results:
+            self.assertEqual(reply, response(msg))
+        else:
+            self.assertEqual(reply, wire.error_reply(msg))
+        return upstream
+
+    def timeout(self, **kw):
+        return self.ask([TimeoutError(), True], ["1.1.1.1", "9.9.9.9"], **kw)
+
+    def pause(self):
+        self.timeout()
+        self.timeout()
+        self.assertEqual(self.mgr.status()["doh_paused"], 1)
+
+    def test_only_same_lan_source_after_two_timeouts_then_primary_again(self):
+        with patch.object(dns.time, "monotonic", return_value=100) as now:
+            self.timeout()
+            now.return_value = 103
+            self.timeout()
+            self.assertEqual(self.mgr.status()["doh_pauses"], 1)
+            for params in ({"source":"192.168.10.12"}, {"iface":"br1"}, {"msg":query(qtype=16)},
+                           {"iface":"lo", "source":"127.0.0.1"}):
+                self.ask([True], ["1.1.1.1"], **params)
+            now.return_value = 117.99
+            for kind in (1, 28, 65):
+                call = self.ask([True], ["9.9.9.9"], msg=query("next.example", qtype=kind))
+                self.assertEqual(call.call_args.args[0], "vlmain")
+            state = self.mgr.status()
+            self.assertEqual((state["doh_backup_answers"], state["recovered"], state["failed"]), (3, 2, 0))
+            self.assertNotIn(self.source, str(state))
+            self.assertNotIn("test.example", str(state))
+            now.return_value = 118
+            self.ask([True], ["1.1.1.1"])
+            self.assertEqual(self.mgr.status()["doh_paused"], 0)
+
+    def test_success_or_other_errors_and_failed_backup_reset_streak(self):
+        for result in ([True], [OSError(), True], [ssl.SSLError(), True],
+                       [ValueError(), True], [wire.UpstreamError("servfail"), True],
+                       [TimeoutError(), TimeoutError()]):
+            self.timeout()
+            self.ask(result, ["1.1.1.1", "9.9.9.9"][:len(result)])
+            self.timeout()
+            self.ask([True], ["1.1.1.1"])
+            self.assertEqual(self.mgr.status()["doh_pauses"], 0)
+        self.assertEqual(self.mgr.failed, 1)
+        self.assertEqual(self.mgr.failures["timeout"], 1)
+
+    def test_failed_preferred_backup_returns_immediately_to_the_primary(self):
+        self.pause()
+        self.ask([TimeoutError(), True], ["9.9.9.9", "1.1.1.1"])
+        self.assertEqual(self.mgr.status()["doh_paused"], 0)
+        self.ask([True], ["1.1.1.1"])
+        self.assertEqual((self.mgr.recovered, self.mgr.backoff.answers), (2, 0))
+
+    def test_quiet_gap_and_parallel_followers_cannot_create_a_pause(self):
+        with patch.object(dns.time, "monotonic", return_value=100) as now:
+            self.timeout()
+            now.return_value = 130
+            self.timeout()
+            self.ask([True], ["1.1.1.1"])
+        mgr = self.mgr
+        sending, finish = threading.Event(), threading.Event()
+
+        def dispatch(dev, ip, host, msg, mode, **kwargs):
+            if ip == "1.1.1.1":
+                sending.set()
+                self.assertTrue(finish.wait(5))
+                raise TimeoutError
+            return response(msg)
+
+        with patch.object(wire, "query_upstream", side_effect=dispatch), ThreadPoolExecutor(4) as pool:
+            jobs = []
+            try:
+                for i in range(4):
+                    msg = query("test.example", struct.pack("!H", i + 1))
+                    jobs.append((msg, pool.submit(mgr.answer, msg, "br0", self.source)))
+                self.assertTrue(sending.wait(3))
+                until = time.monotonic() + 2
+                while mgr.coalesced < 3 and time.monotonic() < until:
+                    time.sleep(.005)
+                self.assertEqual(mgr.coalesced, 3)
+            finally:
+                finish.set()
+            for msg, job in jobs:
+                self.assertEqual(job.result(4), response(msg))
+        self.assertEqual(mgr.status()["doh_pauses"], 0)
+        self.timeout()
+        self.ask([True], ["9.9.9.9"])
+
+    def test_disabled_special_wan_inactive_and_deduplicated_resolvers(self):
+        mgr = self.mgr
+        for change in (dict(doh_backoff=False), dict(mode="udp"), dict(mode="dot")):
+            mgr.settings = wire.normalize(dict({"router":True, "intercept":True, "doh_backoff":True}, **change))
+            for _ in range(3):
+                self.timeout()
+            self.assertFalse(mgr.backoff.recent)
+        mgr.settings = wire.normalize(dict(intercept=True, router=True, doh_backoff=True, cloud=True))
+        self.pause()
+        mgr.wan = "eth3"
+        mgr.use_ali = lambda _: True
+        self.ask([True], ["223.5.5.5"])
+        mgr.use_ali = None
+        with patch.object(mgr, "_update_cloud"):
+            self.ask([True], ["9.9.9.9"], iface="lo", source="127.0.0.1", msg=query())
+        mgr.active = None
+        self.ask([], [])
+        mgr.active = "vlmain"
+        mgr.settings = wire.normalize(dict(intercept=True, doh_backoff=True,
+                                           secondary="1.1.1.1", secondary_host="cloudflare-dns.com"))
+        self.ask([TimeoutError()], ["1.1.1.1"])
+
+    def test_history_is_bounded_and_late_results_do_not_restore_it(self):
+        state = self.mgr.backoff
+        state.LIMIT = 2
+        for source in (1, 2, 3):
+            state.recovered(source, None, 100)
+        self.assertEqual(list(state.recent), [2, 3])
+        previous = state.begin(3, 101)
+        state.clear(3, previous)
+        state.recovered(3, previous, 102)
+        self.assertIsNone(state.begin(3, 103))
+        self.assertIsNone(state.begin(2, 130))
+        self.assertFalse(state.recent)
 
 
 class ParallelQueries(unittest.TestCase):

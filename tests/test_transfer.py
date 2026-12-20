@@ -323,6 +323,29 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(saved["service_draft"], draft)
         self.assertEqual((saved["network_interval"], saved["network_samples"]), (55, 9))
 
+    def test_optional_dns_backoff_is_reviewed_and_roundtrips_in_old_and_new_bundles(self):
+        bundle = transfer.export(self.root, "policy")
+        self.assertNotIn("doh_backoff", bundle["dns"])
+        for include_mac in (True, False):
+            if include_mac:
+                bundle["dns"]["mac_exempt"] = False
+            else:
+                bundle["dns"].pop("mac_exempt")
+            self.assertFalse(self.review("policy", bundle)["doh_backoff"])
+        bundle["dns"].update(doh_backoff=True, router=True)
+        view = self.review("policy", bundle)
+        self.assertTrue(view["doh_backoff"])
+        self.assertTrue(self.commit(view, bundle))
+        for target in ("settings", "policy"):
+            self.assertTrue(transfer.export(self.root, target)["dns"]["doh_backoff"])
+        for key in ("router", "primary"):
+            invalid = dict(bundle, dns={k:v for k,v in bundle["dns"].items() if k != key})
+            with self.assertRaises(ValueError):
+                self.review("policy", invalid)
+        bundle["dns"]["unexpected"] = True
+        with self.assertRaises(ValueError):
+            self.review("policy", bundle)
+
     def test_policy_commit_is_atomic_and_does_not_change_credentials(self):
         bundle = transfer.export(self.root, "policy")
         self.assertNotIn(UUID, str(bundle))

@@ -229,9 +229,11 @@ details p {padding-left:16px}
 @media(max-width:720px){.tuning-grid{grid-template-columns:1fr}}
 
 #doh-test {margin-block:14px;padding-block:12px;border-block:1px solid var(--line)}
+#doh-test label {display:block;max-width:100%;margin-bottom:10px}
+#doh-channel {min-width:0;max-width:100%;text-overflow:ellipsis}
 #doh-test .row {display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px 14px}
 #doh-test button {flex:none;border:1px solid var(--line);color:var(--focus-ink);background:var(--bg);padding-inline:13px}
-#doh-message {font-size:13px;overflow-wrap:anywhere}
+#doh-message {min-width:0;font-size:13px;overflow-wrap:anywhere}
 #doh-rounds {display:grid;gap:14px}
 #doh-rounds strong {display:block;margin-bottom:8px;overflow-wrap:anywhere}
 .doh-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:10px}
@@ -494,6 +496,10 @@ header .wrap, main.wrap {width:min(1160px,93%)}
 #boot-advice {padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);overflow-wrap:anywhere}
 #boot-advice h3 {margin:0;font-size:16px}
 #boot-advice p {margin:8px 0}
+#boot-note {align-items:end;justify-content:start}
+#boot-note label {flex:1 1 11rem;min-width:0}
+#boot-note label + label {flex-basis:6rem}
+#boot-note-status:not(:empty) {display:block;margin-top:8px;color:var(--alert)}
 #boot-command {min-width:0;white-space:pre-wrap;user-select:all;color:var(--focus-ink)}
 #boot-readiness[data-ready=false] {font-weight:600}
 #services-view {border-block:1px solid var(--line);margin-block:16px;padding:12px 0}

@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple, Optional
 
 from . import chain, bench, config, dnswire, monitor, profiles, restart, selftest, shared
 
@@ -123,6 +124,45 @@ def _doh_target():
     return keys, generation, pid
 
 
+class _DoHSelection(NamedTuple):
+    keys: tuple
+    active: str
+    profile_active: str
+    resolver: tuple
+    identity: tuple
+    ref: Optional[shared.ProbeRef]
+
+
+def _selected_doh_target(profile, role):
+    """Use the router's saved resolvers and a separate, verified Xray path."""
+    from . import wan
+    default = _doh_target()
+    resolver_keys, owner_generation, _ = default
+    dns_active = resolver_keys[0][0]
+    cfg, state, generation, name = channel(role, profile)
+    ref = shared.probe_ref(profile, role)
+    pid, active = state.get("pids", {}).get(name), state.get("active")
+    if type(pid) is not int or pid < 1:
+        raise ValueError("Для выбранного канала нет работающего Xray. Проверьте состояние профиля.")
+    if active not in chain.names(profile, cfg) or state.get("mtu_test") or wan.protection(state) is not True:
+        raise ValueError(DOH_NOT_READY)
+    if (profile == "primary" and (generation != owner_generation or active != dns_active)
+            or ("shared" in cfg) != bool(ref)
+            or ref and (ref.device != name or ref.generation != generation or ref.pid != pid
+                        or ref.owner_generation != owner_generation)):
+        raise ValueError(DOH_CHANGED)
+    identity, _ = bench.snapshot(name)
+    if identity[0] != pid or identity[2] != (ref.owner_generation if ref else generation):
+        raise ValueError(DOH_CHANGED)
+    try:
+        route = dnswire.ProbeTun("primary" if ref else profile, name, socket.if_nametoindex(name))
+        route.source()
+    except (OSError, ValueError):
+        raise ValueError(DOH_CHANGED) from None
+    keys = tuple((route, ip, host) for _, ip, host in resolver_keys)
+    return _DoHSelection(keys, dns_active, active, default, identity, ref)
+
+
 def _timed_doh(key, msg, pool, valid):
     begin = time.monotonic()
     try:
@@ -172,24 +212,24 @@ def _doh_sample(key, kind, pool, start):
     return _timed_doh(key, msg, pool, valid)
 
 
-def _doh_rounds(target, key, executor):
+def _doh_rounds(target, key, executor, current):
     pool = dnswire.DoHPool()
     rounds = []
     try:
-        if _doh_target() != target:
+        if current() != target:
             raise ValueError(DOH_CHANGED)
         # Match the controller's single initial TLS warm-up. Never consume a
         # socket belonging to an actual LAN client, even during a route change.
         pool.warm(*key)
         for _ in range(3):
-            if _doh_target() != target:
+            if current() != target:
                 raise ValueError(DOH_CHANGED)
             before, h2 = pool.reused, pool.http2
             gate = threading.Barrier(3)
             jobs = {label: executor.submit(_doh_sample, key, kind, pool, gate)
                     for label, kind in DOH_TEST_TYPES}
             results = {label: job.result() for label, job in jobs.items()}
-            if _doh_target() != target:
+            if current() != target:
                 raise ValueError(DOH_CHANGED)
             samples = {label: row[0] for label, row in results.items()}
             errors = {label: row[1] for label, row in results.items() if row[1]}
@@ -201,19 +241,28 @@ def _doh_rounds(target, key, executor):
     return dict(ok=all(r["max_ms"] is not None for r in rounds), rounds=rounds)
 
 
-def doh_test():
+def doh_test(*, profile=None, role=None):
     """Three parallel bursts per resolver. Never hide a failed server by falling back."""
-    target = _doh_target()
+    selected = profile is not None or role is not None
+    if selected and (profile not in chain.SLOTS or role not in chain.ROLES):
+        raise ValueError("Проверьте профиль и канал.")
+    current = (lambda: _selected_doh_target(profile, role)) if selected else _doh_target
+    target = current()
     keys = target[0]
     try:
         with ThreadPoolExecutor(3) as executor:
-            results = [_doh_rounds(target, key, executor) for key in keys]
+            results = [_doh_rounds(target, key, executor, current) for key in keys]
     except threading.BrokenBarrierError:
         raise ValueError("Не удалось запустить параллельную проверку DoH.") from None
     # Keep the original top-level fields for consumers that know one resolver.
-    return dict(ok=all(r["ok"] for r in results), active=keys[0][0], domain="translate.google.com",
-                rounds=results[0]["rounds"], primary_ok=results[0]["ok"],
-                secondary=results[1] if len(results) > 1 else None, time=int(time.time()))
+    active = target.active if selected else keys[0][0]
+    result = dict(ok=all(r["ok"] for r in results), active=active, domain="translate.google.com",
+                  rounds=results[0]["rounds"], primary_ok=results[0]["ok"],
+                  secondary=results[1] if len(results) > 1 else None, time=int(time.time()))
+    if selected:
+        tested = keys[0][0].name
+        result.update(profile=profile, role=role, tested=tested, profile_active=tested == target.profile_active)
+    return result
 
 
 def dns_probe(name):

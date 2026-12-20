@@ -1011,6 +1011,8 @@ def argument_parser():
     modes.add_argument("--off", action="store_true")
     modes.add_argument("--config", type=Path, metavar="JSON_FILE")
     modes.add_argument("--test-doh", action="store_true", help="Проверить основной и резервный DoH по трём сериям запросов к translate.google.com")
+    p.add_argument("--profile", choices=chain.SLOTS, help="Профиль для --test-doh вместе с --role")
+    p.add_argument("--role", choices=chain.ROLES, help="Канал профиля для проверки без переключения")
     p = sub.add_parser("set")
     check_options(p)
     p.add_argument("--mtu", type=int)
@@ -1630,9 +1632,14 @@ def dispatch(args):
             print(json.dumps({"routing": view["routing"], "routing_status": view["routing_status"]},
                              indent=2, ensure_ascii=False))
     elif args.cmd == "dns":
+        fields = {}
+        if args.profile or args.role:
+            if not (args.test_doh and args.profile and args.role):
+                raise ValueError("Для проверки канала укажите --test-doh, --profile и --role вместе.")
+            fields = dict(profile=args.profile, role=args.role)
         if args.test_doh:
             from vless import tool_control
-            result = tool_control.request("dns-test", {})
+            result = tool_control.request("dns-test-channel" if fields else "dns-test", fields)
             print(json.dumps(result, indent=2, ensure_ascii=False))
             if not result["ok"]:
                 raise SystemExit(1)

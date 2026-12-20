@@ -17,7 +17,8 @@ FIELDS = {
     "wan-policy": wan_panel.FIELDS,
     **{kind: set() for kind in panel_checks.CHECKS},
     **{kind: path_tools.COMMON | fields for kind, fields in path_tools.FIELDS.items()},
-    "selftest": set(), "dns-test": set(), "app-version": set(), "core-version": {"force"},
+    "selftest": set(), "dns-test": set(), "dns-test-channel": {"profile", "role"},
+    "app-version": set(), "core-version": {"force"},
     "switch-check": {"profile"}, "switch-test": {"profile", "ticket"},
     "diagnose": {"profile", "role"}, "translate": {"profile", "role"},
     "translate-compare": {"profile", "role", "other"},
@@ -95,8 +96,8 @@ def execute(action, fields, progress, base):
         if action == "switch-check":
             return switch_trial.preview(fields["profile"])
         return switch_trial.run(fields["profile"], fields["ticket"], progress)
-    if action == "dns-test":
-        return diagnostics.doh_test()
+    if action in ("dns-test", "dns-test-channel"):
+        return diagnostics.doh_test(**fields)
     if action == "translate-compare":
         return probes.compare_translate(fields["role"], fields["other"], fields["profile"])
     if action == "selftest":

@@ -261,6 +261,15 @@ class _Handler(BaseHTTPRequestHandler):
                 status["display"] = display.public(server.directory)
                 if role == "admin":
                     status["channel_catalog"] = chain.catalog(server.directory)
+                    # Keep the recovery guide usable if the controller is down.
+                    # Never use the incoming Host header for SSH commands.
+                    bind = getattr(server, "bind", None)
+                    if isinstance(bind, str) and not bind.startswith("127."):
+                        try:
+                            if web_network.local(bind):
+                                status["panel_ipv4"] = bind
+                        except ValueError:
+                            pass  # The optional SSH hint must not prevent a status refresh.
                 else:
                     for key in ("dns", "routing", "dns_status", "routing_status"):
                         status.pop(key, None)
@@ -804,12 +813,15 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path in ("/api/vps/manage", "/api/vps/setup"):
                 return self.vps_action(data, ip, identity["user"])
             if post and self.path == "/api/dns/test":
-                if data:
-                    return self.reply(400, {"error": "Неверная сетевая операция."})
+                action = "dns-test-channel" if data else "dns-test"
+                try:
+                    tool_control.validate(action, data)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Дождитесь завершения операции."})
                 try:
-                    return self.reply(200, server.network("dns-test", {}))
+                    return self.reply(200, server.network(action, data))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:

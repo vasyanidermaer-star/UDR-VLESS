@@ -53,6 +53,20 @@ class EnglishPanel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loc.english(path)
 
+    def test_release_compatibility_messages_are_static_and_translated(self):
+        import ast
+        path = Path(loc.__file__).with_name("app_restore.py")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        errors = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Name) and node.func.id == "IncompatibleRelease"]
+        self.assertTrue(errors)
+        for error in errors:
+            self.assertEqual(len(error.args), 1)
+            self.assertIsInstance(error.args[0], ast.Constant)
+            reason = error.args[0].value
+            self.assertIn(reason, loc.MESSAGES)
+            self.assertFalse(loc._CYRILLIC.search(loc.message(reason)))
+
     def test_escaped_labels_and_unknown_text(self):
         with patch.dict(loc.UI, {"Домен": 'My "domain" <&>'}):
             self.assertEqual(loc._MARKUP.sub(loc._markup, '<input title="Домен">'),

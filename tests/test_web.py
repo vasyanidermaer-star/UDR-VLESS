@@ -1403,6 +1403,15 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(json.loads(self.call(path)[1]), {"ok": True})
             request.assert_called_once_with("drift", {}, timeout=10)
             self.assertEqual(self.call(path, {"repair": True})[0], 404)
+        for bind in (None, "", "0.0.0.0", "127.1.2.3", "::1", "example.org", "192.0.2.2", "100.64.1.1"):
+            with self.subTest(bind=bind), patch.object(self.panel, "bind", bind):
+                code, payload, *_ = self.call("/api/status")
+                self.assertEqual(code, 200)
+                self.assertNotIn("panel_ipv4", json.loads(payload))
+        with patch("vless.profile_control.request", side_effect=ConnectionRefusedError), \
+                patch.object(self.panel, "bind", "192.168.10.1"):
+            self.assertEqual(self.call(path)[0], 503)
+            self.assertEqual(json.loads(self.call("/api/status")[1])["panel_ipv4"], "192.168.10.1")
 
     def test_https_roles_and_session_revocation(self):
         admin_csrf = self.login()
@@ -1415,7 +1424,9 @@ class TestHTTPS(unittest.TestCase):
         for role in ("viewer", "operator"):
             self.assertEqual(self.call("/api/login", dict(user=role, password=pwd))[0], 200)
             self.cookie = self.received["Set-Cookie"].split(";")[0]
-            status = json.loads(self.call("/api/status")[1])
+            with patch.object(self.panel, "bind", "192.168.10.1"):
+                status = json.loads(self.call("/api/status")[1])
+            self.assertNotIn("panel_ipv4", status)
             self.assertIsNone(status["main"]["host"])
             self.assertNotIn("routing", status)
             self.assertEqual(status["role"], role)
@@ -1893,6 +1904,14 @@ class TestHTTPS(unittest.TestCase):
             code, body = self.call(path, {})
             self.assertEqual((code, json.loads(body)), (200, response))
             request.assert_called_once_with("dns-test", {})
+            request.reset_mock()
+            target = {"profile": "2", "role": "main"}
+            for invalid in ({"profile": "2"}, {"role": "main"}, dict(target, host="custom.com"),
+                            dict(target, role="eth0"), dict(target, profile="any")):
+                self.assertEqual(self.call(path, invalid)[0], 400)
+            request.assert_not_called()
+            self.assertEqual(self.call(path, target)[0], 200)
+            request.assert_called_once_with("dns-test-channel", target)
             request.side_effect = ValueError("unavailable")
             self.assertEqual(self.call(path, {})[0], 400)
             self.assertFalse(self.panel.updating.locked())

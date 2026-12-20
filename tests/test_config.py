@@ -371,6 +371,19 @@ class Configuration(unittest.TestCase):
                 self.assertFalse(config.status(self.base, self.base)["dns"]["mac_exempt"])
                 app_restore.compatible(self.base, old)
 
+    def test_doh_backoff_is_optional_and_guarded_for_rollback(self):
+        from vless import app_restore
+        self.update(MAIN, BACKUP)
+        self.assertFalse(config.status(self.base, self.base)["dns"]["doh_backoff"])
+        config.update_dns({"router": True, "doh_backoff": True}, self.base)
+        self.assertTrue(config.status(self.base, self.base)["dns"]["doh_backoff"])
+        app_restore.compatible(self.base, "1.6.0-rc.91")
+        with self.assertRaisesRegex(ValueError, "DoH"):
+            app_restore.compatible(self.base, "1.6.0-rc.90")
+        config.update_dns({"router": True, "doh_backoff": False}, self.base)
+        self.assertNotIn("doh_backoff", config.read(self.path)["dns"])
+        app_restore.compatible(self.base, "1.6.0-rc.90")
+
     def test_dns_update_is_independent_and_default_off(self):
         self.assertFalse(config.status(self.base, self.base)["dns"]["router"])
         with self.assertRaises(ValueError):

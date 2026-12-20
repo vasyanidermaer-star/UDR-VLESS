@@ -67,6 +67,15 @@ class NetworkToolsTest(unittest.TestCase):
             diag.assert_not_called()
             self.assertEqual(self.request("dns-test", {}), {"ok": True})
             diag.assert_called_once_with()
+            diag.reset_mock()
+            target = {"profile": "1", "role": "backup"}
+            for invalid in ({}, {"profile": "1"}, dict(target, profile="9"), dict(target, role="wan"),
+                            dict(target, name="eth0"), dict(target, ip="1.1.1.1")):
+                with self.assertRaises(ValueError):
+                    self.request("dns-test-channel", invalid)
+            diag.assert_not_called()
+            self.assertEqual(self.request("dns-test-channel", target), {"ok": True})
+            diag.assert_called_once_with(**target)
 
     def test_full_system_check_accepts_no_targets_or_paths(self):
         with patch("vless.inspection.panel_report", return_value={"ok":True}) as check:

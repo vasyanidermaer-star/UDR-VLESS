@@ -118,7 +118,7 @@ const tuningIds = {...checkIds, mtu_main:"mtu_main", mtu_backup:"mtu_backup", re
 const tuningDirty = new Set();
 let trafficRequest = null, directPlan = null;
 const occupied = () => busy || running || toolRunning || Boolean(trafficRequest);
-const dnsBools = ["intercept","router","block_dot","cloud","mac_exempt"];
+const dnsBools = ["intercept","router","block_dot","cloud","mac_exempt","doh_backoff"];
 const dnsStrings = ["mode","intercept_target","primary","primary_host","secondary","secondary_host","clients",
   "encrypted_ips","cloud_domains","cloud_ip","cloud_host"];
 let dnsSaved = null, dnsDirty = false, dnsTag = null;
@@ -689,6 +689,7 @@ function dnsValue() {
 function dnsButtons() {
   const box = el("doh-test");
   el("doh-run").disabled = occupied() || dnsDirty || box.hidden || !box.dataset.binding;
+  el("doh-channel").disabled = occupied() || dnsDirty || box.hidden || el("doh-channel").length < 2;
   el("dns-fields").disabled = occupied() || !dnsSaved;
   el("dns-reload").disabled = el("dns-fields").disabled;
   if (!dnsDirty) el("dns-reload").hidden = true;
@@ -725,6 +726,9 @@ function showDNS(data) {
       ["объединено запросов", state.coalesced], ["ответил запасной DNS", state.recovered],
       ["ожидали готовности канала", state.waited], ["получили ответ после ожидания", state.resumed],
       ["ответов DoH через новый канал", dohActive ? state.doh_handoffs : null],
+      ["временных переходов на резервный DoH", dohActive ? state.doh_pauses : null],
+      ["источников на резервном DoH сейчас", dohActive && d.doh_backoff ? state.doh_paused : null],
+      ["ответов без ожидания основного DoH", dohActive ? state.doh_backup_answers : null],
       ["ответов по HTTP/2", dohActive ? state.doh_http2 : null],
       ["повторно по HTTP/2", dohActive ? state.doh_http2_reused : null],
       ["ответов DoH через новое соединение", dohActive ? state.doh_new : null],
@@ -2165,6 +2169,7 @@ function signedOut() {
   switchPreview = null; el("switch-password").value = ""; el("switch-preview").hidden = true; el("switch-route").textContent = "";
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   clearDoHTest(); el("doh-test").dataset.binding = ""; el("doh-test").hidden = true;
+  el("doh-channel").replaceChildren(); delete el("doh-channel").dataset.optionsKey;
   dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
   el("controller-panel").open=false; el("controller-status").textContent=el("label-result").textContent="";
@@ -3366,6 +3371,8 @@ function resetServices() {
   el("service-result").textContent = "";
   el("boot-advice").hidden = true;
   el("boot-copy-status").textContent = "";
+  el("boot-note").reset();
+  el("boot-note-status").textContent = "";
   el("service-list").replaceChildren();
   el("service-actions").hidden = el("services-view").hidden = true;
   el("service-password").value = "";
@@ -3446,18 +3453,68 @@ function firmwareSummary(state) {
   }
   return labels.join(" · ");
 }
+function bootLanAddress(value) {
+  if (typeof value !== "string" || !/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(value)) return false;
+  const octets = value.split(".").map(Number);
+  if (octets.join(".") !== value || octets.some(n => n > 255)) return false;
+  const [a,b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+function bootNote(host, port) {
+  // The text may be pasted into a shell later. Use only a canonical private
+  // IPv4 literal and decimal port. Never interpolate a URL, label or API command.
+  if (!bootLanAddress(host) || typeof port !== "string" ||
+      !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) return "";
+  const ssh = "ssh -o StrictHostKeyChecking=yes -p " + port + " root@" + host + " /data/udr-vless/udr-vless ";
+  return [
+    "UDR-VLESS — восстановление после обновления UniFi", "",
+    "1. До обновления сохраните отдельную резервную копию настроек. Эта памятка содержит только инструкции.",
+    "С компьютера в локальной сети проверьте доступ по SSH. Сверьте ключ UDR по доверенному каналу и сохраните его в known_hosts.",
+    "Выполняйте команды по одной. Если ключ неизвестен или изменился, остановитесь и проверьте его.",
+    ssh + "boot status", "",
+    "2. После обновления дождитесь запуска сети. Проверьте службы и маршруты.",
+    ssh + "drift",
+    "Если каталог /data/udr-vless утрачен, установите UDR-VLESS заново и восстановите настройки из копии.", "",
+    "3. Если пропали файлы служб (services → file = missing) или ссылка на команду (boot → cli = missing), восстановите их. Запустятся только недостающие службы.",
+    ssh + "boot recover", "",
+    "4. Проверьте результат. При checking подождите и повторите проверку. При retry проверьте поле problem.",
+    ssh + "boot status",
+    "Сверьте состояние служб, маршруты и защиту профилей. Фаза ready показывает результат последней проверки прошивки.",
+    ssh + "drift",
+    ssh + "selftest --full --explain", ""
+  ].join("\r\n");
+}
+el("boot-note").oninput = () => { el("boot-note-status").textContent = ""; };
+el("boot-note").onsubmit = event => {
+  event.preventDefault();
+  if (!token || latest?.role !== "admin" || el("boot-advice").hidden) return;
+  const note = bootNote(el("boot-host").value, el("boot-port").value);
+  const result = el("boot-note-status");
+  result.textContent = "";
+  if (!note) {
+    result.textContent = "Укажите частный IPv4 роутера и порт SSH от 1 до 65535.";
+    el(bootLanAddress(el("boot-host").value) ? "boot-port" : "boot-host").focus();
+    return;
+  }
+  try {
+    saveFile("udr-vless-recovery.txt", new Blob([note], {type:"text/plain;charset=utf-8"}));
+  } catch {
+    result.textContent = "Не удалось скачать файл. Скопируйте команду выше.";
+  }
+};
 function bootAdvice(info) {
   const hint = el("boot-readiness");
   const handler = info?.udm_boot;
   const ready = info?.hook === "enabled" && handler === "enabled";
   hint.dataset.ready = String(ready);
-  hint.textContent = ready ?
+  hint.textContent = !info ? "Состояние служб неизвестно. Сохраните памятку и сначала проверьте UDR по SSH." : ready ?
     "Скрипт и служба udm-boot включены. Запуск скрипта зависит от прошивки." :
     "Если прошивка удалит обе службы, может потребоваться восстановление по SSH." + " " +
     (info?.hook !== "enabled" ? "Скрипт on_boot.d не подключён." :
      handler === "failed" ? "Служба udm-boot завершилась с ошибкой." :
      handler === "disabled" ? "Служба udm-boot отключена." :
      "Работа обработчика on_boot.d не подтверждена.");
+  el("boot-host").value = bootLanAddress(latest?.panel_ipv4) ? latest.panel_ipv4 : "";
   el("boot-advice").hidden = false;
 }
 el("boot-copy").onclick = async () => {
@@ -3506,7 +3563,10 @@ async function checkDrift(retryUntil = 0) {
     retry = data.job?.running || Object.values(data.modules?.items || {}).some(row=>row.state==="pending");
   } catch (error) {
     retry = true;
-    if (session === token && epoch === serviceEpoch) output.textContent = error.message;
+    if (session === token && epoch === serviceEpoch) {
+      output.textContent = error.message;
+      if (latest?.role === "admin" && (error.status === 503 || error.name === "AbortError")) bootAdvice(null);
+    }
   } finally {
     if (session === token && epoch === serviceEpoch) {
       button.disabled = false;
@@ -4275,6 +4335,7 @@ function transferSummary(view) {
       ] : []),
       "DNS " + view.dns + " · " + "Перехват " + flag(view.intercept) + " · " + "Роутер " + flag(view.router),
       "DoT " + (view.block_dot ? "блок" : "—") + " · UniFi Cloud " + flag(view.cloud),
+      "Временно переходить на резервный DoH" + " · " + flag(view.doh_backoff),
       "Не перехватывать DNS на порту 53 для устройств с правилом MAC" + " · " + flag(view.mac_exempt),
       "PBR " + view.mode + " · " + view.scope + " · " + (view.countries || "—"),
       "PBR роутера " + view.router_pbr + " · " + "Списки " + view.list_path,
@@ -7236,16 +7297,49 @@ function clearDoHTest() {
   el("doh-message").dataset.ok = "";
 }
 
+function dohChannels(catalog) {
+  const selector = el("doh-channel"), previous = selector.value;
+  const options = [["", "Активный канал DNS"]];
+  for (const slot of ["primary", ...Object.keys(catalog).filter(key => key !== "primary")]) {
+    const row = catalog[slot];
+    if (!row) continue;
+    for (const role of Object.keys(row.channels)) {
+      options.push([slot + "/" + role, [readableProfile(slot), row.rail, channelName(slot, role)].join(" · ")]);
+    }
+  }
+  const signature = JSON.stringify(options);
+  if (selector.dataset.optionsKey !== signature) {
+    selector.dataset.optionsKey = signature;
+    selector.replaceChildren(...options.map(([value, name]) => new Option(name, value)));
+    if (previous && !options.some(([value]) => value === previous)) {
+      const missing = new Option("Выберите канал заново", "missing");
+      missing.disabled = true;
+      selector.prepend(missing);
+      selector.value = "missing";
+    } else selector.value = previous;
+  }
+  return selector.value;
+}
+
 function showDoHTest(data) {
   const box = el("doh-test");
   const ready = data?.running && data.kill_switch === true && !data.dns_status?.error &&
     data?.dns_status?.active && data.dns_status.active === data.active;
   const d = data.dns;
   box.hidden = !d || d.mode !== "doh" || !(d.router || d.intercept && d.intercept_target === "proxy");
-  const binding = ready && !box.hidden ? [data.active, data.etag].join("/") : "";
+  const catalog = data.channel_catalog || {};
+  const choice = dohChannels(catalog);
+  const channelTag = choice && catalog[choice.split("/")[0]]?.current;
+  const binding = ready && !box.hidden && (!choice || channelTag) ?
+    [data.active, data.etag, choice, channelTag].join("/") : "";
   if (binding !== box.dataset.binding) clearDoHTest();
   box.dataset.binding = binding;
 }
+
+el("doh-channel").onchange = () => {
+  if (latest) showDoHTest(latest);
+  dnsButtons();
+};
 
 el("doh-run").onclick = async () => {
   dnsButtons();
@@ -7256,20 +7350,24 @@ el("doh-run").onclick = async () => {
   clearDoHTest();
   output.textContent = "Проверяю DoH…";
   try {
-    const data = await api("dns/test", {});
+    const [profile, role] = el("doh-channel").value.split("/");
+    const data = await api("dns/test", profile ? {profile, role} : {});
     if (!data || !session || session !== token || binding !== el("doh-test").dataset.binding) return;
     const groups = [dohGroup("Основной DoH", data.rounds)];
     if (data.secondary) groups.push(dohGroup("Резервный DoH", data.secondary.rounds));
     el("doh-rounds").replaceChildren(...groups);
     output.dataset.ok = String(data.ok);
-    output.textContent = data.active + " · " + new Date(data.time*1000).toLocaleTimeString(locale) + " · " +
+    const path = data.tested ? ["Тест доступности", readableProfile(data.profile),
+      channelName(data.profile, data.role), data.tested, "Маршрут DNS", data.active].join(" · ") : data.active;
+    output.textContent = path + " · " + new Date(data.time*1000).toLocaleTimeString(locale) + " · " +
       (data.ok ? "Получены все ответы." : "Часть запросов завершилась ошибкой.");
   } catch (e) {
     if (session === token) {output.dataset.ok = "false"; output.textContent = e.message;}
   } finally {busy = el("logout").disabled = false; buttons(); if (token) refresh();}
 };
 
-el("dns-config").oninput = () => {
+el("dns-config").oninput = event => {
+  if (event.target === el("doh-channel")) return;
   clearDoHTest();
   if (!dnsSaved) return;
   const value = dnsValue();

@@ -65,13 +65,13 @@ def export(base, target):
                        emergency_wan=config.configured(entry) and wan.records(base).get("primary") == wan.signature(entry))
         binding = wan.signature(entry) if config.configured(entry) else None
         mode = guard_policy.permitted(guard_policy.records(base).get("primary"), binding, entry)
-        return dict(format=SETTINGS, dns=dnswire.normalize(entry.get("dns")), routing=policy,
+        return dict(format=SETTINGS, dns=dnswire.stored(entry.get("dns")), routing=policy,
                     quality=_quality(entry), display=display.normalize(entry.get("display", {})),
                     services=choices,
                     forwarding=dict(mode=mode, ipv6=entry.get("ipv6", "block")),
                     wan_draft=(wan_policy.settings(base) or {}).get("policy"))
     if target == "policy":
-        return dict(format=POLICY, dns=dnswire.normalize(entry.get("dns")),
+        return dict(format=POLICY, dns=dnswire.stored(entry.get("dns")),
                     routing=routeconfig.normalize(entry.get("routing")))
     if not config.configured(entry):
         raise ValueError("Сначала настройте VLESS в выбранном профиле.")
@@ -83,8 +83,8 @@ def export(base, target):
 
 def _policy(bundle, old):
     if (set(bundle) != {"format", "dns", "routing"} or bundle["format"] != POLICY
-            or not isinstance(bundle["dns"], dict) or set(bundle["dns"]) not in
-            (set(dnswire.DEFAULT), set(dnswire.DEFAULT) - {"mac_exempt"})
+            or not isinstance(bundle["dns"], dict)
+            or not (set(dnswire.DEFAULT) - {"mac_exempt", "doh_backoff"} <= set(bundle["dns"]) <= set(dnswire.DEFAULT))
             or not isinstance(bundle["routing"], dict) or set(bundle["routing"]) - {"assignments"} != set(routeconfig.DEFAULT)):
         raise ValueError(INVALID)
     dns = dnswire.stored(bundle["dns"])
@@ -180,7 +180,8 @@ def _public_policy(entry):
               "tunnel_domains", "tunnel_subnets", "devices")}
     counts["extra_subnets"] = len(routeconfig.configured_vpns(routing))
     return dict(dns=dns["mode"], router=dns["router"], intercept=dns["intercept"], block_dot=dns["block_dot"],
-                cloud=dns["cloud"], mac_exempt=dns.get("mac_exempt", False), mode=routing["mode"], scope=routing["native_scope"],
+                cloud=dns["cloud"], mac_exempt=dns.get("mac_exempt", False), doh_backoff=dns.get("doh_backoff", False),
+                mode=routing["mode"], scope=routing["native_scope"],
                 countries=routing["countries"], router_pbr=routing["router_pbr"], list_path=routing["list_path"],
                 counts=counts)
 

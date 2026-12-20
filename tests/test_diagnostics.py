@@ -124,17 +124,130 @@ class DoHTiming(unittest.TestCase):
             warm.assert_called_once()
 
     def test_cli_reports_incomplete_measurement(self):
-        import argparse
         import ctl
         from io import StringIO
         from contextlib import redirect_stdout
-        args = argparse.Namespace(cmd="dns", off=False, config=None, test_doh=True)
+        args = ctl.argument_parser().parse_args(["dns", "--test-doh"])
         with patch("vless.tool_control.request", return_value=dict(ok=False)) as request, \
                 redirect_stdout(StringIO()):
             with self.assertRaises(SystemExit) as exc:
                 ctl.dispatch(args)
             self.assertEqual(exc.exception.code, 1)
             request.assert_called_once_with("dns-test", {})
+
+
+    def test_selected_cli_requires_complete_read_only_request(self):
+        import ctl
+        from io import StringIO
+        from contextlib import redirect_stdout
+        parser = ctl.argument_parser()
+        with patch("vless.tool_control.request", return_value={"ok": True}) as request, \
+                patch("vless.config.update_dns") as write, redirect_stdout(StringIO()):
+            for args in ("--test-doh --profile 1", "--role main", "--off --profile 1 --role main",
+                         "--test-doh --role backup", "--config file --role main --profile primary"):
+                with self.assertRaises(ValueError):
+                    ctl.dispatch(parser.parse_args(["dns", *args.split()]))
+            request.assert_not_called()
+            write.assert_not_called()
+            ctl.dispatch(parser.parse_args(["dns", "--test-doh", "--profile", "8", "--role", "extra6"]))
+            request.assert_called_once_with("dns-test-channel", {"profile": "8", "role": "extra6"})
+
+    def test_restricted_probe_can_only_bind_an_existing_tun_in_the_selected_slot(self):
+        wire = diagnostics.dnswire
+        socket = diagnostics.socket
+        route = wire.ProbeTun("1", "vlr1b", 7)
+        with patch.object(socket, "if_nametoindex", return_value=7) as index, \
+                patch.object(socket, "socket") as create, patch.object(wire, "remaining", return_value=1):
+            for bad in ("vlr1b", wire.ProbeTun("1", "eth0", 7), wire.ProbeTun("2", "vlr1b", 7),
+                        wire.ProbeTun("1", "vlmain", 7), wire.ProbeTun("1", "vlr1b", 0)):
+                with self.assertRaises(ValueError):
+                    wire.bound_socket(bad, "1.1.1.1", 443, socket.SOCK_STREAM, 0)
+            for port, kind in ((53, socket.SOCK_DGRAM), (443, socket.SOCK_DGRAM), (853, socket.SOCK_STREAM)):
+                with self.assertRaises(ValueError):
+                    wire.bound_socket(route, "1.1.1.1", port, kind, 0)
+            create.assert_not_called()
+            sock = wire.bound_socket(route, "1.1.1.1", 443, socket.SOCK_STREAM, 0)
+            sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"vlr1b\0")
+            sock.bind.assert_called_once_with((diagnostics.chain.layout("1")[1]["vlr1b"], 0))
+            sock.connect.assert_called_once_with(("1.1.1.1", 443))
+            sock.reset_mock()
+            index.side_effect = [7, 8]
+            with self.assertRaises(OSError):
+                wire.bound_socket(route, "1.1.1.1", 443, socket.SOCK_STREAM, 0)
+            sock.connect.assert_not_called()
+            sock.close.assert_called_once_with()
+
+    def test_standby_uses_its_own_xray_without_changing_production_dns(self):
+        wire = diagnostics.dnswire
+        old = wire.TUN_IP.copy()
+        control = self.cfg, self.state, 1, "vlmain"
+        reserve = self.cfg, dict(self.state, active="vlr1m", pids={"vlr1b": 88}), 2, "vlr1b"
+        with patch.object(diagnostics, "channel", side_effect=lambda *a: reserve if len(a) == 2 else control), \
+                patch.object(diagnostics.shared, "probe_ref", return_value=None), \
+                patch.object(diagnostics.bench, "snapshot", return_value=((88, "1234", 2), 0.1)), \
+                patch.object(diagnostics.socket, "if_nametoindex", return_value=9), \
+                patch.object(wire.DoHPool, "warm") as warm, \
+                patch.object(diagnostics, "_doh_sample", return_value=(17, None)) as measure:
+            result = diagnostics.doh_test(profile="1", role="backup")
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["active"], result["tested"], result["profile"], result["role"]),
+                         ("vlmain", "vlr1b", "1", "backup"))
+        self.assertFalse(result["profile_active"])
+        self.assertEqual(wire.TUN_IP, old)
+        self.assertEqual((warm.call_count, measure.call_count), (2, 18))
+        self.assertEqual({call.args[0][0] for call in measure.call_args_list}, {wire.ProbeTun("1", "vlr1b", 9)})
+        self.assertEqual({call.args[0][1] for call in measure.call_args_list}, {"1.1.1.1", "9.9.9.9"})
+        self.assertNotIn("9.9.9.9", str(result))
+        pool = wire.DoHPool()
+        self.addCleanup(pool.close)
+        self.assertTrue(pool._use_http2((wire.ProbeTun("1", "vlr1b", 9), "9.9.9.9", "dns.quad9.net")))
+
+    def test_selected_primary_does_not_mix_two_monitor_snapshots(self):
+        old = self.cfg, self.state, 1, "vlmain"
+        for state, generation in ((self.state, 2), (dict(self.state, active="vlbackup"), 1)):
+            with patch.object(diagnostics, "channel", side_effect=[old, (self.cfg, state, generation, "vlmain")]), \
+                    patch.object(diagnostics.dnswire, "DoHPool") as pool:
+                with self.assertRaisesRegex(ValueError, "изменились"):
+                    diagnostics.doh_test(profile="primary", role="main")
+                pool.assert_not_called()
+
+    def test_selected_measurement_refuses_stale_or_unprotected_targets(self):
+        state = dict(self.state, active="vlr1m", pids={"vlr1b": 88, "vlr1m": 45})
+        control = self.cfg, self.state, 1, "vlmain"
+        with patch.object(diagnostics, "channel") as channel, \
+                patch.object(diagnostics.shared, "probe_ref", return_value=None), \
+                patch.object(diagnostics.bench, "snapshot", return_value=((88, "123", 2), 0.1)) as snap, \
+                patch.object(diagnostics.socket, "if_nametoindex", return_value=9), \
+                patch.object(diagnostics.dnswire, "DoHPool") as pool:
+            for change in (dict(kill_switch=False), dict(wan_until=1), dict(active="eth1"), dict(pbr_ok=False),
+                           dict(mtu_test=True), dict(pids={}), dict(pids={"vlr1b": 99})):
+                channel.side_effect = [control, (self.cfg, dict(state, **change), 2, "vlr1b")]
+                with self.assertRaises(ValueError):
+                    diagnostics.doh_test(profile="1", role="backup")
+            pool.assert_not_called()
+            channel.side_effect = [control, (self.cfg, state, 2, "vlr1b")] * 4
+            snap.side_effect = [((88, "123", 2), 0.1)] * 3 + [((88, "124", 2), 0.1)]
+            with patch.object(diagnostics, "_doh_sample", return_value=(11, None)) as measure:
+                with self.assertRaisesRegex(ValueError, "изменились"):
+                    diagnostics.doh_test(profile="1", role="backup")
+                self.assertEqual(measure.call_count, 3)
+                pool.return_value.close.assert_called_once_with()
+
+    def test_shared_profiles_bind_owner_and_require_matching_generations(self):
+        ref = diagnostics.shared.ProbeRef("2", "backup", "backup", "main", "vlmain", 3, 1, 42)
+        alias = dict(shared=["backup", "main"])
+        with patch.object(diagnostics, "channel", side_effect=[(self.cfg, self.state, 1, "vlmain"),
+                          (alias, self.state, 3, "vlmain")] * 4), \
+                patch.object(diagnostics.shared, "probe_ref", side_effect=[ref, None, ref._replace(pid=3),
+                              ref._replace(owner_generation=7)]), \
+                patch.object(diagnostics.chain, "names", return_value=("vlbackup", "vlmain")), \
+                patch.object(diagnostics.bench, "snapshot", return_value=((42, "123", 1), 0.1)), \
+                patch.object(diagnostics.socket, "if_nametoindex", return_value=7):
+            target = diagnostics._selected_doh_target("2", "backup")
+            self.assertEqual(target.keys[0][0], diagnostics.dnswire.ProbeTun("primary", "vlmain", 7))
+            for _ in range(3):
+                with self.assertRaises(ValueError):
+                    diagnostics._selected_doh_target("2", "backup")
 
 
 class DiagnosticsTest(unittest.TestCase):

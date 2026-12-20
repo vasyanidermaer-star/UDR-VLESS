@@ -78,25 +78,26 @@ const guardSample = {primary:{rail:"wgclt1", enabled:true, allowed:false, curren
     guard:{current:"a".repeat(64),mode:"strict",ipv6_route:false,active:false,draft:{mode:"ipv6",ipv6:"block"}}},
   "1":{rail:"wgclt2",enabled:true,allowed:true,current:"d".repeat(64),shared:["backup","main"],
     guard:{current:"c".repeat(64),mode:"strict",ipv6_route:true,active:false}}};
-let siteComparisons = 0;
+let siteComparisons = 0, dohCatalog = null, dohSelected = 0;
 const updateFixture = {current:"1.6.0-rc.72", installed:"a".repeat(64), channel:"candidate", previous:null, job:null};
 let delayPreview = false, pendingPreview;
-let readiness = null;
+let readiness = null, driftUnavailable = false;
 function api(path) {
   const hidden = setup || role !== "admin";
   if (path === "/api/display") return displayState;
   if (path === "/api/wan-fallback") return {profiles:guardSample};
   if (path === "/api/status") return {
-    display:displayState.names, traffic_mode:modeFixture,
+    display:displayState.names, traffic_mode:modeFixture, panel_ipv4:hidden ? null : "192.168.10.1",
+    channel_catalog:hidden ? null : dohCatalog,
     csrf:"test-session", role, user:"example", running:!setup, kill_switch:!setup, active:setup ? null : "vlmain",
     rail:"wgclt1", wan:"eth3", recover:60,
     main:{host:hidden ? null : "edge-1.example.net", port:443, ok:!setup, mtu:1400, ms:268},
     backup:{host:hidden ? null : "edge-2.example.net", port:443, ok:!setup, mtu:1400, ms:307},
     routing:hidden ? null : {mode:"all", countries:"", list_path:"auto"},
-    dns:hidden ? null : {intercept:false, router:true, mode:"doh"},
+    dns:hidden ? null : {intercept:false, router:true, mode:"doh", doh_backoff:true},
     dns_status:hidden ? null : {active:"vlmain", listeners:["lo"], requests:127, failed:4,
       failures:{inactive:0, activation:1, changed:1, timeout:3, servfail:11, refused:12, truncated:2,
-        doh_limited:6,doh_http:7,doh_unsupported:2}, doh_http2:35,doh_http2_reused:32, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4,
+        doh_limited:6,doh_http:7,doh_unsupported:2}, doh_http2:35,doh_http2_reused:32, recovered:8, coalesced:12, waited:7, resumed:6, doh_handoffs:4, doh_pauses:13, doh_paused:4, doh_backup_answers:104,
       startup_ms:3467, wait_max_ms:3150, udp_refreshed:9, udp_refresh_incomplete:false,
       doh_reused:101, doh_parallel_reused:37, doh_new:24, doh_parallel_new:17, doh_peak_in_flight:6, doh_idle:3, doh_preconnected:6}, ...primary, ...(hidden ? null : assignmentDemo)
   };
@@ -161,7 +162,7 @@ function api(path) {
     chats:[{index:1,pending:1},{index:2,pending:2,muted_until:1959999997}]}},bot:{mode:"control",viewers:2,admins:1,group_read:true,extended:false}};
   if (path === "/api/security") return {time:1799999997,score:87,counts:{crit:0,warn:1},findings:[],
     processes:{},conntrack:{},review_ports:[], protection:{enabled:false}};
-  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off",
+  if (path === "/api/drift") return {ok:true, application:[], unifi:[], boot:{hook:"off",recover_command:"UNTRUSTED",
     firmware:{phase:"ready",observed:{os:"6.1.7",network:"11.1.61-1"}}},
     services:{"udr-vless":{state:"active",file:"match",enabled:true},
               "udr-vless-web":{state:"active",file:"match",enabled:true}}, expected:"b".repeat(64),
@@ -174,6 +175,11 @@ function api(path) {
 const displayState={roles:{primary:["main","backup"],"1":["main","backup"]}, names:{}, expected:"a".repeat(64)};
 const server = createServer((req, res) => {
   const path = req.url;
+  if (driftUnavailable && path === "/api/drift") {
+    res.writeHead(503, {"Content-Type":"application/json"});
+    res.end(JSON.stringify({error:"offline"}));
+    return;
+  }
   if (assignmentDemo && req.method==="POST" && path!=="/api/session/touch") {
     assert.ok(["/api/profiles/assign","/api/routing"].includes(path), "unexpected write: " + path);
     assert.equal(role,"admin");
@@ -448,7 +454,9 @@ const server = createServer((req, res) => {
     let payload = "";
     req.on("data", chunk => { payload += chunk; });
     req.on("end", () => {
-      assert.deepEqual(JSON.parse(payload), {});
+      const selected = dohCatalog ? {profile:"1", role:"backup"} : {};
+      assert.deepEqual(JSON.parse(payload), selected);
+      if (dohCatalog) dohSelected++;
       const rounds = [728,182,179].map((ms,i) => ({
         samples:{A:ms-12,AAAA:ms,HTTPS:ms-3}, max_ms:ms, reused:i ? 3 : 1
       }));
@@ -456,7 +464,8 @@ const server = createServer((req, res) => {
       const secondary = {ok:true,rounds:[801,204,192].map((ms,i) => ({
         samples:{A:ms-9,AAAA:ms-2,HTTPS:ms}, max_ms:ms, http2:3, reused:i ? 3 : 0
       }))};
-      res.end(JSON.stringify({ok:true,active:"vlmain",domain:"translate.google.com",rounds,primary_ok:true,secondary,time:1799917200}));
+      res.end(JSON.stringify({ok:true,active:"vlmain",domain:"translate.google.com",rounds,primary_ok:true,
+        secondary,time:1799917200,...(dohCatalog ? {...selected,tested:"vlr1b",profile_active:false} : {})}));
     });
     return;
   }
@@ -1295,6 +1304,50 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("el('service-apply').disabled && el('service-password').disabled"));
     assert.ok(await ev("el('drift-status').textContent.includes('PBR')"));
     assert.ok(await ev("!el('boot-advice').hidden && el('boot-readiness').dataset.ready==='false' && el('boot-readiness').textContent.includes('SSH')"));
+    assert.equal(await field("#boot-host","value"),"192.168.10.1");
+    assert.equal(await field("#boot-port","value"),"22");
+    await ev("window.captureSave=saveFile;saveFile=(name,blob)=>window.bootTxt=[name,blob.type,blob.text()]");
+    await click("#boot-save");
+    const [guide,type,txt] = await ev("Promise.all(window.bootTxt)");
+    assert.equal(guide,"udr-vless-recovery.txt");
+    assert.equal(type,"text/plain;charset=utf-8");
+    assert.ok(txt.includes(lang==="ru" ? "проверьте доступ по SSH" : "check SSH access"));
+    assert.ok(!/UNTRUSTED|vless:\/\/|https?:\/\/|127\.0\.0\.1|BEGIN .* KEY|[<>&]/i.test(txt));
+    const steps = ["boot status","drift","boot recover","boot status","drift","selftest --full --explain"];
+    const commands = (ip,port) => steps.map(step =>
+      "ssh -o StrictHostKeyChecking=yes -p " + port + " root@" + ip + " /data/udr-vless/udr-vless " + step);
+    assert.deepEqual(txt.split("\r\n").filter(l=>l.startsWith("ssh ")),commands("192.168.10.1",22));
+    const badHosts = ["localhost","127.0.0.1","100.64.0.1","8.8.8.8","172.15.0.1","172.32.0.1","10.0.01.1",
+                      "192.168.0.256","10.0.0.1;id","10.0.0.1\n","10.0.0.1 -oX","10.0.0.1:22","::1",{}];
+    assert.ok(await ev(JSON.stringify(badHosts)+".every(ip=>!bootNote(ip,'22'))"));
+    assert.ok(await ev("['','0','022','0x16','1e3','1.2','22;id','22\\n','65536',22].every(p=>!bootNote('10.0.0.1',p))"));
+    assert.ok(await ev("['172.16.0.1','172.31.0.1','10.0.0.1'].every(ip=>bootNote(ip,'1'))"));
+    await ev("delete window.bootTxt");
+    driftUnavailable = true;
+    await click("#drift-check");
+    await wait(() => ev("el('drift-status').textContent==='offline' && !el('boot-advice').hidden"),"offline guide");
+    assert.equal(await field("#boot-readiness","textContent"),lang==="ru" ? "Состояние служб неизвестно. Сохраните памятку и сначала проверьте UDR по SSH." : "Service status is unknown. Save the recovery guide and check the UDR over SSH first.");
+    assert.ok(await ev("el('service-actions').hidden && el('services-view').hidden"));
+    await click("#boot-save");
+    assert.equal((await ev("Promise.all(window.bootTxt)"))[2],txt);
+    driftUnavailable = false;
+    await click("#drift-check");
+    await wait(() => ev("el('service-list').childElementCount===4"),"restore service inventory");
+    await ev("delete window.bootTxt;latest.panel_ipv4='127.0.0.1';bootAdvice(null)");
+    assert.equal(await field("#boot-host","value"),"");
+    await viewport(320);
+    await click("#boot-save");
+    assert.ok(await ev("!window.bootTxt && el('boot-note-status').textContent.includes('65535') && document.activeElement===el('boot-host')"));
+    await ev("el('boot-host').value='172.31.0.1';el('boot-port').value='65536'");
+    await click("#boot-save");
+    assert.ok(await ev("!window.bootTxt && document.activeElement===el('boot-port') && document.documentElement.scrollWidth<=innerWidth"));
+    await ev("el('boot-port').value='65535'");
+    await click("#boot-save");
+    assert.deepEqual((await ev("Promise.all(window.bootTxt)"))[2].split("\r\n").filter(l=>l.startsWith("ssh ")),
+      commands("172.31.0.1",65535));
+    assert.equal(await field("#boot-note-status","textContent"),"");
+    await ev("saveFile=window.captureSave;delete window.bootTxt");
+    await viewport(1250);
     await ev("bootAdvice({hook:'enabled',udm_boot:'failed'})");
     assert.ok(await ev("el('boot-readiness').dataset.ready==='false' && el('boot-readiness').textContent.includes('udm-boot')"));
     await ev("bootAdvice({hook:'enabled',udm_boot:'enabled'})");
@@ -1805,6 +1858,14 @@ async function verify({call, ev, errors}) {
     await click("[data-page=dns]");
     await loaded("dns");
     const dnsReuse = await ev("el('dns-status').textContent");
+    assert.ok(await ev("el('dns-doh_backoff').checked && dnsValue().doh_backoff"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "временных переходов на резервный DoH 13" : "temporary switches to backup DoH 13"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "источников на резервном DoH сейчас 4" : "sources currently using backup DoH 4"));
+    assert.ok(dnsReuse.includes(lang === "ru" ? "ответов без ожидания основного DoH 104" : "responses without waiting for primary DoH 104"));
+    await click("#dns-doh_backoff");
+    assert.ok(await ev("dnsDirty && !dnsValue().doh_backoff && el('doh-run').disabled"));
+    await ev("dnsDirty=false;showDNS(latest);dnsButtons()");
+    assert.ok(await ev("dnsValue().doh_backoff"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "обновлено записей UDP/53 9" : "UDP/53 entries refreshed 9"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "объединено запросов 12" : "coalesced lookups 12"));
     assert.ok(dnsReuse.includes(lang === "ru" ? "ответов DoH через новый канал 4" : "DoH responses via the new tunnel 4"));
@@ -1841,6 +1902,37 @@ async function verify({call, ev, errors}) {
       await viewport(width);
       assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/doh/" + width);
     }
+    const previousDohTests = dohSelected;
+    dohCatalog = Object.fromEntries(["primary","1","2"].map((id,i)=>[id,{rail:"wgclt"+(i+1),
+      current:String(i+1).repeat(64), shared:i===2, channels:Object.fromEntries(["main","backup"].map((role,n)=>
+        [role,{host:"doh-"+(n+1)+".example.net",port:443,id:String(1+n+2*i).repeat(32)}]))}]));
+    await ev("refresh()");
+    assert.deepEqual(await ev("[...el('doh-channel').options].map(o=>o.value)"),
+      ["","primary/main","primary/backup","1/main","1/backup","2/main","2/backup"]);
+    const chooseDoh = value => ev("(()=>{const s=el('doh-channel');s.value=" + JSON.stringify(value) +
+      ";for (const k of ['input','change']) s.dispatchEvent(new Event(k,{bubbles:true}));})()");
+    await chooseDoh("1/backup");
+    assert.ok(await ev("!dnsDirty && el('dns-apply').disabled && !el('doh-run').disabled && !el('doh-rounds').childElementCount"));
+    await click("#doh-run");
+    await wait(() => ev("!busy && el('doh-rounds').childElementCount===2 && el('doh-message').innerText.includes('vlr1b')"), "alternate DoH path");
+    assert.equal(dohSelected, previousDohTests + 1);
+    await ev("refresh()");
+    assert.ok(await ev("el('doh-channel').value==='1/backup' && el('doh-message').innerText.includes('vlmain') && !dnsDirty"));
+    assert.ok((await ev("el('doh-message').innerText")).includes(lang==="ru" ? "Тест доступности" : "Connectivity test"));
+    for (const width of [320,375,721,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth <= document.documentElement.clientWidth"), lang + "/doh-channel/" + width);
+    }
+    dohCatalog["1"].current = "e".repeat(64);
+    await ev("refresh()");
+    assert.ok(await ev("!el('doh-rounds').childElementCount && el('doh-channel').value==='1/backup'"));
+    delete dohCatalog["1"];
+    await ev("refresh()");
+    assert.ok(await ev("el('doh-run').disabled && el('doh-channel').value==='missing'"));
+    await chooseDoh("");
+    dohCatalog = null;
+    await ev("refresh()");
+    assert.ok(await ev("el('doh-channel').disabled && !el('doh-run').disabled"));
     const pending = await ev("showDNS({...latest, dns:{}, dns_status:{...latest.dns_status,udp_refresh_incomplete:true}});[el('dns-status').dataset.ok,el('dns-status').textContent]");
     assert.equal(pending[0], "false");
     assert.ok(pending[1].includes(lang === "ru" ? "Не все прежние пути DNS" : "Some old DNS paths"));
@@ -2323,6 +2415,9 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("location.hash"),"#/overview");
     assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","settings"]);
     assert.equal(await ev("el('operator-controls').hidden"),role !== "operator");
+    assert.ok(await ev("el('boot-advice').hidden && !el('boot-save').offsetWidth && !el('boot-host').value"));
+    assert.ok(await ev("(()=>{const save=saveFile;let sent=false;try{saveFile=()=>sent=true;" +
+      "bootAdvice({lan_ipv4:'192.168.1.1'});el('boot-note').requestSubmit();return !sent}finally{saveFile=save;resetServices()}})()"));
     assert.ok(await ev("el('direct-open').hidden && el('vpn-resume').hidden"));
     modeFixture = {phase:"direct", count:3};
     await ev("refresh()");

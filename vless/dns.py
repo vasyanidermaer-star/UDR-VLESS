@@ -263,6 +263,52 @@ class _Activation:
         return self.start + (STARTUP_WAIT if self.startup else ACTIVATION_WAIT)
 
 
+class _DoHBackoff:
+    """Short, opt-in per-source pauses. Access only under Manager.lock."""
+    WINDOW = 30
+    PAUSE = 15
+    LIMIT = 128
+
+    def __init__(self):
+        # Only a recent timeout followed by a good backup answer gets an
+        # entry. Never keep domains, client ports, messages or answers.
+        self.recent = {}
+        self.pauses = self.answers = 0
+
+    def begin(self, source, now):
+        state = self.recent.get(source)
+        if state and now >= state[0]:
+            del self.recent[source]
+            return None
+        return state
+
+    def clear(self, source, previous):
+        if previous is not None and self.recent.get(source) is previous:
+            del self.recent[source]
+
+    def recovered(self, source, previous, now):
+        # Parallel requests (including followers of a coalesced lookup)
+        # started with the same state. At most one may advance that state.
+        if self.recent.get(source) is not previous:
+            return
+        pause = previous is not None and previous[0] > now
+        if pause:
+            self.pauses += 1
+        self.recent.pop(source, None)
+        if len(self.recent) >= self.LIMIT:
+            del self.recent[next(iter(self.recent))]
+        self.recent[source] = (now + (self.PAUSE if pause else self.WINDOW), pause)
+
+    def status(self):
+        if self.recent:
+            now = time.monotonic()
+            for source, (until, _) in list(self.recent.items()):
+                if until <= now:
+                    del self.recent[source]
+        return dict(doh_pauses=self.pauses, doh_backup_answers=self.answers,
+                    doh_paused=sum(1 for _, paused in self.recent.values() if paused))
+
+
 class Manager:
     def __init__(self, learn=None, use_ali=None):
         self.learn = learn
@@ -283,6 +329,7 @@ class Manager:
         self.inflight = {}
         self.opening = self.handoff = None
         self.doh_handoffs = 0
+        self.backoff = _DoHBackoff()
         self.waited = self.resumed = self.wait_max_ms = 0
         self.startup_ms = None
         self.doh = wire.DoHPool()
@@ -463,8 +510,20 @@ class Manager:
         cause = "activation" if expired else "inactive"
         moved = False
         if active:
+            endpoints = list(dict.fromkeys(endpoints))
             lookup_started = time.monotonic()
-            for index, (ip, host) in enumerate(dict.fromkeys(endpoints)):
+            track = (d["doh_backoff"] and mode == "doh" and requester is not None
+                     and active in wire.TUN_IP and not delayed and len(endpoints) == 2)
+            previous = None
+            backup_first = timed_out = False
+            if track:
+                with self.lock:
+                    if current():
+                        previous = self.backoff.begin(requester, lookup_started)
+                        backup_first = previous is not None and previous[1]
+                        if backup_first:
+                            endpoints.reverse()
+            for index, (ip, host) in enumerate(endpoints):
                 with self.lock:
                     if not current():
                         cause = "changed"
@@ -474,7 +533,7 @@ class Manager:
                     # Never replay a previous HTTP write, a secondary DNS
                     # attempt, a special request or an earlier deferred lookup.
                     next_tunnel = None
-                    if index == 0 and requester and mode == "doh" and not delayed:
+                    if index == 0 and requester and mode == "doh" and not delayed and not backup_first:
                         next_tunnel = self._next_tunnel(doh, requester, q, d, wan, lookup_started)
                     if next_tunnel is None:
                         cause = "changed"
@@ -490,6 +549,13 @@ class Manager:
                         if not current():
                             cause = "changed"
                             break
+                        if track and not moved:
+                            if not index and not backup_first:
+                                timed_out = cause == "timeout"
+                                if not timed_out:
+                                    self.backoff.clear(requester, previous)
+                            elif answer is None:
+                                self.backoff.clear(requester, previous)
                         if answer is None:
                             if moved:
                                 break
@@ -504,13 +570,23 @@ class Manager:
                             break
                         if moved:
                             self.doh_handoffs += 1
-                        if index:
+                        if backup_first:
+                            if not index:
+                                self.backoff.answers += 1
+                        elif index:
                             self.recovered += 1
+                            if timed_out:
+                                self.backoff.recovered(requester, previous, time.monotonic())
                         if delayed:
                             self.resumed += 1
                     return answer
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     cause = "routing"
+                    if track and not moved:
+                        with self.lock:
+                            if current():
+                                self.backoff.clear(requester, previous)
+                        timed_out = False
                     if moved:
                         break
         with self.lock:
@@ -582,6 +658,7 @@ class Manager:
                             and active != self.active and self.tun_index and tun_index and self.tun_index != tun_index)
                 self.handoff = (self.doh, self.opening) if eligible else None
                 self.active = None
+                self.backoff.recent.clear()
                 self.doh.close()
                 self.doh = wire.DoHPool()
             elif expire_idle and active in wire.TUN_IP and d["mode"] == "doh":
@@ -674,6 +751,7 @@ class Manager:
     def close(self):
         with self.lock:
             self.active = self.handoff = None
+            self.backoff.recent.clear()
             self._publish()
             self.doh.close()
             self.doh_changed.set()
@@ -687,4 +765,4 @@ class Manager:
                     "waited": self.waited, "resumed": self.resumed,
                     "startup_ms": self.startup_ms, "wait_max_ms": self.wait_max_ms,
                     "udp_refreshed": self.flows.updated, "udp_refresh_incomplete": self.flows.incomplete,
-                    "error": self.error or self.cloud_wait, **self.doh.status()}
+                    "error": self.error or self.cloud_wait, **self.doh.status(), **self.backoff.status()}

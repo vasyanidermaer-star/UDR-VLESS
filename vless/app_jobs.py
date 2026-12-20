@@ -7,7 +7,7 @@ import time
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vless import app_release, config, core, events, package, storage, updates
+from vless import app_release, app_restore, config, core, events, package, storage, updates
 
 JOB = "app-release-job.json"
 UNIT = "udr-vless-app-maintenance"
@@ -143,7 +143,10 @@ def worker(key, action, channel, expected, version, checksum, *context, base=con
             message = "Установлена версия " + result["version"] + "."
         ok = True
     except (OSError, ValueError, RuntimeError, TypeError, RecursionError, KeyError, KeyboardInterrupt) as exc:
-        if storage.message(exc):
+        if isinstance(exc, app_restore.IncompatibleRelease):
+            # Other failures may contain a private path, URL or configuration.
+            message = str(exc)
+        elif storage.message(exc):
             message = storage.message(exc)
         elif action in ("check", "verify"):
             message = "Проверка не прошла. Проверьте доступность GitHub через VLESS и настройки профилей."
