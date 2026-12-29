@@ -11,7 +11,11 @@ await withChrome(async ({call, ev, errors})=>{
   await viewport(1356);
   await call("Page.navigate",{url:new URL("../index.html",import.meta.url).href});
   await wait(()=>ev("document.readyState==='complete' && !!document.querySelector('.sample button')"),"offline guide");
-  assert.equal(await ev("document.querySelectorAll('article').length"),14);
+  assert.deepEqual(await ev("[...document.querySelectorAll('article')].map(a=>a.id)"),
+    ["readme","guide","connections","channels","policy","vps","operations","security",
+     "notifications","metrics","backup","updates","xray","maintenance","parity_progress"]);
+  assert.ok(await ev("document.querySelector('#connections')?.textContent.includes('Мои туннели')"));
+  assert.ok(await ev("document.getElementById('guide--dns-cache') && document.querySelector('#guide').textContent.includes('Очистить кэш DNS')"));
   assert.ok(await ev("document.querySelector('#parity_progress')?.textContent.includes('G07')"));
   assert.ok(await ev("document.images.length>=8 && [...document.images].every(x=>x.src.startsWith('data:image/png;') && x.naturalWidth)"));
   assert.ok(await ev("[...document.links].every(a=>a.protocol==='https:' || document.getElementById(decodeURIComponent(a.hash.slice(1))))"));
