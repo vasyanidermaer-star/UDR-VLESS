@@ -11,6 +11,9 @@
   <script src="/portable.js" defer></script>
   <script src="/totp.js" defer></script>
   <script src="/link_editor.js" defer></script>
+  <script src="/connections.js" defer></script>
+  <script src="/tunnels.js" defer></script>
+  <script src="/routes.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -103,7 +106,7 @@
       <form method="post" id="restart-form">
         <h2 id="restart-title">Разрешить перерыв связи?</h2>
         <p id="restart-channel"></p>
-        <p>Если другого исправного канала нет, трафик профиля будет заблокирован до восстановления VLESS. Открытые соединения могут прерваться.</p>
+        <p>Если другого исправного канала нет, трафик профиля будет заблокирован до восстановления туннеля. Открытые соединения могут прерваться.</p>
         <label>Текущий пароль администратора<input type="password" id="restart-password" autocomplete="current-password" maxlength="256" required></label>
         <div class="row actions"><button id="restart-cancel" class="quiet" type="button" autofocus>Отмена</button>
           <button type="submit">Разрешить перерыв и перезапустить</button></div>
@@ -112,7 +115,7 @@
     <dialog class="box" id="direct-dialog" aria-labelledby="direct-title" aria-describedby="direct-info">
       <form method="post" id="direct-form">
         <h2 id="direct-title">Перевести все профили на WAN?</h2>
-        <p id="direct-info">Все каналы VLESS остановятся. Устройства этих профилей выйдут через провайдера без VLESS, Kill Switch и защиты DNS от UDR-VLESS. Текущие соединения могут прерваться.</p>
+        <p id="direct-info">Все туннели остановятся. Устройства этих профилей выйдут через провайдера без туннеля, Kill Switch и защиты DNS от UDR-VLESS. Текущие соединения могут прерваться.</p>
         <div class="direct-scope">
           <div><span>Профили UniFi</span><strong id="direct-rails"></strong></div>
           <div><span>Выход</span><strong id="direct-wan"></strong></div>
@@ -144,6 +147,7 @@
         <div id="page-links">
           <a href="#/overview" data-page="overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Обзор</span></a>
           <a href="#/tunnels" data-page="tunnels"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 8V6a3 3 0 0 1 6 0v5a3 3 0 0 1-3 3 M15 16v2a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3"/></svg><span>Туннели</span></a>
+          <a href="#/connections" data-page="connections"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/><circle cx="8" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="19" r="2"/></svg><span>Подключения</span></a>
           <a href="#/clients" data-page="clients"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h14v11H3z M9 16v3 M6 19h6 M16 9h6v11h-6z"/></svg><span>Клиенты</span></a>
           <a href="#/routing" data-page="routing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M7 6h9a3 3 0 1 1 0 6H8a3 3 0 1 0 0 6h12 M17 15l3 3-3 3"/></svg><span>Маршрутизация</span></a>
           <a href="#/dns" data-page="dns"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0 M3 12h18 M12 3c-5 5-5 13 0 18 5-5 5-13 0-18z"/></svg><span>DNS</span></a>
@@ -181,6 +185,11 @@
             <div><span>Профиль PBR</span><strong id="rail"></strong><small id="primary-guard" class="guard"></small></div>
             <div><span>Интерфейс WAN</span><strong id="wan"></strong></div>
             <div><span>Возврат на приоритетный</span><strong id="recover"></strong></div>
+          </div>
+          <div class="box" id="connection-override" hidden>
+            <strong>Выход TUN задаёт группа</strong>
+            <a href="#/connections" id="connection-link"></a>
+            <p>Параметры исходного канала сохранены. Выбранный транспорт и его состояние показаны в разделе «Подключения».</p>
           </div>
           <div id="channels" class="grid"></div>
           <div id="primary-choice" class="channel-choice" hidden></div>
@@ -294,7 +303,9 @@
             <div class="chart-key"><span class="rx-key">RX (приём)</span><span class="tx-key">TX (передача)</span> · включая служебный трафик TUN</div>
           </section>
         </section>
+        <section id="page-connections" class="page" hidden></section>
         <section id="page-tunnels" class="page" hidden>
+          <div id="tunnel-library" class="box" hidden></div>
           <form id="config" class="box" method="post" autocomplete="off">
             <h2 id="form-title">Изменить серверы</h2>
             <p id="hint"></p>
@@ -342,7 +353,7 @@
             </form>
           </details>
           <details class="box tuning" id="chain-panel">
-            <summary>Резервные каналы VLESS</summary>
+            <summary>Резервные туннели</summary>
             <p>Если у вас один сервер, здесь можно добавить первый резерв. После основной пары можно добавить ещё до шести каналов. Xray поддерживает каждый канал в рабочем состоянии и проверяет его через HTTPS. Каждый новый процесс занимает память и создаёт служебный трафик.</p>
             <div class="tuning-grid">
               <label>Профиль<select id="chain-profile"></select></label>
@@ -373,7 +384,7 @@
               <div class="tuning-grid">
                 <label>Имя подписки<input id="sub-name" required pattern="[a-z0-9][a-z0-9_\-]{0,23}" maxlength="24"></label>
                 <label>HTTPS URL<input id="sub-url" type="password" autocomplete="off" required maxlength="1024"></label>
-                <label>Загрузка<select id="sub-path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option><option value="direct-first">Напрямую, при ошибке через VLESS</option></select></label>
+                <label>Загрузка<select id="sub-path"><option value="auto">Туннель, при ошибке напрямую</option><option value="tunnel">Только туннель</option><option value="direct">Напрямую</option><option value="direct-first">Напрямую, при ошибке через туннель</option></select></label>
               </div>
               <label><input id="sub-compat" type="checkbox" aria-describedby="sub-compat-note"> Совместимость с подписками v2rayN</label>
               <p id="sub-compat-note">Разрешить публичные HTTPS-порты и до трёх перенаправлений, отправлять User-Agent v2rayN и брать первые 500 узлов. Без этой опции нужен ответ 200 на порту 443 и не более 512 узлов.</p>
@@ -493,7 +504,7 @@
             <p id="fleet-job" role="status"></p>
           </details>
           <details class="box tuning" id="history-panel">
-            <summary>Версии настроек VLESS</summary>
+            <summary>История настроек туннелей</summary>
             <p>Хранятся до 15 прошлых версий профиля и отдельно до 15 версий каждого канала. Откат канала вернёт его ссылку и MTU. Автоматическая замена отключится для восстановленных каналов. Правила UniFi, DNS и маршрутизация останутся прежними.</p>
             <label>Показать историю<select id="history-scope"><option value="">Весь профиль</option></select></label>
             <label>Профиль и версия<select id="history-list"><option value="">Загрузите список версий</option></select></label>
@@ -503,7 +514,7 @@
               <button type="button" id="history-restore" disabled>Восстановить версию</button>
             </div>
             <form id="history-form" method="post">
-              <p>Экспорт содержит секретные ссылки VLESS. Храните файл в защищённом месте.</p>
+              <p>Экспорт содержит секреты каналов, включая ссылки VLESS и токены Nexus. Храните файл в защищённом месте.</p>
               <label>Пароль администратора для экспорта<input id="history-password" type="password" maxlength="256" autocomplete="current-password" required></label>
               <div class="row actions tuning-actions"><button type="submit" id="history-export" class="quiet" disabled>Скачать JSON</button></div>
             </form>
@@ -564,7 +575,7 @@
             <p class="small">Соединение может оставаться открытым без передачи данных. Клиенты без записи в таблице соседей, IPv6 и прямой трафик сюда не входят.</p>
           </details>
           <details class="box tuning" id="traffic-panel">
-              <summary>Трафик устройств через VLESS</summary>
+              <summary>Трафик устройств через туннель</summary>
               <p>Учёт выключен по умолчанию. При включении сохраняются объёмы IPv4 по MAC-адресам за 30 дней. Границы суток по UTC. Адреса посещённых сайтов в отчёт не попадают.</p>
               <div class="row actions">
                 <label>Период<select id="traffic-days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
@@ -576,6 +587,50 @@
             </details>
         </section>
         <section id="page-routing" class="page" hidden>
+          <div id="route-board" hidden>
+            <section id="rd-default" class="box tuning">
+              <div class="rd-head"><h2>Маршрут по умолчанию</h2><span id="rd-mode"></span></div>
+              <div class="rt-live" id="rt-live" role="status">
+                <span><small>Текущий выход</small><strong id="rt-active">—</strong></span>
+                <span id="rt-other-wrap" hidden><small id="rt-other-role"></small><strong id="rt-other"></strong></span>
+                <a href="#/tunnels">Мои туннели</a>
+              </div>
+              <p id="rd-scope" class="dns-note"></p>
+            </section>
+            <section class="box tuning" id="rd-rules">
+              <div class="rd-head">
+                <h2>Правила <span id="rd-count"></span></h2>
+                <div class="rd-actions">
+                  <button type="button" id="rd-flush" class="quiet dns-flush" disabled>Очистить кэш DNS</button>
+                  <button type="button" id="rd-add"><span aria-hidden="true">＋</span> Назначить</button>
+                </div>
+              </div>
+              <p id="rd-flush-result" class="dns-note flush-result" role="status" aria-atomic="true"></p>
+              <p id="rd-result" role="status" hidden></p>
+              <div id="rd-alert" hidden></div>
+              <div id="rd-filters" hidden>
+                <input id="rd-search" type="search" autocomplete="off" placeholder="Поиск по правилам" aria-label="Поиск по правилам">
+                <select id="rd-filter" aria-label="Тип правила"></select>
+              </div>
+              <div id="rd-list"></div>
+              <div id="rd-pages" hidden></div>
+            </section>
+            <dialog id="rd-wizard" aria-labelledby="rd-title"></dialog>
+          </div>
+            <details class="box tuning rd-disclosure" id="domain-policy">
+              <summary>Проверить маршрут домена</summary>
+              <div class="tuning-grid">
+                <label>Домен<input id="rt-check-domain" placeholder="youtube.com"></label>
+                <label>MAC (необязательно)<input id="rt-check-mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
+                <label>IPv4 клиента (необязательно)<input id="rt-check-source"></label>
+              </div>
+              <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
+              <button id="rt-compare" type="button" class="quiet" disabled>Сравнить HTTPS через туннель и WAN</button>
+              <p class="dns-note">Сравнение открывает главную страницу с роутера по двум путям. Сайт увидит адрес прямого выхода. MAC и IPv4 клиента нужны только для прогноза маршрута.</p>
+              <pre id="rt-check-result" role="status"></pre>
+            </details>
+          <details id="route-options" hidden>
+            <summary>Дополнительные настройки маршрутизации</summary>
           <div class="box tuning page-jump" id="vpn-jump" hidden>
             <strong>VPN · Site-to-Site</strong>
             <button type="button" class="quiet" id="open-vpn-exits">Выбрать выход для VPN</button>
@@ -644,8 +699,8 @@
             </form>
           </details>
           <details class="box tuning" id="ipv6-panel">
-            <summary>IPv6 через VLESS и проверка маршрутов</summary>
-            <p>По умолчанию профиль блокирует IPv6 с меткой UniFi. Режим VLESS откроет его только после проверки HTTPS через активный туннель. Для адресов без метки продолжает действовать политика UniFi.</p>
+            <summary>IPv6 через туннель и проверка маршрутов</summary>
+            <p>По умолчанию профиль блокирует IPv6 с меткой UniFi. Режим «Через туннель» откроет его только после проверки HTTPS через активный туннель. Для адресов без метки продолжает действовать политика UniFi.</p>
             <div class="tuning-grid">
               <label>Профиль<select id="ipv6-profile"></select></label>
               <label>Пароль администратора<input id="ipv6-password" type="password" maxlength="256" autocomplete="current-password"></label>
@@ -655,27 +710,27 @@
             <p id="ipv6-warning" role="status"></p>
             <div class="row actions">
               <button type="button" class="quiet" id="ipv6-refresh">Сверить маршруты</button>
-              <button type="button" id="ipv6-route" disabled>Через VLESS</button>
+              <button type="button" id="ipv6-route" disabled>Через туннель</button>
               <button type="button" class="quiet" id="ipv6-block" disabled>Блокировать</button>
             </div>
             <p id="ipv6-result" role="status"></p>
           </details>
           <details class="box tuning" id="wan-panel">
             <summary>Защита трафика и аварийный WAN</summary>
-            <p>По умолчанию профиль блокирует трафик при отказе всех каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без VLESS. Сайты увидят внешний адрес провайдера.</p>
+            <p>По умолчанию профиль блокирует трафик при отказе всех каналов. Если разрешить WAN, устройства смогут выходить в интернет по IPv4 без туннеля. Сайты увидят внешний адрес провайдера.</p>
             <div class="tuning-grid">
               <label>Профиль<select id="wan-profile"></select></label>
               <label>Пароль администратора<input id="wan-password" type="password" maxlength="256" autocomplete="current-password"></label>
             </div>
             <p id="wan-view"></p>
-            <label id="wan-warning"><input type="checkbox" id="wan-ack">Разрешаю прямой выход без VLESS при отказе всех каналов этого профиля</label>
+            <label id="wan-warning"><input type="checkbox" id="wan-ack">Разрешаю прямой выход без туннеля при отказе всех каналов этого профиля</label>
             <div class="row actions">
               <button type="button" class="quiet" id="wan-refresh">Обновить состояние</button>
               <button type="button" class="quiet" id="wan-enable" disabled>Разрешить аварийный WAN</button>
               <button type="button" id="wan-disable" disabled>Запретить аварийный WAN</button>
             </div>
             <div id="guard-settings" hidden>
-              <h3>Прямой выход при работающем VLESS</h3>
+              <h3>Прямой выход при активном туннеле</h3>
               <p>Если правило UniFi уже направляет трафик профиля в WAN, сайты могут увидеть ваш адрес провайдера. Дополнительный маршрут не создаётся. При остановке контроллера исключение закроется за 30 секунд.</p>
               <p id="guard-status" role="status"></p>
               <p id="guard-suggestion" hidden></p>
@@ -686,7 +741,7 @@
                 <option value="ipv6">Передать UniFi только IPv6</option>
                 <option value="both">Передать UniFi IPv4 и IPv6</option>
               </select></label>
-              <p id="guard-conflict" hidden>IPv6 идёт через VLESS. Чтобы передать его правилам UniFi, сначала выключите этот маршрут.</p>
+              <p id="guard-conflict" hidden>IPv6 идёт через туннель. Чтобы передать его правилам UniFi, сначала выключите этот маршрут.</p>
               <label id="guard-warning" hidden><input type="checkbox" id="guard-ack">Разрешаю прямой выход через WAN для выбранных версий IP</label>
               <div class="row actions"><button type="button" id="guard-apply" disabled>Изменить защиту профиля</button></div>
             </div>
@@ -694,11 +749,11 @@
           </details>
           <form id="routing-config" class="box tuning" method="post" hidden>
             <h2>Маршрутизация · списки, GeoIP и исключения</h2>
-            <p>Работает поверх выделенного PBR UniFi. Для режимов по странам/спискам задайте в UniFi правило на весь интернет для нужных клиентов. Пока выбранный набор не загружен или правила UniFi не распознаны, весь выбранный PBR идёт через VLESS.</p>
+            <p>Выберите трафик для туннеля. Для фильтрации по странам и спискам правило UniFi PBR должно охватывать весь интернет нужных клиентов. Пока списки не загружены или правило не распознано, весь трафик этого PBR идёт через туннель.</p>
             <fieldset id="routing-fields">
               <div class="tuning-grid">
-                <label>Что идёт через VLESS<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
-                <label>Загрузка списков<select id="rt-list_path"><option value="auto">VLESS, при ошибке напрямую</option><option value="tunnel">Только VLESS</option><option value="direct">Напрямую</option></select></label>
+                <label>Что идёт через туннель<select id="rt-mode"><option value="all">Всё (UniFi PBR)</option><option value="blocked">Только IP из чёрных списков</option><option value="geoip">Всё, кроме выбранных стран</option><option value="only_countries">Только выбранные страны</option></select></label>
+                <label>Загрузка списков<select id="rt-list_path"><option value="auto">Туннель, при ошибке напрямую</option><option value="tunnel">Только туннель</option><option value="direct">Напрямую</option></select></label>
               </div>
               <label>Исходящие соединения самого роутера<select id="rt-router_pbr"><option value="off">Только действующие правила DNS и облака</option><option value="primary">Явные назначения основного профиля</option><option value="all">Явные назначения всех активных профилей</option></select></label>
               <p>Правило UniFi «Весь интернет» не применяется к самому роутеру. Если назначения пересекаются, первым выбирается основной профиль, затем дополнительные по номеру. Аварийный WAN не используется.</p>
@@ -737,10 +792,14 @@
                 </div>
                 <div id="exit-add">
                   <label><span id="exit-add-label">Добавить домены</span>
-                    <textarea id="exit-values" rows="2" maxlength="8192" placeholder="example.org&#10;example.net"></textarea>
+                    <textarea id="exit-values" rows="2" maxlength="8192" aria-describedby="exit-draft" placeholder="example.org&#10;example.net"></textarea>
                   </label>
-                  <button type="button" id="exit-add-button" class="quiet">Добавить к выбору</button>
+                  <div class="exit-add-actions">
+                    <button type="button" id="exit-add-button" class="quiet">Добавить к выбору</button>
+                  </div>
                 </div>
+                <p id="exit-draft" class="dns-note" role="status" hidden></p>
+                <p id="exit-dns-warn" class="dns-note rt-dns-warn" hidden>Можно сохранить правило. Чтобы оно получало IP-адреса домена, включите DNS роутера через туннель или перехват в DNS-прокси. <a href="#/dns">Настроить DNS</a></p>
                 <div class="exit-picker-bar">
                   <input id="exit-search" type="search" aria-label="Поиск назначения" placeholder="Поиск назначения">
                   <button type="button" class="quiet" id="exit-select">Выбрать все</button>
@@ -762,10 +821,10 @@
                 </div>
                 <p id="exit-result" role="status"></p>
                 <div class="exit-save" hidden id="exit-save-row">
-                  <span>Изменения вступят в силу после сохранения маршрутизации.
+                  <span><span id="exit-save-hint">Изменения вступят в силу после сохранения маршрутизации.</span>
                     <span id="exit-vpn-warning" hidden>Правила действуют для IPv4. На выбранном VPN-интерфейсе внешний IPv6 блокируется для всех клиентов.</span>
                   </span>
-                  <button type="button" id="exit-save">Сохранить маршрутизацию</button>
+                  <button type="button" id="exit-save" aria-describedby="exit-save-hint">Сохранить маршрутизацию</button>
                 </div>
                 <h4 id="exit-vpn-rules" hidden>Все назначения VPN</h4>
                 <div id="exit-routes"></div>
@@ -791,27 +850,34 @@
                 <label>HTTPS URL списков (IPv4/CIDR по строке)<textarea id="rt-list_urls" rows="3" maxlength="8192"></textarea></label>
                 <button type="button" class="quiet exit-shortcut" id="rt-list-exit" hidden>Назначить выход спискам</button>
               </div>
+              <h3 id="domain-rules">Исключения и правила для доменов</h3>
+              <p class="dns-note">Для прямого выхода добавьте домен в белый список. Укажите по одному домену в строке, без протокола и пути. Сайт увидит адрес провайдера.</p>
               <div class="routing-pair">
                 <div>
                   <label>Белый список · домены напрямую<textarea id="rt-direct_domains" rows="5" maxlength="8192" placeholder="baidu.com&#10;qq.com&#10;taobao.com"></textarea></label>
                   <button type="button" class="quiet exit-shortcut" id="rt-direct-exit" hidden>Назначить выход доменам белого списка</button>
                 </div>
                 <div>
-                  <label>Чёрный список · домены через VLESS<textarea id="rt-tunnel_domains" rows="5" maxlength="8192" placeholder="google.com&#10;youtube.com&#10;github.com"></textarea></label>
+                  <label>Чёрный список · домены через туннель<textarea id="rt-tunnel_domains" rows="5" maxlength="8192" placeholder="google.com&#10;youtube.com&#10;github.com"></textarea></label>
                   <button type="button" class="quiet exit-shortcut" id="rt-tunnel-exit" hidden>Назначить выход доменам чёрного списка</button>
                 </div>
                 <label>IP / CIDR напрямую<textarea id="rt-direct_subnets" rows="4" maxlength="8192"></textarea></label>
-                <label>IP / CIDR через VLESS<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
+                <label>IP / CIDR через туннель<textarea id="rt-tunnel_subnets" rows="4" maxlength="8192"></textarea></label>
               </div>
-              <p class="dns-note">Домены включают поддомены. Наборы пополняются из DNS-ответов: включите DNS роутера через VLESS либо перехват в DNS-прокси. Кэшированные DNS-ответы, сторонний DoH и общие IP CDN могут менять результат. Прямой список имеет приоритет. Политика по IPv4 не распространяется на IPv6. Выберите режим IPv6 отдельно в профиле.</p>
-              <label>IPv4 / CIDR для принудительного VLESS по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
+              <div class="exit-save" id="rt-domain-actions" hidden>
+                <span id="rt-domain-hint" role="status"></span>
+                <button type="button" id="rt-domain-save" aria-describedby="rt-domain-hint">Сохранить маршрутизацию</button>
+              </div>
+              <p id="rt-dns-warn" class="dns-note rt-dns-warn" hidden>Можно сохранить правило. Чтобы оно получало IP-адреса домена, включите DNS роутера через туннель или перехват в DNS-прокси. <a href="#/dns">Настроить DNS</a></p>
+              <p class="dns-note">Правила распространяются на поддомены. IP-адреса берутся из ответов DNS роутера или DNS-прокси. Кэш клиента, сторонний DoH и общие IP-адреса CDN могут повлиять на результат. Индивидуальное назначение выхода имеет приоритет над белым списком, а белый список — над чёрным. Для IPv6 выберите режим отдельно.</p>
+              <label>IPv4 / CIDR клиентов для правил через туннель по доменам и IP (пусто — вся LAN и заданные VPN-подсети)<textarea id="rt-tunnel_clients" rows="3" maxlength="8192"></textarea></label>
               <details id="client-policy">
                 <summary>Маршруты устройств (MAC)</summary>
                 <p class="dns-note">Ручные правила выше списков и GeoIP, но не перезаписывают метки других VPN-профилей UniFi. LAN остаётся доступной.</p>
                 <div id="lan-picker">
                   <div class="tuning-grid">
                     <label>Поиск по имени, IP и MAC<input type="search" id="rt-device-search" autocomplete="off"></label>
-                    <label>Маршрут для выбранных<select id="rt-device-mode"><option value="vpn">Только VLESS</option><option value="direct">Напрямую</option><option value="auto">Общая политика</option></select></label>
+                    <label>Маршрут для выбранных<select id="rt-device-mode"><option value="vpn">Только туннель</option><option value="direct">Напрямую</option><option value="auto">Общая политика</option></select></label>
                   </div>
                   <div class="row actions">
                     <button id="rt-discover" type="button" class="quiet">Найти устройства</button>
@@ -855,7 +921,7 @@
                   <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="10.8.0.0/24@wgsrv0"></textarea></label>
                   <label>Найденная подсеть<select id="rt-vpn-subnet"><option value="">Выберите подсеть</option></select></label>
                   <div class="row"><button id="rt-find-vpn" type="button" class="quiet">Найти VPN-подсети</button><button id="rt-add-vpn" type="button" class="quiet" disabled>Добавить</button></div>
-                  <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через VLESS</option><option value="policy">По спискам и исключениям</option></select></label>
+                  <label>Режим<select id="rt-extra_mode"><option value="all">Весь интернет через туннель</option><option value="policy">По спискам и исключениям</option></select></label>
                 </div>
                 <p class="dns-note">Поиск добавляет подсеть с привязкой к интерфейсу, например 10.8.0.0/24@wgsrv0. Без @ интерфейс выбирается по таблице main. Пока маршрут не подтверждён, выход через выбранный VPN закрыт.</p>
               </details>
@@ -864,28 +930,18 @@
               <span id="rt-result" role="status"></span>
               <button id="rt-reload" class="quiet" type="button" hidden>Перечитать</button>
               <button id="rt-refresh" class="quiet" type="button">Обновить списки</button>
-              <button id="rt-apply" type="submit" disabled>Сохранить</button>
+              <button id="rt-apply" type="submit" aria-describedby="rt-save-hint" disabled>Сохранить</button>
             </div>
+            <div id="rt-save-hint" class="dns-note" role="status"></div>
             <div id="rt-status" class="dns-note" role="status"></div>
-            <details id="domain-policy">
-              <summary>Проверить маршрут домена</summary>
-              <div class="tuning-grid">
-                <label>Домен<input id="rt-check-domain" placeholder="youtube.com"></label>
-                <label>MAC (необязательно)<input id="rt-check-mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
-                <label>IPv4 клиента (необязательно)<input id="rt-check-source"></label>
-              </div>
-              <button id="rt-check" type="button" class="quiet">Проверить IPv4</button>
-              <button id="rt-compare" type="button" class="quiet" disabled>Сравнить HTTPS через VLESS и WAN</button>
-              <p class="dns-note">Сравнение открывает главную страницу с роутера по двум путям. Сайт увидит адрес прямого выхода. MAC и IPv4 клиента нужны только для прогноза маршрута.</p>
-              <pre id="rt-check-result" role="status"></pre>
-            </details>
-            <p class="dns-note">Прямые исключения могут работать при отказе всех туннелей. Если аварийный WAN не разрешён явно, остальной трафик останется заблокированным. DNS через VLESS при отказе всех серверов недоступен. Для отключения модуля выполните <code>udr-vless routing --off</code>.</p>
+            <p class="dns-note">Прямые исключения могут работать при отказе всех туннелей. Если аварийный WAN не разрешён явно, остальной трафик останется заблокированным. DNS через туннель при отказе всех серверов недоступен. Для отключения модуля выполните <code>udr-vless routing --off</code>.</p>
           </form>
+          </details>
         </section>
         <section id="page-dns" class="page" hidden>
           <form id="dns-config" class="box tuning" method="post" hidden>
             <h2>DNS · маршрутизация</h2>
-            <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный VLESS. При отказе всех каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
+            <p>Настройки выключены по умолчанию. Запросы контролируемого DNS идут только через активный туннель. При отказе всех каналов возвращается ошибка DNS. Штатный DHCP и локальные имена dnsmasq не изменяются.</p>
             <fieldset id="dns-fields">
               <div class="tuning-grid">
                 <label>Протокол<select id="dns-mode"><option value="doh">DNS-over-HTTPS (443)</option><option value="dot">DNS-over-TLS (853)</option><option value="udp">DNS UDP / TCP (53)</option></select></label>
@@ -898,14 +954,14 @@
                 <label class="dns-toggle"><input type="checkbox" id="dns-intercept"><span>Перехват внешнего DNS устройств (TCP/UDP 53)</span></label>
                 <label>Цель перехвата<select id="dns-intercept_target"><option value="proxy">DNS-прокси UDR-VLESS</option><option value="router">DNS роутера (dnsmasq, как в оригинале)</option></select></label>
                 <label>IPv4 / CIDR клиентов, по одному на строку<textarea id="dns-clients" rows="3" maxlength="4096" placeholder="192.168.84.50&#10;192.168.85.0/24"></textarea></label>
-                <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Режим DNS-прокси обходит фильтр DNS UniFi. Режим dnsmasq сохраняет его и использует DNS роутера: для VLESS включите следующий переключатель.</p>
-                <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через VLESS (TCP/UDP 53)</span></label>
+                <p class="dns-note">Пусто — частные IPv4 на всех LAN brN, кроме WAN. DNS на самом роутере остаётся у dnsmasq. Запросы внутри одного L2-сегмента не перехватываются. Режим DNS-прокси обходит фильтр DNS UniFi. Режим dnsmasq сохраняет его и использует DNS роутера. Для отправки запросов через туннель включите следующий переключатель.</p>
+                <label class="dns-toggle"><input type="checkbox" id="dns-router"><span>Внешний обычный DNS самого роутера через туннель (TCP/UDP 53)</span></label>
                 <p class="dns-note">Влияет и на внешние запросы dnsmasq всех клиентов. IPv6 DNS к внешним серверам блокируется. Для DNS Shield отключите его в UniFi или укажите известные IPv4 его серверов ниже. Нельзя автоматически распознать весь DoH.</p>
                 <label>IPv4 зашифрованных DNS роутера (443/853, необязательно)<textarea id="dns-encrypted_ips" rows="2" maxlength="4096" placeholder="1.1.1.1&#10;9.9.9.9"></textarea></label>
                 <label class="dns-toggle"><input type="checkbox" id="dns-block_dot"><span>Блокировать сторонние DoT/DoQ устройств (TCP/UDP 853)</span></label>
                 <p class="dns-note">DoH на порту 443 этим не блокируется. При пустом списке клиентов дополнительно блокируется внешний IPv6 DNS/DoT на LAN; для заданных IPv4-сетей IPv6 проверьте отдельно.</p>
                 <label class="dns-toggle"><input type="checkbox" id="dns-doh_backoff" aria-describedby="dns-backoff-note"><span>Временно переходить на резервный DoH</span></label>
-                <p class="dns-note" id="dns-backoff-note">После двух тайм-аутов подряд и двух ответов резерва он будет первым для этого источника в течение 15 секунд. Если резерв откажет, прокси сразу проверит основной сервер. Только для обычных запросов A, AAAA и HTTPS через VLESS.</p>
+                <p class="dns-note" id="dns-backoff-note">После двух тайм-аутов подряд и двух ответов резерва он будет первым для этого источника в течение 15 секунд. Если резерв откажет, прокси сразу проверит основной сервер. Только для обычных запросов A, AAAA и HTTPS через туннель.</p>
                 <label class="dns-toggle"><input type="checkbox" id="dns-mac_exempt"><span>Не перехватывать DNS на порту 53 для устройств с правилом MAC</span></label>
                 <p class="dns-note">Действует для VPN и прямого выхода. Блокировка DoT и маршрут самого устройства сохраняются.</p>
                 <label class="dns-toggle"><input type="checkbox" id="dns-cloud"><span>Отдельный DNS и маршрутизация HTTPS облака UniFi</span></label>
@@ -914,14 +970,16 @@
                   <label>IPv4 DNS облака<input id="dns-cloud_ip" required maxlength="15"></label>
                   <label>TLS-имя DNS облака<input id="dns-cloud_host" required maxlength="253"></label>
                 </div>
-                <p class="dns-note">Нужен ipset. Если общий DNS роутера выключен, отдельное правило dnsmasq направит в VLESS только выбранные домены после перезапуска dnsmasq. Маршрутизируются только IPv4 HTTPS/QUIC назначения, полученные из ответов DNS облака, до истечения TTL; общий IP CDN может обслуживать другие сайты. Кэшированные до включения адреса, IPv6 и другие порты не охватываются.</p>
+                <p class="dns-note">Нужен ipset. Если общий DNS роутера выключен, отдельное правило dnsmasq направит в туннель только выбранные домены после перезапуска dnsmasq. Маршрутизируются только IPv4 HTTPS/QUIC назначения, полученные из ответов DNS облака, до истечения TTL. Общий IP CDN может обслуживать другие сайты. Кэшированные до включения адреса, IPv6 и другие порты не охватываются.</p>
               </div>
             </fieldset>
             <div class="row actions tuning-actions">
               <span id="dns-result" role="status"></span>
               <button id="dns-reload" class="quiet" type="button" hidden>Перечитать</button>
+              <button type="button" id="dns-flush" class="quiet dns-flush" disabled>Очистить кэш DNS</button>
               <button type="submit" id="dns-apply" disabled>Сохранить DNS</button>
             </div>
+            <p id="dns-flush-result" class="dns-note flush-result" role="status" aria-atomic="true"></p>
             <div id="dns-status" class="dns-note" role="status"></div>
             <div id="doh-test" hidden>
               <label>Канал для проверки DoH<select id="doh-channel" disabled></select></label>
@@ -929,7 +987,7 @@
                 <button id="doh-run" class="quiet" type="button" disabled>Проверить DoH</button>
                 <span id="doh-message" role="status"></span>
               </div>
-              <p class="dns-note">UDR проверит оба сервера DoH через выбранный VLESS без переключения устройств. Для каждого сервера он выполнит три серии параллельных запросов A, AAAA и HTTPS к translate.google.com. Показано время самого долгого запроса серии. Серверы с одинаковыми IP и именем TLS проверяются один раз.</p>
+              <p class="dns-note">UDR проверит оба сервера DoH через выбранный туннель без переключения устройств. Для каждого сервера он выполнит три серии параллельных запросов A, AAAA и HTTPS к translate.google.com. Показано время самого долгого запроса серии. Серверы с одинаковыми IP и именем TLS проверяются один раз.</p>
               <div id="doh-rounds"></div>
             </div>
             <details><summary>Восстановление при проблемах</summary><p>Команда SSH <code>/data/udr-vless/udr-vless dns --off</code> отключает новые правила. При включённом DNS роутера после отказа всех каналов новые имена VPS могут не разрешиться. Используются сохранённые IPv4; для замены недоступного сервера используйте IP или временно отключите DNS роутера.</p></details>
@@ -1029,7 +1087,7 @@
                   <tbody id="report-rows"></tbody>
                 </table>
               </div>
-              <p class="small">Один отсчёт в минуту. Доступность VLESS рассчитана по отсчётам с известным маршрутом. Время через WAN считается простоем VLESS. Короткие переключения видны в журнале. Сутки по UTC.</p>
+              <p class="small">Один отсчёт в минуту. Доступность туннеля рассчитана по отсчётам с известным маршрутом. Время через WAN считается простоем туннеля. Короткие переключения видны в журнале. Сутки по UTC.</p>
               <h3>Последние 24 часа</h3>
               <p class="small">Выберите показатель, чтобы открыть его график. Кольца показывают последний замер.</p>
               <div id="host-meters"></div>
@@ -1048,7 +1106,7 @@
               <p id="report-checks"></p>
               <details id="reconnect-panel">
                 <summary>Старые исходящие соединения UDR</summary>
-                <p>Проверка ищет прямые соединения самого роутера, для которых уже действует явное правило PBR через VLESS. За один раз можно обработать до восьми соединений.</p>
+                <p>Проверка ищет прямые соединения самого роутера, для которых уже действует явное правило PBR через туннель. За один раз можно обработать до восьми соединений.</p>
                 <button type="button" class="quiet" id="reconnect-check">Проверить соединения</button>
                 <p id="reconnect-result" role="status"></p>
                 <form id="reconnect-form" method="post" autocomplete="off" hidden>
@@ -1092,8 +1150,8 @@
                         <label>Порты GeoIP, TCP и UDP<input id="ingress-ports" maxlength="104" placeholder="8443"></label>
                         <label>Разрешённые страны, до 8 кодов<input id="ingress-countries" maxlength="40" placeholder="de, fr"></label>
                       </div>
-                      <label class="check"><input type="checkbox" id="ingress-geo_tunnels"> Добавлять страны серверов VLESS</label>
-                      <p class="small">Страна разрешается целиком для выбранных портов и меняется вслед за адресами VLESS. При просмотре списки загружаются через VLESS. Сопоставление адресов выполняется на UDR.</p>
+                      <label class="check"><input type="checkbox" id="ingress-geo_tunnels"> Добавлять страны серверов туннелей</label>
+                      <p class="small">Страна разрешается целиком для выбранных портов и меняется вслед за адресами серверов. При просмотре списки загружаются через туннель. Сопоставление адресов выполняется на UDR.</p>
                       <div class="row actions">
                         <button type="button" class="quiet" id="ingress-draft" hidden>Подставить черновик из переноса</button>
                         <button type="submit" class="quiet" id="ingress-preview">Проверить изменения</button>
@@ -1274,7 +1332,7 @@
               <span id="version-note" role="status"></span>
             </div>
             <p id="update-view"></p>
-            <p>Проверка выбранного канала выполняется через VLESS и не меняет службы. Перед установкой сверьте контрольную сумму установщика. Прежняя версия сохраняется на UDR.</p>
+            <p>Проверка выбранного канала выполняется через туннель и не меняет службы. Перед установкой сверьте контрольную сумму установщика. Прежняя версия сохраняется на UDR.</p>
             <div class="tuning-grid">
               <label>Канал обновлений<select id="update-select"><option value="stable">Стабильный</option><option value="candidate">Включая релиз-кандидаты</option><option value="beta">Бета · main</option><option value="branch">Ветка проекта</option></select></label>
               <label id="update-branch-box" hidden>Имя ветки<input id="update-branch" autocomplete="off" spellcheck="false" maxlength="96" placeholder="feature/example"></label>
@@ -1301,7 +1359,7 @@
           <details class="box tuning" id="core-panel">
             <summary>Версия и обновление Xray</summary>
             <p id="core-view"></p>
-            <p>Панель загружает официальную сборку через VLESS. Сверка версии и проверка конфигураций оставляют туннели включёнными.</p>
+            <p>Панель загружает официальную сборку через туннель. Сверка версии и проверка конфигураций оставляют туннели включёнными.</p>
             <div class="row actions">
               <button type="button" class="quiet" id="core-refresh">Обновить состояние</button>
               <button type="button" class="quiet" id="core-latest" disabled>Сверить с GitHub</button>
@@ -1339,7 +1397,7 @@
                   <label>Пароль администратора<input id="copies-password" type="password" maxlength="256" autocomplete="current-password" required></label>
                 </div>
                 <div id="copies-telegram" hidden>
-                  <p>По умолчанию новые архивы до 50 МБ получает только владелец. Для передачи через VLESS другим администраторам укажите весь список личных ID из режима управления ботом. Telegram хранит зашифрованный файл, его размер и время отправки.</p>
+                  <p>По умолчанию новые архивы до 50 МБ получает только владелец. Для передачи через туннель другим администраторам укажите весь список личных ID из режима управления ботом. Telegram хранит зашифрованный файл, его размер и время отправки.</p>
                   <label>ID личного чата владельца<input id="copies-chat" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,17}" maxlength="18" autocomplete="off" required disabled></label>
                   <label>ID дополнительных администраторов через запятую, необязательно<input id="copies-admins" type="text" maxlength="256" pattern="[0-9, ]+" autocomplete="off" disabled></label>
                 </div>
@@ -1460,7 +1518,7 @@
           </details>
           <details class="box tuning" id="notify-panel">
             <summary>Уведомления и отчёты</summary>
-            <p>Публичные получатели используют VLESS и отдельное разрешение на резервный WAN. Для ntfy и вебхука можно указать свой порт HTTPS или закрепить локальный IPv4. Локальная доставка идёт только по LAN.</p>
+            <p>Публичные получатели используют туннель и отдельное разрешение на резервный WAN. Для ntfy и вебхука можно указать свой порт HTTPS или закрепить локальный IPv4. Локальная доставка идёт только по LAN.</p>
             <div id="notify-list"></div>
             <div class="tuning-grid">
               <label>Получатель<select id="notify-kind"><option value="telegram">Telegram</option><option value="ntfy">ntfy</option><option value="webhook">Вебхук</option></select></label>
@@ -1477,7 +1535,7 @@
             <div class="notify-options">
               <label><input id="notify-daily" type="checkbox"> Суточная сводка</label>
               <label><input id="notify-weekly" type="checkbox"> Недельная сводка по понедельникам</label>
-              <label><input id="notify-wan" type="checkbox"> Разрешить отправку через WAN при отказе VLESS</label>
+              <label><input id="notify-wan" type="checkbox"> Разрешить отправку через WAN при отказе всех туннелей</label>
             </div>
             <div class="tuning-grid">
               <label>Время отчётов<input type="time" id="notify-at" value="09:00" required></label>
@@ -1581,10 +1639,41 @@
       <div class="switch" role="group">
         <button type="button" class="link-mode" aria-pressed="true">Ссылка vless://</button>
         <button type="button" class="vps-mode" aria-pressed="false">Настроить VPS</button>
+        <button type="button" class="nexus-mode" aria-pressed="false">Nexus <span>QUIC / HTTP/3</span></button>
+        <button type="button" class="saved-mode" aria-pressed="false">Мои туннели</button>
       </div>
+      <fieldset class="saved-tunnel" disabled hidden>
+        <label>Сохранённый туннель<select class="saved-list"></select></label>
+        <button type="button" class="saved-add quiet">Добавить туннель</button>
+      </fieldset>
       <label class="link-block">Ссылка VLESS
         <input type="password" placeholder="vless://" autocomplete="off" spellcheck="false">
       </label>
+      <fieldset class="nexus" disabled hidden>
+        <p class="log-hint">Нужен сервер Nexus v1 с CONNECT-IP и отдельный токен для роутера. Транспорт работает только через UDP. MTU 1280.</p>
+        <input data-nexus="file" type="file" accept=".json,application/json" hidden>
+        <button class="nexus-import quiet" type="button">Загрузить профиль Nexus (.json)</button>
+        <div class="pair">
+          <label>Сервер Nexus
+            <input data-nexus="host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="253" placeholder="nexus.example.org" required>
+          </label>
+          <label>Порт UDP
+            <input data-nexus="port" type="number" inputmode="numeric" min="1" max="65535" value="8443" required>
+          </label>
+        </div>
+        <label>Имя сервера TLS
+          <input data-nexus="sni" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="253" placeholder="По умолчанию совпадает с сервером">
+        </label>
+        <label>Токен устройства
+          <input data-nexus="token" type="password" autocomplete="new-password" spellcheck="false" required minlength="43" maxlength="43" pattern="[A-Za-z0-9_\-]{43}" placeholder="43 символа Base64URL">
+        </label>
+        <label>Корневой сертификат CA (PEM)
+          <textarea data-nexus="ca" rows="3" maxlength="4096" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+        </label>
+        <p class="log-hint">Для публичного сертификата оставьте поле CA пустым. Роутер проверит доверие и имя сервера.</p>
+        <button class="scan nexus-probe" type="button" disabled>Проверить HTTP/3</button>
+        <div class="scan-result nexus-result" role="status" hidden></div>
+      </fieldset>
       <fieldset class="ssh" disabled hidden>
         <div class="pair">
           <label>IP-адрес или домен

@@ -297,6 +297,7 @@ def managed_profiles(base, runtime, cfg):
                          and 0 <= state["latency"][name] < float("inf"))
             confirmed[slot] = dict(entry, _guard_confirmed=state.get("kill_switch") is True,
                                    _exit_live=live, _exit_active=state.get("active"),
+                                   _connection_group=state.get("connection_group"),
                                    _active6=(state.get("ipv6") or {}).get("active"))
         except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError):
             skipped[slot] = dict(confirmed=False)
@@ -474,6 +475,7 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, pee
     clear = "0x0/" + hex(union | KS)
     devices = policy.device_map(d["devices"])
     choices = d.get("_exits", ())
+    ingress = d.get("_connection_rules", ())
     # Missing proof is a DROP, never implicit use of primary or WAN.
     vpn_choices = {net: d.get("_vpn_exits", {}).get(net) for net in policy.vpn_targets(d)}
     direct = _destinations(d, "direct", DIRECT)
@@ -507,6 +509,9 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, pee
         result.append(rule(foreign, "-j RETURN"))
         for dest in ["-m addrtype --dst-type LOCAL"] + ["-d " + x for x in local]:
             result.append(rule(dest, direct_action))
+        if ingress and not force_base:
+            from . import connection_policy
+            result += connection_policy.actions(ingress,direct_action,clear,guard=guard)
         for mac, mode in sorted(devices.items()):
             for iface in bridges:
                 result.append(rule("-i %s -m mac --mac-source %s" % (iface, mac),
@@ -626,7 +631,7 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, pee
             g6["UVR6G"].append(rule("-i " + iface + " -d " + net, "-j RETURN"))
         g6["UVR6G"].append(rule("-i " + iface, "-j DROP"))
     g6["UVR6G"] += [rule("-i " + iface, "-g UVR6Q") for iface in sorted(bridges)]
-    assigned6 = any(item[1] for item in choices)
+    assigned6 = bool(ingress) or any(item[1] for item in choices)
     if v6 or assigned6:
         m6["UVR6P"].append(rule(foreign, "-j RETURN"))
         if assigned6:
@@ -635,6 +640,11 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, pee
         m6["UVR6V"] = list(vpn_rules)
     g6["UVR6Q"].append(rule(foreign, "-j RETURN"))
     g6["UVR6Q"] += [rule("-d " + net, "-j RETURN") for net in policy.LOCAL6]
+    if ingress:
+        from . import connection_policy
+        g6["UVR6Q"].append("-m addrtype --dst-type LOCAL -j RETURN")
+        m6["UVR6P"] += connection_policy.actions(ingress,"-g UVR6D",clear,v6=True)
+        g6["UVR6Q"] += connection_policy.actions(ingress,"-j RETURN",clear,guard=True,v6=True)
     for mac, mode in sorted(devices.items()):
         for iface in bridges:
             src = "-i %s -m mac --mac-source %s" % (iface, mac)
@@ -791,6 +801,8 @@ class Manager:
         self.lock = threading.RLock()
         self.base, self.runtime = base, runtime
         self.profile_view = {}
+        self.group_rules = {}
+        self.had_group_rules = False
         self.dns_marks = ()
         from . import router_policy
         self.chains = Chains()
@@ -825,9 +837,14 @@ class Manager:
                 dns_marks.extend(pbr._mark(row["mark"]) for row in entries.values() if row["_guard_confirmed"])
                 dns_rules = local_dns_rules(dns_marks)
                 self.origin.reconcile(cfg, active if pbr_ok else None, ips, d["router_pbr"])
-                if not policy.lan_enabled(d):
+                group_policies = {}
+                if (self.base / "connections.json").exists():
+                    from . import connection_policy
+                    group_policies=connection_policy.planned(self.base)
+                self.group_rules = {}
+                if not policy.lan_enabled(d) and not group_policies:
                     self.profile_view.update(profile_policies(entries, False, ())[1])
-                    if self.initialized and not policy.lan_enabled(self.d) and not self.error:
+                    if self.initialized and not policy.lan_enabled(self.d) and not self.had_group_rules and not self.error:
                         # A worker may have been inside ipset swap during
                         # cleanup. Wait for a later tick, never block failover.
                         if self.prune_pending and not self.lists.busy():
@@ -839,6 +856,7 @@ class Manager:
                         self.d = d
                         return
                     self._cleanup_lan(cfg if pbr_ok else None)
+                    self.had_group_rules=False
                     self._sync_local_dns(dns_marks, dns_rules)
                     self.d, self.error, self.warning = d, None, None
                     self.listset, self.keep, self.last_active = None, None, active
@@ -927,6 +945,11 @@ class Manager:
                 effective["_exits"] = choices
                 effective["_vpn_exits"] = self.exits.sources
                 effective["_previous_servers"] = tuple(self.servers.values())
+                applied={}
+                if group_policies:
+                    self.had_group_rules=True
+                    effective["_connection_rules"],applied=connection_policy.resolve(
+                        group_policies,self.base,cfg,entries,bridges,active,pbr_ok)
                 rules = decision_rules(effective, cfg, bridges, extras, local,
                                        self.listset, self.keep, active, peers=peers)
                 rules[0]["UVR4P"][1:1] = dns_rules
@@ -939,9 +962,11 @@ class Manager:
                 self.exits.prune(d.get("assignments", []), existing)
                 self.dns_marks = tuple(dns_marks)
                 self.ready, self.initialized, self.error = bool(pbr_ok), True, None
+                self.group_rules=applied
+                self.had_group_rules=bool(group_policies)
                 self.last_active = active
                 self.warning = ("PBR не подтверждён: правила прямого доступа приостановлены." if not pbr_ok
-                                else "Нет готовых списков: пока всё выбранное PBR через VLESS."
+                                else "Списки ещё не готовы. Весь трафик выбранного PBR пока идёт через туннель."
                                 if d["mode"] != "all" and not (self.listset or self.cn_ready)
                                 else "Сужение списков выключено: " + (self.keep_reason or "Не распознан PBR.")
                                 if (self.listset or self.cn_ready) and self.keep is None
@@ -1067,6 +1092,7 @@ class Manager:
     def status(self):
         with self.lock:
             return dict(ready=self.ready, error=self.error, warning=self.warning,
+                        **({"connection_rules":dict(self.group_rules)} if self.group_rules else {}),
                         effective_mode=self.d["mode"] if (self.listset or self.cn_ready) and self.keep is not None else "all",
                         cn_ready=self.cn_ready, geourl=self.domains.status() if policy.use_domains(self.d) else None,
                         lists=self.lists.status(), missing=self.missing, exits=self.exits.status(),

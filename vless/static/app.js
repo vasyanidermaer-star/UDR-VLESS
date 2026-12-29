@@ -11,6 +11,49 @@ const deviceFor = (role, data = latest) => data?.tun_devices?.[role] || devices[
 const roleByDevice = (dev, data = latest) => primaryRoles(data).find(key => deviceFor(key,data) === dev);
 const primaryRoles = data => data?.single ? ["main"] : ["main", "backup", ...extraRoles.filter(key => data?.[key])];
 const primaryChoices = data => primaryRoles(data).filter(key => !data?.route_only?.includes(key));
+// A VLESS record reports its Xray network. Other clients report a protocol
+// name. Use only these public fields, never links, host names or credentials.
+function tunnelType(item) {
+  const type = item?.type;
+  if (["tcp","ws","grpc","xhttp","httpupgrade","VLESS"].includes(type)) return "VLESS";
+  if (isNexusChannel(item)) return "Nexus · QUIC / HTTP/3";
+  return ["Hysteria 2","WireGuard","AmneziaWG","SOCKS5","HTTP CONNECT","HTTPS CONNECT"].includes(type) ? type : "";
+}
+function routeType(slot, role, data = latest) {
+  if (!role) return "";
+  const primary = slot === "primary";
+  if (primary && data?.connection_group) return "Выход группы";
+  const node = data?.channel_catalog?.[slot]?.channels?.[role];
+  return tunnelType(primary ? data?.[role] : node) || "Туннель";
+}
+function interfaceLabel(dev, data = latest) {
+  const role = dev && roleByDevice(dev, data);
+  return role ? routeType("primary",role,data) : "Туннель";
+}
+function routingLive(data) {
+  const paused = data.traffic_mode?.phase;
+  const active = data.running && roleByDevice(data.active,data);
+  const output = el("rt-active"), other = el("rt-other");
+  const group = Boolean(data.connection_group);
+  const wan = paused === "direct" || data.emergency_wan;
+  const transition = ["pausing","resuming","expired"].includes(paused);
+  const role = !wan && !transition && !group && active;
+  const text = wan ? (data.emergency_wan ? "Аварийный WAN" : "Напрямую через WAN") :
+    transition ? "Переключение…" : !data.running ? "Нет данных" :
+    !active ? (data.kill_switch === true ? "Нет канала · блокировка" : "Нет канала") :
+    group ? "Выход группы" : routeType("primary",role,data) + " · " + names[role];
+  if (output.textContent !== text) output.textContent = text;
+  output.dataset.ok = !data.running || transition || wan || group ? "" :
+    !role || data[role]?.ok === false || data.kill_switch === false ? "false" :
+    data[role]?.ok && data.kill_switch === true ? "true" : "";
+  const otherRole = role === "main" ? "backup" : "main";
+  el("rt-other-wrap").hidden = !role || data.single || !data[otherRole]?.host;
+  const standby = el("rt-other-wrap").hidden ? "" : routeType("primary",otherRole,data)
+    + (data[otherRole].ok === false ? " · " + "Недоступен" : "");
+  const caption = standby ? names[otherRole] : "";
+  if (other.textContent !== standby) other.textContent = standby;
+  if (el("rt-other-role").textContent !== caption) el("rt-other-role").textContent = caption;
+}
 let profileNames = {};
 function readableProfile(slot, base) {
   const row=profileNames[slot];
@@ -27,7 +70,7 @@ function channelOptions(select, roles, operator = false, slot = "primary") {
   select.dataset.optionsKey=signature;
   const old = select.value;
   select.replaceChildren(...values.map(key => new Option(key === "auto" ? "Отменить приоритет" :
-    key === "wan" ? "WAN" : key === "all" ? "Все каналы VLESS" : channelName(slot,key), key)));
+    key === "wan" ? "WAN" : key === "all" ? "Все туннели" : channelName(slot,key), key)));
   if (values.includes(old)) select.value = old;
 }
 function syncStandbys(data) {
@@ -268,7 +311,8 @@ const exitEditor = (() => {
     el("exit-result").dataset.ok = ok;
   }
   function choices(data) {
-    const key = JSON.stringify([data.channel_catalog,profileNames]);
+    const key = JSON.stringify([data.channel_catalog,profileNames,data.connection_group,
+      primaryRoles(data).map(role=>data[role]?.type)]);
     if (key === optionsKey) return;
     optionsKey = key;
     const previous = target.value;
@@ -277,7 +321,7 @@ const exitEditor = (() => {
     const byRole = document.createElement("optgroup");
     auto.label = "Каналы · автовыбор";
     byRole.label = "Каналы · по роли";
-    pinned.label = "Конкретный VLESS";
+    pinned.label = "Конкретный туннель";
     const option = (parent,name,value) => {
       parent.append(new Option(name,value));
       labels.set(value,name);
@@ -291,8 +335,9 @@ const exitEditor = (() => {
       if (profile.shared) continue;
       for (const [role,node] of Object.entries(profile.channels)) {
         if (node.reserved) continue;
-        option(byRole,names[role] + " · " + profile.rail, "role:" + path + ":" + role);
-        const name = node.host + ":" + node.port + " · " + channelName(id,role) + " · " + profile.rail;
+        const protocol = routeType(id,role,data);
+        option(byRole,names[role] + " · " + protocol + " · " + profile.rail, "role:" + path + ":" + role);
+        const name = protocol + " · " + node.host + ":" + node.port + " · " + channelName(id,role) + " · " + profile.rail;
         option(pinned,name,"vless:" + path + ":" + node.id);
       }
     }
@@ -318,16 +363,16 @@ const exitEditor = (() => {
     const visible = [...list.children].filter(row=>!row.hidden);
     el("exit-count").textContent = "Выбрано" + " · " + count;
     el("exit-assign").textContent = target.value === "wan" ? "Назначить WAN" :
-      target.value.startsWith("vless:") ? "Назначить VLESS" : "Назначить профиль";
+      target.value.startsWith("vless:") ? "Назначить туннель" : "Назначить профиль";
     el("exit-hint").textContent = !labels.has(target.value) ? "Обновите выбор выхода." :
-      target.value === "wan" ? "Напрямую через провайдера, без VLESS." :
+      target.value === "wan" ? "Напрямую через провайдера, без туннеля." :
       target.value.startsWith("role:") ? "При смене ролей трафик перейдёт к новому серверу в этой роли. При отказе выход блокируется." :
       target.value.startsWith("vless:") ? "Сервер сохранится при смене ролей. При его отказе трафик блокируется." :
-      "Трафик следует за активным VLESS выбранного канала, включая резерв.";
+      "Трафик идёт через активный туннель профиля. При отказе основного включается доступный резерв.";
     el("exit-select").disabled = !visible.length || visible.every(row=>row.firstElementChild.checked);
     el("exit-clear").disabled = !count && !typed;
     el("exit-add-button").disabled = !typed;
-    el("exit-wan").hidden = target.value === "wan";
+    el("exit-wan").hidden = target.value === "wan" && kind !== "domain";
     el("exit-wan").disabled = !count && !typed;
     el("exit-assign").disabled = (!count && !typed) || !labels.has(target.value);
     el("exit-unset").disabled = ![...chosen].some(value=>lookup(kind,value));
@@ -338,10 +383,23 @@ const exitEditor = (() => {
       el("rt-"+k+"-exit").hidden = !domainSet(k).length;
       el("exit-import-"+k).hidden = kind !== "domain" || el("rt-"+k+"-exit").hidden;
     }
-    el("exit-save-row").hidden = JSON.stringify(rtSaved?.assignments || []) === JSON.stringify(rows);
+    const pending = typed || count > 0;
+    const hint = el("exit-draft");
+    const action = kind === "domain" ?
+      "Для исключения нажмите «Исключить из туннеля · WAN». Сайт увидит адрес провайдера. Для другого пути выберите выход и назначьте его." :
+      "Выберите выход и назначьте его. Затем сохраните маршрутизацию.";
+    hint.hidden = !pending;
+    if (hint.textContent !== action) hint.textContent = action;
+    const changed = JSON.stringify(rtSaved?.assignments || []) !== JSON.stringify(rows);
+    el("exit-save-row").hidden = !changed && !pending;
     el("exit-vpn-warning").hidden = !rows.some(row=>row.kind==="vpn" &&
       !(rtSaved?.assignments || []).some(old=>old.kind==="vpn" && old.value===row.value));
     el("exit-save").disabled = el("rt-apply").disabled;
+    const next = pending ? (rtDirty ? "Введённые и выбранные элементы без назначения не войдут в сохранение." :
+      "Сначала назначьте выход для выбранных элементов.") :
+      "Изменения вступят в силу после сохранения маршрутизации.";
+    el("exit-save-hint").textContent = saveBlock() || next;
+    routingHints(pending, rows, kind);
   }
   function filter() {
     const text = search.value.toLowerCase().trim();
@@ -396,6 +454,9 @@ const exitEditor = (() => {
     el("exit-add").hidden = kind === "country";
     el("exit-vpn").hidden = kind !== "vpn";
     el("exit-intro").hidden = kind === "vpn";
+    const bypass = el("exit-wan");
+    bypass.textContent = kind === "domain" ? "Исключить из туннеля · WAN" : "Без профиля · WAN";
+    (kind === "domain" ? el("exit-add-button") : el("exit-unset")).before(bypass);
     if (kind === "vpn") {
       if (values.length) ingress.value = "";
       if (!scanned) scanVpn();
@@ -515,7 +576,8 @@ const exitEditor = (() => {
     chosen.clear();
     editRouting();
     showRows(); items(); filter();
-    note((dest ? "Выход назначен" : "Назначение снято") + " · " + count + (rtDirty ? " · " + "Не сохранено" : ""));
+    const title = dest === "wan" ? "Напрямую через WAN" : dest ? "Выход назначен" : "Назначение снято";
+    note(title + " · " + count + " · " + (rtDirty ? "Не сохранено" : "Уже сохранено"));
   }
   function reset() {
     rows = [];
@@ -573,7 +635,7 @@ const exitEditor = (() => {
   el("exit-assign").onclick = () => apply(target.value);
   el("exit-wan").onclick = () => apply("wan");
   el("exit-unset").onclick = () => apply(null);
-  el("exit-save").onclick = () => el("routing-config").requestSubmit();
+  el("rt-domain-save").onclick = el("exit-save").onclick = () => el("routing-config").requestSubmit();
   return {
     reset, buttons, items, note, foundVpn, openVpn,
     value: () => rows,
@@ -606,6 +668,41 @@ function rtValue() {
 function rtResult(message, ok=null) {
   el("rt-result").textContent=message; el("rt-result").dataset.ok=ok;
   exitEditor.note(message, ok ?? "");
+  const hint = el("rt-domain-hint");
+  hint.textContent=message;
+  hint.dataset.ok=ok ?? "";
+}
+function saveBlock() {
+  if (!rtSaved) return "Ожидается загрузка настроек.";
+  if (occupied() || rtBusy) return "Дождитесь завершения операции.";
+  const mode = el("rt-mode").value;
+  if (mode === "geoip" || mode === "only_countries") {
+    if (!rtCountries()) return "Выберите хотя бы одну страну или смените режим.";
+    if (countryInputs.get("cn").checked && !cnKeys.some(k=>el("rt-"+k).checked))
+      return "Выберите хотя бы одну базу или снимите выбор Китая.";
+  }
+  return "";
+}
+function routingHints(pending, rows, kind) {
+  const domainEdits = rtDirty && ["direct_domains","tunnel_domains","direct_subnets","tunnel_subnets"]
+    .some(k=>el("rt-"+k).value.trim() !== rtSaved?.[k]);
+  const block = saveBlock(), hint = el("rt-domain-hint");
+  const result = el("rt-result");
+  el("rt-domain-actions").hidden = !domainEdits;
+  el("rt-domain-save").disabled = el("rt-apply").disabled;
+  if (domainEdits && !result.textContent) {
+    hint.textContent = block || "Изменения не сохранены. Кнопка сохранит все настройки маршрутизации.";
+    hint.dataset.ok = "";
+  }
+  const message = block || (pending && !rtDirty ? "Назначьте выход для выбранных элементов." :
+    !rtDirty && !result.textContent ? "Нет изменений для сохранения." : "");
+  const save = el("rt-save-hint");
+  if (save.textContent !== message) save.textContent = message;
+  const dns = latest?.dns;
+  const domains = rows.some(r=>r.kind==="domain") || ["direct","tunnel"].some(k=>el("rt-"+k+"_domains").value.trim());
+  const warn = dns && !dns.router && !(dns.intercept && dns.intercept_target === "proxy");
+  el("rt-dns-warn").hidden = !(warn && domains);
+  el("exit-dns-warn").hidden = !(warn && kind === "domain" && (pending || rows.some(r=>r.kind==="domain")));
 }
 function rtButtons() {
   const mode=el("rt-mode").value, geo=mode==="geoip"||mode==="only_countries";
@@ -626,11 +723,11 @@ function rtButtons() {
   }
   el("cn-help").textContent=empty?"Выберите хотя бы одну базу или снимите выбор Китая.":
     !el("rt-geourl_cn").checked?"Для Китая используются только IPv4-сети.":
-    mode==="geoip"?"Домены базы, .cn и белого списка используют AliDNS через WAN. Остальные запросы идут через VLESS.":
-    "Домены базы направляются через VLESS. Используется DNS туннеля.";
-  el("rt-apply").disabled=disabled||!rtDirty||empty||(geo&&!rtCountries());
+    mode==="geoip"?"Домены базы, .cn и белого списка используют AliDNS через WAN. Остальные запросы идут через туннель.":
+    "Домены базы используют туннель и его DNS.";
+  el("rt-apply").disabled=!rtDirty||Boolean(saveBlock());
   el("rt-reload").disabled=disabled;
-  if (!rtDirty) el("rt-reload").hidden=true;
+  el("rt-reload").hidden=!rtDirty;
   const sources = rtSaved?.assignments?.some(r=>r.kind === "list" || r.kind === "country");
   el("rt-refresh").disabled=disabled||rtDirty||(rtSaved?.mode==="all"&&!sources)||
     Boolean(latest?.routing_status?.lists?.downloading||latest?.routing_status?.geourl?.downloading||latest?.routing_status?.exits?.downloading);
@@ -644,7 +741,9 @@ function showRouting(data) {
   const d=data.routing, s=data.routing_status, l=s?.lists;
   const configured=Boolean(data.rail&&data.main?.host&&(data.single||data.backup?.host)&&d);
   el("vpn-jump").hidden=el("routing-config").hidden=!configured;
-  if (!configured) return;
+  el("route-board").hidden=el("route-options").hidden=el("domain-policy").hidden=!configured;
+  if (!configured) return routeBoard.clear();
+  routingLive(data);
   if (!rtDirty || sameSection(rtSaved, d)) rtTag=data.etag;
   if (!rtDirty) {
     rtSaved=d;
@@ -654,6 +753,7 @@ function showRouting(data) {
     for(const [code,input] of countryInputs) input.checked=selected.has(code);
   }
   exitEditor.show(data);
+  routeBoard.render(data);
   function describe(enabled,db,unit) {
     if(!enabled)return "Отключено";
     if(!db)return "Ожидает применения";
@@ -663,9 +763,10 @@ function showRouting(data) {
   el("cn-ip-info").dataset.saved=describe(d.geoip_cn,l,d.countries==="cn"?"сетей":"сетей всех стран");
   el("cn-url-info").dataset.saved=describe(d.geourl_cn,s?.geourl,"доменов");
   const stat=el("rt-status");
+  const modeName = value => Array.from(el("rt-mode").options).find(o=>o.value===value)?.text || "—";
   stat.dataset.ok=s?.error?"false":"";
   stat.textContent=!data.running||!s?"Ожидается применение…":
-    "Настроено: "+d.mode+" · активный режим: "+(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
+    "Настроено: "+modeName(d.mode)+" · активный режим: "+modeName(s.effective_mode||"all")+" · сетей: "+(l?.count||0)+
     (s.geourl?" · доменов CN: "+s.geourl.count:"")+
     (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString(locale):"")+
     (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
@@ -680,6 +781,35 @@ function editRouting() {
   rtResult(""); exitEditor.items(); rtButtons();
 }
 
+// The guided editor and the bulk form share the same server revision.
+// One wizard action commits exactly one reviewed change to the saved policy.
+async function saveRouteRule(policy, expected) {
+  if (!token || latest?.role !== "admin" || occupied() || rtBusy || rtDirty ||
+      !rtSaved || !sameSection(expected,rtSaved) || !rtTag) return false;
+  const session=token;
+  sequence++; clearTimeout(timer);
+  busy=el("logout").disabled=true;
+  buttons();
+  try {
+    const saved=await api("routing",policy,rtTag);
+    if (!saved || session!==token) return false;
+    rtTag=null;
+    rtResult("");
+    return true;
+  } finally {
+    if (session===token) {
+      busy=el("logout").disabled=false;
+      buttons();
+      await refresh();
+    }
+  }
+}
+const routeBoard = window.UDRRoutes({
+  el, api, save:saveRouteRule, language, routeType, channelName, readableProfile, countryName,
+  alternateNames, countries:rtCodes, vpnSource, sameSection,
+  dirty:()=>rtDirty, available:()=>Boolean(token && latest?.role==="admin" && rtTag && !occupied() && !rtBusy && !trafficPaused())
+});
+
 function dnsValue() {
   const values = {};
   for (const k of dnsBools) values[k] = el("dns-"+k).checked;
@@ -687,6 +817,8 @@ function dnsValue() {
   return values;
 }
 function dnsButtons() {
+  const unavailable = !token || latest?.role !== "admin" || !latest.running || trafficPaused() || occupied() || rtBusy;
+  el("rd-flush").disabled = el("dns-flush").disabled = unavailable;
   const box = el("doh-test");
   el("doh-run").disabled = occupied() || dnsDirty || box.hidden || !box.dataset.binding;
   el("doh-channel").disabled = occupied() || dnsDirty || box.hidden || el("doh-channel").length < 2;
@@ -697,6 +829,13 @@ function dnsButtons() {
 }
 function dnsResult(value, ok=null) {
   el("dns-result").textContent=value; el("dns-result").dataset.ok=ok;
+}
+function flushResult(value, ok=null) {
+  for (const id of ["rd-flush-result","dns-flush-result"]) {
+    const node=el(id);
+    node.textContent=value;
+    node.dataset.ok=ok;
+  }
 }
 function showDNS(data) {
   const d = data.dns, state = data.dns_status;
@@ -762,7 +901,8 @@ function tuningButtons() {
   const disabled = occupied() || !tuningSaved;
   const edited = [...tuningDirty].some(k => tuningValue(k) !== tuningSaved?.[k]);
   el("tuning-fields").disabled = disabled;
-  el("mtu_backup").disabled = Boolean(latest?.single);
+  el("mtu_main").disabled = isNexusChannel(latest?.main);
+  el("mtu_backup").disabled = Boolean(latest?.single) || isNexusChannel(latest?.backup);
   const reservedBackup = Boolean(latest?.route_only?.includes("backup"));
   el("preferred-input").querySelector('option[value="backup"]').disabled = Boolean(latest?.single || reservedBackup);
   el("tuning-apply").disabled = disabled || !edited ||
@@ -777,6 +917,8 @@ const languagePath = el("language").getAttribute("href");
 let currentPage = "", firstPage = "", pageSignature = "";
 
 function resetPages() {
+  window.UDRConnections?.close();
+  window.UDRTunnels?.close();
   currentPage = firstPage = pageSignature = "";
   el("page-select").replaceChildren();
   el("other-routes").replaceChildren();
@@ -808,9 +950,12 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   el("direct-open").hidden = el("reboot-overview").hidden || el("channels").hidden || !latest?.rail;
   if (el("direct-open").hidden) closeDirect();
   if (page === currentPage && !focus && !vpnJump) return;
+  if (currentPage === "connections" && page !== currentPage) window.UDRConnections?.close();
+  if (currentPage === "routing" && page !== currentPage) routeBoard.close();
   if (page !== currentPage && el("link-dialog").open) linkEditor.close();
   if (currentPage === "router" && page !== "router") { resetServices(); resetSecurity(); }
   if (currentPage === "tunnels" && page !== "tunnels") {
+    window.UDRTunnels?.close();
     if (el("fleet-panel").open) resetFleet();
     el("subscriptions-panel").open = false;
     el("sub-password").value = el("sub-url").value = "";
@@ -831,6 +976,16 @@ function selectPage(requested, {push=false, focus=false} = {}) {
     el("page-" + item.dataset.page).hidden = !active;
   }
   currentPage = page;
+  if (page === "connections") window.UDRConnections?.open(el("page-connections"), api, language);
+  if (page === "tunnels") window.UDRTunnels?.open(el("tunnel-library"), api, language, (choices, trial) => {
+    for (const source of Object.values(sources)) source.updateSaved(choices);
+    el("config").toggleAttribute("data-trial", trial);
+    buttons();
+  }, () => {
+    clearSecrets();
+    resetEditors();
+    if (token) refresh();
+  });
   const title = el("page-heading");
   title.textContent = link.textContent.trim();
   if (page === "settings" && (el("dashboard").hasAttribute("data-limited") || trafficPaused())) el("access-panel").open = true;
@@ -839,6 +994,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   if (page === "router") el("report-panel").open = true;
   if (page === "clients") el("active-clients-panel").open = el("traffic-panel").open = true;
   if (vpnJump && page === "routing" && !el("routing-config").hidden) {
+    el("route-options").open = true;
     exitEditor.openVpn();
   } else if (focus) {
     title.focus({preventScroll:true});
@@ -847,7 +1003,7 @@ function selectPage(requested, {push=false, focus=false} = {}) {
 }
 function pageMenu(limited, setup) {
   const available = {
-    overview:limited || !setup, tunnels:!limited, clients:!limited && !setup,
+    overview:limited || !setup, tunnels:!limited, connections:!limited, clients:!limited && !setup,
     routing:!limited && !setup, dns:!limited && !el("dns-config").hidden,
     tools:!limited && !setup, router:!limited && !setup, logs:!limited && !setup, settings:true
   };
@@ -887,6 +1043,7 @@ function openPolicy(id) {
   if (el("routing-config").hidden) return;
   navigate("routing");
   if (currentPage !== "routing") return;
+  if (id!=="domain-policy") el("route-options").open = true;
   const section = el(id);
   section.open = true;
   section.querySelector("summary").focus({preventScroll:true});
@@ -935,7 +1092,7 @@ function trafficPath() {
   if (trafficPaused() && latest.traffic_mode.phase !== "direct") return clearPath();
   const select = el("path-profile"), old = select.value;
   const admin = latest.role === "admin";
-  const active = roleByDevice(latest.active);
+  const active = latest.running && roleByDevice(latest.active);
   const routes = {...(admin ? toolTargets : operatorEntries), primary:{
     enabled:true, rail:latest.rail, kill_switch:latest.kill_switch, emergency_wan:latest.emergency_wan, native_mode:latest.native_mode,
     active, active_ok:latest.running && latest[active]?.ok, latency_ms:{[active]:latest[active]?.ms}
@@ -951,7 +1108,7 @@ function trafficPath() {
     el("path-flow").dataset.status = "direct";
     el("path-rail").textContent = row.rail;
     el("path-channel").textContent = "WAN";
-    el("path-mode").textContent = "Без VLESS";
+    el("path-mode").textContent = "Без туннеля";
     el("path-latency").textContent = "Напрямую";
     el("path-state").textContent = "Прямой выход включён администратором. Kill Switch приостановлен.";
     el("path-state").dataset.ok = "";
@@ -967,11 +1124,11 @@ function trafficPath() {
   el("path-rail").textContent = row.rail;
   el("path-channel").textContent = row.emergency_wan ? "WAN" : names[role] ||
     (status === "blocked" ? "Блокировка" : "Нет канала");
-  el("path-mode").textContent = row.emergency_wan ? "Без VLESS" : role ? "Xray · VLESS" : "—";
+  el("path-mode").textContent = row.emergency_wan ? "Без туннеля" : role ? routeType(slot,role) : "—";
   el("path-latency").textContent = row.emergency_wan ? "Напрямую" : status === "blocked" ? "Нет выхода" :
     role && Number.isFinite(ms) ? "HTTPS · " + ms + " мс" : "Нет данных";
   const notes = {
-    vless:"Маршрут через VLESS и Kill Switch подтверждены.",
+    vless:"Маршрут через туннель и Kill Switch подтверждены.",
     emergency:"Аварийный WAN. Трафик выходит напрямую до истечения разрешения.",
     blocked:"Нет доступного канала. Kill Switch блокирует выход.",
     unsafe:"Нарушена защита маршрута. Проверьте правила Kill Switch.",
@@ -1032,7 +1189,7 @@ function checkDraftTarget(form) {
 async function assignedEditors(slot, session, role, target) {
   if (slot === "primary") {
     const moved = [role,target].filter(key => sources[key]);
-    if (moved.some(key => sources[key].link.value.trim() || sources[key].isVps())) {
+    if (moved.some(key => sources[key].dirty())) {
       reviewAfterSwap.add("config");
       el("confirm").checked = false;
       result(roleDraftHint);
@@ -1323,7 +1480,7 @@ function showOtherProfiles(targets) {
     const state = section.querySelector(".state");
     showProtection(section.querySelector(".guard"), row);
     state.dataset.ok = Boolean(row.active_ok && !row.emergency_wan);
-    state.textContent = row.emergency_wan ? "WAN без VLESS" : !row.active ? "Нет канала" :
+    state.textContent = row.emergency_wan ? "WAN без туннеля" : !row.active ? "Нет канала" :
       (row.active_ok ? channelName(slot,row.active) : "Требуется проверка");
     for (const button of section.querySelectorAll("button[data-role]")) {
       const role = button.dataset.role, ms = row.latency_ms?.[role];
@@ -1385,7 +1542,7 @@ function showMetrics(data) {
 }
 
 function switchText(history) {
-  const reason = {emergency:"аварийный WAN без VLESS", loss:"ошибки HTTPS", network:"серии TLS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
+  const reason = {emergency:"аварийный WAN без туннеля", loss:"ошибки HTTPS", network:"серии TLS", quality:"задержка", unavailable:"отказ канала", available:"канал доступен",
     temporary:"временный приоритет", manual:"ручной выбор", restart:"перезапуск канала", test:"проверка переключения",
     preferred:"возврат на приоритетный", routing:"восстановление маршрута или сбой PBR"};
   const end = (device, role, fallback) => device && names[role] ? names[role] + " (" + device + ")" : device || fallback;
@@ -1454,6 +1611,13 @@ function toolButtons() {
   const activeOK = secondary ? secondary.active_ok : latest?.[active]?.ok;
   const channelReady = secondary ? secondary.enabled : latest?.[path && ["all","wan"].includes(role)?"main":role]?.host;
   const sharedOnly = secondary?.shared && (kind === "mtu" || checkSwitch);
+  if (!secondary && isNexusChannel(latest?.[role]) && ["mtu","trace"].includes(kind)) {
+    el("tool-start").disabled = true;
+    el("tool-hint").textContent = kind === "mtu" ?
+      "Для Nexus CONNECT-IP используется фиксированный MTU 1280." :
+      "Для Nexus используйте проверку HTTP/3 в разделе «Туннели».";
+    return;
+  }
   el("tool-start").disabled = occupied() || (!latest?.running && kind !== "selftest" && !localChecks.includes(kind)) || (!allProfiles && !checkSwitch && !channelReady) ||
     missingPair || Boolean(sharedOnly) || (kind === "mtu" && (!active || active === role || !activeOK));
   if (sharedOnly) {
@@ -1464,9 +1628,9 @@ function toolButtons() {
   }
   el("tool-hint").textContent = kind === "path-ping" ?
     (role==="wan" ? "WAN напрямую. В режиме авто при отсутствии ответа ICMP проверяется TCP 443." :
-    "Через VLESS измеряется TCP с проверкой сертификата TLS. Нужен узел с HTTPS. DNS-запрос пойдёт через выбранный канал.") :
+    "Для туннеля измеряется TCP с проверкой сертификата TLS. Укажите узел с HTTPS. DNS-запрос пойдёт через выбранный канал.") :
     kind === "path-trace" ? (role==="wan" ? "TCP 443 через WAN. Адреса переходов скрыты." :
-    "Показан путь до границы TUN. VLESS не передаёт TTL за прокси. Ответ удалённого узла проверяется отдельно по TLS.") :
+    "Показан путь до интерфейса TUN. Доступность удалённого узла проверяется отдельно по TLS.") :
     kind === "path-ip" ? "Проверка через HTTPS на 1.1.1.1. Вторая половина внешнего IPv4 скрыта." :
     kind === "path-speed" ? "На каждый выход две загрузки и до 16 МиБ отдачи. Сравнение идёт последовательно, при выборе всех каналов доступно до 16 МиБ на загрузку." :
     localChecks.includes(kind) ? "Локальная проверка без новых сетевых запросов и изменения настроек." :
@@ -1478,10 +1642,10 @@ function toolButtons() {
     "Только неактивный туннель. До 48 МиБ загрузки, временные перезапуски. При отказе другого канала тест прервётся. Результат — рекомендация, не автоматическая запись." :
     kind === "speed" ? "2 × объём download + до 16 МиБ upload. Для BBR/Cubic сначала самостоятельно смените и проверьте алгоритм на том же VPS, затем повторите замер с соответствующей меткой." :
     kind === "bulk" ? "По одному запросу на 3 МиБ с таймаутом 12 с через каждый канал." :
-    missingPair ? "Для сравнения добавьте в профиль второй канал VLESS." :
+    missingPair ? "Для сравнения добавьте в профиль второй туннель." :
     compare ? "Четыре пары загрузок HTML translate.google.com на одном IPv4. Каналы проверяются по очереди, порядок меняется. Маршрут устройств сохранится. До 16 МиБ." :
     kind === "translate" ? "Три загрузки HTML translate.google.com на одном IPv4 через выбранный канал. Без cookies, перенаправлений и выполнения JavaScript. До 6 МиБ." :
-    kind === "ping" ? "Три независимых запроса HTTPS через VLESS. Время включает TCP, TLS и ответ сервера." :
+    kind === "ping" ? "Три независимых запроса HTTPS через туннель. Время включает TCP, TLS и ответ сервера." :
     kind === "trace" ? "Путь по WAN до сохранённого IPv4 выбранного VPS. До 24 переходов, адреса скрыты." :
     "Два DNS-запроса к 1.1.1.1 через выбранный канал. Отдельно проверяются UDP, DNS-over-HTTPS, внешний IPv4 и соответствие MTU настройке.";
   if (!allProfiles && secondary?.shared && role !== "wan") {
@@ -1544,7 +1708,7 @@ function showTool(job) {
     if (r.findings.some(row=>row.code==="duplicates"))
       lines.push("Для исправления откройте «Роутер», выполните сверку и выберите очистку повторов.");
     for (const [slot, row] of Object.entries(r.profiles)) {
-      lines.push("", title(slot) + (row.emergency ? " · " + "WAN без VLESS" : ""),
+      lines.push("", title(slot) + (row.emergency ? " · " + "WAN без туннеля" : ""),
         "PBR " + verdict(row.binding && row.route) + " · Blackhole " + verdict(row.blackhole) +
         " · Kill Switch IPv4 " + verdict(!row.emergency && row.guard_ipv4) + " · IPv6 " + verdict(row.guard_ipv6));
       if (row.native_mode) lines.push(protectionText(row));
@@ -1985,10 +2149,117 @@ const linkEditor = (() => {
   return {bind, close};
 })();
 
+function isNexusChannel(item) {
+  return item?.type === "nexus · QUIC / HTTP/3";
+}
+
+function nexusEditor(key, block) {
+  const box = block.querySelector(".nexus"), fields = {};
+  for (const input of box.querySelectorAll("[data-nexus]")) {
+    fields[input.dataset.nexus] = input;
+    input.id = key + "-nexus-" + input.dataset.nexus;
+  }
+  const pick = box.querySelector(".nexus-import"), check = box.querySelector(".nexus-probe");
+  const message = box.querySelector(".nexus-result");
+  const [serverHint, caHint] = box.querySelectorAll(".log-hint");
+  serverHint.id = key + "-nexus-server-hint";
+  caHint.id = key + "-nexus-ca-hint";
+  fields.host.setAttribute("aria-describedby", serverHint.id);
+  fields.ca.setAttribute("aria-describedby", caHint.id);
+  let generation = 0, pending = false, pin = "";
+  function note(text, ok = null) {
+    message.textContent = text;
+    message.dataset.ok = ok === null ? "" : String(ok);
+    message.hidden = !text;
+  }
+  function invalidate() {
+    generation++;
+    pending = false;
+    note("");
+  }
+  function clear() {
+    invalidate();
+    pin = "";
+    for (const input of Object.values(fields)) input.value = input.defaultValue;
+  }
+  function ready() {
+    const valid = fields.host.value.trim() && fields.host.validity.valid &&
+      fields.port.validity.valid && /^[a-zA-Z0-9_-]{43}$/.test(fields.token.value) &&
+      fields.sni.validity.valid && fields.ca.validity.valid;
+    check.disabled = !valid || pending || occupied();
+    check.textContent = pending ? "Проверка…" : "Проверить HTTP/3";
+    return Boolean(valid && !pending);
+  }
+  function payload() {
+    return {protocol:"nexus", host:fields.host.value.trim(), port:fields.port.valueAsNumber,
+      sni:fields.sni.value.trim(), token:fields.token.value, ca:fields.ca.value.trim(), pin};
+  }
+  box.addEventListener("input", event => {
+    if (event.target === fields.ca) pin = "";
+    if (event.target !== fields.file) invalidate();
+  });
+  pick.onclick = () => fields.file.click();
+  fields.file.onchange = async () => {
+    const file = fields.file.files[0];
+    if (!file || box.hidden || occupied()) return;
+    clear();
+    const request = generation, session = token;
+    pending = true;
+    buttons();
+    try {
+      if (!file.size || file.size > 16384) throw new Error();
+      const bundle = JSON.parse(await file.text());
+      if (request !== generation || session !== token || box.hidden) return;
+      const p = bundle.profile;
+      const secret = atob(bundle.secret), ca = atob(bundle.ca || "");
+      if (!p || typeof p.Host !== "string" || !p.Host || p.Host.length > 253 ||
+          !Number.isInteger(p.Port) || p.Port < 1 || p.Port > 65535 ||
+          typeof (p.TLSName ?? "") !== "string" || (p.TLSName || "").length > 253 ||
+          !["","h3","auto"].includes(p.Transport ?? "") || !["","token"].includes(p.Auth ?? "") ||
+          p.Cert || bundle.certificate || (p.CA && !ca) || ca.length > 4096 ||
+          (p.Pin && (!ca || !/^[a-fA-F0-9]{64}$/.test(p.Pin))) || !/^[a-zA-Z0-9_-]{43}$/.test(secret)) throw new Error();
+      fields.host.value = p.Host;
+      fields.port.value = p.Port;
+      fields.sni.value = p.TLSName || "";
+      fields.token.value = secret;
+      fields.ca.value = ca;
+      pin = p.Pin || "";
+      note("Профиль загружен. Сверьте адрес и проверьте соединение.");
+    } catch {
+      if (request === generation) note("Нужен профиль Nexus в формате JSON с токеном и поддержкой HTTP/3.", false);
+    } finally {
+      if (request === generation) { pending = false; buttons(); }
+    }
+  };
+  check.onclick = async () => {
+    if (box.hidden || occupied() || !ready()) return;
+    invalidate();
+    const request = generation;
+    pending = true;
+    note("Проверяем TLS, HTTP/3 и CONNECT-IP…");
+    buttons();
+    try {
+      const data = await api("nexus/probe", payload());
+      if (!data || request !== generation || box.hidden) return;
+      if (data.transport !== "h3" || data.protocol !== "connect-ip" || data.mtu !== 1280) {
+        throw new Error("Сервер не подтвердил HTTP/3 и CONNECT-IP.");
+      }
+      note("HTTP/3 · CONNECT-IP · MTU 1280 · " + data.rtt_ms + " мс" + (data.ipv6 ? " · IPv6" : ""), true);
+    } catch (e) {
+      if (request === generation) note(e.message, false);
+    } finally {
+      if (request === generation) { pending = false; buttons(); }
+    }
+  };
+  return {box, clear, ready, payload};
+}
+
 function editor(key, name) {
   const block = el("source").content.firstElementChild.cloneNode(true);
   const get = css => block.querySelector(css);
   const link = get(".link-block input"), ssh = get(".ssh");
+  const saved = get(".saved-tunnel"), savedList = get(".saved-list");
+  const h3 = nexusEditor(key, block);
   link.id = key;
   linkEditor.bind(link, () => ({profile:"primary",role:key}));
   block.id = key + "-editor";
@@ -1999,14 +2270,14 @@ function editor(key, name) {
     fields[input.dataset.name] = input;
     input.id = key + "-" + input.dataset.name;
   }
-  const logHint = get(".log-hint");
+  const logHint = get(".ssh .log-hint");
   logHint.id = key + "-logs-hint";
   fields.logs.setAttribute("aria-describedby", logHint.id);
   function resetOptions() {
     fields.logs.checked = false;
     fields.bbr.value = "system";
   }
-  const scan = get(".scan"), info = get(".scan-result"), connection = get(".connection");
+  const scan = get(".ssh .scan"), info = get(".ssh .scan-result"), connection = get(".connection");
   // Only trust a scan for this exact SSH host and port. An outstanding scan
   // may return after a role was edited, switched to a URL, or signed out.
   let verified = null, version = 0, scanning = false;
@@ -2019,14 +2290,17 @@ function editor(key, name) {
     connection.hidden = connection.disabled = info.hidden = true;
     info.replaceChildren();
   }
-  function select(vps) {
+  function select(mode) {
     invalidate();
     resetOptions();
+    h3.clear();
     link.value = "";
-    ssh.disabled = ssh.hidden = !vps;
-    link.disabled = get(".link-block").hidden = vps;
-    get(".link-mode").setAttribute("aria-pressed", !vps);
-    get(".vps-mode").setAttribute("aria-pressed", vps);
+    ssh.disabled = ssh.hidden = mode !== "vps";
+    h3.box.disabled = h3.box.hidden = mode !== "nexus";
+    saved.disabled = saved.hidden = mode !== "saved";
+    savedList.value = "";
+    link.disabled = get(".link-block").hidden = mode !== "link";
+    for (const option of ["link","vps","nexus","saved"]) get("." + option + "-mode").setAttribute("aria-pressed", option === mode);
     if (!running && !busy) result("");
     buttons();
   }
@@ -2038,8 +2312,12 @@ function editor(key, name) {
     invalidate();
     resetOptions();
   };
-  get(".link-mode").onclick = () => {if (!ssh.hidden) select(false);};
-  get(".vps-mode").onclick = () => {if (ssh.hidden) select(true);};
+  get(".link-mode").onclick = () => {if (link.disabled) select("link");};
+  get(".vps-mode").onclick = () => {if (ssh.hidden) select("vps");};
+  get(".nexus-mode").onclick = () => {if (h3.box.hidden) select("nexus");};
+  get(".saved-mode").onclick = () => {if (saved.hidden) select("saved");};
+  get(".saved-add").onclick = () => window.UDRTunnels?.add(key);
+  savedList.onchange = () => { result(""); buttons(); };
   scan.onclick = async () => {
     if (busy || running || !canScan()) return;
     invalidate();
@@ -2073,16 +2351,33 @@ function editor(key, name) {
   el("sources").append(block);
   return {
     link, fields,
-    reset:() => select(false),
+    reset:() => select("link"),
+    clearNexus:h3.clear,
+    dirty:() => Boolean(link.value.trim() || !ssh.hidden || !h3.box.hidden || !saved.hidden),
+    isSaved:() => !saved.hidden,
+    updateSaved(choices) {
+      const current = savedList.value;
+      savedList.replaceChildren(new Option("Выберите туннель", ""));
+      for (const entry of choices) {
+        const option = new Option(entry.label, entry.id);
+        option.disabled = !entry.available;
+        savedList.add(option);
+      }
+      if (current && choices.some(c => c.id === current && c.available)) savedList.value = current;
+    },
     isVps:() => !ssh.hidden,
     checked:() => Boolean(matches(verified)),
     ready() {
       scan.textContent = scanning ? "Проверяем SSH…" : verified ? "Проверить SSH ещё раз" : "Проверить SSH";
       scan.disabled = !canScan();
+      if (!saved.hidden) return Boolean(savedList.value);
+      if (!h3.box.hidden) return h3.ready();
       if (ssh.hidden) return !link.required || valid(link);
       return this.checked() && valid(fields.user) && valid(fields.port) && valid(fields.sni);
     },
     payload() {
+      if (!saved.hidden) return {protocol:"saved", id:savedList.value};
+      if (!h3.box.hidden) return h3.payload();
       if (ssh.hidden) return link.value.trim();
       return {...verified, user:fields.user.value.trim(), password:fields.password.value,
               port:fields.port.valueAsNumber, sni:fields.sni.value.trim(),
@@ -2113,6 +2408,7 @@ function clearSecrets() {
   el("install-password").value = "";
   clearFleetSecrets(); clearChainSecrets();
   for (const source of Object.values(sources)) {
+    source.clearNexus();
     source.fields.password.value = source.link.value = "";
   }
   el("confirm").checked = false;
@@ -2129,6 +2425,8 @@ function resetEditors() {
 
 function signedOut() {
   token = "";
+  routeBoard.clear();
+  el("route-options").open=false;
   trafficRequest = null;
   closeDirect();
   trafficError("");
@@ -2170,7 +2468,7 @@ function signedOut() {
   el("tuning").reset(); el("tools").reset(); tuningResult(""); el("tool-result").textContent = "";
   clearDoHTest(); el("doh-test").dataset.binding = ""; el("doh-test").hidden = true;
   el("doh-channel").replaceChildren(); delete el("doh-channel").dataset.optionsKey;
-  dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); el("dns-status").textContent="";
+  dnsSaved = null; dnsDirty = false; el("dns-config").reset(); dnsResult(""); flushResult(""); el("dns-status").textContent="";
   rtSaved=null;rtDirty=false;rtBusy=false;el("routing-config").reset();rtResult("");el("rt-status").textContent="";el("rt-check-result").textContent="";showDevices([]);
   el("controller-panel").open=false; el("controller-status").textContent=el("label-result").textContent="";
   el("controller-refresh").disabled=el("controller-off").disabled=true;
@@ -2212,19 +2510,20 @@ function buttons() {
   const edits = single ? [sources.main] : Object.values(sources), servers = edits.filter(s => s.isVps());
   el("backup-editor").disabled = el("backup-editor").hidden = single;
   const install = servers.length > 0;
-  el("same-ip-label").hidden = single || install;
-  if (single || install) el("same-ip").checked = false;
+  const saved = edits.some(s => s.isSaved());
+  el("same-ip-label").hidden = single || install || saved;
+  if (single || install || saved) el("same-ip").checked = false;
   const ready = edits.map(s => s.ready()).every(Boolean);
-  el("editors").disabled = occupied();
+  el("editors").disabled = occupied() || el("config").hasAttribute("data-trial");
   el("install-info").hidden = !install;
   if (!install) el("install-password").value = "";
   el("confirm").disabled = !servers.every(s => s.checked());
   el("confirm-label").querySelector("span").textContent = servers.length === 1
     ? "Я сверил отпечаток ключа SSH и разрешаю установить Xray на этот VPS."
     : "Я сверил оба отпечатка SSH и разрешаю установить Xray на оба VPS.";
-  el("apply").textContent = install ? "Установить и подключить" : "Применить";
-  el("apply").disabled = occupied() || !ready ||
-    (install ? !el("confirm").checked || !el("install-password").value : !edits.some(s => s.link.value.trim()));
+  el("apply").textContent = install ? "Установить и подключить" : saved ? "Проверить назначения" : "Применить";
+  el("apply").disabled = el("editors").disabled || !ready ||
+    (install ? !el("confirm").checked || !el("install-password").value : !edits.some(s => s.dirty()));
   tuningButtons(); toolButtons(); dnsButtons(); rtButtons(); subscriptionButtons(); profileButtons(); chainButtons(); historyButtons(); transferControls(); copiesButtons();
   exporterButtons();
 }
@@ -2528,7 +2827,7 @@ function showProfileState(row) {
     return text ? channelName(el("profile-id").value, role) + " · " + text : "";
   }).filter(Boolean).join(" / ");
   el("profile-status").textContent = row
-    ? (row.enabled ? "Включён · " + (row.emergency_wan ? "WAN без VLESS" : row.active ? "Канал: " + channelName(el("profile-id").value,row.active) : "Ожидает туннель") :
+    ? (row.enabled ? "Включён · " + (row.emergency_wan ? "WAN без туннеля" : row.active ? "Канал: " + channelName(el("profile-id").value,row.active) : "Ожидает туннель") :
       "Отключён. Для удаления сначала снимите связанное правило PBR в UniFi.")
     : profileView.rails.length ? "Свободный ID" : "Создайте отдельное правило PBR в UniFi и обновите список.";
   if (row?.same_ip) el("profile-status").textContent += " · " + "Два порта одного IPv4";
@@ -2722,7 +3021,7 @@ el("profile-disable").onclick = () => {
     changeProfile("disable", {}, "Профиль отключён.");
 };
 el("profile-remove").onclick = () => {
-  if (confirm("Удалить сохранённые настройки VLESS для этого профиля? Убедитесь, что правило PBR снято в UniFi."))
+  if (confirm("Удалить сохранённые настройки туннелей этого профиля? Убедитесь, что правило PBR снято в UniFi."))
     changeProfile("remove", {}, "Профиль удалён.");
 };
 
@@ -2817,7 +3116,7 @@ const warningText = {
   conntrack_pct:"Таблица соединений близка к заполнению. Проверьте число соединений устройств.",
   space:"На /data осталось менее 512 МиБ. Проверьте место перед обновлением.",
   forecast:"При текущей скорости записи место на /data может закончиться в течение двух недель.",
-  lan_tso:"На проводном порту switch0.1 включён TSO для IPv4. Если сайты через VLESS открываются медленно, сравните прямой доступ и SOCKS5.",
+  lan_tso:"На проводном порту switch0.1 включён TSO для IPv4. Если сайты через туннель открываются медленно, сравните прямой доступ и SOCKS5.",
   workers:"Нет свежих данных по одному из включённых профилей. Проверьте раздел «Обзор» и журнал службы.",
   vpn_subnets:"Не подтверждён маршрут выбранной VPN-подсети. Проверьте интерфейсы в разделе «Маршрутизация».",
   clock:"Часы не синхронизированы. Проверьте NTP для работы TLS и TOTP.",
@@ -2878,7 +3177,7 @@ function ingressSummary(data) {
   if (data.rate) lines.push("TCP SYN / 60 s · " + data.rate + " · " + data.rate_hours + " h · " + "исключения" + " " + list(data.skip_ports));
   if (data.countries.length) lines.push("GeoIP " + list(data.countries).toUpperCase() + " · " + list(data.geo_ports) +
     " · " + "сетей" + " " + data.geo_count);
-  if (data.added.length) lines.push("Дополнительные страны VLESS" + " · " + list(data.added).toUpperCase());
+  if (data.added.length) lines.push("Дополнительные страны серверов" + " · " + list(data.added).toUpperCase());
   lines.push("Доверенные IPv4 и сети" + " · " + data.allow_count, "доверенных клиентов VPN" + " " + data.recent_peers);
   return lines.join("\n");
 }
@@ -3386,7 +3685,7 @@ function serviceButtons() {
   el("service-apply").disabled = occupied() || !available || !el("service-password").value;
   el("service-note").textContent = !available ? "" :
     serviceView.modules?.allowed?.includes(action) ? moduleTitle(action) + ". " +
-    "Настройки сохранятся. Выполняющаяся операция может завершиться. Переключение VLESS и защита маршрутов продолжат работу." :
+    "Настройки сохранятся. Выполняющаяся операция может завершиться. Переключение туннелей и защита маршрутов продолжат работу." :
     action==="baseline" ? "Заменит эталон сверки. Сохраняются только контрольные суммы и время. Правила и службы не изменятся." :
     action==="dedup" ? "Мониторы заново сверят свои правила. Чужие правила UniFi не меняются. Возможен краткий перерыв связи." :
     action === "repair" ?
@@ -4317,7 +4616,7 @@ function resetTransfer() {
 
 function forwardingDraft(draft) {
   const guard = nativeFamily[draft.mode] ? "Исключение UniFi" + " · " + nativeFamily[draft.mode] : "Блокировать прямой выход";
-  return ["Защита из файла", guard, draft.ipv6 === "route" ? "IPv6 через VLESS" : "IPv6 без маршрута VLESS",
+  return ["Защита из файла", guard, draft.ipv6 === "route" ? "IPv6 через туннель" : "IPv6 без маршрута через туннель",
     "Для применения откройте настройки маршрутизации."].join(" · ");
 }
 
@@ -4340,7 +4639,7 @@ function transferSummary(view) {
       "PBR " + view.mode + " · " + view.scope + " · " + (view.countries || "—"),
       "PBR роутера " + view.router_pbr + " · " + "Списки " + view.list_path,
       "Напрямую · домены / сети " + n.direct_domains + " / " + n.direct_subnets,
-      "VLESS · " + n.tunnel_domains + " / " + n.tunnel_subnets + " · MAC " + n.devices,
+      "Туннель · " + n.tunnel_domains + " / " + n.tunnel_subnets + " · MAC " + n.devices,
       "VPN-подсети " + n.extra_subnets,
       ...(view.target === "settings" ? [
         "Профилей с подписями" + " " + view.display_count,
@@ -4515,7 +4814,7 @@ async function historyRequest(action) {
   el("history-password").value = "";
   if (action && !row || action === "export" && row.role) return;
   const role = row?.role || el("history-role").value;
-  if (action === "restore" && !confirm("Восстановить настройки VLESS для " + row.rail +
+  if (action === "restore" && !confirm("Восстановить настройки туннелей для " + row.rail +
     (role ? " · " + names[role] : "") + "? Туннели могут перезапуститься.")) return;
   busy = true; buttons(); result.textContent = "Проверяем…";
   try {
@@ -5000,9 +5299,9 @@ function connectionHint() {
   const single = el("single-mode").checked;
   el("hint").textContent = latest?.single && single
     ? "Настроен один сервер. Для добавления резерва снимите флажок и заполните второе поле."
-    : single ? "Вставьте одну ссылку VLESS или настройте свой VPS по SSH."
+    : single ? "Выберите сохранённый туннель, ссылку VLESS, настройку VPS по SSH или Nexus через QUIC и HTTP/3."
     : !latest?.backup?.host
-    ? "Вставьте ссылки или настройте VPS по SSH. Для независимого резерва используйте разные IPv4."
+    ? "Для каждого канала можно выбрать любой сохранённый туннель. Для независимого резерва используйте разные IPv4."
     : latest.same_ip ? "Каналы используют один IPv4. При замене ссылки подтвердите этот режим заново или укажите разные IPv4."
     : "Если меняете один сервер, оставьте поле ссылки второго сервера пустым.";
 }
@@ -5031,11 +5330,15 @@ function display(data) {
   }
   el("single-mode-label").hidden = limited || Boolean(data.backup.host);
   el("channels").hidden = setup;
+  const grouped = !limited && !setup && !trafficPaused() && data.connection_group;
+  el("connection-override").hidden = !grouped;
+  el("connection-link").textContent = grouped || "";
   el("profiles-panel").hidden = setup;
   el("chain-panel").hidden = el("history-panel").hidden = setup;
   el("display-panel").hidden = setup || limited;
   if (setup || limited) resetDisplay();
   latest = data;
+  if (currentPage === "tunnels") window.UDRTunnels?.updateLive(data);
   paintNames(data.display || {});
   showTuning(data, setup); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
@@ -5045,7 +5348,7 @@ function display(data) {
   pageMenu(limited, setup);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   connectionHint();
-  el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без VLESS" : current ? channelName("primary",current) : (data.running ? "Нет канала" : "Служба остановлена");
+  el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без туннеля" : current ? channelName("primary",current) : (data.running ? "Нет канала" : "Служба остановлена");
   el("active").dataset.ok = setup ? "" : Boolean(current && data[current]?.ok && !data.emergency_wan);
   el("rail").textContent = data.rail ? readableProfile("primary",data.rail) : "—";
   showProtection(el("primary-guard"), data);
@@ -5159,7 +5462,7 @@ function showTrafficMode() {
   if (!phase) return;
   const messages = {
     pausing:["Останавливаем VPN…", "Проверяем профили UniFi и готовим прямой выход. Дождитесь подтверждения."],
-    direct:["Весь трафик профилей идёт напрямую", "Каналы VLESS остановлены. Kill Switch и защита DNS приостановлены до включения VPN или перезапуска контроллера."],
+    direct:["Весь трафик профилей идёт напрямую", "Туннели остановлены. Kill Switch и защита DNS приостановлены до включения VPN или перезапуска контроллера."],
     resuming:["Включаем VPN…", "Восстанавливаем защиту и проверяем каналы. Дождитесь статуса активного канала."],
     expired:["Прямой выход не подтверждён", "Срок действия временных правил истёк. Проверьте состояние контроллера."],
     failed:["Прямой выход прерван", "Проверьте активный канал, защиту и журнал событий."]
@@ -5684,7 +5987,7 @@ function renderChain(prefer, keepDraft = false) {
   select.replaceChildren(...(channels.length < 8 ? [new Option("Новый резерв", "new")] : []),
     ...channels.slice(channels.length === 2 ? 1 : 2).map(c => new Option(names[c.role] + " · " + c.host, c.role)));
   if ([...select.options].some(o => o.value === prefer)) select.value = prefer;
-  el("chain-note").textContent = !row ? "Сначала настройте VLESS." :
+  el("chain-note").textContent = !row ? "Сначала настройте туннель." :
     (row.enabled ? "" : "Профиль отключён. ") +
     "Изменение списка сбросит разрешение аварийного WAN и временный приоритет. Если изменится активный резерв, соединения могут прерваться.";
   if (keepDraft && select.value === prefer) {
@@ -5803,8 +6106,8 @@ function showIPv6() {
   }
   const route = {wan:"WAN",vless:"TUN",blocked:"нет маршрута",other:"другой интерфейс"};
   const native = row.status === "native";
-  el("ipv6-state").textContent = (native ? "Исключение UniFi" : row.mode === "route" ? "Выбран VLESS" : "Выбрана блокировка") + " · " +
-    (!row.enabled ? "Профиль выключен" : row.active ? "HTTPS через VLESS · " + row.latency_ms + " мс" :
+  el("ipv6-state").textContent = (native ? "Исключение UniFi" : row.mode === "route" ? "Выбран туннель" : "Выбрана блокировка") + " · " +
+    (!row.enabled ? "Профиль выключен" : row.active ? "HTTPS через туннель · " + row.latency_ms + " мс" :
     ipv6Statuses[row.status] || "Нет данных");
   el("ipv6-path").textContent = "Правило IPv6 " + (row.rule ? "найдено" : "отсутствует") +
     " · Защита " + (native ? "правила UniFi" : row.guard ? "проверена" : "не подтверждена") +
@@ -5896,7 +6199,7 @@ function showWan() {
     nativeFamily[guard.mode] + " · " + (guard.error ? "Исключение не подтверждено. Проверьте защиту." :
     guard.active ? "Исключение действует." : "Исключение сохранено. Сейчас не используется.");
   el("wan-view").textContent = !item ? "Нет настроенных профилей." : !item.enabled ? "Профиль отключён." :
-    item.active ? "Сейчас IPv4 идёт через WAN без VLESS." :
+    item.active ? "Сейчас IPv4 идёт через WAN без туннеля." :
     item.allowed ? "Аварийный выход разрешён. Сейчас не используется." : "Аварийный выход запрещён.";
   if (item?.shared) {
     el("wan-view").textContent += " " + "Общие каналы" + " · " +
@@ -6225,7 +6528,7 @@ function showNotifications(data) {
     const row = data.targets[kind];
     if (!row) return label + " · выключено";
     const path = row.local ? "только LAN" + " · " + (row.http ? "HTTP" : row.pinned ? "HTTPS · SPKI" : "HTTPS") :
-      row.wan ? "VLESS и резерв WAN" : "только VLESS";
+      row.wan ? "Туннель и резерв WAN" : "только туннель";
     const last = row.last ? " · " + new Date(row.last*1000).toLocaleString(locale) + " · " + row.outcome : "";
     return label + " · " + path + " · в очереди " + row.pending + last;
   });
@@ -6603,7 +6906,7 @@ async function showLimited(state, n) {
                      ...view.profiles};
   const rows = Object.entries(operatorEntries).filter(([,item]) => item.enabled);
   el("limited-state").textContent = rows.map(([,item]) => item.rail + " · " +
-    (item.emergency_wan ? "WAN без VLESS" : names[item.active] || "нет канала") + " · " + protectionText(item) +
+    (item.emergency_wan ? "WAN без туннеля" : names[item.active] || "нет канала") + " · " + protectionText(item) +
     (item.temporary_priority?.until_failure ? " · ручной выбор до отказа" : "")).join("\n");
   const select = el("operator-profile"), old = select.value;
   select.replaceChildren(...rows.map(([slot,item]) => new Option(readableProfile(slot,item.rail), slot)));
@@ -6944,7 +7247,7 @@ el("config").oninput = event => {
     sources.backup.reset();
   }
   if (event.target !== el("confirm") && event.target !== el("install-password")) el("confirm").checked = false;
-  if (Object.values(sources).every(s => !s.link.value.trim() && !s.isVps())) reviewAfterSwap.delete("config");
+  if (Object.values(sources).every(s => !s.dirty())) reviewAfterSwap.delete("config");
   result("");
   buttons();
 };
@@ -6956,6 +7259,15 @@ el("config").onsubmit = async event => {
   const single = el("single-mode").checked;
   const install = sources.main.isVps() || (!single && sources.backup.isVps());
   const request = {main:sources.main.payload(), backup:single ? "" : sources.backup.payload(), ...(single ? {single:true} : {})};
+  if (sources.main.isSaved() || (!single && sources.backup.isSaved())) {
+    if (install) return result("Сначала завершите настройку VPS отдельно.", false);
+    const choices = {};
+    for (const role of ["main","backup"]) {
+      const value = request[role];
+      if (value) choices[role] = value.protocol === "saved" ? value.id : {native:value};
+    }
+    return window.UDRTunnels?.review(choices);
+  }
   if (!single && !install && el("same-ip").checked) request.same_ip = true;
   if (install) request.password = el("install-password").value;
   sequence++;
@@ -6972,6 +7284,7 @@ el("config").onsubmit = async event => {
       result("Устанавливаем Xray…", null, true);
     } else {
       resetEditors();
+      window.UDRTunnels?.refresh();
       result("Настройки сохранены. Проверьте доступность каналов.", true);
     }
   } catch (e) {
@@ -7086,7 +7399,7 @@ function showDevices(rows, selected = new Set()) {
     const label = document.createElement("label"), input = document.createElement("input");
     const text = document.createElement("span");
     input.type = "checkbox"; input.value = row.mac; input.checked = selected.has(row.mac);
-    const mode = {vpn:"VLESS",direct:"напрямую",auto:"общая политика"}[row.mode] || "общая политика";
+    const mode = {vpn:"Туннель",direct:"напрямую",auto:"общая политика"}[row.mode] || "общая политика";
     const source = {manual:"подпись",unifi:"UniFi"}[row.source];
     text.textContent = [row.name || row.ip || "Сохранённое правило", source, mode].filter(Boolean).join(" · ") +
       "\n" + [row.name && row.ip, row.mac, row.interface].filter(Boolean).join(" · ");
@@ -7237,7 +7550,7 @@ el("rt-add-device").onclick = () => {
 el("rt-compare").onclick=async()=>{
   const domain=el("rt-check-domain").value.trim();
   if(occupied()||rtBusy||el("rt-compare").disabled||!domain||
-    !confirm("Открыть сайт через VLESS и напрямую через WAN?" + "\n" + domain))return;
+    !confirm("Открыть сайт через туннель и напрямую через WAN?" + "\n" + domain))return;
   rtBusy=true; buttons();
   const out=el("rt-check-result"), session=token;
   out.textContent="Проверяю оба пути…";
@@ -7246,14 +7559,17 @@ el("rt-compare").onclick=async()=>{
     if(!data || token!==session)return;
     const line=(title,row)=>title+" · "+(row.status ? "HTTP "+row.status :
       "Ошибка"+" · "+(row.error||"—"))+" · "+row.ms+" мс";
-    out.textContent=[data.domain+" · "+data.ip,line("VLESS ("+data.active+")",data.tunnel),line("WAN",data.wan)].join("\n");
+    out.textContent=[data.domain+" · "+data.ip,line(interfaceLabel(data.active)+" ("+data.active+")",data.tunnel),line("WAN",data.wan)].join("\n");
   }catch(e){if(token===session)out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };
 el("rt-check").onclick=async()=>{
   if(occupied()||rtBusy)return;
   rtBusy=true;buttons();const out=el("rt-check-result");out.textContent="Проверяю DNS и таблицу маршрутов…";
   try{const d=await api("routing/check",{domain:el("rt-check-domain").value.trim(),mac:el("rt-check-mac").value.trim(),source:el("rt-check-source").value.trim()});if(!d)return;
-    const rows=d.rows.map(r=>r.ip+" → "+({vpn:"VLESS",direct:"напрямую",blocked:"блок",unknown:"нет данных"}[r.effective]||r.effective)+" ("+(r.interface||"нет маршрута")+") · "+r.reason);
+    const rows=d.rows.map(r=>{
+      const path={vpn:interfaceLabel(r.interface),direct:"напрямую",blocked:"блок",unknown:"нет данных"}[r.effective];
+      return r.ip+" → "+(path||r.effective)+" ("+(r.interface||"нет маршрута")+") · "+r.reason;
+    });
     out.textContent=d.domain+" · "+(d.active||"нет активного канала")+"\n"+(rows.join("\n")||"DNS не вернул IPv4")+"\n"+d.note;
   }catch(e){out.textContent=e.message;}finally{rtBusy=false;buttons();}
 };
@@ -7366,6 +7682,30 @@ el("doh-run").onclick = async () => {
   } finally {busy = el("logout").disabled = false; buttons(); if (token) refresh();}
 };
 
+el("rd-flush").onclick = el("dns-flush").onclick = async event => {
+  dnsButtons();
+  if (event.currentTarget.disabled ||
+      !confirm("Очистить кэш DNS роутера для всех устройств? Настройки и туннели сохранятся. Кэш браузера и устройства останется на месте.")) return;
+  const session=token;
+  sequence++; clearTimeout(timer);
+  busy=el("logout").disabled=true;
+  buttons();
+  flushResult("Отправляю команду очистки кэша DNS…");
+  try {
+    const data=await api("dns/flush",{});
+    if (session!==token || !data) return;
+    if (data.signalled!==true) throw new Error("Не удалось подтвердить очистку кэша DNS.");
+    flushResult("Роутер принял команду очистки кэша DNS. Откройте сайт заново. Устройство или браузер могут ещё хранить старый адрес.",true);
+  } catch (e) {
+    if (session===token) flushResult(e.message,false);
+  } finally {
+    if (session===token) {
+      busy=el("logout").disabled=false;
+      buttons();
+      refresh();
+    }
+  }
+};
 el("dns-config").oninput = event => {
   if (event.target === el("doh-channel")) return;
   clearDoHTest();
@@ -7381,7 +7721,7 @@ el("dns-config").onsubmit = async event => {
   if ((request.cloud && !request.router || dnsSaved.cloud && !dnsSaved.router) &&
       !confirm("Изменить правило доменов UniFi в dnsmasq? Для применения нужен перезапуск dnsmasq. На время перезапуска возможен перерыв DNS и DHCP.")) return;
   if ((request.router || request.intercept || request.cloud || request.block_dot) &&
-      !confirm("Изменить DNS? При отказе VLESS контролируемый DNS будет недоступен. DNS роутера влияет на все его внешние DNS-запросы.")) return;
+      !confirm("Изменить DNS? При отказе всех туннелей управляемый DNS будет недоступен. Настройки DNS роутера влияют на все его внешние запросы.")) return;
   sequence++; clearTimeout(timer); busy=el("logout").disabled=true; buttons();
   dnsResult("Сохраняю DNS…");
   try {

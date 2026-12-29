@@ -13,7 +13,9 @@ MAX_BYTES = 192 * 1024
 ORIGINS = ("cli", "panel", "monitor", "api", "bot", "mqtt", "installer", "notify")
 OPERATION = re.compile(r"[a-z][a-z0-9._-]{0,55}")
 WEB = frozenset("""
-login logout configure tuning display channels/swap routing routing/refresh dns vps/setup vps/manage
+login logout configure tuning display channels/swap routing routing/refresh dns dns/flush vps/setup vps/manage nexus/probe
+tunnels/preview tunnels/save tunnels/cancel tunnels/rename tunnels/remove tunnels/probe tunnels/plan tunnels/apply tunnels/confirm tunnels/revert
+connections/preview connections/cancel connections/apply connections/plan connections/change connections/check connections/confirm connections/revert
 panel/network password
 profiles/set profiles/share profiles/priority profiles/quality profiles/swap profiles/disable profiles/remove profiles/restart-pause
 subscriptions/apply subscriptions/assign subscriptions/pair subscriptions/unfollow subscriptions/refresh subscriptions/set subscriptions/remove

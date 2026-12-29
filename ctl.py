@@ -475,6 +475,8 @@ def argument_parser():
     from vless import display
     parser = argparse.ArgumentParser(description="UDR-VLESS")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    from vless import connection_api
+    connection_api.parser(sub)
     sub.add_parser("menu", help="Меню управления установленным комплектом")
     login = sub.add_parser("ssh-login", help="Экран root при интерактивном входе по SSH", allow_abbrev=False)
     login.add_argument("action", choices=("status", "off", "summary", "dashboard", "show"), default="status", nargs="?")
@@ -1045,7 +1047,10 @@ def main():
 
 
 def dispatch(args):
-    if args.cmd == "menu":
+    if args.cmd == "connections":
+        from vless import connection_api
+        connection_api.cli(args, BASE)
+    elif args.cmd == "menu":
         from vless import menu
         menu.run(BASE)
     elif args.cmd == "ssh-login":

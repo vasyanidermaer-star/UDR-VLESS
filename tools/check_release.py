@@ -22,9 +22,9 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify_readme(text, release, repo):
+def verify_readme(text, release, repo, *, ref=None):
     """Check each installation example, including the offline one, without running it."""
-    ref = "release-" + release["version"]
+    ref = ref or "release-" + release["version"]
     raw = f"https://raw.githubusercontent.com/{repo}/{ref}/install.sh"
     archive = f"https://github.com/{repo}/archive/refs/heads/{ref}.tar.gz"
     pin = "echo '" + release["sha256"] + "  install.sh' | sha256sum -c -"
@@ -49,7 +49,9 @@ def verify_kit(root, lint):
     checksum = release["sha256"] + "  install.sh\n"
     require((root / "install.sh.sha256").read_bytes() == checksum.encode(), "Stale install.sh.sha256")
     entries = package.entries((root / "SHA256SUMS").read_bytes(), release["manifest"])
-    files = {"VERSION", "ctl.py"}
+    files = {"VERSION", "ctl.py", *package.CONNECTION_BINARIES}
+    if package.NEXUS_BINARIES.intersection(entries):
+        files.update(package.NEXUS_BINARIES)
     for pattern in ("systemd/*.service", "vless/*.py", "vless/static/*"):
         files.update(path.relative_to(root).as_posix() for path in root.glob(pattern))
     require(entries.keys() == files, "Unlisted or obsolete kit files: " + repr(files ^ entries.keys()))
@@ -60,14 +62,14 @@ def verify_kit(root, lint):
 
     repo = "vasyanidermaer-star/UDR-VLESS"
     repo_url = "https://github.com/XTLS/Xray-core/releases/download/"
-    require(app_release.REPO == repo and "\nREPO=" + repo + "\n" in script, "Unexpected kit source")
+    require(app_release.REPO == repo and "REPO=" + repo + "\n" in script, "Unexpected kit source")
     require(app_release.ARCHIVE == "https://codeload.github.com/" + repo + "/tar.gz/", "Unexpected kit archive")
     require(core_release.API == "https://api.github.com/repos/XTLS/Xray-core/releases/" and
             core_release.DOWNLOAD == repo_url, "Unexpected Xray repository")
     require(remote.VERSION == core_release.PIN, "Router and VPS do not pin the same release")
     downloads = re.findall(r'^\s*download\s+"([^"]+)"', script, re.M)
-    require(downloads == [repo_url + "v" + core_release.PIN + "/$file",
-                           "https://codeload.github.com/$REPO/tar.gz/refs/heads/release-$VERSION"],
+    require(downloads == ["https://codeload.github.com/$REPO/tar.gz/refs/heads/main",
+                          repo_url + "v" + core_release.PIN + "/$file"],
             "Unexpected installer download")
     remote_urls = re.findall(r'https?://[^\s"\x27]+', (root / "vless/remote.py").read_text(encoding="utf-8"))
     require(remote_urls == [repo_url + "v%s/%s"], "Unexpected VPS binary source")
@@ -80,7 +82,7 @@ def verify_kit(root, lint):
         if arch == "amd64":
             require(repo_url + "v" + core_release.PIN + "/" + filename in workflow and
                     digest + "  $RUNNER_TEMP/xray.zip" in workflow, "Wrong CI Xray pin")
-    verify_readme((root / "README.md").read_text(encoding="utf-8"), release, repo)
+    verify_readme((root / "README.md").read_text(encoding="utf-8"), release, repo, ref="main")
     return release
 
 

@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from . import config, links, profiles
+from . import config, links, profiles, nexus
 
 LIMIT = 6
 SLOTS = ("primary", *profiles.IDS)
@@ -175,7 +175,7 @@ def safe(ips, *, same_ip=False):
 
 
 def servers(cfg):
-    return (*config.settings(cfg), *(links.parse_vless(row["link"]) for row in items(cfg)))
+    return (*config.settings(cfg), *(links.parse_channel(row["link"]) for row in items(cfg)))
 
 
 def validate_endpoints(cfg, ips):
@@ -189,7 +189,7 @@ def validate_endpoints(cfg, ips):
     if len(selected) != len(rows) + 2 or not safe(selected, same_ip=cfg.get("same_ip")):
         raise ValueError("Для всех каналов профиля нужны разные IPv4 вне диапазона служебных интерфейсов.")
     for row, ip in zip(rows, selected[2:]):
-        host = links.parse_vless(row["link"])["host"]
+        host = links.parse_channel(row["link"])["host"]
         if host.replace(".", "").isdigit() and host != ip:
             raise ValueError("IPv4 дополнительного сервера не соответствует ссылке.")
         config._validate_ip(ip)
@@ -200,11 +200,19 @@ def mtu_for(cfg, role):
         return config.mtu_for(cfg, role)
     if role not in EXTRAS or EXTRAS.index(role) >= len(items(cfg)):
         raise ValueError("В профиле нет такого канала.")
-    return items(cfg)[EXTRAS.index(role)]["mtu"]
+    row = items(cfg)[EXTRAS.index(role)]
+    return nexus.MTU if nexus.is_link(row["link"]) else row["mtu"]
+
+
+def require_variable_mtu(cfg, role):
+    if nexus.is_link(cfg.get(role) if role in config.ROLES else link_at(cfg, role)):
+        raise ValueError("Для Nexus CONNECT-IP используется фиксированный MTU 1280.")
 
 
 def with_mtu(cfg, role, mtu):
     mtu_for(cfg, role)
+    if mtu != nexus.MTU:
+        require_variable_mtu(cfg, role)
     config.integer(mtu, 1280, 1500, "MTU")
     if role in config.ROLES:
         return dict(cfg, **{"mtu_" + role: mtu})
@@ -260,13 +268,14 @@ def render(cfg, ips, devices):
         raise ValueError("Набор резервов и интерфейсов не совпадает.")
     result = config.render(dict(cfg, standbys=[]), ips[:2], devices[:2])
     for name, row, ip in zip(devices[2:], items(cfg), ips[2:]):
-        result[name] = links.xray_conf(name, links.parse_vless(row["link"]), ip, row["mtu"], cfg["wan"])
+        result[name] = links.worker_conf(name, links.parse_channel(row["link"]), ip, row["mtu"], cfg["wan"])
     return result
 
 
-def check(directory, slot, cfg):
+def check(directory, slot, cfg, *, transport_store=None):
     devices = names(slot, cfg)
-    config.check(directory, render(cfg, addresses(cfg), devices), devices)
+    options = {} if transport_store is None else {"transport_store": transport_store}
+    config.check(directory, render(cfg, addresses(cfg), devices), devices, **options)
 
 
 def revision(cfg):
@@ -385,13 +394,13 @@ def catalog(base):
         try:
             rows = {}
             if "shared" in entry:
-                servers_here = [links.parse_vless(link_at(primary, role)) for role in entry["shared"]]
+                servers_here = [links.parse_channel(link_at(primary, role)) for role in entry["shared"]]
             else:
                 if not config.configured(entry):
                     continue
                 servers_here = servers(entry)
             for role, server in zip(ROLES, servers_here):
-                rows[role] = dict(host=server["host"], port=server["port"], id=node_id(server),
+                rows[role] = dict(host=server["host"], port=server["port"], type=server.get("type"), id=node_id(server),
                                   reserved=slot == "primary" and role in reserved)
             result[slot] = dict(current=role_revision(entry, primary), rail=entry["rail"], channels=rows,
                                 shared="shared" in entry, same_ip=entry.get("same_ip") is True)
@@ -413,7 +422,7 @@ def listing(base=config.BASE, runtime=config.RUN):
                 or not 0 <= time.monotonic() - state.get("stamp", -1e9) <= 25):
             state = {}
         devices, rows = names(slot, entry), []
-        mtus = [config.mtu_for(entry, r) for r in config.ROLES] + [e["mtu"] for e in items(entry)]
+        mtus = [mtu_for(entry, r) for r in ROLES[:2 + len(items(entry))]]
         for role, name, server, mtu in zip(ROLES, devices, servers(entry), mtus):
             public = {key: server.get(key) for key in ("host", "port", "type", "security")}
             rows.append(dict(public, role=role, name=name, mtu=mtu, active=state.get("active") == name,

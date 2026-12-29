@@ -9,6 +9,8 @@ import re
 from urllib.parse import parse_qsl, unquote, urlsplit
 from uuid import UUID
 
+from . import nexus
+
 
 _TRANSPORTS = {"tcp": "tcp", "raw": "tcp", "ws": "ws", "websocket": "ws",
                "grpc": "grpc", "httpupgrade": "httpupgrade",
@@ -141,12 +143,20 @@ def parse_vless(link):
     }
 
 
+def parse_channel(link):
+    """Local tunnel references are accepted only in validated application state."""
+    if isinstance(link, str) and link.startswith("udr-tunnel:"):
+        from . import tunnel_link
+        return tunnel_link.parse(link)
+    return nexus.parse(link) if nexus.is_link(link) else parse_vless(link)
+
+
 def parse_pair(main, backup, *, same_ip=False):
     """The caller must also check the two resolved IPv4 addresses."""
     servers = []
     for role, link in (("Основной", main), ("Резервный", backup)):
         try:
-            servers.append(parse_vless(link))
+            servers.append(parse_channel(link))
         except ValueError as exc:
             raise ValueError(f"{role} сервер. {exc}") from None
     if same_ip is True:
@@ -156,6 +166,15 @@ def parse_pair(main, backup, *, same_ip=False):
     elif servers[0]["host"] == servers[1]["host"]:
         raise ValueError("Укажите разные адреса основного и резервного серверов")
     return tuple(servers)
+
+
+def worker_conf(name, server, ip, mtu, wan):
+    if "tunnel" in server:
+        from . import tunnel_link
+        return tunnel_link.render(name, server, ip, mtu, wan)
+    if "nexus" in server:
+        return nexus.render(name, server, ip, wan)
+    return xray_conf(name, server, ip, mtu, wan)
 
 
 def xray_conf(name, s, ip, mtu, wan):

@@ -50,6 +50,16 @@ class WebPolicy(unittest.TestCase):
             self.assertNotIn(b"some-test-pass", path.read_bytes())
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_legacy_route_warning_does_not_change_config_or_other_messages(self):
+        from vless import localization as loc
+        notice = "Нет готовых списков: пока всё выбранное PBR через VLESS."
+        saved = {"warning": notice + " Дополнение."}
+        status = web._public({"routing_status": saved, "routing": {"label": notice}})
+        self.assertEqual(status["routing"]["label"], notice)
+        self.assertEqual(saved["warning"], notice + " Дополнение.")
+        self.assertIn("через туннель. Дополнение.", status["routing_status"]["warning"])
+        self.assertNotIn("VLESS", loc.message(status["routing_status"]["warning"]))
+
     def test_attempt_limit(self):
         with tempfile.TemporaryDirectory() as root:
             web.set_password(root, "some-test-pass")
@@ -645,6 +655,37 @@ class TestHTTPS(unittest.TestCase):
         self.assertNotIn(b"secret", body)
         self.assertEqual(self.call("/api/logout", {})[0], 200)
         self.assertEqual(self.call("/api/status")[0], 401)
+
+    def test_nexus_requires_csrf_and_never_uses_vps_setup(self):
+        from vless import access, nexus
+        import secrets
+        spec = dict(protocol="nexus", host="192.0.2.10", port=8443, token=secrets.token_urlsafe(32))
+        url = "/api/nexus/probe"
+        self.assertEqual(self.call(url, spec)[0], 401)
+        csrf = self.login()
+        self.assertEqual(self.call(url, spec)[0], 403)
+        for role in ("operator","viewer"):
+            self.assertFalse(access.permitted(role, True, url))
+        self.headers["X-CSRF"] = csrf
+        config.save(self.dir / "config.json", dict(rail="wgclt2", table=179, mark="0x21660000/0x3ffe0000", wan="eth3"))
+        seen = {"transport":"h3", "protocol":"connect-ip", "rtt_ms":4, "ipv6":True, "mtu":1280}
+        with patch.object(nexus,"probe",return_value=seen) as probe:
+            code, raw = self.call(url, spec)
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(raw),seen)
+            probe.assert_called_once_with(self.dir,nexus.encode(spec),"eth3",spec["host"])
+        for endpoint, body in ((url,dict(spec,insecure=True)), (url,dict(spec, token="invalid")),
+                               ("/api/configure",dict(main=nexus.encode(spec), single=True)),
+                               ("/api/vps/setup",dict(main=spec,single=True))):
+            code, raw = self.call(endpoint,body)
+            self.assertEqual(code,400)
+            self.assertNotIn(spec["token"].encode(),raw)
+        self.configure.assert_not_called()
+        self.assertEqual(self.call("/api/configure",dict(main=spec,single=True))[0],200)
+        self.configure.assert_called_once_with(nexus.encode(spec),"",single=True,verify_nexus=self.panel.verify_nexus)
+        for file in self.dir.glob("*.json*"):
+            self.assertNotIn(spec["token"].encode(),file.read_bytes())
+            self.assertNotIn(nexus.encode(spec).encode(),file.read_bytes())
 
     def test_vpn_discovery_requires_a_session_and_only_reads(self):
         path = "/api/routing/vpn-subnets"
@@ -1271,6 +1312,36 @@ class TestHTTPS(unittest.TestCase):
             request.assert_not_called()
             self.assertEqual(self.call(path, dict(data, password=self.login_data["password"]))[0], 200)
             request.assert_called_once_with("forwarding-guard", data, timeout=20)
+
+    def test_dns_flush_is_admin_only_bounded_and_independent_of_edits(self):
+        from vless import dns_cache
+        path = "/api/dns/flush"
+        self.assertEqual(self.call(path, {})[0], 401)
+        csrf = self.login()
+        with patch("vless.profile_control.request", return_value={"signalled": True, "extra": "private"}) as call:
+            self.assertEqual(self.call(path, {})[0], 403)
+            self.headers["X-CSRF"] = csrf
+            for role in ("viewer", "operator"):
+                with patch.object(self.panel.auth, "get", return_value={"user": role, "role": role, "csrf": csrf}):
+                    self.assertEqual(self.call(path, {})[0], 403)
+            self.assertNotEqual(self.call(path)[0], 200)
+            self.assertEqual(self.call(path, {"pid": 123})[0], 400)
+            with self.panel.updating:
+                self.assertEqual(self.call(path, {})[0], 409)
+            call.assert_not_called()
+            status, body = self.call(path, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"signalled": True})
+            call.assert_called_once_with("dns-flush", {}, timeout=6)
+            call.return_value = None
+            self.assertEqual(self.call(path, {})[0], 503)
+            for error, expected in ((ValueError(dns_cache.UNAVAILABLE), 503), (ValueError(dns_cache.WAIT), 429),
+                                    (ConnectionError("private"), 503), (ValueError("private"), 503)):
+                call.side_effect = error
+                status, body = self.call(path, {}, **{"X-UDR-Language": "en"})
+                self.assertEqual(status, expected)
+                self.assertNotIn("private", json.loads(body)["error"])
+                self.assertTrue(json.loads(body)["error"].isascii())
 
     def test_router_reconnect_requires_preview_code_confirm_and_admin_password(self):
         path = "/api/routing/router-reconnect"
@@ -2004,6 +2075,52 @@ class TestHTTPS(unittest.TestCase):
             self.assertEqual(self.call("/api/routing", {})[0], 412)
             self.assertEqual(json.loads(self.call("/api/status")[1])["routing"], saved)
             self.assertEqual(config.read(path)["routing"], saved)
+
+    def test_guided_routing_all_six_types_roundtrip_from_default_and_back(self):
+        from test_config import MAIN, BACKUP, CFG
+        from vless import routeconfig
+        self.headers["X-CSRF"] = self.login()
+        path = self.dir / "config.json"
+        baseline = dict(CFG, main=MAIN, backup=BACKUP, routing=routeconfig.normalize())
+        config.save(path, baseline)
+        self.status.side_effect = lambda: config.status(self.dir, self.dir)
+
+        def current():
+            code, raw = self.call("/api/status")
+            self.assertEqual(code, 200)
+            self.headers["If-Match"] = self.received["ETag"]
+            return json.loads(raw)
+
+        state = current()
+        self.assertEqual(state["routing"], baseline["routing"])
+        self.assertEqual(state["routing"]["mode"], "all")
+        channels = state["channel_catalog"]["primary"]["channels"]
+        rule = dict(
+            state["routing"], devices="aa:bb:cc:dd:ee:11 direct",
+            direct_subnets="192.0.2.10/32", tunnel_subnets="198.51.100.0/24",
+            assignments=[
+                dict(kind="domain", value="video.example.org", target="wan"),
+                dict(kind="domain", value="news.example.org", target="channel:primary:wgclt2"),
+                dict(kind="country", value="de", target="role:primary:wgclt2:backup"),
+                dict(kind="list", value="https://example.org/networks.txt", target="wan"),
+                dict(kind="vpn", value="10.8.0.0/24@wgsrv1",
+                     target="vless:primary:wgclt2:" + channels["main"]["id"])])
+        with patch("shutil.which", return_value="/sbin/ipset"):
+            code, response = self.call("/api/routing", rule)
+            self.assertEqual(code, 200, response)
+            self.assertEqual(json.loads(response)["routing"], routeconfig.normalize(rule))
+            self.assertEqual(self.call("/api/routing", state["routing"])[0], 412)
+            now = current()
+            self.assertEqual(now["routing"], routeconfig.normalize(rule))
+            self.assertEqual(now["dns"], state["dns"])
+            # The revision covers the entire profile including its routing policy.
+            catalog = now["channel_catalog"]["primary"]
+            self.assertNotEqual(catalog["current"], state["channel_catalog"]["primary"]["current"])
+            self.assertEqual(catalog["channels"], channels)
+            self.assertEqual(config.read(path), dict(baseline, routing=now["routing"]))
+            self.assertEqual(self.call("/api/routing", state["routing"])[0], 200)
+            self.assertEqual(config.read(path), baseline)
+            self.assertEqual(current()["channel_catalog"], state["channel_catalog"])
 
     def test_cn_bases_roundtrip(self):
         self.headers["X-CSRF"] = self.login()

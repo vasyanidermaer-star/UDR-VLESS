@@ -7,6 +7,8 @@ import stat
 SEMVER = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})(?:-rc\.([1-9][0-9]{0,5}))?")
 SHA = re.compile("[0-9a-f]{64}")
 ENTRY = re.compile(r"(VERSION|ctl\.py|systemd/udr-vless(?:-web)?\.service|vless/[a-z_][a-z0-9_]*\.py|vless/static/[a-z0-9_-]+\.(?:js|html|css|svg))")
+NEXUS_BINARIES = frozenset(("vless/nexus-arm64", "vless/nexus-amd64"))
+CONNECTION_BINARIES = frozenset(("vless/connect-arm64", "vless/connect-amd64"))
 REQUIRED = {"VERSION", "ctl.py", "systemd/udr-vless.service", "systemd/udr-vless-web.service",
             "vless/__init__.py", "vless/upgrade.py", "vless/config.py", "vless/monitor.py", "vless/web.py"}
 
@@ -47,12 +49,30 @@ def entries(raw, expected):
     result = {}
     for line in raw.decode("ascii").splitlines():
         checksum, _, name = line.partition("  ")
-        if name in result or not SHA.fullmatch(checksum) or not ENTRY.fullmatch(name):
+        if name in result or not SHA.fullmatch(checksum) or not (ENTRY.fullmatch(name) or name in NEXUS_BINARIES | CONNECTION_BINARIES):
             raise ValueError("Недопустимый путь или повтор файла в манифесте.")
         result[name] = checksum
     if not result.keys() >= REQUIRED:
         raise ValueError("Неполный комплект UDR-VLESS.")
+    if (("vless/nexus.py" in result and "vless/connections.py" not in result) or NEXUS_BINARIES.intersection(result)) and not result.keys() >= (
+            NEXUS_BINARIES | {"vless/nexus.py"}):
+        raise ValueError("Неполный комплект Nexus.")
+    if ("vless/connections.py" in result or CONNECTION_BINARIES.intersection(result)) and not result.keys() >= (
+            CONNECTION_BINARIES | {"vless/connections.py","vless/connection_engine.py","vless/connection_agent.py",
+                                   "vless/connection_import.py","vless/connection_api.py","vless/connection_policy.py","vless/adapters.py",
+                                   "vless/nexus.py","vless/nexus_module.py","vless/static/connections.js"}):
+        raise ValueError("Неполный комплект подключений.")
+    tunnels = {"vless/tunnel_link.py", "vless/tunnel_library.py", "vless/tunnel_api.py",
+               "vless/tunnel_switch.py", "vless/static/tunnels.js"}
+    if tunnels.intersection(result) and not result.keys() >= tunnels | {"vless/connections.py"}:
+        raise ValueError("Неполный комплект туннелей.")
     return result
+
+
+def file_limit(name):
+    if name in CONNECTION_BINARIES:
+        return 24 * 2**20
+    return (16 if name in NEXUS_BINARIES else 8) * 2**20
 
 
 def verify(root, expected=None, installer_hash=None):
@@ -71,7 +91,7 @@ def verify(root, expected=None, installer_hash=None):
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("Не найден каталог комплекта.")
     for name, checksum in files.items():
-        if digest(read(root / name, limit=8 * 2**20)) != checksum:
+        if digest(read(root / name, limit=file_limit(name))) != checksum:
             raise ValueError("Изменён файл комплекта " + name)
     if read(root / "VERSION", 80).decode("ascii").strip() != version:
         raise ValueError("Не совпала версия из манифеста.")

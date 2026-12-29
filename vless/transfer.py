@@ -149,7 +149,7 @@ def _profile(bundle, old, target, base, pinned=None):
                 not isinstance(row["link"], str) or not 1 <= len(row["link"]) <= 8192):
             raise ValueError(INVALID)
         config.integer(row["mtu"], 1280, 1500, "MTU")
-        rows.append(links.parse_vless(row["link"]))
+        rows.append(links.parse_channel(row["link"]))
     entry = dict(old, main=channels[0]["link"], mtu_main=channels[0]["mtu"], **bundle["quality"])
     for key in ("standbys", "single", "same_ip", "mtu_backup", "follow"):
         entry.pop(key, None)

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGES = (
     ("README.md", "Обзор"),
     ("docs/guide.md", "Установка и настройка"),
+    ("docs/connections.md", "Группы и локальные прокси"),
     ("docs/channels.md", "Каналы и профили"),
     ("docs/policy.md", "Маршрутизация"),
     ("docs/vps.md", "Собственный VPS"),

@@ -63,6 +63,12 @@ def _prepare(base, runtime, root, info, via):
     cli.write_bytes(wrapper + b"\n")
     cli.chmod(0o700)
     (app / "install.sh").chmod(0o700)
+    if (app / "vless" / ("connect-" + arch)).is_file():
+        (app / "vless" / ("connect-" + arch)).chmod(0o700)
+    if (app / "vless" / ("nexus-" + arch)).exists():
+        (app / "vless" / ("nexus-" + arch)).chmod(0o700)
+    else:
+        app_restore.check_nexus(base)
     update_log.step("verify-xray")
     old = boot.validate_binary(base)
     if old["managed"] or (old["version"] == version

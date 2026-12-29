@@ -11,8 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from .links import parse_pair, parse_vless, xray_conf
-from . import dnswire, routeconfig
+from .links import parse_pair, parse_channel, worker_conf
+from . import dnswire, routeconfig, nexus
 
 BASE = Path("/data/udr-vless")
 RUN = Path("/run/udr-vless")
@@ -82,6 +82,9 @@ def _advance_generation(path, fd):
 
 
 def save(path, data):
+    if path.name == "config.json" and (path.parent / "tunnel-trial.json").is_file():
+        from . import tunnel_switch
+        tunnel_switch.authorize_write(path.parent, data)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -179,7 +182,7 @@ def select_address_mode(cfg, same_ip, changing):
 
 def settings(cfg):
     if len(base_roles(cfg)) == 1:
-        return (parse_vless(cfg.get("main", "")),)
+        return (parse_channel(cfg.get("main", "")),)
     if cfg.get("same_ip") is True:
         return parse_pair(cfg["main"], cfg["backup"], same_ip=True)
     return parse_pair(cfg["main"], cfg["backup"])
@@ -194,7 +197,8 @@ def integer(value, low, high, label):
 def mtu_for(cfg, role):
     if role not in ROLES:
         raise ValueError("Неизвестный канал.")
-    return integer(cfg.get("mtu_" + role, cfg.get("mtu", 1400)), 1280, 1500, "MTU")
+    mtu = integer(cfg.get("mtu_" + role, cfg.get("mtu", 1400)), 1280, 1500, "MTU")
+    return nexus.MTU if nexus.is_link(cfg.get(role)) else mtu
 
 
 def preference(cfg):
@@ -286,11 +290,11 @@ def render(cfg, ips, names=NAMES):
         if server["host"].replace(".", "").isdigit() and server["host"] != ip:
             raise ValueError("IPv4 сервера не соответствует ссылке.")
         address = _validate_ip(ip)
-        configs[name] = xray_conf(name, server, address, mtu_for(cfg, role), cfg["wan"])
+        configs[name] = worker_conf(name, server, address, mtu_for(cfg, role), cfg["wan"])
     return configs
 
 
-def check(directory, configs, names=NAMES):
+def check(directory, configs, names=NAMES, *, transport_store=None):
     # A mixed VPS plan preflights only the manually supplied or retained channel.
     if not configs or set(configs) - set(names):
         raise ValueError("Некорректный набор конфигураций Xray.")
@@ -299,7 +303,14 @@ def check(directory, configs, names=NAMES):
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         for name in configs:
             path = Path(tmp) / (name + ".json")
-            save(path, configs[name])
+            value = configs[name]
+            if "transport" in value:
+                from . import tunnel_link
+                value = tunnel_link.validate(directory, value, store=transport_store)
+            save(path, value)
+            if "nexus" in configs[name]:
+                nexus.invoke(directory, path)
+                continue
             try:
                 result = subprocess.run([str(directory / "xray"), "run", "-test", "-c", str(path)],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
@@ -313,7 +324,7 @@ def check(directory, configs, names=NAMES):
 def reversed_roles(cfg):
     ips = cfg.get("ips")
     if not cfg.get("main") or not cfg.get("backup") or not isinstance(ips, list) or len(ips) != 2:
-        raise ValueError("Сначала настройте оба канала VLESS.")
+        raise ValueError("Сначала настройте оба туннеля.")
     swapped = dict(cfg, main=cfg["backup"], backup=cfg["main"], ips=ips[::-1], preferred="auto")
     if cfg.get("follow"):
         swapped["follow"] = {role: rule for role, rule in cfg["follow"].items() if role not in ROLES}
@@ -341,7 +352,7 @@ def swap_roles(directory=None, *, runtime=None, expected=None, rail=None):
 def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=None,
            mtu_backup=None, preferred=None, latency_limit_ms=None, loss_limit_pct=None, rollback=False,
            directory=BASE, expected=None, planned_ips=None, follow=None, single=False, same_ip=False,
-           min_dwell=None, check_rx_min=None, check_max_age=None, **advanced):
+           min_dwell=None, check_rx_min=None, check_max_age=None, verify_nexus=None, **advanced):
     from . import versions
     from .profiles import check_primary_endpoints, read_registry, require_available, route_only, RESERVED
 
@@ -413,6 +424,9 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
                         cfg.pop(key, None)
                 preference(cfg)
         cfg.update(main=main.strip() or cfg.get("main", ""), backup=backup.strip() or cfg.get("backup", ""))
+        for role, value in zip(ROLES, (mtu_main, mtu_backup)):
+            if nexus.is_link(cfg.get(role)) and value is not None and value != nexus.MTU:
+                raise ValueError("Для Nexus CONNECT-IP используется фиксированный MTU 1280.")
         select_mode(cfg, single)
         select_address_mode(cfg, same_ip, bool(main or backup or rollback))
         if preference(cfg) in route_only(registry):
@@ -442,6 +456,12 @@ def update(main="", backup="", *, route=None, recover=None, mtu=None, mtu_main=N
                 chain.check(directory, "primary", cfg)
             else:
                 check(directory, render(cfg, ips))
+            # Validate each newly entered endpoint at the exact resolved address
+            # before saving. Keep offline checks, rollback and tuning local.
+            if not rollback and planned_ips is None:
+                for role, ip in zip(ROLES, ips):
+                    if nexus.is_link(cfg[role]) and cfg[role] != old.get(role):
+                        (verify_nexus or nexus.probe)(directory, cfg[role], cfg["wan"], ip)
         if rollback or main or backup:
             cfg.pop("follow", None)
             if not rollback and old.get("follow"):
@@ -491,7 +511,7 @@ def update_dns(value, directory=BASE, *, expected=None):
         if not cfg.get("rail"):
             raise ValueError("Сначала настройте профиль PBR.")
         if (d["router"] or d["cloud"] or d["intercept"] or d["block_dot"]) and not configured(cfg):
-            raise ValueError("Сначала подключите оба VLESS-сервера.")
+            raise ValueError("Сначала настройте хотя бы один туннель.")
         if d["cloud"]:
             import shutil
             if not shutil.which("ipset"):
@@ -514,7 +534,7 @@ def update_routing(value, directory=BASE, *, expected=None):
             raise ValueError("Сначала настройте профиль PBR.")
         if routeconfig.enabled(d):
             if not configured(cfg):
-                raise ValueError("Сначала подключите оба VLESS-сервера.")
+                raise ValueError("Сначала настройте хотя бы один туннель.")
             import shutil
             if not shutil.which("ipset"):
                 raise ValueError("Для маршрутизации нужен ipset на UDR.")
@@ -560,6 +580,8 @@ def status(directory=BASE, runtime=RUN):
                routing=routeconfig.normalize(cfg.get("routing")),
                routing_status=state.get("routing") if fresh else None)
     from . import wan, chain, profiles, guard_policy
+    if fresh and state.get("connection_group"):
+        out["connection_group"] = state["connection_group"]
     if "tun_order" in cfg:
         out["tun_devices"] = dict(zip(chain.ROLES, chain.names("primary", cfg)))
     out["route_only"] = sorted(profiles.route_only(profiles.read_registry(directory)))

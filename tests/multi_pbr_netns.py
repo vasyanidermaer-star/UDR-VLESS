@@ -381,6 +381,34 @@ def exercise(base, pc):
         send(2,"9.9.9.9","vlr1m")
         send(2,"4.2.2.2","wan0")
         send(3,"4.2.2.2","other0")
+        # An opt-in group rule overrides broad local lists only for the selected
+        # LAN client and protocol. A foreign PBR and management stay untouched.
+        from vless import connections, connection_policy
+        row=dict(priority=100,device="br7",protocol="udp",port=51000,source="10.77.0.12/32",
+                 source6="2001:db8:7::12/128",mac=MAC)
+        group=dict(id="test",enabled=True,tun="primary",rules=[row])
+        store=dict(connections.new(),groups={"test":group})
+        config.save(base/connections.FILE,store)
+        cfg["_connection_group"]="test"
+        state=apply()
+        assert state["connection_rules"]["test"]==connection_policy.proof(group)
+        send(2,"4.2.2.2","vlmain")
+        send(2,"2606:4700:4700::1111","vlmain")
+        send(1,"4.2.2.2","wan0")
+        send(3,"4.2.2.2","other0")
+        cfg["_connection_group"]="other"
+        assert not apply().get("connection_rules")
+        send(2,"4.2.2.2",None)
+        send(2,"2606:4700:4700::1111",None)
+        row["protocol"]="tcp"
+        config.save(base/connections.FILE,store)
+        apply()
+        send(2,"4.2.2.2","wan0")
+        cfg.pop("_connection_group")
+        (base/connections.FILE).unlink()
+        apply()
+        send(2,"8.8.8.8","vlr1m")
+        print("PASS connection group VLAN, client, MAC, protocol, port, IPv4/IPv6 fail closed and withdrawal",flush=True)
         apply(stale=True)
         send(2,"4.2.2.2","vlr1m")
         cfg["routing"].update(mode="blocked",list_urls="https://example.com/list")

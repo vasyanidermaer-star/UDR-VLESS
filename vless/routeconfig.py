@@ -161,7 +161,7 @@ def assignments(rows):
             match = EXIT.fullmatch(dest)
             if (not match or (match[1] == "channel") != (match[4] is None)
                     or (match[1] == "vless") != (len(match[4] or "") == 32)):
-                raise ValueError("Выберите канал, сервер VLESS или WAN.")
+                raise ValueError("Выберите канал, туннель или WAN.")
         src = src.strip()
         if kind == "domain":
             src = dnswire.hostname(src.lstrip(".").rstrip("."))
@@ -209,7 +209,7 @@ def validate_exits(d, previous, base):
                     if not row.get("reserved")}
         if (not entry or entry["rail"] != rail or kind != "channel" and entry["shared"]
                 or kind == "vless" and node not in channels.values() or kind == "role" and node not in channels):
-            raise ValueError("Выбранный канал или VLESS изменился. Обновите список выходов.")
+            raise ValueError("Выбранный канал или туннель изменился. Обновите список выходов.")
 
 
 def domain_exit(name, d):

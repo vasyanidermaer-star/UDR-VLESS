@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.91
-MANIFEST=aab38f5e34fbc14a8cf1c2750fc2957bd64876dd2a574a7388597eb40c8a41f2
+VERSION=1.6.0-rc.96
+MANIFEST=aeb685aec9b5e802b47f5532b5bc2478f653a994406c685a5f2b6a7e5572f938
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -53,8 +53,8 @@ parse_proxy() {
 }
 
 check_space() {
-    [[ $(df -Pk "$BASE" | awk 'NR==2 {print $4}') -ge 87040 ]] ||
-        die "Для подготовки обновления нужно не менее 85 МиБ в /data. Проверьте df -h /data."
+    [[ $(df -Pk "$BASE" | awk 'NR==2 {print $4}') -ge 153600 ]] ||
+        die "Для подготовки обновления нужно не менее 150 МиБ в /data. Проверьте df -h /data."
 }
 
 download() {
@@ -75,6 +75,65 @@ download() {
 verify_kit() {
     (cd "$1" && echo "$MANIFEST  SHA256SUMS" | sha256sum --status -c - &&
         sha256sum --status -c SHA256SUMS) || die "Файлы UDR-VLESS не прошли проверку SHA-256."
+}
+
+# The downloaded installer pins the manifest. Copy only its regular files,
+# never links, permissions or unlisted repository content, from GitHub.
+fetch_kit() {
+    echo "Загрузка UDR-VLESS $VERSION из main"
+    download "https://codeload.github.com/$REPO/tar.gz/refs/heads/main" "$TMP/kit.tar.gz"
+    mkdir "$TMP/src"
+    /usr/bin/python3 -IB - "$TMP" "$MANIFEST" "${BASH_SOURCE[0]}" <<'PY'
+import hashlib, os, re, sys, tarfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+target = root / "src"
+limit = 2 ** 20
+try:
+    if (root / "kit.tar.gz").stat().st_size > 32 * limit:
+        raise ValueError
+    with tarfile.open(root / "kit.tar.gz", "r:gz") as archive:
+        files = {}
+        total = 0
+        for item in archive:
+            total += item.size
+            if total > 96 * limit or len(files) > 2048:
+                raise ValueError
+            if item.isdir():
+                continue
+            prefix, sep, name = item.name.partition("/")
+            if not (item.isreg() and sep and prefix == "UDR-VLESS-main" and name not in files):
+                raise ValueError
+            files[name] = item
+
+        def copy(name, expected):
+            entry = files[name]
+            if not 0 <= entry.size <= 24 * limit:
+                raise ValueError
+            data = archive.extractfile(entry).read(entry.size + 1)
+            if len(data) != entry.size or hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as file:
+                file.write(data)
+            return data
+
+        manifest = copy("SHA256SUMS", sys.argv[2])
+        copy("install.sh", hashlib.sha256(Path(sys.argv[3]).read_bytes()).hexdigest())
+        for line in manifest.decode("ascii").splitlines():
+            checksum, _, name = line.partition("  ")
+            if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*", name):
+                raise ValueError
+            copy(name, checksum)
+        machine = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[os.uname().machine]
+        for binary in ("nexus-", "connect-"):
+            (target / "vless" / (binary + machine)).chmod(0o700)
+except (OSError, EOFError, ValueError, KeyError, tarfile.TarError):
+    sys.exit("Не удалось проверить архив main. Возьмите актуальную команду установки из README.")
+PY
+    KIT="$TMP/src"
 }
 
 get_core() {
@@ -209,17 +268,15 @@ TMP=$(mktemp -d "$BASE/.stage.XXXXXX")
 if [[ -n "$INSTALL_PROXY" ]]; then echo "Загрузка через SOCKS5-прокси"; fi
 KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ! -e "$KIT/SHA256SUMS" ]]; then
-    echo "Загрузка UDR-VLESS $VERSION"
-    download "https://codeload.github.com/$REPO/tar.gz/refs/heads/release-$VERSION" "$TMP/kit.tar.gz"
-    mkdir "$TMP/src"
-    tar -xzf "$TMP/kit.tar.gz" --no-same-owner -C "$TMP/src" --strip-components=1
-    KIT="$TMP/src"
+    fetch_kit
 fi
 verify_kit "$KIT"
 if [[ "${1:-}" == --rail-file ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" rail
     exit 0
 fi
+[[ ! -L "$BASE/nexus-module" ]] || die "Небезопасный каталог модуля Nexus."
+install -d -m 700 "$BASE/nexus-module"
 if [[ "${1:-}" != --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/vless/boot.py" "$BASE" "$UNITS" vacant
     /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
@@ -234,6 +291,26 @@ mkdir -p "$TMP/app/vless/static" "$TMP/app/systemd"
 while read -r _ file; do
     install -m 600 "$KIT/$file" "$TMP/app/$file"
 done < "$KIT/SHA256SUMS"
+case "$(uname -m)" in
+    aarch64|arm64) nexus="nexus-arm64" ;;
+    x86_64|amd64) nexus="nexus-amd64" ;;
+    *) die "Для Nexus нужна платформа ARM64 или x86-64." ;;
+esac
+if [[ -f "$TMP/app/vless/$nexus" ]]; then
+    chmod 700 "$TMP/app/vless/$nexus"
+    [[ $("$TMP/app/vless/$nexus" version) == udr-nexus/1 ]] || die "Не запускается клиент Nexus."
+elif [[ "${1:-}" == --update ]]; then
+    /usr/bin/python3 -IB - "$TMP/app" "$BASE" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0,sys.argv[1])
+from vless import app_restore
+app_restore.check_nexus(Path(sys.argv[2]))
+PY
+fi
+worker="$TMP/app/vless/connect-${nexus#nexus-}"
+chmod 700 "$worker"
+[[ $("$worker" version) == udr-connect/1 ]] || die "Не запускается модуль подключений."
 install -m 600 "$KIT/SHA256SUMS" "$TMP/app/SHA256SUMS"
 install -m 700 "$KIT/install.sh" "$TMP/app/install.sh"
 # Running via process substitution gives a non-seekable script FD, so the

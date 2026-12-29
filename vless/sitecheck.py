@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import chain, config, dnswire, pbr, routeconfig, wantrace
 
 INVALID = "Укажите публичное DNS-имя без пути, порта и схемы."
-STALE = "Нет подтверждённого активного VLESS или маршрут изменился. Повторите проверку."
+STALE = "Нет подтверждённого активного туннеля или маршрут изменился. Повторите проверку."
 
 
 def validate(domain, direct):

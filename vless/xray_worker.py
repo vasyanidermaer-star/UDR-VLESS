@@ -14,6 +14,9 @@ ROOT = "/sys/fs/cgroup"
 PROC = "/proc"
 UNIT = "system.slice/udr-vless.service"
 BINARY = "/data/udr-vless/xray"
+NEXUS = {"/data/udr-vless/app/vless/nexus-" + arch for arch in ("arm64", "amd64")}
+NEXUS.update("/data/udr-vless/nexus-module/" + slot + "/nexus-" + arch
+             for slot in ("a", "b") for arch in ("arm64", "amd64"))
 MIB = 1024 * 1024
 _RESERVES = tuple("e" + str(i) for i in range(1, 7))
 _DEVICES = {"vlmain", "vlbackup", *("vlex" + str(i) for i in range(1, 7))}
@@ -52,11 +55,12 @@ def _group(name):
 
 def command(binary, path):
     direct = [str(binary), "run", "-c", str(path)]
-    if str(binary) != str(BINARY) or not _limit():
+    if (str(binary) != str(BINARY) and str(binary) not in NEXUS) or not _limit():
         return direct
     try:
         if _member("self", "supervisor"):
-            return [sys.executable, "-ISB", os.path.abspath(__file__), str(path)]
+            extra = [str(binary)] if str(binary) in NEXUS else []
+            return [sys.executable, "-ISB", os.path.abspath(__file__), str(path), *extra]
     except OSError:
         pass
     return direct
@@ -102,14 +106,18 @@ def usage(name, pid):
                 oom_kills=int(counters.get("oom_kill", "0")))
 
 
-def run(path):
+def run(path, binary=None):
+    if binary is None:
+        binary = BINARY
+    elif binary not in NEXUS:
+        raise ValueError("Invalid worker")
     try:
         enter(os.path.splitext(os.path.basename(path))[0])
     except (OSError, ValueError):
         # Cgroup support is optional. Only report limits verified from procfs.
         pass
-    os.execv(BINARY, [str(BINARY), "run", "-c", str(path)])
+    os.execv(binary, [str(binary), "run", "-c", str(path)])
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(*sys.argv[1:])

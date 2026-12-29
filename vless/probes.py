@@ -22,7 +22,7 @@ def _selection(role, profile):
         cfg, state, _, _ = diagnostics.channel("main", profile)
         role = chain.role_for(chain.names(profile, cfg), state.get("active"))
         if not role or state.get("pbr_ok") is not True:
-            raise ValueError("Нет подтверждённого активного канала VLESS.")
+            raise ValueError("Нет подтверждённого активного туннеля.")
     return role, chain.live_device(profile, role), None
 
 

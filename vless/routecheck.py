@@ -105,7 +105,7 @@ def _describe_exit(row, live, category):
     if target == "wan":
         return "direct", category + " · WAN", None, None
     kind, _, rail, node = policy.EXIT.fullmatch(target).groups()
-    exit_name = ("VLESS" if kind == "vless" else "Канал") + " · " + rail
+    exit_name = ("Туннель" if kind == "vless" else "Канал") + " · " + rail
     if kind == "role":
         exit_name += " · " + node
     mark = pbr._mark(live["mark"]) if live.get("mark") else None

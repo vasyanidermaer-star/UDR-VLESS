@@ -151,7 +151,7 @@ def catalog(directory=config.BASE):
                 public["standbys"] = len(chain.items(pair))
             result.append(public)
         for row, _ in _timeline(history, slot, entry):
-            server = links.parse_vless(row["link"])
+            server = links.parse_channel(row["link"])
             public = {k: server[k] for k in ("host", "port", "type", "security")}
             version = _id(entry) if row["time"] is None else _channel_id(row)
             channels.append(dict(public, profile=slot, rail=entry["rail"], version=version,
@@ -276,7 +276,7 @@ def _one_role(old, channel, role):
     if role in config.ROLES:
         pair[role] = channel["link"]
         pair["mtu_" + role] = channel["mtu"]
-        host = links.parse_vless(pair[role])["host"]
+        host = links.parse_channel(pair[role])["host"]
         ips[config.ROLES.index(role)] = config.link_ip(role, pair[role], host, old)
         if ips[0] != ips[-1]:
             pair.pop("same_ip", None)
@@ -284,7 +284,7 @@ def _one_role(old, channel, role):
         index = chain.EXTRAS.index(role)
         rows = list(chain.items(old))
         value = {"link": channel["link"], "mtu": channel["mtu"]}
-        value["ip"] = config.resolve(links.parse_vless(value["link"])["host"])
+        value["ip"] = config.resolve(links.parse_channel(value["link"])["host"])
         rows[index] = value
         pair["standbys"] = rows
     follow = {key: value for key, value in old.get("follow", {}).items() if key != role}

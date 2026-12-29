@@ -1,6 +1,11 @@
 """Check the read-only CLI grammar without shell expansion or router access."""
+import hashlib
+import io
+from pathlib import Path
 import subprocess
 import sys
+import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +109,43 @@ with patch.object(profiles, 'worker_lock') as lock, patch.object(monitor, 'run')
 """
         subprocess.run([sys.executable, "-IB", "-c", code, ctl.__file__], check=True, timeout=30)
 
+    def test_main_download_extracts_only_verified_regular_files(self):
+        source = (check_release.ROOT / "install.sh").read_text()
+        script = source.split('fetch_kit() {', 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        payload = {"VERSION": b"demo\n", "vless/static/app.js": b"demo"}
+        for arch in ("amd64", "arm64"):
+            for kind in ("nexus", "connect"):
+                payload["vless/" + kind + "-" + arch] = b"fixture"
+        digest = lambda b: hashlib.sha256(b).hexdigest()
+        manifest = "".join(f"{digest(blob)}  {name}\n" for name, blob in payload.items()).encode()
+        files = dict(payload, **{"SHA256SUMS": manifest, "install.sh": source.encode(), "ignored.md": b"file"})
+        for variant in ("good", "manifest", "version", "installer", "duplicate", "link"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                dest = root / "src"
+                dest.mkdir()
+                with tarfile.open(root / "kit.tar.gz", "w:gz") as archive:
+                    for name, blob in files.items():
+                        item = tarfile.TarInfo("UDR-VLESS-main/" + name)
+                        if {"manifest": "SHA256SUMS", "version": "VERSION", "installer": "install.sh"}.get(variant) == name:
+                            blob += b"x"
+                        if variant == "link" and name == "VERSION":
+                            item.type = tarfile.SYMTYPE
+                            item.linkname = "../outside"
+                            archive.addfile(item)
+                            continue
+                        item.size = len(blob)
+                        archive.addfile(item, io.BytesIO(blob))
+                        if variant == "duplicate" and name == "VERSION":
+                            archive.addfile(item, io.BytesIO(blob))
+                result = subprocess.run([sys.executable, "-IB", "-", root, digest(manifest), check_release.ROOT / "install.sh"],
+                                        input=script, text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode == 0, variant == "good", result.stderr)
+                if variant == "good":
+                    self.assertFalse((dest / "ignored.md").exists())
+                    self.assertEqual((dest / "vless/static/app.js").read_bytes(), b"demo")
+                self.assertFalse((root / "outside").exists())
+
     def test_installer_examples_pin_the_current_source_and_checksum_before_execution(self):
         release = {"version":"1.0.0", "sha256":"a"*64}
         url = "https://raw.githubusercontent.com/org/repo/release-1.0.0/install.sh"
@@ -112,6 +154,10 @@ with patch.object(profiles, 'worker_lock') as lock, patch.object(monitor, 'run')
         online = f"```bash\ncurl {url}\n{pin}\nbash install.sh --update\n```\n"
         offline = f"{archive}\n```sh\ntar -xf file.tar.gz\n{pin}\nbash install.sh --verify\n```\n"
         check_release.verify_readme(online + offline, release, "org/repo")
+        main = (online + offline).replace("release-1.0.0", "main")
+        check_release.verify_readme(main, release, "org/repo", ref="main")
+        with self.assertRaises(ValueError):
+            check_release.verify_readme(online + offline, release, "org/repo", ref="main")
         for text in (online.replace(pin, "") + offline, online + offline.replace("a"*64, "b"*64),
                      online + online.replace(url,url.replace("1.0.0","1.0.1")) + offline,
                      online.replace(pin, "").replace("--update", "--update\n"+pin) + offline,

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vless import update_log
 from vless import events, storage, wan_policy, web_sessions, access, accounting, clients, controller, fleet, maintenance, app_restore, bot, certificates, config, integrations, mqtt, notify, dnswire, metrics, pbr, profiles, routeconfig, subscriptions, versions, wan
 
-STATE = ("config.json", "previous.json", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
+STATE = ("config.json", "previous.json", "connections.json", "web-ipv4", "web.json", "web.auth", access.USERS, web_sessions.SETTINGS, certificates.FILE, "web.key",
          "web.crt", "web-network.json", "modules.json", "exporter.json", "update-channel.json", "ssh-login.json", "rail.conf", "ssh", "route-lists.json", "route-exits.json", "geo-url-cn.json", "routes-refresh.json",
          profiles.REGISTRY, subscriptions.REGISTRY, versions.FILE, metrics.TOKEN_FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE,
          accounting.SETTINGS, clients.LABELS, controller.FILE, fleet.FILE, maintenance.FILE, wan.FILE, wan.GUARDS, wan_policy.FILE, config.BACKUP_SCHEDULE, config.BACKUP_REMOTE)
@@ -121,6 +121,19 @@ def validate(base, stage):
     wan.records(base)
     backup_schedule.settings(base)
     backup_remote.settings(base)
+    if (base / "tunnel-trial.json").exists():
+        from vless import tunnel_switch
+        raise ValueError(tunnel_switch.WAIT)
+    # Validate the installed records against the new executables. Never stage
+    # a second copy of credentials in the application directory.
+    store = None
+    if (base / "connections.json").exists():
+        from vless import connections
+        store = connections.get(base)
+        if store["trial"]:
+            raise ValueError(connections.TRIAL)
+        if any(group["enabled"] for group in store["groups"].values()) and not connections.engine.ready(stage):
+            raise ValueError(connections.engine.MISSING)
     cfg = config.read(base / "config.json")
     pbr._validate(cfg)
     from vless import guard_policy
@@ -144,7 +157,7 @@ def validate(base, stage):
         wan_policy.validate(cfg["wan_draft"])
     routeconfig.normalize(cfg.get("routing"))
     if cfg.get("main") or cfg.get("backup") or cfg.get("single") or cfg.get("standbys"):
-        chain.check(stage, "primary", cfg)
+        chain.check(stage, "primary", cfg, transport_store=store)
     registry = profiles.read_registry(base)
     if registry:
         if config.preference(cfg) in profiles.route_only(registry):
@@ -161,7 +174,7 @@ def validate(base, stage):
         if "shared" in entry:
             chain.names(profile, entry)  # References have no separate credentials to render.
         else:
-            chain.check(stage, profile, entry)
+            chain.check(stage, profile, entry, transport_store=store)
     auth = base / "web.auth"
     if auth.exists() and len(auth.read_bytes()) != 48:
         raise ValueError("Повреждён web.auth. Задайте пароль командой passwd; обновление отменено.")

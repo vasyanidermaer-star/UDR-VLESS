@@ -20,7 +20,7 @@ MODES = ("block", "route")
 def mode(cfg):
     value = cfg.get("ipv6", "block")
     if value not in MODES:
-        raise ValueError("Для IPv6 выберите блокировку или маршрут через VLESS.")
+        raise ValueError("Для IPv6 выберите блокировку или маршрут через туннель.")
     return value
 
 

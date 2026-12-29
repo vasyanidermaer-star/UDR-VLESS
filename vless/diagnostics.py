@@ -458,6 +458,7 @@ def _tune(role, progress, profile, override):
     generation = path.stat().st_mtime_ns
     cfg = config.read(path) if profile == "primary" else profiles.read_registry(config.BASE).get(profile, {})
     original = chain.mtu_for(cfg, role)
+    chain.require_variable_mtu(cfg, role)
     initial = state_for(role, generation, profile)
     active = initial.get("active")
     if initial.get("mtu_test"):

@@ -238,7 +238,7 @@ def unpack(archive, kit, info):
             for name, checksum in entries.items():
                 target = kit / name
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                data = read(name, 8 * MIB)
+                data = read(name, package.file_limit(name))
                 if package.digest(data) != checksum:
                     raise ValueError("Проверка SHA-256 не пройдена для файла " + name)
                 target.write_bytes(data)

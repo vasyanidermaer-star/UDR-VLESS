@@ -53,7 +53,7 @@ def _entry(slot, base):
 def current(slot, base):
     cfg = _entry(slot, base)
     if not cfg or not ("shared" in cfg or config.configured(cfg)):
-        raise ValueError("Сначала настройте VLESS в выбранном профиле.")
+        raise ValueError("Сначала настройте туннель в выбранном профиле.")
     return signature(cfg, _entry("primary", base) if "shared" in cfg else None)
 
 
@@ -62,7 +62,7 @@ def validate(fields):
             or fields["profile"] not in SLOTS or type(fields["allowed"]) is not bool
             or fields["allowed"] is not fields["confirm_direct"]
             or not isinstance(fields["current"], str) or not HASH.fullmatch(fields["current"])):
-        raise ValueError("Выберите профиль и явно подтвердите прямой выход без VLESS.")
+        raise ValueError("Выберите профиль и явно подтвердите прямой выход без туннеля.")
 
 
 def configure(fields, base=config.BASE):
@@ -73,7 +73,7 @@ def configure(fields, base=config.BASE):
         fcntl.flock(gate, fcntl.LOCK_EX)
         cfg = _entry(slot, base)
         if not cfg or current(slot, base) != fields["current"]:
-            raise ValueError("Привязка или пара VLESS изменилась. Обновите список.")
+            raise ValueError("Изменилась привязка или пара туннелей. Обновите список.")
         data = records(base)
         if fields["allowed"]:
             if (not cfg.get("enabled", True)

@@ -28,9 +28,11 @@ FIELDS = {
     "subscription-check": {"node", "profile"},
     "subscription-compare": {"profile", "name", "country", "offset", "current", "revision"},
     "subscription-confirm": {"profile", "node", "current", "revision"},
-    "verify-vps": {"link", "wan"}, "support": set(),
+    "verify-vps": {"link", "wan"}, "verify-nexus": {"link", "wan", "ip"}, "support": set(),
+    "verify-tunnel": {"id", "rev"}, "tunnel-watchdog": set(),
 }
 TIMEOUT = {"selftest": 720, "support": 30, "mtu": 300, "speed": 360, "bulk": 1200, "verify-vps": 40,
+           "verify-nexus": 20, "verify-tunnel": 60, "tunnel-watchdog": 4,
            "wan-policy": 1500, "app-version": 210, "core-version": 120,
            **{kind: 120 for kind in panel_checks.CHECKS},
            "translate-compare": 170, "path-speed": 120, "path-ip": 30, "path-ping": 100, "path-trace": 75,
@@ -46,6 +48,9 @@ def validate(action, fields):
         raise ValueError("Неверная сетевая операция.")
     if action == "wan-policy":
         return wan_panel.validate(fields)
+    if action == "verify-tunnel":
+        from . import tunnel_library
+        return tunnel_library.validate_probe(fields)
     if action == "core-version" and type(fields["force"]) is not bool:
         raise ValueError("Проверьте параметры сверки версии Xray.")
     if action in path_tools.FIELDS:
@@ -75,13 +80,19 @@ def validate(action, fields):
                 raise ValueError("Проверьте параметры подписки.")
         elif not isinstance(fields["node"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}/[0-9a-f]{24}", fields["node"]):
             raise ValueError("Проверьте параметры подписки.")
-    if action in ("subscription-set", "subscription-refresh", "subscription-check", "verify-vps") and not all(
+    if action in ("subscription-set", "subscription-refresh", "subscription-check", "verify-vps", "verify-nexus") and not all(
             isinstance(fields[key], str) and 0 < len(fields[key]) <= 8192 for key in FIELDS[action]):
         raise ValueError("Неверные параметры сетевой операции.")
 
 
 def execute(action, fields, progress, base):
     validate(action, fields)
+    if action == "tunnel-watchdog":
+        from . import connection_agent
+        return {"ok": connection_agent.rollback_available()}
+    if action == "verify-tunnel":
+        from . import tunnel_library
+        return tunnel_library.probe(base, config.RUN, fields)
     if action in ("app-version", "core-version"):
         from . import rest_details
         return rest_details.check_versions(action, fields, base)
@@ -120,6 +131,20 @@ def execute(action, fields, progress, base):
         if action == "subscription-compare":
             return subscription_tools.page(base, **fields)
         return subscription_tools.confirm(base, **fields)
+    if action == "verify-nexus":
+        # Older UDR kernels require CAP_NET_RAW for SO_BINDTODEVICE. Keep
+        # the panel capability-free. Accept only the configured primary WAN
+        # and a canonical profile, never a path, command or transport option.
+        from . import nexus, pbr
+        link, wan = fields["link"], fields["wan"]
+        row = config.read(base / "config.json", {})
+        if row.get("wan") != wan or pbr._validate(row)["wan"] != wan:
+            raise ValueError("Выберите WAN настроенного профиля.")
+        address = config._validate_ip(fields["ip"])
+        host = nexus.parse(link)["host"]
+        if host.replace(".", "").isdigit() and host != address:
+            raise ValueError("IPv4 сервера не соответствует ссылке.")
+        return nexus.probe(base, link, wan, address)
     if action == "verify-vps":
         # No shell, SSH password, arbitrary Xray configuration or test URL.
         from . import fleet, links, pbr, vps

@@ -19,6 +19,9 @@ _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascr
            "/portable.js": ("portable.js", "text/javascript"),
            "/totp.js": ("totp.js", "text/javascript"),
            "/link_editor.js": ("link_editor.js", "text/javascript"),
+           "/connections.js": ("connections.js", "text/javascript"),
+           "/tunnels.js": ("tunnels.js", "text/javascript"),
+           "/routes.js": ("routes.js", "text/javascript"),
            "/app.css": ("app.css", "text/css"), "/icon.svg": ("icon.svg", "image/svg+xml")}
 _HISTORY = {"/channels/history": (1, False), **{
     f"/channels/history/{days}{suffix}": (days, bool(suffix))
@@ -72,6 +75,13 @@ def _public(data):
     result = {k: data.get(k) for k in ("active", "running", "rail", "wan", *config.CHECK_BOUNDS, "preferred", "following", "emergency_wan", "kill_switch", "single", "same_ip",
                                       "latency_limit_ms", "loss_limit_pct", "temporary_priority", "telemetry", "history", "dns", "dns_status",
                                       "routing", "routing_status")}
+    # A panel-only update can read a status last written by a pre-95 agent.
+    # Translate only its fixed notice, never names, policy fields or targets.
+    live = result.get("routing_status")
+    legacy = "Нет готовых списков: пока всё выбранное PBR через VLESS."
+    if isinstance(live, dict) and isinstance(live.get("warning"), str) and live["warning"].startswith(legacy):
+        notice = "Списки ещё не готовы. Весь трафик выбранного PBR пока идёт через туннель."
+        result["routing_status"] = dict(live, warning=notice + live["warning"][len(legacy):])
     if type(data.get("custom_target_count")) is int and 1 <= data["custom_target_count"] <= 3:
         result["custom_target_count"] = data["custom_target_count"]
     if data.get("native_mode") in ("ipv4", "ipv6", "both"):
@@ -200,16 +210,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.reply(429, {"error": "Слишком много запросов. Повторите через минуту."})
         try:
-            data = self.body() if post and self.path not in transfer.PATHS else {}
+            data = self.body() if post and self.path not in transfer.PATHS and self.path not in (
+                "/api/connections/preview", "/api/tunnels/preview") else {}
         except OverflowError:
             return self.reply(413, {"error": "Запрос слишком большой. Сократите объём данных."})
         except (ValueError, RecursionError):
             return self.reply(400, {"error": "Неверный запрос."})
         authorities = self.headers.get_all("Host", [])
         policy = server.network_policy
-        if (self.connection.context is not server.tls or self.connection.getsockname()[1] != server.server_port
+        if (not server.current_listener(self.connection)
                 or not web_network.allows(policy, ip) or len(authorities) != 1
-                or authorities[0].lower() not in web_network.authorities(policy, server.host, server.server_port)):
+                or not server.accepts_host(self.connection, authorities[0], policy)):
             return self.reply(421, {"error": "Используйте настроенный адрес панели."})
         machine = self.path.startswith("/api/v1/") or ("Authorization" in self.headers and rest_compat.handles(self.path))
         if post and (not machine or "Origin" in self.headers) and self.headers.get_all("Origin") != ["https://" + authorities[0]]:
@@ -235,7 +246,7 @@ class _Handler(BaseHTTPRequestHandler):
             if post and self.path == "/api/login":
                 self.event = "login"
                 with server.auth.lock:
-                    if self.connection.context is not server.tls or self.connection.getsockname()[1] != server.server_port:
+                    if not server.current_listener(self.connection):
                         return self.reply(421, {"error": "Используйте настроенный адрес панели."})
                     code, token = server.auth.login(ip, data.get("user"), data.get("password"), data.get("code"))
                 if code == 429:
@@ -251,13 +262,22 @@ class _Handler(BaseHTTPRequestHandler):
             csrf, role = identity["csrf"], identity["role"]
             if not access.permitted(role, post, self.path):
                 return self.reply(403, {"error": "Для этой операции нужен другой уровень доступа."})
+            if not post and self.path == "/api/connections":
+                from . import connection_api
+                return self.reply(*connection_api.request("status", {}, server.directory, csrf, None))
+            if not post and self.path == "/api/tunnels":
+                from . import tunnel_api
+                return self.reply(*tunnel_api.request("status", {}, server.directory, csrf, None))
             if not post and self.path == "/api/backup":
                 try:
                     return self.reply(200, profile_control.request("backup", {"action": "status"}, timeout=10))
                 except (ValueError, ConnectionError):
                     return self.reply(503, {"error": "Не удалось получить состояние резервных копий."})
             if not post and self.path == "/api/status":
-                status = _public(server.status())
+                original_status = server.status()
+                status = _public(original_status)
+                if role == "admin" and original_status.get("connection_group"):
+                    status["connection_group"] = original_status["connection_group"]
                 status["display"] = display.public(server.directory)
                 if role == "admin":
                     status["channel_catalog"] = chain.catalog(server.directory)
@@ -428,6 +448,38 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(409, {"error": traffic_mode.PAUSED})
                 if self.path in transfer.PATHS:
                     return self.transfer_action(csrf, identity["user"])
+                if self.path.startswith("/api/tunnels/"):
+                    from . import tunnel_api
+                    action = self.path.removeprefix("/api/tunnels/")
+                    if action == "preview":
+                        try:
+                            data = self.body(3*1024*1024)
+                        except (ValueError, OverflowError, RecursionError):
+                            return self.reply(400, {"error": "Проверьте размер и формат архива."})
+                    def check_password(secret):
+                        code, _ = server.auth.login(ip, identity["user"], secret, check_only=True)
+                        return code == 200 and server.auth.get(ip, token) == identity
+                    locked = action in ("apply", "probe", "plan", "remove", "rename", "save")
+                    if locked and not server.updating.acquire(blocking=False):
+                        return self.reply(409, {"error": "Настройки уже применяются."})
+                    try:
+                        return self.reply(*tunnel_api.request(action, data, server.directory, csrf, check_password,
+                                                              network=server.network, verify=server.verify_nexus))
+                    finally:
+                        if locked:
+                            server.updating.release()
+                if self.path.startswith("/api/connections/"):
+                    from . import connection_api
+                    if self.path == "/api/connections/preview":
+                        try:
+                            data = self.body(3*1024*1024)
+                        except (ValueError, OverflowError, RecursionError):
+                            return self.reply(400, {"error": "Проверьте размер и формат архива."})
+                    def reauth(secret):
+                        code, _ = server.auth.login(ip, identity["user"], secret, check_only=True)
+                        return code == 200 and server.auth.get(ip, token) == identity
+                    return self.reply(*connection_api.request(self.path.removeprefix("/api/connections/"),
+                                                              data, server.directory, csrf, reauth))
                 slot = data.get("id") if self.path.startswith("/api/profiles/") else data.get("profile")
                 if slot in bot.SLOTS:
                     self.event_profile = slot
@@ -707,7 +759,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error":"Дождитесь завершения операции."})
                 try:
-                    code, response = web_network.change(server, data, ip, token, identity, authorities[0])
+                    # The verified socket IP remains reachable independently
+                    # of the list of optional DNS aliases.
+                    name = server.host if server.extra_address(self.connection) else authorities[0]
+                    code, response = web_network.change(server, data, ip, token, identity, name)
                     return self.reply(code, response, cookie="" if response.get("reauth") else None)
                 except ValueError as exc:
                     return self.reply(409 if str(exc)==web_network.STALE else 400, {"error":str(exc)})
@@ -800,6 +855,21 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "Обновите список каналов."})
                 self.event_profile = "primary"
                 return self.profile_action("swap", dict(data, id="primary"))
+            if post and self.path == "/api/nexus/probe":
+                from . import nexus
+                if not server.scanning.acquire(blocking=False):
+                    return self.reply(429, {"error": "Дождитесь завершения проверки Nexus."})
+                try:
+                    link = nexus.encode(data)
+                    wan = config.read(server.directory / "config.json", {}).get("wan")
+                    if not wan:
+                        raise ValueError("Сначала настройте WAN на роутере.")
+                    return self.reply(200, server.verify_nexus(server.directory, link, wan))
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                finally:
+                    data.clear()
+                    server.scanning.release()
             if post and self.path == "/api/vps/scan":
                 if not server.scanning.acquire(blocking=False):
                     return self.reply(429, {"error": "Дождитесь завершения проверки SSH."})
@@ -812,6 +882,25 @@ class _Handler(BaseHTTPRequestHandler):
                     server.scanning.release()
             if post and self.path in ("/api/vps/manage", "/api/vps/setup"):
                 return self.vps_action(data, ip, identity["user"])
+            if post and self.path == "/api/dns/flush":
+                from . import dns_cache
+                if data != {}:
+                    return self.reply(400, {"error": "Очистка кэша DNS не принимает параметры."})
+                if not server.updating.acquire(blocking=False):
+                    return self.reply(409, {"error": "Дождитесь завершения операции."})
+                try:
+                    result = profile_control.request("dns-flush", {}, timeout=6)
+                    if not isinstance(result, dict) or result.get("signalled") is not True:
+                        return self.reply(503, {"error": dns_cache.FAILED})
+                    return self.reply(200, {"signalled": True})
+                except ValueError as exc:
+                    if str(exc) == dns_cache.WAIT:
+                        return self.reply(429, {"error": dns_cache.WAIT})
+                    return self.reply(503, {"error": dns_cache.UNAVAILABLE if str(exc) == dns_cache.UNAVAILABLE else dns_cache.FAILED})
+                except OSError:
+                    return self.reply(503, {"error": dns_cache.FAILED})
+                finally:
+                    server.updating.release()
             if post and self.path == "/api/dns/test":
                 action = "dns-test-channel" if data else "dns-test"
                 try:
@@ -859,8 +948,16 @@ class _Handler(BaseHTTPRequestHandler):
                     return self.reply(429, {"error": "Дождитесь завершения диагностики."})
                 try:
                     handler = routecheck.request_compare if compare else routecheck.request_check
-                    return self.reply(200, handler(directory=server.directory, **data))
+                    result = handler(directory=server.directory, **data)
+                    if not compare:
+                        for item in result.get("rows", []):
+                            if isinstance(item.get("reason"), str):
+                                item["reason"] = item["reason"].replace(" · VLESS · ", " · Туннель · ")
+                    return self.reply(200, result)
                 except ValueError as exc:
+                    if str(exc) == "Нет подтверждённого активного VLESS или маршрут изменился. Повторите проверку.":
+                        from .sitecheck import STALE
+                        return self.reply(400, {"error": STALE})
                     return self.reply(400, {"error": str(exc)})
                 finally:
                     self.route_slot.release()
@@ -957,13 +1054,20 @@ class _Handler(BaseHTTPRequestHandler):
                 if (set(data) - {"single", "main", "backup", "same_ip"} or type(single) is not bool or single and data.get("backup")
                         or "same_ip" in data and (data["same_ip"] is not True or single)):
                     return self.reply(400, {"error": "Проверьте режим и ссылки VLESS."})
-                links = [data.get(role, "") for role in ("main", "backup")]
-                if not all(isinstance(x, str) for x in links) or not any(x.strip() for x in links):
+                from . import nexus
+                try:
+                    links = [nexus.input_link(data.get(role, "")) for role in ("main", "backup")]
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                if not any(links):
                     return self.reply(400, {"error": "Вставьте хотя бы одну ссылку vless://."})
                 if not server.updating.acquire(blocking=False):
                     return self.reply(409, {"error": "Настройки уже применяются."})
                 try:
-                    server.configure(*(link.strip() for link in links), **{k: True for k in ("single", "same_ip") if data.get(k)})
+                    options = {k: True for k in ("single", "same_ip") if data.get(k)}
+                    if any(nexus.is_link(link) for link in links):
+                        options["verify_nexus"] = server.verify_nexus
+                    server.configure(*links, **options)
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 finally:
@@ -984,7 +1088,8 @@ class _Handler(BaseHTTPRequestHandler):
         handed_off = False
         try:
             setup = self.path == "/api/vps/setup"
-            if setup and not any(isinstance(data.get(key), dict) for key in ("main", "backup")):
+            if setup and not any(isinstance(data.get(key), dict) and data[key].get("protocol") != "nexus"
+                                 for key in ("main", "backup")):
                 return self.reply(400, {"error": "Выберите хотя бы один VPS."})
             code, _ = server.auth.login(ip, user, data.pop("password", None), check_only=True)
             if code != 200:
@@ -1425,6 +1530,13 @@ class _Panel(ThreadingHTTPServer):
         finally:
             self.updating.release()
 
+    def verify_nexus(self, directory, link, wan, ip=None):
+        from . import nexus
+        if directory != self.directory:
+            raise ValueError("Неверный каталог проверки.")
+        address = ip or config.resolve(nexus.parse(link)["host"])
+        return self.network("verify-nexus", dict(link=link, wan=wan, ip=address))
+
     def verify_vps(self, directory, link, wan):
         if directory != self.directory:
             raise ValueError("Неверный каталог проверки.")
@@ -1473,7 +1585,10 @@ class _Panel(ThreadingHTTPServer):
         def progress(message):
             self.job = dict(running=True, ok=None, message=message)
         try:
-            vps.provision(data, self.directory, progress, verify=self.verify_vps)
+            options = {"verify": self.verify_vps}
+            if any(isinstance(data.get(k), dict) and data[k].get("protocol") == "nexus" for k in ("main", "backup")):
+                options["verify_nexus"] = self.verify_nexus
+            vps.provision(data, self.directory, progress, **options)
         except ValueError as exc:
             self.job = dict(running=False, ok=False, message=str(exc))
         except Exception:
@@ -1520,13 +1635,56 @@ class _Panel(ThreadingHTTPServer):
             self.certificate = certificates.choice("local")
             self.tls = certificates.context(self.directory, self.certificate)
             print("Сертификат UniFi недоступен. Используется локальная TLS-пара.", flush=True)
-        super().__init__((bind, port), _Handler)
+        # The LAN identity and the socket bind address are distinct. Only a
+        # device-local opt-in for this exact LAN address and port may enable
+        # INADDR_ANY. Normal installs and port trials remain LAN-only.
+        self.ipv4_tls = None
+        self.ipv4_port = port
+        extra = self.directory / "web-ipv4"
+        try:
+            opt = config.read_settings(extra / "listen.json", limit=512, default=None, error="IPv4")
+            if (opt == dict(listen="0.0.0.0", bind=bind, port=port)
+                    and type(opt["port"]) is int and 1024 <= port <= 65535
+                    and not extra.is_symlink() and self.certificate["mode"] == "local"):
+                self.ipv4_tls = certificates.context(extra, certificates.choice("local"))
+        except (OSError, ValueError):
+            print("UDR-VLESS HTTPS: IPv4 listener unavailable, using LAN.", flush=True)
+        listen = "0.0.0.0" if self.ipv4_tls else bind
+        try:
+            super().__init__((listen, port), _Handler)
+        except OSError:
+            if not self.ipv4_tls:
+                raise
+            self.ipv4_tls = None
+            print("UDR-VLESS HTTPS: IPv4 bind failed, using LAN.", flush=True)
+            super().__init__((bind, port), _Handler)
         self.host = certificates.address(bind, self.server_port, self.certificate)
         try:
             self.auth = _Auth(directory, [self.host, self.tls.udr_fingerprint])
         except Exception:
             self.server_close()
             raise
+
+    def extra_address(self, sock):
+        address, port = sock.getsockname()
+        if (self.ipv4_tls is not None and port == self.ipv4_port == self.server_port
+                and address != self.bind and self.certificate["mode"] == "local"):
+            return address
+        return None
+
+    def connection_tls(self, sock):
+        return self.ipv4_tls if self.extra_address(sock) else self.tls
+
+    def current_listener(self, sock):
+        return sock.getsockname()[1] == self.server_port and sock.context is self.connection_tls(sock)
+
+    def accepts_host(self, sock, host, policy):
+        # Trust a numeric alias only when it is this connection's actual
+        # local destination. Never accept arbitrary DNS names or proxy headers.
+        address = self.extra_address(sock)
+        if address:
+            return host == f"{address}:{self.server_port}"
+        return host.lower() in web_network.authorities(policy, self.host, self.server_port)
 
     def _install_certificate(self, selected, tls, host):
         with self.auth.lock:
@@ -1617,7 +1775,7 @@ class _Panel(ThreadingHTTPServer):
         # TLS в отдельном потоке, чтобы медленный клиент не останавливал приём новых.
         try:
             request.settimeout(_Handler.timeout)
-            with self.tls.wrap_socket(request, server_side=True) as conn:
+            with self.connection_tls(request).wrap_socket(request, server_side=True) as conn:
                 self.finish_request(conn, client_address)
                 self.shutdown_request(conn)
         except OSError:

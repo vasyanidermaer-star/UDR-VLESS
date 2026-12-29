@@ -6,6 +6,9 @@ import {createHash} from "node:crypto";
 import * as fs from "node:fs/promises";
 import {createServer} from "node:http";
 import {wait, withChrome} from "../tools/chrome_session.mjs";
+import {connectionsAPI, checkConnections} from "./connections_smoke.mjs";
+import {tunnelsAPI, checkTunnels} from "./tunnels_smoke.mjs";
+import {checkGuidedRouting} from "./routes_smoke.mjs";
 
 const windows = process.platform === "win32";
 function english(file) {
@@ -17,6 +20,9 @@ const assets = new Map([
   ["/", ["text/html", await fs.readFile("vless/static/index.html")]],
   ["/en", ["text/html", english("index.html")]],
   ["/app.js", ["text/javascript", await fs.readFile("vless/static/app.js")]],
+  ["/connections.js", ["text/javascript", await fs.readFile("vless/static/connections.js")]],
+  ["/tunnels.js", ["text/javascript", await fs.readFile("vless/static/tunnels.js")]],
+  ["/routes.js", ["text/javascript", await fs.readFile("vless/static/routes.js")]],
   ["/app-en.js", ["text/javascript", english("app.js")]],
   ["/theme.js", ["text/javascript", await fs.readFile("vless/static/theme.js")]],
   ["/portable.js", ["text/javascript", await fs.readFile("vless/static/portable.js")]],
@@ -44,6 +50,7 @@ let modeFixture = null, trafficPosts = 0;
 const directVersion = "1".repeat(64), vpnVersion = "2".repeat(64);
 let rejectHold = false, assignmentDemo = null, rejectAssignment = false, holdAssignment = false, replyAssignment;
 const assignmentsPosted = [];
+let flushCount=0, finishFlush;
 const profiles = {"1": {rail:"wgclt2", enabled:true, active:"main", active_ok:true, kill_switch:false,
                          latency_ms:{main:312, backup:351},
                          history:[{time:100,from:"vlr1b",to:"vlr1m",reason:"unavailable",from_role:"backup",to_role:"main",
@@ -173,11 +180,52 @@ function api(path) {
   return {running:false};
 }
 const displayState={roles:{primary:["main","backup"],"1":["main","backup"]}, names:{}, expected:"a".repeat(64)};
+const nexusPosts = [];
 const server = createServer((req, res) => {
   const path = req.url;
+  if (path === "/api/tunnels" || path.startsWith("/api/tunnels/")) {
+    assert.equal(role, "admin");
+    return tunnelsAPI(req,res);
+  }
+  if (path === "/api/connections" || path.startsWith("/api/connections/")) {
+    assert.equal(role, "admin");
+    return connectionsAPI(req,res);
+  }
+  if (setup && req.method === "POST" && ["/api/nexus/probe","/api/configure"].includes(path)) {
+    assert.equal(role, "admin");
+    assert.equal(req.headers["x-csrf"], "test-session");
+    let raw = "";
+    req.on("data", chunk => raw += chunk);
+    req.on("end", () => {
+      nexusPosts.push([path, JSON.parse(raw)]);
+      res.writeHead(200, {"Content-Type":"application/json"});
+      res.end(JSON.stringify(path.endsWith("probe") ?
+        {transport:"h3",protocol:"connect-ip",rtt_ms:13,mtu:1280,ipv6:true} : {}));
+    });
+    return;
+  }
   if (driftUnavailable && path === "/api/drift") {
     res.writeHead(503, {"Content-Type":"application/json"});
     res.end(JSON.stringify({error:"offline"}));
+    return;
+  }
+  if (assignmentDemo && path==="/api/dns/flush") {
+    assert.equal(role,"admin");
+    assert.equal(req.method,"POST");
+    assert.equal(req.headers["x-csrf"],"test-session");
+    assert.equal(req.headers["if-match"],undefined);
+    let payload="";
+    req.on("data",chunk=>payload+=chunk);
+    req.on("end",()=>{
+      assert.deepEqual(JSON.parse(payload),{});
+      flushCount++;
+      assert.equal(finishFlush,undefined);
+      finishFlush=(code,body)=>{
+        finishFlush=undefined;
+        res.writeHead(code,{"Content-Type":"application/json"});
+        res.end(JSON.stringify(body));
+      };
+    });
     return;
   }
   if (assignmentDemo && req.method==="POST" && path!=="/api/session/touch") {
@@ -685,7 +733,8 @@ const server = createServer((req, res) => {
 async function verify({call, ev, errors}) {
   const home = "http://127.0.0.1:" + server.address().port;
   const page = "document.querySelector('.page:not([hidden])')?.id";
-  const loaded = name => wait(() => ev(page + "==='page-" + name + "' && !document.getElementById('logout').hidden"), name);
+  const loaded = name => wait(() => ev(page + "==='page-" + name + "' && !document.getElementById('logout').hidden" +
+    (name==="tunnels" ? " && el('tunnel-library').getAttribute('aria-busy')==='false'" : "")), name);
   const viewport = width => call("Emulation.setDeviceMetricsOverride",
     {width, height:880, deviceScaleFactor:1, mobile:width<600});
   async function checkWrappedText(id) {
@@ -887,7 +936,7 @@ async function verify({call, ev, errors}) {
       await viewport(width);
       assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll('.assign-role,.exchange-pair')].every(b=>b.scrollWidth<=b.clientWidth)"),"roles "+width);
     }
-    await ev("selectPage('routing',{push:true});el('domain-policy').open=true");
+    await ev("selectPage('routing',{push:true});el('domain-policy').open=true;el('route-options').open=true");
     await loaded("routing");
     const choose = async value => ev("el('exit-target').value="+JSON.stringify(value)+";el('exit-target').dispatchEvent(new Event('change'))");
     const type = (id,text) => ev("el("+JSON.stringify(id)+").value="+JSON.stringify(text)+";el("+JSON.stringify(id)+").dispatchEvent(new Event('input',{bubbles:true}))");
@@ -1029,6 +1078,123 @@ async function verify({call, ev, errors}) {
     assert.deepEqual(await ev("rtValue().assignments.filter(r=>r.kind==='vpn' && r.value.startsWith('10.80.1.0/'))"),
                      [{kind:"vpn",value:"10.80.1.0/24@vti64",target:"wan"}]);
   }
+  async function checkFlush(lang,type) {
+    const before=flushCount;
+    const label=lang==="ru"?"Очистить кэш DNS":"Clear DNS cache";
+    assert.deepEqual(await ev("[el('rd-flush').textContent,el('dns-flush').textContent]"),[label,label]);
+    assert.ok(await ev("el('rd-flush').nextElementSibling===el('rd-add') && el('dns-flush').nextElementSibling===el('dns-apply')"));
+    await ev("window.confirm=msg=>{window.flushQuestion=msg;return false}");
+    await click("#rd-flush");
+    assert.ok(await ev("window.flushQuestion.includes('DNS') && !busy && !el('rd-flush-result').textContent"));
+    assert.equal(flushCount,before);
+    await ev("window.confirm=()=>true");
+    await click("#rd-flush");
+    await wait(()=>Boolean(finishFlush),"cache clear submitted");
+    assert.ok(await ev("busy && el('rd-flush').disabled && el('dns-flush').disabled && el('rd-flush-result').textContent.includes('DNS')"));
+    await ev("el('rd-flush').click(); el('dns-flush').click()");
+    finishFlush(200,{signalled:true});
+    await wait(()=>ev("!busy && el('rd-flush-result').dataset.ok==='true' && !el('rd-flush').disabled"),"cache clear acknowledgement");
+    assert.ok(await ev("rtDirty && el('rt-direct_domains').value==='changed.example.org'"));
+    assert.equal(flushCount,before+1);
+    for (const width of [320,375,720,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('rd-flush').checkVisibility() && el('rd-flush-result').scrollWidth<=el('rd-rules').clientWidth"),"routing cache button "+width);
+    }
+    await ev("selectPage('dns',{push:true})");
+    await loaded("dns");
+    await type("dns-primary","192.0.2.90");
+    assert.ok(await ev("dnsDirty && !el('dns-flush').disabled"));
+    await click("#dns-flush");
+    await wait(()=>Boolean(finishFlush),"DNS page sends same action");
+    finishFlush(503,{error:"test offline"});
+    await wait(()=>ev("!busy && el('dns-flush-result').dataset.ok==='false'"),"cache failure reported");
+    assert.ok(await ev("el('dns-flush-result').textContent==='test offline' && dnsDirty && el('dns-primary').value==='192.0.2.90' && !el('dns-flush').disabled && rtDirty"));
+    assert.equal(flushCount,before+2);
+    assert.deepEqual(assignmentsPosted,[]);
+    for (const width of [320,375,720,1250]) {
+      await viewport(width);
+      assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('dns-flush').checkVisibility() && el('dns-flush').parentElement.scrollWidth<=el('dns-config').clientWidth"),"DNS cache button "+width);
+    }
+    console.log("PASS cache clear "+lang+" · both buttons, cancel, busy, success, failure, drafts and widths");
+  }
+  async function checkRouteUI(path,lang) {
+    const make = (type,id)=>({host:"edge-"+id+".example.org",port:443,id:String(id).repeat(32),type,ok:true,ms:190,mtu:1400});
+    const main=make("Hysteria 2",1), backup=make("AmneziaWG",2);
+    const routing={mode:"all",countries:"",list_path:"auto",list_urls:"https://example.net/list",
+      geoip_cn:true,geourl_cn:false,router_pbr:"off",native_scope:"auto",extra_mode:"all",
+      direct_domains:"",tunnel_domains:"",direct_subnets:"",tunnel_subnets:"",tunnel_clients:"",devices:"",extra_subnets:""};
+    assignmentDemo={main,backup,active:"vlbackup",tun_devices:{main:"vlbackup",backup:"vlmain"},routing,
+      dns:{router:false,intercept:false,intercept_target:"proxy",mode:"doh"},
+      channel_catalog:{primary:{rail:"wgclt1",shared:false,current:"a".repeat(64),channels:{main,backup}}}};
+    try {
+      await viewport(1250);
+      await visit(path,"overview");
+      await wait(()=>ev("el('path-mode').textContent==='Hysteria 2'"),"actual path protocol");
+      await ev("selectPage('routing',{push:true})");
+      await loaded("routing");
+      const type = (id,text) => ev("(()=>{const e=el("+JSON.stringify(id)+");e.value="+JSON.stringify(text)+";e.dispatchEvent(new Event('input',{bubbles:true}))})()");
+      const show = () => ev("[el('rt-active').textContent,el('rt-other').textContent,el('path-mode').textContent]");
+      const role = lang==="ru" ? ["Основной","Резервный"] : ["Primary","Backup"];
+      const active = name => [name+" · "+role[0],"AmneziaWG",name];
+      assert.deepEqual(await show(),active("Hysteria 2"));
+      assert.equal(await ev("el('route-options').open"),false);
+      await checkGuidedRouting({lang,ev,type,click,viewport,wait,posted:assignmentsPosted,fixture:assignmentDemo});
+      await click("#route-options > summary");
+      assert.ok(await ev("!el('routing-config').innerText.replaceAll('UDR-VLESS','').includes('VLESS') && !el('page-dns').textContent.replaceAll('UDR-VLESS','').includes('VLESS')"));
+      assert.ok(await ev("el('rt-apply').disabled && !rtDirty && el('exit-target').options[1].text.includes('Hysteria 2')"));
+      for (const [type,label] of [["tcp","VLESS"],["ws","VLESS"],["grpc","VLESS"],["httpupgrade","VLESS"],["xhttp","VLESS"],
+        ["VLESS","VLESS"],["nexus · QUIC / HTTP/3","Nexus · QUIC / HTTP/3"],["Hysteria 2","Hysteria 2"],["SOCKS5","SOCKS5"],
+        ["HTTP CONNECT","HTTP CONNECT"],["HTTPS CONNECT","HTTPS CONNECT"],["WireGuard","WireGuard"],["AmneziaWG","AmneziaWG"],
+        ["unknown",lang==="ru"?"Туннель":"Tunnel"]]) {
+        const observed=await ev("(()=>{const old=latest;try{latest={...old,main:{...old.main,type:"+JSON.stringify(type)+"}};routingLive(latest);trafficPath();return [el('rt-active').textContent,el('rt-other').textContent,el('path-mode').textContent]}finally{latest=old;routingLive(old);trafficPath()}})()");
+        assert.deepEqual(observed,active(label),type);
+      }
+      assert.ok(await ev("(()=>{const old=latest;try{for(const x of [{running:false,active:null},{active:null},{emergency_wan:true},{connection_group:'example'},{traffic_mode:{phase:'direct'}}]){latest={...old,...x};routingLive(latest);trafficPath();if(!el('rt-other-wrap').hidden || /VLESS|Hysteria|Amnezia/.test(el('rt-live').textContent+el('path-mode').textContent))return false}routingLive({...old,single:true});return el('rt-other-wrap').hidden}finally{latest=old;routingLive(old);trafficPath()}})()"));
+      await type("rt-direct_domains","example.org\nexample.net");
+      assert.ok(await ev("rtDirty && !el('rt-apply').disabled && !el('rt-domain-save').disabled && !el('rt-domain-actions').hidden && !el('rt-dns-warn').hidden"));
+      assignmentDemo.active="vlmain";
+      await ev("refresh()");
+      await wait(()=>ev("el('path-mode').textContent==='AmneziaWG'"),"live failover with a domain draft");
+      assert.deepEqual(await show(),["AmneziaWG · "+role[1],"Hysteria 2","AmneziaWG"]);
+      assert.equal(await ev("el('rt-direct_domains').value"),"example.org\nexample.net");
+      await ev("window.confirm=()=>false");
+      await click("#rt-domain-save");
+      assert.deepEqual(assignmentsPosted,[]);
+      await ev("window.confirm=()=>true");
+      await click("#rt-domain-save");
+      await wait(()=>ev("!busy && !rtDirty && rtSaved.direct_domains==='example.org\\nexample.net'"),"direct domains persisted");
+      assert.deepEqual(assignmentsPosted.splice(0),[{...routing,direct_domains:"example.org\nexample.net"}]);
+      await type("exit-values","video.example.com");
+      assert.ok(await ev("!rtDirty && el('rt-apply').disabled && !el('exit-draft').hidden && !el('exit-dns-warn').hidden && !el('exit-wan').disabled && el('exit-save').disabled"));
+      for (const width of [320,375,720,1250]) {
+        await viewport(width);
+        assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && ['rt-live','exit-editor','exit-wan','rt-dns-warn'].every(id=>el(id).scrollWidth<=el(id).clientWidth)"),"mixed pair routing width "+width);
+      }
+      await click("#exit-wan");
+      const exceptions=[{kind:"domain",value:"video.example.com",target:"wan"}];
+      assert.ok(await ev("rtDirty && !el('rt-apply').disabled && !el('exit-save').disabled && !el('exit-save-row').hidden && el('exit-draft').hidden"));
+      assert.deepEqual(await ev("rtValue().assignments"),exceptions);
+      assert.deepEqual(assignmentsPosted,[]);
+      await click("#exit-save");
+      await wait(()=>ev("!busy && !rtDirty && rtSaved.assignments?.length===1"),"WAN exception persisted");
+      assert.deepEqual(assignmentsPosted.splice(0),[{...routing,direct_domains:"example.org\nexample.net",assignments:exceptions}]);
+      assignmentDemo.dns.intercept=true;
+      await ev("refresh()");
+      await wait(()=>ev("el('rt-dns-warn').hidden && el('exit-dns-warn').hidden"),"controlled DNS detected");
+      assert.ok(await ev("!el('rd-alert').hidden && el('rd-alert').innerText.includes("+
+        JSON.stringify(lang==="ru"?"очистите кэш DNS":"clear the DNS cache")+")"));
+      assignmentDemo.dns.router=true;
+      await ev("refresh()");
+      assert.ok(await ev("el('rd-alert').hidden"));
+      await type("rt-mode","geoip");
+      await type("rt-direct_domains","changed.example.org");
+      assert.ok(await ev("rtDirty && el('rt-domain-save').disabled && el('rt-apply').disabled && el('rt-save-hint').textContent===el('rt-domain-hint').textContent && el('rt-save-hint').textContent.length>10"));
+      await type("rt-mode","all");
+      assert.ok(await ev("!el('rt-domain-save').disabled && !el('rt-apply').disabled"));
+      await checkFlush(lang,type);
+      console.log("PASS routing "+lang+" · 8 protocols, failover, both exception forms, DNS warning and save guards");
+    } finally {assignmentDemo=null;}
+  }
   async function checkTraffic(path, lang) {
     const start = trafficPosts;
     const toggle = id => wait(() => ev("!el('" + id + "').disabled && el('" + id + "').offsetWidth"), id);
@@ -1088,6 +1254,20 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("el('traffic-banner').hidden && el('path-flow').dataset.status==='vless' && el('channels').offsetWidth"));
   }
   await call("Runtime.enable");
+  for (const [path,lang] of [["/","ru"],["/en","en"]]) {
+    await checkRouteUI(path,lang);
+    assert.deepEqual(errors,[]);
+  }
+  if (process.argv.includes("--routing")) return;
+  for (const [path,lang] of [["/","ru"],["/en","en"]]) {
+    await viewport(1250);
+    await visit(path + "#/connections","connections");
+    await checkConnections({lang,ev,click,viewport,wait,loaded});
+    await visit(path + "#/tunnels","tunnels");
+    await checkTunnels({lang,ev,click,viewport,wait,loaded});
+    assert.deepEqual(errors, []);
+  }
+  if (process.argv.includes("--connections")) return;
   for (const [path, lang] of [["/", "ru"], ["/en","en"]]) {
     displayState.names={};
     displayState.expected="a".repeat(64);
@@ -1510,6 +1690,7 @@ async function verify({call, ev, errors}) {
     await click("#domain-routes");
     await loaded("routing");
     assert.equal(await ev("el('domain-policy').open"), true);
+    await ev("el('route-options').open=true");
     await ev("el('rt-direct_domains').value='example.net';el('rt-direct_domains').dispatchEvent(new Event('input',{bubbles:true}))");
     await ev("el('rt-extra_subnets').closest('details').open=true;el('rt-extra_subnets').value='10.8.0.0/24'");
     await click("#rt-find-vpn");
@@ -1538,7 +1719,7 @@ async function verify({call, ev, errors}) {
     assert.equal(await ev("location.hash"), "#/routing");
     assert.equal(await ev("el('rt-extra_subnets').value"), "10.8.0.0/24@wgsrv0\n10.9.0.2/32@tlprt0");
     const names = await ev("Array.from(document.querySelectorAll('#page-links a:not([hidden])'),x=>x.dataset.page)");
-    assert.equal(names.length, 9);
+    assert.equal(names.length, 10);
     assert.deepEqual(await ev("[duration(0),duration(60),duration(121)]"),
       lang === "en" ? ["0 min", "1 h", "2 h 1 min"] : ["0 мин", "1 ч", "2 ч 1 мин"]);
     for (const width of [320,375,721,1004,1280]) {
@@ -2137,7 +2318,7 @@ async function verify({call, ev, errors}) {
     await click("#chain-panel summary");
     await click("[data-page=routing]");
     await loaded("routing");
-    await ev("el('profiles-panel').open=true");
+    await ev("el('route-options').open=true;el('profiles-panel').open=true");
     await wait(() => ev("!el('profile-fields').disabled && el('profile-id').value==='1'"),"profile ready");
     assert.ok(await ev("!el('profile-switches').hidden && el('profile-switch-history').textContent.includes('TLS × 4')"));
     await ev("el('profile-switches').open=true");
@@ -2447,7 +2628,7 @@ async function verify({call, ev, errors}) {
   role = "admin";
   await visit("/en","tunnels");
   assert.ok(await ev("el('direct-open').hidden && el('traffic-banner').hidden"));
-  assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","settings"]);
+  assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","connections","settings"]);
   assert.equal(await ev("el('config').getClientRects().length"),1);
   assert.ok(await ev("['chain-panel','history-panel','tuning','path-card'].every(id=>el(id).hidden)"));
   assert.ok(await ev("el('single-mode').offsetWidth <= 24"));
@@ -2455,7 +2636,7 @@ async function verify({call, ev, errors}) {
   await click("#single-mode");
   assert.ok(await ev("el('same-ip-label').hidden && !el('same-ip').checked"));
   assert.ok(await ev("el('backup-editor').hidden && el('backup-editor').disabled"));
-  assert.ok(await ev("el('hint').textContent.includes('one VLESS')"));
+  assert.ok(await ev("['VLESS','VPS','Nexus','HTTP/3'].every(s=>el('hint').textContent.includes(s))"));
   assert.equal(await ev("el('main-editor').offsetWidth"), await ev("el('sources').clientWidth"));
   await viewport(320);
   assert.ok(await ev("document.documentElement.scrollWidth <= 320"));
@@ -2463,6 +2644,51 @@ async function verify({call, ev, errors}) {
   assert.ok(await ev("!el('backup-editor').hidden && !el('backup-editor').disabled"));
   assert.ok(await ev("el('hint').textContent.includes('IPv4')"));
   await viewport(1280);
+  const sampleNexus = {profile:{Host:"nexus.example", Port:8443, TLSName:"edge.example", Transport:"auto",
+    Auth:"token", CA:"ca.pem", Pin:"a".repeat(64)}, ca:btoa("synthetic-public-ca"), secret:btoa("A".repeat(43))};
+  const importNexus = (key, bundle) => ev(`(() => {
+    const file=el(` + JSON.stringify(key+"-nexus-file") + `), dt=new DataTransfer();
+    dt.items.add(new File([` + JSON.stringify(JSON.stringify(bundle)) + `],"profile.json",{type:"application/json"}));
+    file.files=dt.files;file.dispatchEvent(new Event("change",{bubbles:true}));
+  })()`);
+  for (const key of ["main","backup"]) {
+    assert.deepEqual(await ev(`[...el("` + key + `-editor").querySelectorAll(".switch button")].map(b=>b.className)`),
+      ["link-mode","vps-mode","nexus-mode","saved-mode"]);
+    await click("#" + key + "-editor .nexus-mode");
+    assert.ok(await ev(`["logs","nexus-host","nexus-ca"].every(field=>{
+      const input=el("` + key + `-"+field), note=el(input.getAttribute("aria-describedby"));
+      return note && input.closest("fieldset")===note.closest("fieldset");
+    })`), "Accessible connection hints " + key);
+    await importNexus(key, {...sampleNexus,profile:{...sampleNexus.profile,Transport:"h2"}});
+    await wait(()=>ev(`el('`+key+`-editor').querySelector('.nexus-result').dataset.ok==='false'`),"reject TCP only");
+    assert.ok(await ev(`!el('`+key+`-nexus-token').value && el('apply').disabled`));
+    await importNexus(key,sampleNexus);
+    await wait(()=>ev(`!el('`+key+`-editor').querySelector('.nexus-probe').disabled`),"Nexus imported");
+    assert.ok(await ev(`el('`+key+`-nexus-token').type==='password' && el('`+key+`-nexus-file').files.length===0`));
+  }
+  for (const width of [320,375,721,1280]) {
+    await viewport(width);
+    assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && [...document.querySelectorAll('.source .switch button')].every(b=>b.scrollWidth<=b.clientWidth)"),"Nexus layout " + width);
+  }
+  assert.deepEqual(nexusPosts, []);
+  await click("#main-editor .nexus-probe");
+  await wait(()=>ev("el('main-editor').querySelector('.nexus-result').dataset.ok==='true'"),"H3 confirmed");
+  assert.ok(await ev("el('main-editor').querySelector('.nexus-result').textContent.includes('CONNECT-IP')"));
+  assert.equal(nexusPosts[0][0], "/api/nexus/probe");
+  assert.deepEqual(nexusPosts[0][1], {protocol:"nexus",host:"nexus.example",port:8443,sni:"edge.example",
+    pin:"a".repeat(64),ca:"synthetic-public-ca",token:"A".repeat(43)});
+  await click("#backup-editor .vps-mode");
+  assert.ok(await ev("!el('backup-nexus-token').value && !el('backup-nexus-ca').value && !el('install-info').hidden"));
+  await click("#backup-editor .link-mode");
+  await ev("el('backup').value='vless://11111111-2222-3333-4444-555555555555@backup.example:443';el('backup').dispatchEvent(new Event('input',{bubbles:true}))");
+  assert.ok(await ev("!el('apply').disabled && el('install-info').hidden"));
+  await click("#apply");
+  await wait(()=>ev("!busy && !el('main-nexus-token').value && !el('main-nexus-ca').value && !el('main').disabled"),"Nexus secrets cleared");
+  assert.equal(nexusPosts.length, 2);
+  assert.equal(nexusPosts[1][0],"/api/configure");
+  assert.deepEqual(nexusPosts[1][1].main,nexusPosts[0][1]);
+  assert.ok(nexusPosts[1][1].backup.startsWith("vless://"));
+  assert.ok(!("password" in nexusPosts[1][1]));
   assert.ok(touches.length >= 2 && touches.every(token => token === "test-session"));
   assert.deepEqual(writes, []);
   assert.deepEqual(priorityPosts, []);
@@ -2473,7 +2699,7 @@ async function verify({call, ev, errors}) {
   assert.equal(await ev("el('dashboard').hidden"),true);
   assert.ok(await ev("!el('path-profile').childElementCount && !el('path-rail').textContent"));
   assert.deepEqual(errors, []);
-  console.log("Chrome passed: 9 sections, RU/EN, direct WAN & VPN, site exits, subscriptions, verified role swaps, VLESS file drops, fields, redacted comparisons, stale drafts, profiles, history, roles, first run, sign out");
+  console.log("Chrome passed 10 sections, RU/EN, WAN and VPN, subscriptions, role swaps, VLESS, Nexus H3 profile import, probe and mixed pair, profiles, history, roles, first run, sign out");
 }
 try {
   server.listen(0, "127.0.0.1");

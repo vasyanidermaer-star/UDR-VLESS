@@ -77,6 +77,8 @@ def trace(role, profile="primary", max_hops=16, show_addresses=False, directory=
     if index >= len(servers):
         raise ValueError("В профиле нет такого канала.")
     server = servers[index]
+    if "nexus" in server:
+        raise ValueError("Для Nexus используйте проверку HTTP/3 в разделе «Туннели».")
     saved = entry.get("ips")
     if not isinstance(saved, list) or len(saved) != len(config.base_roles(entry)):
         raise ValueError("Нет сохранённого IPv4 выбранного сервера VLESS.")

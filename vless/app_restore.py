@@ -52,12 +52,34 @@ class IncompatibleRelease(ValueError):
     """Fixed compatibility advice that can be shown to the panel administrator."""
 
 
+def check_nexus(base):
+    from . import nexus, chain
+    for entry in (config.read(base / "config.json", {}), *profiles.read_registry(base).values()):
+        if (any(nexus.is_link(entry.get(key)) for key in config.ROLES)
+                or any(nexus.is_link(row["link"]) for row in chain.items(entry))):
+            raise IncompatibleRelease("Сначала замените каналы Nexus. Выбранный выпуск их не поддерживает.")
+
+
 def compatible(base, version):
     """An older worker must not silently drop a configured channel."""
     from . import wan_policy
+    if (base / "tunnel-trial.json").exists():
+        raise IncompatibleRelease("Сначала завершите проверку новых ролей туннелей.")
+    if package.number(version) < package.number("1.6.0-rc.94"):
+        from . import tunnel_link
+        if any(tunnel_link.references(row) for row in (config.read(base / "config.json", {}),
+                                                         *profiles.read_registry(base).values())):
+            raise IncompatibleRelease("Перед откатом смените активные туннели на совместимые с этим выпуском.")
+    if (base / "connections.json").exists() and package.number(version) < package.number("1.6.0-rc.93"):
+        from . import connections
+        store = connections.get(base)
+        if store["trial"] or any(row["enabled"] for row in store["groups"].values()):
+            raise IncompatibleRelease("Сначала остановите группы подключений и подтвердите изменения.")
     if package.number(version) < package.number("1.6.0-rc.50") and (base / wan_policy.FILE).exists():
         raise IncompatibleRelease("Этот выпуск не поддерживает защиту WAN. Перед откатом выключите её по SSH.")
     entries = [config.read(base / "config.json", {}), *profiles.read_registry(base).values()]
+    if package.number(version) < package.number("1.6.0-rc.92"):
+        check_nexus(base)
     if package.number(version) < package.number("1.6.0-rc.91") and "doh_backoff" in (entries[0].get("dns") or {}):
         raise IncompatibleRelease("Перед откатом выключите временный переход на резервный DoH в настройках DNS.")
     if package.number(version) < package.number("1.6.0-rc.81"):

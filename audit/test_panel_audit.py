@@ -29,7 +29,10 @@ class PanelAudit(unittest.TestCase):
         template = "vless://11111111-2222-3333-4444-555555555555@192.0.2.{}:443?security=tls"
         config.save(self.path, dict(rail="wgclt2", wan="eth3",
                                     main=template.format(10), backup=template.format(20)))
-        self.server = SimpleNamespace(
+        # Use the real listener and Host checks without opening a network socket.
+        self.server = object.__new__(web._Panel)
+        self.server.__dict__.update(
+            bind="127.0.0.1", ipv4_tls=None, ipv4_port=4443, certificate={"mode": "local"},
             directory=self.root, host="127.0.0.1:4443", server_port=4443, tls=object(),
             network_policy=web_network.read(self.root),
             status=lambda: config.status(self.root, self.root),
@@ -74,6 +77,15 @@ class PanelAudit(unittest.TestCase):
         for context, port in ((self.server.tls, 8443), (object(), self.server.server_port)):
             conn = SimpleNamespace(context=context, getsockname=lambda: ("127.0.0.1", port))
             self.assertEqual(self.call("status", connection=conn)[0], 421)
+
+    def test_alt_context_is_rejected_after_listener_change(self):
+        alt = self.server.ipv4_tls = object()
+        conn = SimpleNamespace(context=alt, getsockname=lambda: ("127.0.0.2", 4443))
+        self.assertTrue(self.server.current_listener(conn))
+        self.assertEqual(self.call("status", connection=conn)[0], 421)
+        self.server.ipv4_tls = None
+        self.assertFalse(self.server.current_listener(conn))
+        self.assertEqual(self.call("status", connection=conn)[0], 421)
 
     def test_geoip_selector_matches_api(self):
         source = (Path(web.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")

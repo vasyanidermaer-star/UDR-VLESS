@@ -177,8 +177,9 @@ def verify_link(directory, link, wan, *, address=None):
                      "файрвол хостинга, доступность SNI и выход в интернет с VPS.")
 
 
-def plan(data, old, directory=None):
+def plan(data, old, directory=None, *, verify_nexus=None):
     """Check the full pair before sending any credentials or modifying a VPS."""
+    from . import nexus
     if not old.get("rail") or not old.get("wan"):
         raise ValueError("Сначала выберите профиль PBR в установщике.")
     single = data.get("single", False)
@@ -189,14 +190,16 @@ def plan(data, old, directory=None):
     for role, name in zip(roles, config.NAMES):
         item = data.get(role, "")
         try:
+            if isinstance(item, dict) and item.get("protocol") == "nexus":
+                item = nexus.encode(item)
             if isinstance(item, dict):
                 item = normalize(item)
                 ip = item["ip"]
             elif isinstance(item, str):
                 item = item.strip() or old.get(role, "")
-                server = links.parse_vless(item)
+                server = links.parse_channel(item)
                 ip = config.link_ip(role, item, server["host"], old)
-                manual[name] = links.xray_conf(name, server, ip, config.mtu_for(old, role), old["wan"])
+                manual[name] = links.worker_conf(name, server, ip, config.mtu_for(old, role), old["wan"])
             else:
                 raise ValueError("Нужны данные SSH или ссылка vless://.")
         except ValueError as exc:
@@ -214,16 +217,19 @@ def plan(data, old, directory=None):
     # local Xray preflight on the final plan inside the provisioning lock.
     if directory is not None and manual:
         config.check(directory, manual)
+        for role, ip in zip(roles, ips):
+            if nexus.is_link(prepared[role]) and prepared[role] != old.get(role):
+                (verify_nexus or nexus.probe)(directory, prepared[role], old["wan"], ip)
     return prepared, ips
 
 
-def provision(data, directory=config.BASE, progress=lambda message: None, *, verify=None):
+def provision(data, directory=config.BASE, progress=lambda message: None, *, verify=None, verify_nexus=None):
     from . import fleet, maintenance
     with fleet.locked(directory):
         if maintenance.pending(directory):
             raise ValueError(maintenance.PENDING)
         old = config.read(directory / "config.json", {})
-        items, ips = plan(data, old, directory)
+        items, ips = plan(data, old, directory, verify_nexus=verify_nexus)
         managed = fleet.records(directory)
         for spec in items.values():
             if isinstance(spec, dict):

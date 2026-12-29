@@ -58,7 +58,7 @@ def validate(action, fields):
     if action == "router-reconnect":
         from . import router_reconnect
         return router_reconnect.validate(fields)
-    if action == "router-connections" and not fields:
+    if action in ("router-connections", "dns-flush") and not fields:
         return
     if action == "security-unban":
         from . import wan_guard
@@ -146,6 +146,9 @@ def _apply(action, fields):
     if action == "router-reboot":
         from . import reboot
         return reboot.schedule("panel", config.BASE)
+    if action == "dns-flush":
+        from . import dns_cache
+        return dns_cache.flush()
     if action in ("router-connections", "router-reconnect"):
         from . import router_reconnect
         return router_reconnect.run(config.BASE, config.RUN, fields=fields or None)

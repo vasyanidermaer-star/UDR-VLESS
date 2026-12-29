@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import re
 
-from . import chain, config, inspection, metrics, profiles, selftest
+from . import chain, config, inspection, metrics, profiles, selftest, nexus
 
 HISTORY_LIMIT = 1024 * 1024
 FAILURES = (AttributeError, OSError, TypeError, KeyError, ValueError, RuntimeError, RecursionError)
@@ -24,7 +24,7 @@ def history(stream):
     data = stream.read(HISTORY_LIMIT + 1)
     if len(data) > HISTORY_LIMIT:
         raise ValueError("Передайте не более 1 МиБ истории через стандартный ввод.")
-    return sum(b"vless://" in line.lower() for line in data.splitlines())
+    return sum(any(prefix in line.lower() for prefix in (b"vless://", b"nexus://")) for line in data.splitlines())
 
 
 def _owner(folder, device):
@@ -45,17 +45,18 @@ def _owner(folder, device):
     return False if seen else None
 
 
-def channel(base, proc, net, name, pid, unique, expected, https):
+def channel(base, proc, net, name, pid, unique, expected, https, *, h3=False):
     result = dict(process=False, owner=None, tun=False, mtu=False, https=https)
     if not chain.allowed(name):
         return result
     if type(pid) is int and 1 <= pid <= 2**31 - 1 and unique:
         folder = proc / str(pid)
         try:
-            if os.path.samefile(folder / "exe", base / "xray"):
+            binary = nexus.binary(base) if h3 else base / "xray"
+            if os.path.samefile(folder / "exe", binary):
                 result["owner"] = _owner(folder, name)
-                result["process"] = os.path.samefile(folder / "exe", base / "xray")
-        except OSError:
+                result["process"] = os.path.samefile(folder / "exe", binary)
+        except (OSError,ValueError):
             pass
     device = net / name
     try:
@@ -106,10 +107,12 @@ def _rows(base, runtime, network, proc, net):
             if "shared" not in entry and type(pid) is int:
                 counts[pid] += 1
             status = view["diagnosis"]["channels"][role]["status"]
-            jobs.append((slot, role, name, pid, mtu, status == "up"))
-    for slot, role, name, pid, mtu, up in jobs:
+            owner, key = (entries["primary"], ref) if "shared" in entry else (entry, role)
+            h3 = nexus.is_link(owner.get(key) if key in config.ROLES else chain.link_at(owner, key))
+            jobs.append((slot, role, name, pid, mtu, status == "up", h3))
+    for slot, role, name, pid, mtu, up, h3 in jobs:
         distinct = type(pid) is int and counts[pid] == 1
-        rows[slot]["channels"][role] = channel(base, proc, net, name, pid, distinct, mtu, up)
+        rows[slot]["channels"][role] = channel(base, proc, net, name, pid, distinct, mtu, up, h3=h3)
     if any(metrics._version(path) != generation for path, generation in versions.items()):
         raise ValueError
     return rows

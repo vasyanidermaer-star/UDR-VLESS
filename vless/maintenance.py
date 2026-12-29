@@ -44,7 +44,7 @@ def _targets(spec, base):
         if not config.configured(entry):
             continue
         for role, address, server in zip(chain.ROLES, chain.addresses(entry), chain.servers(entry)):
-            if (address, server["port"]) != (spec["ip"], spec["port"]):
+            if "nexus" in server or (address, server["port"]) != (spec["ip"], spec["port"]):
                 continue
             if entry.get("follow"):
                 raise ValueError("Отключите автозамену из подписки для затронутого профиля.")

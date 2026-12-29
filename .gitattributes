@@ -12,3 +12,10 @@ install.sh.sha256 text eol=lf
 index.html linguist-generated=true
 *.mjs text eol=lf
 *.yml text eol=lf
+*.go text eol=lf
+nexus/go.* text eol=lf
+vless/nexus-arm64 binary
+vless/nexus-amd64 binary
+connect/go.* text eol=lf
+vless/connect-arm64 binary
+vless/connect-amd64 binary

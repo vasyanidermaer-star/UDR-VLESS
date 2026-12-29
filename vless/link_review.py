@@ -36,7 +36,7 @@ def preview(directory, fields):
     unreadable = duplicate = False
     for key, link in saved.items():
         try:
-            server = links.parse_vless(link)
+            server = links.parse_channel(link)
         except ValueError:
             # Still allow an admin to prepare a replacement for a broken link.
             unreadable = True
@@ -44,7 +44,7 @@ def preview(directory, fields):
         if key == role:
             current = _summary(server)
             changed = [group for group, keys in _PRIVATE.items()
-                       if any(server[name] != draft[name] for name in keys)]
+                       if any(server.get(name) != draft[name] for name in keys)]
         elif server["host"] == draft["host"]:
             duplicate = True
     return dict(current=current, draft=_summary(draft), changed=changed, unreadable=unreadable,

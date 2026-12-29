@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import quality as health, guard_policy
+from . import quality as health, guard_policy, nexus
 from . import xray_worker, events, restart, roles, switch_trial, netfilter, pbr, wan, ipv6, chain, telemetry, priority, profiles
 from .config import BASE, RUN, NAMES, TUN_IP, base_roles, read, save, resolve, mtu_for, preference, latency_limit, loss_limit, checks
 
@@ -570,6 +570,7 @@ class Tunnel:
         self.runtime = runtime
         self.address = address or TUN_IP[name]
         self.child = self.config = None
+        self._transport = None
         self.dev = Path("/sys/class/net") / name
         self.startup_done = startup_done
         # An unfinished cold launch belongs to this tunnel, but its process
@@ -591,11 +592,16 @@ class Tunnel:
                 child.wait()
         if child:
             (self.runtime / (self.name + ".json")).unlink(missing_ok=True)
+        if getattr(self, "_transport", None) is not None:
+            self._transport.close()
+            self._transport = None
         self.child = self.config = self._opening = None
 
     def _wait_for_tun(self, begin, defer):
         while True:
             if self.child.poll() is not None:
+                if self.child.returncode in nexus.PROBE_ERRORS and getattr(self, "_h3", False):
+                    raise RuntimeError(nexus.PROBE_ERRORS[self.child.returncode])
                 raise RuntimeError(self.name + " не запустился. Проверьте Xray и /dev/net/tun.")
             if self.dev.exists():
                 return True
@@ -609,6 +615,8 @@ class Tunnel:
             time.sleep(.1)
 
     def ensure(self, config, *, defer=False):
+        if getattr(self, "_transport", None) is not None and not self._transport.alive:
+            self.close()
         if (self.child and self.child.poll() is None and config == self.config
                 and self.dev.exists() and (self.dev / "flags").exists()
                 and int((self.dev / "flags").read_text().strip(), 16) & 1):
@@ -621,10 +629,21 @@ class Tunnel:
             if self.dev.exists():
                 raise RuntimeError(self.name + " уже занят. Чужой интерфейс не изменён.")
             path = self.runtime / (self.name + ".json")
-            save(path, config)
-            self.child = subprocess.Popen(xray_worker.command(BASE / "xray", path),
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                          stdin=subprocess.DEVNULL)
+            self._h3 = "nexus" in config
+            binary = nexus.checked(BASE) if self._h3 else BASE / "xray"
+            try:
+                rendered = nexus.runtime(config, self.name, self.address) if self._h3 else config
+                if "transport" in config:
+                    from . import tunnel_link
+                    rendered, self._transport = tunnel_link.launch(BASE, self.runtime, config)
+                save(path, rendered)
+                self.child = subprocess.Popen(xray_worker.command(binary, path),
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                              stdin=subprocess.DEVNULL)
+            except Exception:
+                self.close()
+                path.unlink(missing_ok=True)
+                raise
             begin = time.monotonic()
         try:
             if not self._wait_for_tun(begin, defer):
@@ -645,6 +664,8 @@ class Tunnel:
             raise
 
     def received(self, config):
+        if getattr(self, "_transport", None) is not None and not self._transport.alive:
+            return None
         if not self.child or self.child.poll() is not None or self.config != config:
             return None
         try:
@@ -670,8 +691,11 @@ class Tunnel:
         cold = initial or (self.startup_done is not None and not self.startup_done.is_set())
         resume = self._opening is not None and self._opening[1] == config
         try:
-            if not self.ensure(config, defer=cold or resume):
+            if not self.ensure(config, defer=cold or resume or "nexus" in config):
                 return None  # In progress. No HTTPS sample or failure yet.
+        except (ValueError, KeyError, TypeError):
+            print(self.name, "Настройки или модуль туннеля недоступны.", flush=True)
+            return None, ["tunnel_setup"], None
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(self.name, "не удалось поднять TUN.", exc, flush=True)
             return None, ["tunnel_setup"], None
@@ -754,6 +778,7 @@ def transient_config(cfg, generation, active, slot="primary"):
                 or not restart.independent(slot, role, BASE)
                 or active not in devices or job.get("active", active) != active):
             return cfg, None
+        chain.require_variable_mtu(cfg, role)
         candidate = chain.with_mtu(cfg, role, job.get("mtu"))
         return dict(candidate, _mtu_probe_device=name), job["token"]
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
@@ -798,7 +823,7 @@ def run(profile=None):
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     six = ipv6.Manager(profile or "primary", runtime, base=BASE)
     workers = profiles.Workers() if primary else None
-    counter = mqtt_worker = report_worker = export_worker = None
+    counter = mqtt_worker = report_worker = export_worker = connection_worker = None
     if primary:
         from . import direct_rules, firmware, traffic_mode, wan_guard
         from . import dns as dns_control, routing, routecheck, profile_control, subscriptions
@@ -827,6 +852,8 @@ def run(profile=None):
         controller = threading.Thread(target=profile_control.serve, args=(shutdown, RUN, switch), daemon=True)
         controller.start()
         _background(tool_control.serve, stop, RUN)
+        from . import connection_agent
+        connection_worker = _background(connection_agent.run, stop, BASE, RUN)
         _background(wan_guard.run, shutdown, BASE, RUN)
         _background(firmware.run, stop, BASE, RUN)
         _background(subscriptions.run_refreshes, stop, BASE, RUN)
@@ -862,6 +889,7 @@ def run(profile=None):
     installing = netfilter.installing(BASE)
     observer = health.Background()
     shared_groups = ()
+    attached = None
     with ThreadPoolExecutor(max_workers=chain.LIMIT + 4) as pool, ThreadPoolExecutor(max_workers=3) as background:
         try:
             while not stop.is_set():
@@ -998,6 +1026,15 @@ def run(profile=None):
                         dns_manager.protect_endpoints(ips)
                     effective, test_token = transient_config(cfg, generation, last_active, profile or "primary")
                     configs = chain.render(effective, ips, names)
+                    selected_group = None
+                    if (BASE / "connections.json").exists():
+                        from . import connections
+                        selected_group = connections.override(BASE, profile or "primary", configs, effective)
+                    if selected_group != attached:
+                        attached = selected_group
+                        windows = {name: ProbeWindow() for name in names}
+                        policy = Failover(names)
+                        startup = None
                     if test_token != last_trial:
                         windows = {name: ProbeWindow() for name in names}
                         policy.reset_quality()
@@ -1105,7 +1142,7 @@ def run(profile=None):
                                              or temporary or requested or restart_role or repairing or last_error
                                              or set(names) != measured))
                     wan_until = wan_error = None
-                    if (registry_ok and policy.active is None and not restart_role and not proposal and
+                    if (not attached and registry_ok and policy.active is None and not restart_role and not proposal and
                             measured == set(names) and
                             wan.eligible(cfg, windows, latency, FAILS, trial=bool(test_token or trial_job or installing))):
                         try:
@@ -1116,7 +1153,7 @@ def run(profile=None):
                         active, pbr_ok, problem = None, True, None
                         policy.reason = "emergency"
                     else:
-                        permit = (registry_ok and available.get(policy.active) is not None
+                        permit = (not attached and registry_ok and available.get(policy.active) is not None
                                   and not (order or installing or trial_job or proposal or test_token or drill.receipt))
                         forwarding = native.prepare(forwarding, generation, permit)
                         active, pbr_ok, problem = apply_route(forwarding, policy, available, active6=six.previous(cfg))
@@ -1162,7 +1199,7 @@ def run(profile=None):
                         events.record("monitor", "restart." + restart_role, safe, profile or "primary", BASE)
                     if primary:
                         route_manager.reconcile(dict(cfg, _wan_lease=bool(wan_until), _active6=status6.get("active"),
-                                                     _guard_confirmed=guard is True,
+                                                     _guard_confirmed=guard is True, _connection_group=attached,
                                                      _exit_live=tuple(n for n, t in tunnels.items()
                                                          if available.get(n) is not None and t.child is not None
                                                          and t.child.poll() is None and not test_token)),
@@ -1211,7 +1248,7 @@ def run(profile=None):
                 telemetry_snapshot = sampler.sample(pids)
                 save(runtime / "state.json", {"active": active, "wan_until": wan_until, "ipv6": status6, "latency": latency,
                                          "probe_failures": probe_failures, "pbr_ok": pbr_ok, "kill_switch": guard,
-                                         "vision_pending": installing,
+                                         "vision_pending": installing, "connection_group": attached,
                                          "failure_streak": {n: windows[n].failed for n in names},
                                          "confirmed_down": confirmed_down,
                                          "quality": quality, "repaired": repair if pbr_ok else None,
@@ -1242,6 +1279,8 @@ def run(profile=None):
         finally:
             observer.close()
             stop.set()
+            if connection_worker:
+                connection_worker.join(timeout=4)
             if counter:
                 counter.join(timeout=8)
             if mqtt_worker:

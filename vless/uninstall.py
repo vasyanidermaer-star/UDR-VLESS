@@ -16,7 +16,8 @@ if __name__ == "__main__":
 
 from vless import app_restore, boot, config, core, maintenance, package, upgrade
 
-_PRIVATE = frozenset(upgrade.STATE) - {"ssh"}
+_PRIVATE = frozenset(upgrade.STATE) - {"ssh","web-ipv4"}
+_PANEL_V4 = frozenset(("web.crt","web.key","listen.json"))
 _SSH = frozenset(("id_ed25519", "id_ed25519.pub", "known_hosts", config.BACKUP_SFTP_KEY,
                   config.BACKUP_SFTP_KEY + ".pub"))
 _FILES = _PRIVATE | frozenset("""
@@ -24,7 +25,7 @@ _FILES = _PRIVATE | frozenset("""
     update-operations.log
     install.lock firmware.json events.jsonl events.jsonl.1 client-traffic.json notification-queue.json speed-history.json
     subscription-status.json telegram-offset.json mqtt-components.json web-totp-steps.json .app-job.lock .backup-remote.lock .backup-schedule.lock
-    .config.lock .events.lock .node-check.lock .notifications.lock .priority.lock .route-check.lock .speed.lock
+    connections-preview.json tunnel-trial.json .connections.lock .config.lock .events.lock .node-check.lock .notifications.lock .priority.lock .route-check.lock .speed.lock
     .subscriptions.lock .vps.lock .wan-security.lock .wan.lock .web-users.lock .xray-job.lock
     udr-vless xray
 """.split())
@@ -78,6 +79,18 @@ class Inventory:
                 self._select(path, lambda p: bool(re.fullmatch(r"(?:[0-2][0-9]|30)\.json", p.name)))
             elif name == "ssh":
                 self._select(path, lambda p: p.name in _SSH)
+            elif name == "web-ipv4":
+                self._select(path, lambda p: p.name in _PANEL_V4)
+            elif name == "nexus-module":
+                from vless import nexus_module
+                self._directory(path)
+                for entry in path.iterdir():
+                    if entry.name in nexus_module.SLOTS:
+                        self._select(entry,lambda p:p.name in nexus_module.FILES)
+                    elif entry.name in (nexus_module.STATE,nexus_module.LOCK):
+                        self._file(entry)
+                    else:
+                        self.unknown+=1
             elif purge and name == core.BACKUP:
                 self._select(path, lambda p: bool(package.SHA.fullmatch(p.name)))
             else:
@@ -165,6 +178,8 @@ class Inventory:
             for path in state.iterdir():
                 if path.name in _PRIVATE:
                     self._file(path)
+                elif path.name == "web-ipv4":
+                    self._select(path, lambda p: p.name in _PANEL_V4)
                 elif path.name == "ssh":
                     self._select(path, lambda p: p.name in _SSH)
                 else:

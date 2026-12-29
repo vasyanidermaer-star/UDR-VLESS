@@ -161,7 +161,7 @@ def _healthy(slot, entry, base, runtime, *, after, assignment=None, keep=None, p
         from . import links
         owner = config.read(base / "config.json")
         entry = dict(entry, _shared_vision=[dev for key, dev in zip(entry["shared"], names)
-                     if links.parse_vless(chain.link_at(owner, key)).get("flow") == "xtls-rprx-vision"])
+                     if links.parse_channel(chain.link_at(owner, key)).get("flow") == "xtls-rprx-vision"])
     now = time.monotonic()
     if (not entry.get("enabled", True)
             or status.get("generation") != (after or generation)

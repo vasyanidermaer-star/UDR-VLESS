@@ -14,7 +14,11 @@ fi
 hash_files() {
     sha256sum --binary "$@" | sed 's/ \*/  /'
 }
-hash_files "${files[@]}" > SHA256SUMS
+workers=(vless/connect-arm64 vless/connect-amd64)
+if [[ "${UDR_WITHOUT_NEXUS:-0}" != 1 ]]; then
+    workers+=(vless/nexus-arm64 vless/nexus-amd64)
+fi
+hash_files "${files[@]}" "${workers[@]}" > SHA256SUMS
 sed -i "s/^MANIFEST=.*/MANIFEST=$(sha256sum SHA256SUMS | cut -d ' ' -f1)/" install.sh
 hash_files install.sh > install.sh.sha256
 # Keep the checksum in every installation example consistent with the reviewed script.

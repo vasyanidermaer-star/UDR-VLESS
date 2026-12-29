@@ -21,7 +21,8 @@ MAX_MEMBERS = 256
 MAGIC_NAME = "UDR-VLESS-BACKUP"
 MAGIC = b"UDR-VLESS backup 1\n"
 AUTH_ENVELOPED = bytes.fromhex("060b2a864886f70d0109100117")
-PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, maintenance.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE, wan.GUARDS, wan_policy.FILE, "modules.json", "exporter.json", "update-channel.json", "ssh-login.json"))
+# The device's listener keys and imported pool must not travel via scheduled external delivery.
+PORTABLE_STATE = tuple(name for name in upgrade.STATE if name not in (config.BACKUP_REMOTE, controller.FILE, maintenance.FILE, integrations.FILE, mqtt.FILE, notify.FILE, bot.FILE, wan.FILE, wan.GUARDS, wan_policy.FILE, "modules.json", "exporter.json", "update-channel.json", "ssh-login.json","connections.json","web-ipv4"))
 
 
 def _lock(path, mode):
