@@ -50,6 +50,23 @@ class Controller(unittest.TestCase):
     def request(self):
         return dict(mode="direct", confirm_direct=True, expected=self.switch.request({})["expected"])
 
+    def test_unassigned_tunnels_need_a_valid_guarded_rail_and_explicit_consent(self):
+        config.save(self.base / profiles.REGISTRY, {})
+        for cfg in ({}, dict(PRIMARY, backup=""), dict(PRIMARY, main="", backup="", standbys=["bad"])):
+            config.save(self.base / "config.json", cfg)
+            with self.assertRaises(ValueError):
+                self.switch.request({})
+        config.save(self.base / "config.json", dict(PRIMARY, main="", backup=""))
+        self.guarded.return_value = False
+        with self.assertRaises(ValueError):
+            self.switch.request({})
+        self.guarded.return_value = True
+        data = self.request()
+        self.assertFalse(self.switch.stop.is_set())
+        with self.assertRaises(ValueError):
+            self.switch.request(dict(data, confirm_direct=False))
+        self.assertEqual(self.switch.request(data), {"mode":"pausing"})
+
     def test_preview_has_no_secrets_includes_shared_and_bound_disabled_rails(self):
         view = self.switch.request({})
         self.assertEqual(set(view), {"mode", "rails", "expected", "disabled", "wan"})

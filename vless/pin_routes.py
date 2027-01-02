@@ -62,6 +62,10 @@ def _verify(dev):
         path = paths[0]
         if (str(path.get("table")) == "255" and str(path.get("type")) == "2" and path.get("dst") == probe):
             continue
+        if path.get("dst") == probe:
+            path = pbr._resolved_default(path, probe, table, mark)
+            if not path:
+                return False
         return str(path.get("table")) == str(table) and _own_route(path, dev) and not path.get("flags")
     return False
 

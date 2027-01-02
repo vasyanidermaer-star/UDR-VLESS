@@ -569,7 +569,7 @@ def status(directory=BASE, runtime=RUN):
         current = None
     fresh = (bool(cfg) and version == current == state.get("generation")
              and 0 <= time.monotonic() - state.get("stamp", -100) <= 25)
-    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), **checks(cfg),
+    out = dict(rail=cfg.get("rail"), wan=cfg.get("wan"), tunnels_configured=configured(cfg), **checks(cfg),
                following=bool(cfg.get("follow")), running=fresh, active=state.get("active") if fresh else None,
                preferred=preference(cfg), latency_limit_ms=latency_limit(cfg), loss_limit_pct=loss_limit(cfg),
                temporary_priority=priority.public(priority.current(runtime, current, time.monotonic(), cfg)) if fresh else None,

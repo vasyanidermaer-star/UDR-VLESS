@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Entry point for the installer, controller, and optional LAN panel."""
 import argparse
-import base64
+import errno
 import fcntl
 import getpass
 import json
@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import warnings
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -39,6 +40,7 @@ _SERVICE = _service_args(sys.argv[1:]) if __name__ == "__main__" else None
 if _SERVICE is None:
     from vless import chain, bench, pbr, vps, dns, routing, routecheck, profile_control, subscriptions, selftest
     from vless import metrics, wantrace, versions, clients, dashboard, accounting, access, certificates
+    from vless import rail, rail_wizard, setup_log
     from vless import integrations, mqtt, reports, notify, bot
     from vless import backup, backup_remote, backup_schedule, bulkcheck, wizard, ipv6, guard_policy, wan as emergency
 if _SERVICE is None or _SERVICE.cmd == "panel":
@@ -54,79 +56,30 @@ def service(*args):
 def secret(prompt):
     if not sys.stdin.isatty():
         raise ValueError("Откройте SSH с терминалом для скрытого ввода.")
-    return getpass.getpass(prompt)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            raise ValueError("Терминал не поддерживает скрытый ввод.") from None
 
 
-def rail_file():
+def rail_file(*, repair_legacy=True):
+    """Explicit legacy DNS repair is separate from automatic onboarding."""
     path = BASE / "rail.conf"
-    if path.exists():
-        original = path.read_text(encoding="utf-8")
-        lines = original.splitlines()
-        # UniFi requires an IPv4 DNS in imported WireGuard profiles. Repair
-        # only our legacy profile when the DNS field is absent. Keep keys.
-        try:
-            first = next(i for i, line in enumerate(lines) if line.strip() == "[Interface]")
-            last = next((i for i in range(first + 1, len(lines))
-                         if lines[i].strip().startswith("[")), len(lines))
-            address = next(i for i in range(first + 1, last)
-                           if lines[i].partition("=")[0].strip().lower() == "address")
-        except StopIteration:
-            raise ValueError("Invalid rail.conf: missing [Interface] or Address.") from None
-        if not any(lines[i].partition("=")[0].strip().lower() == "dns"
-                   for i in range(first + 1, last)):
-            lines.insert(address + 1, "DNS = 1.1.1.1")
-            contents = "\n".join(lines) + "\n"
-        else:
-            contents = original
+    if repair_legacy and path.exists():
+        rail.repair_dns(BASE)
     else:
-        original = None
-        # Disposable keys for a disconnected profile. Only UniFi uses this file.
-        def key(public):
-            der = subprocess.check_output(["openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER"])
-            if public:
-                der = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout",
-                                               "-outform", "DER"], input=der)
-            return base64.b64encode(der[-32:]).decode()
-        contents = ("[Interface]\nPrivateKey = %s\nAddress = 10.255.254.2/32\n"
-                    "DNS = 1.1.1.1\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\n"
-                    "Endpoint = 192.0.2.1:51820\n" % (key(False), key(True)))
-    if contents != original:
-        fd, tmp = tempfile.mkstemp(prefix=".rail-", dir=BASE)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(contents)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
-    # ASCII onboarding works even in older SSH clients with broken Cyrillic.
-    print("Import /data/udr-vless/rail.conf in UniFi as a WireGuard VPN Client.")
-    print("This is a dedicated UDR-VLESS routing profile. It will stay disconnected.")
-    print("Create a Policy-Based Route for ONE test device via this profile, with Kill Switch ON.")
-    print("Copy the configuration below to rail.conf or download it via SCP.\n")
-    print(contents)
+        rail.prepare(BASE)
+    print("Файл", path)
+    print(rail_wizard.HELP)
 
-def choose_rail(name):
-    if name:
-        return pbr.require_dedicated(pbr.detect(name))
-    while True:
-        options = pbr.rails()
-        if options:
-            print("UniFi PBR profiles:", ", ".join(options))
-        else:
-            print("No UniFi PBR rule found yet.")
-        reply = input("Dedicated profile (wgcltN), Enter to create rail.conf, q to quit > ").strip()
-        if reply == "q":
-            raise SystemExit(1)
-        if not reply:
-            rail_file()
-            input("After creating the UniFi PBR rule, press Enter > ")
-            continue
-        try:
-            return pbr.require_dedicated(pbr.detect(reply))
-        except (RuntimeError, ValueError) as exc:
-            print(exc)
+
+def choose_rail(name, *, proof=None, primary=False):
+    row = rail_wizard.choose(BASE, name, primary=primary)
+    if proof is not None:
+        proof.append(row)
+    return row.route
 
 
 def change_links(single=False, same_ip=False):
@@ -202,11 +155,22 @@ def setup_vps(only=None, *, single=False):
     print("Проверка VLESS прошла. Настройки сохранены.")
 
 
-def password(directory=None):
-    first = secret("Новый пароль admin (12–256 символов)   ")
-    if first != secret("Повторите пароль   "):
-        raise ValueError("Пароли не совпадают.")
-    web.set_password(BASE if directory is None else directory, first)
+def password(directory=None, *, retry=False):
+    while True:
+        first = secret("Новый пароль admin (12-256 символов) > ")
+        try:
+            if first != secret("Повторите пароль > "):
+                raise setup_log.Problem("PASSWORD_MISMATCH")
+            access.valid_password(first)
+        except ValueError as exc:
+            problem = exc if isinstance(exc, setup_log.Problem) else setup_log.Problem("PASSWORD_INVALID")
+            if not retry or not sys.stdin.isatty():
+                raise problem from None
+            setup_log.report(problem.code)
+            print(problem, "Повторите ввод.")
+            continue
+        web.set_password(BASE if directory is None else directory, first)
+        return
 
 
 def _web_fingerprint(directory):
@@ -216,7 +180,8 @@ def _web_fingerprint(directory):
                                     "-in", str(directory / "web.crt")], text=True)
 
 
-def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None):
+def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None, profile=None):
+    setup_log.stage("web_bind")
     if not web._local(bind) or not 1024 <= port <= 65535:
         raise ValueError("Нужен частный IPv4-адрес на роутере и порт от 1024 до 65535.")
     wan_ips = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "dev", wan], text=True)
@@ -228,11 +193,22 @@ def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((bind, port))
+    if profile:
+        print("\nШаг 2. Настройка веб-панели")
+        print("[ OK ] Профиль маршрутизации", profile)
+        print("[ OK ] LAN-адрес", bind)
+        print("[ OK ] Порт", port)
+        print(f"Адрес панели после запуска служб https://{bind}:{port}/")
+        print("Пользователь admin")
+    setup_log.stage("web_password")
     if not (BASE / "web.auth").exists():
         if admin_password is not None:
             web.set_password(stage, admin_password)
         else:
-            password(stage)
+            if profile:
+                print("Создайте пароль администратора от 12 до 256 символов.")
+                print("При вводе пароля символы не отображаются.")
+            password(stage, retry=bool(profile))
     else:
         if admin_password is not None:
             raise ValueError("Уже есть пароль панели. Замена через файл ответов запрещена.")
@@ -240,6 +216,7 @@ def _prepare_web(stage, bind, port, wan, *, fresh=False, admin_password=None):
         # A preflight has no live TLS origin and must never open the session store.
         access.identities(BASE)
         web_sessions.policy(BASE)
+    setup_log.stage("web_tls")
     if (old.get("bind") != bind or not (BASE / "web.crt").exists() or not (BASE / "web.key").exists()
             or subprocess.call(["openssl", "x509", "-noout", "-in", str(BASE / "web.crt"),
                                 "-checkend", "86400"], stdout=subprocess.DEVNULL) != 0):
@@ -287,13 +264,18 @@ def _publish_web(stage):
 
 
 @contextmanager
-def _web_transaction(bind, port, wan, *, fresh=False, admin_password=None):
+def _web_transaction(bind, port, wan, *, fresh=False, admin_password=None, profile=None):
     with tempfile.TemporaryDirectory(prefix=".web-", dir=BASE) as tmp:
         stage = Path(tmp)
-        selected, fingerprint = _prepare_web(stage, bind, port, wan, fresh=fresh, admin_password=admin_password)
+        selected, fingerprint = _prepare_web(stage, bind, port, wan, fresh=fresh,
+                                             admin_password=admin_password, profile=profile)
         yield
+        setup_log.stage("web_publish")
         _publish_web(stage)
-    print("Вход admin по https://{bind}:{port}/  Сверьте отпечаток самоподписанного сертификата.".format(**selected))
+    if not profile:
+        print("Вход admin по https://{bind}:{port}/  Сверьте отпечаток самоподписанного сертификата.".format(**selected))
+    else:
+        print("Сверьте отпечаток сертификата при первом входе.")
     print(fingerprint.strip())
 
 
@@ -324,6 +306,11 @@ def _install_route(route, old, changing):
 def setup(args):
     if args.cmd != "setup":
         return _setup(args)
+    with setup_log.session(BASE, args):
+        return _setup_plan(args)
+
+
+def _setup_plan(args):
     wizard.apply(args)
     if getattr(args, "quiet_login", False) and not getattr(args, "ssh_login", None):
         raise ValueError("Для --quiet-login выберите --ssh-login summary или dashboard.")
@@ -334,6 +321,9 @@ def setup(args):
             raise ValueError("Проверьте результаты предварительной проверки.")
         return
     if getattr(args, "validate_only", False):
+        if os.getenv("UDR_SETUP_PHASE") == "validate":
+            from vless import setup_install
+            setup_install.resume(BASE, args)
         return
     with wizard.recording(args, BASE):
         result = _setup(args)
@@ -353,9 +343,15 @@ def _setup(args):
         fresh = False
     except FileNotFoundError:
         old, fresh = {}, True
-    route = choose_rail(args.rail or old.get("rail"))
+    proof = []
+    setup_log.stage("rail_selection", args.rail or old.get("rail"))
+    route = choose_rail(args.rail or old.get("rail"), proof=proof)
     args.rail = route["rail"]
-    profiles.require_available(route, profiles.read_registry(BASE))
+    setup_log.stage("rail_selection", args.rail)
+    try:
+        profiles.require_available(route, profiles.read_registry(BASE))
+    except ValueError:
+        raise setup_log.Problem("RAIL_ALREADY_USED") from None
     changing = bool(old and any(old.get(k) != v for k, v in route.items()))
     if changing and args.cmd != "rebind":
         raise ValueError("Профиль PBR или WAN изменился. Используйте команду rebind --rail wgcltN.")
@@ -364,15 +360,21 @@ def _setup(args):
     panel = nullcontext()
     if args.cmd == "setup" and args.web:
         panel = _web_transaction(args.web, args.port, route["wan"], fresh=fresh,
-                                 admin_password=args.supplied.get("admin_password"))
+                                 admin_password=args.supplied.get("admin_password"), profile=args.rail)
     initial = None
     try:
         with panel:
+            # Password entry and TLS preparation may outlive a UniFi reconfiguration.
+            setup_log.stage("rail_selection", args.rail)
+            if proof:
+                rail.confirm(BASE, proof[0])
+            setup_log.stage("configuration")
             initial = _install_route(route, old, changing)
-            print("Профиль {rail}, таблица {table}, метка {mark}, WAN {wan}.".format(**route))
+            print("Выбран профиль", route["rail"])
             if args.cmd == "rebind":
                 service("restart", "udr-vless")
                 return
+            setup_log.stage("channels")
             _setup_channels(args, old)
     except (Exception, KeyboardInterrupt):
         # Both provisioning paths need an initial PBR config. Remove only
@@ -1099,7 +1101,7 @@ def dispatch(args):
     elif args.cmd in ("setup", "rebind"):
         setup(args)
     elif args.cmd == "rail":
-        rail_file()
+        rail_file(repair_legacy=False)
     elif args.cmd == "run":
         monitor.run()
     elif args.cmd == "traffic-mode":
@@ -1438,13 +1440,13 @@ def dispatch(args):
                 view = display.view(BASE)
             print(json.dumps({slot: view["names"].get(slot, {}) for slot in view["roles"]}, indent=2, ensure_ascii=False))
         elif args.action == "set":
-            route = choose_rail(args.rail)
+            route = choose_rail(args.rail, primary=args.id)
             main_link = secret("Основная ссылка VLESS ")
             backup_link = "" if args.single else secret("Резервная ссылка VLESS ")
             profiles.set_profile(args.id, route, main_link, backup_link, single=args.single,
                                  **({"same_ip": True} if args.same_ip else {}))
         elif args.action == "share":
-            profiles.set_shared(args.id, choose_rail(args.rail), args.channels, only=args.only)
+            profiles.set_shared(args.id, choose_rail(args.rail, primary=args.id), args.channels, only=args.only)
             print("Профиль использует общие каналы VLESS.")
         elif args.action == "disable":
             profiles.disable(args.id)
@@ -1887,7 +1889,13 @@ def dispatch(args):
 if __name__ == "__main__":
     try:
         main()
-    except (EOFError, KeyboardInterrupt):
-        sys.exit("\nВвод отменён.")
+    except KeyboardInterrupt:
+        sys.exit("\nУстановка или ввод отменены пользователем.")
+    except EOFError:
+        sys.exit("\nПоток ввода закрыт. Изменения можно продолжить при следующем запуске.")
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        if getattr(error, "code", None) == "USER_CANCELLED":
+            sys.exit(str(error))
+        if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
+            sys.exit("Ошибка. Порт занят. Укажите свободный порт через --port.")
         sys.exit("Ошибка. " + str(error))

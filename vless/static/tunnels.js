@@ -548,10 +548,23 @@
       const keep=button(t("Подтвердить","Confirm"),()=>finish("confirm"),"tn-primary tn-confirm");
       keep.disabled=!trial.ready || !trial.remaining;
       const undo=button(t("Вернуть как было","Revert"),()=>finish("revert"),"tn-minor tn-revert");
+      const reason={
+        refresh:t("Служба применяет новые настройки. Проверка начнётся автоматически.","Applying new settings. Checks will start automatically."),
+        changed:t("Настройки изменились. Верните прежние роли и повторите выбор.","Settings changed. Revert and select the tunnels again."),
+        route:t("Роутер не подтвердил маршрут. Проверьте правило UniFi и диагностику в разделе «Маршрутизация».","Route not verified. Check your UniFi policy and Routing diagnostics."),
+        guard:t("Защита от выхода в обход VPN ещё не подтверждена. Проверьте Kill Switch и состояние маршрута.","Leak protection is not verified. Check the kill switch and route status."),
+        busy:t("Сейчас действует другой режим трафика или проверка. Дождитесь их завершения.","Another traffic mode or test is active. Wait for it to finish."),
+        inactive:t("Активный туннель ещё не выбран. Дождитесь проверки связи.","No active tunnel yet. Waiting for the connectivity check."),
+        start_main:t("Запускается основной туннель.","Starting the primary tunnel."),
+        start_backup:t("Запускается резервный туннель.","Starting the backup tunnel."),
+        probe_main:t("Основной туннель пока не ответил на проверку HTTPS. Если связь не появится, выберите другой основной.","No HTTPS response from the primary tunnel yet. If this continues, choose another primary."),
+        probe_backup:t("Резервный туннель пока не ответил на проверку HTTPS. Если связь не появится, выберите другой резервный.","No HTTPS response from the backup tunnel yet. If this continues, choose another backup."),
+        expired:t("Время вышло. Восстанавливаются прежние роли.","Time expired. Restoring the previous roles.")
+      };
       const box=section("tn-trial");
       box.append(heading(t("До автоматического отката · ","Automatic rollback in ")+trial.remaining+t(" с"," s")),
         note(trial.ready ? t("Связь и защита маршрута проверены. Подтвердите результат.","Connectivity and route protection verified. Confirm to keep changes.") :
-          t("Ждём связи через выбранные туннели и проверки защиты маршрута.","Waiting for tunnel connectivity and route protection.")),
+          (reason[trial.waiting] || t("Ждём связи через выбранные туннели и проверки защиты маршрута.","Waiting for tunnel connectivity and route protection."))),
         div("tn-actions",keep,undo));
       banner.replaceChildren(box);
     }

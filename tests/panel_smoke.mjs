@@ -7,7 +7,7 @@ import * as fs from "node:fs/promises";
 import {createServer} from "node:http";
 import {wait, withChrome} from "../tools/chrome_session.mjs";
 import {connectionsAPI, checkConnections} from "./connections_smoke.mjs";
-import {tunnelsAPI, checkTunnels} from "./tunnels_smoke.mjs";
+import {tunnelsAPI, checkTunnels, largeInventory} from "./tunnels_smoke.mjs";
 import {checkGuidedRouting} from "./routes_smoke.mjs";
 
 const windows = process.platform === "win32";
@@ -96,7 +96,7 @@ function api(path) {
   if (path === "/api/status") return {
     display:displayState.names, traffic_mode:modeFixture, panel_ipv4:hidden ? null : "192.168.10.1",
     channel_catalog:hidden ? null : dohCatalog,
-    csrf:"test-session", role, user:"example", running:!setup, kill_switch:!setup, active:setup ? null : "vlmain",
+    csrf:"test-session", role, user:"example", panel_version:"1.6.0-rc.123", running:!setup, kill_switch:!setup, active:setup ? null : "vlmain",
     rail:"wgclt1", wan:"eth3", recover:60,
     main:{host:hidden ? null : "edge-1.example.net", port:443, ok:!setup, mtu:1400, ms:268},
     backup:{host:hidden ? null : "edge-2.example.net", port:443, ok:!setup, mtu:1400, ms:307},
@@ -1208,7 +1208,7 @@ async function verify({call, ev, errors}) {
       await click("#direct-submit");
       await wait(() => ev("!trafficRequest && !el('direct-password').value"), "traffic change");
     }
-    assert.equal(await ev("el('direct-open').textContent.trim()"), lang === "ru" ? "Весь трафик напрямую" : "Route all traffic directly");
+    assert.equal(await ev("el('direct-open').textContent.trim()"), lang === "ru" ? "Трафик через роутер" : "Direct via router");
     assert.ok(await ev("el('traffic-banner').hidden && el('vpn-resume').hidden"));
     await review();
     assert.equal(await ev("el('direct-rails').textContent"), "wgclt1, wgclt2, wgclt3");
@@ -1234,9 +1234,15 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("!el('traffic-pending').hidden && el('active').textContent.includes('WAN')"));
     await visit(path + "#/tools", "overview");
     await toggle("vpn-resume");
-    assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","logs","settings"]);
+    assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["overview","routing","logs","settings"]);
     assert.ok(await ev("el('direct-open').hidden && el('path-test').hidden && el('path-flow').dataset.status==='direct'"));
-    assert.ok(await ev("['channels','other-profiles','metrics','reboot-overview'].every(id=>!el(id).offsetWidth)"));
+    assert.ok(await ev("['channels','other-profiles','metrics'].every(id=>!el(id).offsetWidth)"));
+    await click("#reboot-overview");
+    assert.ok(await ev("el('reboot-dialog').open && !el('reboot-paused').hidden && el('reboot-submit').hidden"));
+    await click("#reboot-cancel");
+    await ev("navigate('routing')");
+    assert.ok(await ev("!el('routing-wait').hidden && el('route-board').hasAttribute('data-readonly') && !el('rd-add').offsetWidth"));
+    await ev("navigate('overview')");
     for (const width of [1250,721,375,320]) {
       await viewport(width);
       assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth && el('vpn-resume').offsetWidth>0"), "direct width " + width);
@@ -1254,6 +1260,46 @@ async function verify({call, ev, errors}) {
     assert.ok(await ev("el('traffic-banner').hidden && el('path-flow').dataset.status==='vless' && el('channels').offsetWidth"));
   }
   await call("Runtime.enable");
+  async function manyTunnels(path,lang) {
+    try {
+      for (const assigned of [true,false]) {
+        setup=!assigned;
+        largeInventory(192,assigned);
+        await visit(path+"#/tunnels","tunnels");
+        await wait(()=>ev("document.querySelectorAll('.tn-row').length===192"),"full tunnel catalogue");
+        for (const width of [320,390,600,720,1004,1280]) {
+          await viewport(width);
+          await ev("scrollTo(0,document.documentElement.scrollHeight/2)");
+          const hit=await ev("['#direct-open','#reboot-overview',innerWidth>1000?'[data-page=routing]':'#routing-quick'].map(id=>{"+
+            "const x=document.querySelector(id),r=x.getBoundingClientRect();return r.width>0&&r.top>=0&&r.bottom<=innerHeight&&"+
+            "x.scrollWidth<=x.clientWidth+1&&x.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})");
+          assert.deepEqual(hit,[true,true,true],[lang,assigned,width,"sticky controls",hit].join(" "));
+          assert.ok(await ev("document.documentElement.scrollWidth<=innerWidth"),"catalogue width "+width);
+        }
+        await click("#reboot-overview");
+        assert.ok(await ev("el('reboot-dialog').open && !el('reboot-password').disabled && !el('reboot-password').value"));
+        await click("#reboot-cancel");
+        await click("#direct-open");
+        await wait(()=>ev("el('direct-dialog').open"),"direct access preview from full catalogue");
+        assert.equal(await ev("el('direct-unassigned').hidden"),assigned);
+        await click("#direct-cancel");
+        await viewport(375);
+        await click("#routing-quick");
+        await loaded("routing");
+        assert.equal(await ev("el('routing-wait').hidden"),assigned);
+        if (assigned) {
+          await click("#router-traffic-jump");
+          assert.ok(await ev("el('route-options').open && el('rt-router_pbr').offsetWidth && document.activeElement===el('rt-router_pbr')"));
+        }
+      }
+      console.log("PASS persistent navigation "+lang+" · 192 tunnels before and after role assignment, 320–1280 px");
+    } finally { setup=false; largeInventory(0); }
+  }
+  for (const [path,lang] of [["/","ru"],["/en","en"]]) {
+    await manyTunnels(path,lang);
+    assert.deepEqual(errors,[]);
+  }
+  if (process.argv.includes("--inventory")) return;
   for (const [path,lang] of [["/","ru"],["/en","en"]]) {
     await checkRouteUI(path,lang);
     assert.deepEqual(errors,[]);
@@ -1724,12 +1770,21 @@ async function verify({call, ev, errors}) {
       lang === "en" ? ["0 min", "1 h", "2 h 1 min"] : ["0 мин", "1 ч", "2 ч 1 мин"]);
     for (const width of [320,375,721,1004,1280]) {
       await viewport(width);
+      assert.ok(await ev(`(() => {
+        const version=el("brand-version"), title=document.querySelector(".brand span");
+        const rect=version.getBoundingClientRect(), text=title.getBoundingClientRect();
+        return version.textContent==="1.6.0-rc.123" && rect.width>0 && rect.right<=innerWidth &&
+          rect.bottom<=document.querySelector("header").getBoundingClientRect().bottom &&
+          parseFloat(getComputedStyle(version).fontSize)<parseFloat(getComputedStyle(title).fontSize) &&
+          (innerWidth>470 ? rect.left>=text.right : rect.top>=text.bottom);
+      })()`), lang+"/version/"+width);
       for (const name of names) {
         if (width > 1000) await click("[data-page=" + name + "]");
         else await ev("el('page-select').value=" + JSON.stringify(name) +
                       ";el('page-select').dispatchEvent(new Event('change'))");
         await loaded(name);
         assert.equal(await ev("document.querySelectorAll('.page:not([hidden])').length"), 1);
+        assert.ok(await ev("['direct-open','reboot-overview'].every(id=>el(id).offsetWidth && el(id).clientWidth>=el(id).scrollWidth)"), [lang,width,name,"router actions"].join(" "));
         if (name === "overview") {
           await wait(() => ev("document.querySelectorAll('#other-routes [data-role]').length===2"), "profile controls");
           assert.ok(await ev("[...document.querySelectorAll('#other-routes button:not([hidden]),#channels .activate:not([hidden])')].every(b=>" +
@@ -2627,8 +2682,12 @@ async function verify({call, ev, errors}) {
   setup = true;
   role = "admin";
   await visit("/en","tunnels");
-  assert.ok(await ev("el('direct-open').hidden && el('traffic-banner').hidden"));
-  assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","connections","settings"]);
+  assert.ok(await ev("el('direct-open').offsetWidth && el('reboot-overview').offsetWidth && el('traffic-banner').hidden"));
+  assert.deepEqual(await ev("Array.from(el('page-select').options,x=>x.value)"), ["tunnels","connections","routing","settings"]);
+  await ev("navigate('routing')");
+  assert.ok(await ev("!el('routing-wait').hidden && el('routing-choose').offsetWidth && el('routing-config').hidden"));
+  await click("#routing-choose");
+  await loaded("tunnels");
   assert.equal(await ev("el('config').getClientRects().length"),1);
   assert.ok(await ev("['chain-panel','history-panel','tuning','path-card'].every(id=>el(id).hidden)"));
   assert.ok(await ev("el('single-mode').offsetWidth <= 24"));
@@ -2697,6 +2756,7 @@ async function verify({call, ev, errors}) {
   assert.deepEqual(writes, ["/api/logout"]);
   assert.equal(await ev("el('page-select').length"),0);
   assert.equal(await ev("el('dashboard').hidden"),true);
+  assert.ok(await ev("el('brand-version').hidden && !el('brand-version').textContent"));
   assert.ok(await ev("!el('path-profile').childElementCount && !el('path-rail').textContent"));
   assert.deepEqual(errors, []);
   console.log("Chrome passed 10 sections, RU/EN, WAN and VPN, subscriptions, role swaps, VLESS, Nexus H3 profile import, probe and mixed pair, profiles, history, roles, first run, sign out");

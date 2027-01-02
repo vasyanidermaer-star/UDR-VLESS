@@ -737,12 +737,31 @@ function rtButtons() {
   el("rt-find-vpn").disabled=disabled;
   el("rt-add-vpn").disabled=disabled||!el("rt-vpn-subnet").value;
 }
+const assignedTunnels = data => data?.tunnels_configured ?? Boolean(data?.main?.host && (data.single || data.backup?.host));
 function showRouting(data) {
   const d=data.routing, s=data.routing_status, l=s?.lists;
-  const configured=Boolean(data.rail&&data.main?.host&&(data.single||data.backup?.host)&&d);
+  const admin=data.role==="admin", paused=trafficPaused();
+  const canRead=Boolean(admin && data.rail && d);
+  const configured=canRead && assignedTunnels(data) && !paused;
+  el("routing-wait").hidden=!admin || configured;
+  el("routing-choose").hidden=paused || !data.rail || assignedTunnels(data);
+  el("routing-wait-title").textContent=paused ? "Управление маршрутами приостановлено" :
+    !data.rail ? "Нужен профиль UniFi" : !assignedTunnels(data) ? "Выберите основной туннель" : "Ожидание данных";
+  el("routing-wait-note").textContent=paused ? "Для изменения правил включите VPN. Сохранённые правила останутся на месте." :
+    !data.rail ? "Завершите настройку маршрутизации UniFi в мастере установки." :
+    !assignedTunnels(data) ? "Сохранённые туннели не включаются автоматически. Назначьте основной туннель или пару и подтвердите выбор." :
+    "Проверьте состояние контроллера и обновите страницу.";
+  el("route-board").hidden=!canRead;
+  el("route-board").toggleAttribute("data-readonly",!configured);
+  el("rd-default").hidden=!configured;
+  el("rd-rules").hidden=!configured && !d;
   el("vpn-jump").hidden=el("routing-config").hidden=!configured;
-  el("route-board").hidden=el("route-options").hidden=el("domain-policy").hidden=!configured;
-  if (!configured) return routeBoard.clear();
+  el("route-options").hidden=el("domain-policy").hidden=!configured;
+  if (!configured) {
+    if (!canRead) return routeBoard.clear();
+    routeBoard.close();
+    return routeBoard.render(data);
+  }
   routingLive(data);
   if (!rtDirty || sameSection(rtSaved, d)) rtTag=data.etag;
   if (!rtDirty) {
@@ -771,6 +790,7 @@ function showRouting(data) {
     (l?.downloading?" · загрузка…":l?.updated?" · обновлено "+new Date(l.updated*1000).toLocaleString(locale):"")+
     (s.error?" · ошибка: "+s.error:"")+(s.warning?" · "+s.warning:"")+(l?.error?" · список: "+l.error:"")+
     (s.native_reason&&!s.warning?" · "+s.native_reason:"")+
+    (s.lan_default ? " · " + "Правила действуют и для дополнительных сетей LAN с автоматическим выходом через WAN." : "")+
     (s.router_pbr?.error?" · PBR роутера · "+s.router_pbr.error:s.router_pbr?.mode?
       " · Назначений самого роутера "+s.router_pbr.destinations:"");
 }
@@ -807,7 +827,7 @@ async function saveRouteRule(policy, expected) {
 const routeBoard = window.UDRRoutes({
   el, api, save:saveRouteRule, language, routeType, channelName, readableProfile, countryName,
   alternateNames, countries:rtCodes, vpnSource, sameSection,
-  dirty:()=>rtDirty, available:()=>Boolean(token && latest?.role==="admin" && rtTag && !occupied() && !rtBusy && !trafficPaused())
+  dirty:()=>rtDirty, available:()=>Boolean(token && latest?.role==="admin" && rtTag && !el("routing-config").hidden && !occupied() && !rtBusy && !trafficPaused())
 });
 
 function dnsValue() {
@@ -946,9 +966,6 @@ function selectPage(requested, {push=false, focus=false} = {}) {
   }
   el("language").setAttribute("href", languagePath + (page === firstPage ? "" : hash));
   el("page-select").value = page;
-  el("reboot-overview").hidden = page !== "overview" || latest?.role !== "admin" || trafficPaused();
-  el("direct-open").hidden = el("reboot-overview").hidden || el("channels").hidden || !latest?.rail;
-  if (el("direct-open").hidden) closeDirect();
   if (page === currentPage && !focus && !vpnJump) return;
   if (currentPage === "connections" && page !== currentPage) window.UDRConnections?.close();
   if (currentPage === "routing" && page !== currentPage) routeBoard.close();
@@ -1004,11 +1021,12 @@ function selectPage(requested, {push=false, focus=false} = {}) {
 function pageMenu(limited, setup) {
   const available = {
     overview:limited || !setup, tunnels:!limited, connections:!limited, clients:!limited && !setup,
-    routing:!limited && !setup, dns:!limited && !el("dns-config").hidden,
+    routing:!limited, dns:!limited && !el("dns-config").hidden,
     tools:!limited && !setup, router:!limited && !setup, logs:!limited && !setup, settings:true
   };
   if (trafficPaused()) {
-    for (const key of Object.keys(available)) available[key] = key === "overview" || key === "settings" || (key === "logs" && !limited);
+    for (const key of Object.keys(available)) available[key] = key === "overview" || key === "settings" ||
+      (["routing","logs"].includes(key) && !limited);
   }
   if (limited && latest?.role !== "operator") {
     el("other-profiles").hidden = true;
@@ -1038,6 +1056,13 @@ for (const link of pageLinks) link.addEventListener("click", event => {
   navigate(link.dataset.page);
 });
 el("page-select").onchange = event => navigate(event.target.value);
+el("routing-quick").onclick = () => navigate("routing");
+el("router-traffic-jump").onclick = () => {
+  if (!token || latest?.role !== "admin" || el("routing-config").hidden) return;
+  el("route-options").open = true;
+  el("rt-router_pbr").focus({preventScroll:true});
+  el("rt-router_pbr").scrollIntoView({block:"center"});
+};
 window.addEventListener("hashchange", () => selectPage(location.hash.slice(2), {focus:true}));
 function openPolicy(id) {
   if (el("routing-config").hidden) return;
@@ -2432,6 +2457,7 @@ function signedOut() {
   trafficError("");
   el("dashboard").removeAttribute("data-paused");
   el("traffic-banner").hidden = el("direct-open").hidden = el("vpn-resume").hidden = true;
+  el("router-actions").hidden = true;
   resetDisplay();
   paintNames({});
   touchTime = 0;
@@ -2495,6 +2521,8 @@ function signedOut() {
   clearSecrets();
   result("");
   el("dashboard").hidden = el("logout").hidden = true;
+  el("brand-version").hidden = true;
+  el("brand-version").textContent = "";
   resetAccess();
   resetExporter(); resetMqtt(); resetNotifications(); resetCore(); resetUpdate(); resetWan(); resetIPv6(); resetChain(); resetFleet(); syncStandbys(null);
   el("login").hidden = false;
@@ -4640,7 +4668,7 @@ function transferSummary(view) {
       "PBR роутера " + view.router_pbr + " · " + "Списки " + view.list_path,
       "Напрямую · домены / сети " + n.direct_domains + " / " + n.direct_subnets,
       "Туннель · " + n.tunnel_domains + " / " + n.tunnel_subnets + " · MAC " + n.devices,
-      "VPN-подсети " + n.extra_subnets,
+      "Дополнительные подсети LAN и VPN" + " · " + n.extra_subnets,
       ...(view.target === "settings" ? [
         "Профилей с подписями" + " " + view.display_count,
         "Возврат " + view.quality.recover + " с · TLS " + view.quality.network_interval + " с",
@@ -5314,6 +5342,9 @@ function display(data) {
   }
   token = data.csrf;
   el("dashboard").hidden = el("logout").hidden = false;
+  const version = typeof data.panel_version === "string" ? data.panel_version : "";
+  el("brand-version").textContent = version;
+  el("brand-version").hidden = !version;
   el("login").hidden = true;
   const current = data.running && roleByDevice(data.active, data);
   syncStandbys(data);
@@ -5322,7 +5353,7 @@ function display(data) {
   el("reboot-overview").hidden = el("reboot-report").hidden = data.role !== "admin";
   el("limited-profiles").hidden = !limited;
   el("operator-controls").hidden = data.role !== "operator";
-  const setup = limited ? !data.rail : !data.main.host || (!data.single && !data.backup.host);
+  const setup = limited ? !data.rail : !assignedTunnels(data);
   if (Boolean(data.single) !== Boolean(latest?.single) || data.backup.host) {
     el("single-mode").checked = Boolean(data.single);
     if (el("sub-profile").value === "primary") el("sub-single").checked = Boolean(data.single);
@@ -5338,7 +5369,6 @@ function display(data) {
   el("display-panel").hidden = setup || limited;
   if (setup || limited) resetDisplay();
   latest = data;
-  if (currentPage === "tunnels") window.UDRTunnels?.updateLive(data);
   paintNames(data.display || {});
   showTuning(data, setup); showMetrics(data); el("tools").hidden = setup;
   showDNS(data);
@@ -5346,6 +5376,7 @@ function display(data) {
   el("quality-panel").hidden = limited || setup || trafficPaused();
   if (el("quality-panel").hidden) clearQuality();
   pageMenu(limited, setup);
+  if (currentPage === "tunnels") window.UDRTunnels?.updateLive(data);
   el("form-title").textContent = setup ? "Подключить серверы" : "Изменить серверы";
   connectionHint();
   el("active").textContent = setup ? "Нужна настройка" : data.emergency_wan ? "WAN без туннеля" : current ? channelName("primary",current) : (data.running ? "Нет канала" : "Служба остановлена");
@@ -5456,6 +5487,12 @@ function trafficPaused() {
 function showTrafficMode() {
   const mode = latest.traffic_mode, phase = mode?.phase;
   const paused = trafficPaused();
+  const admin = latest.role === "admin";
+  el("router-actions").hidden = !admin;
+  el("direct-open").hidden = !admin || paused;
+  if (el("direct-open").hidden) closeDirect();
+  if (!admin && el("reboot-dialog").open) el("reboot-dialog").close();
+  if (el("reboot-dialog").open && !rebootBusy) rebootState();
   el("dashboard").toggleAttribute("data-paused", paused);
   el("traffic-banner").hidden = !phase;
   el("vpn-resume").hidden = latest.role !== "admin" || !["direct", "expired", "pausing"].includes(phase);
@@ -5483,11 +5520,13 @@ function trafficButtons() {
   const stale = !overviewSeen || Date.now() - overviewSeen > 25000;
   el("direct-open").disabled = el("direct-submit").disabled = occupied() || stale;
   el("vpn-resume").disabled = Boolean(trafficRequest);
+  el("reboot-resume").disabled = Boolean(trafficRequest) || el("vpn-resume").hidden;
   el("direct-cancel").disabled = Boolean(trafficRequest);
 }
 function trafficError(text) {
   el("traffic-error").textContent = text;
   el("traffic-error").hidden = !text;
+  if (text) el("traffic-error").scrollIntoView({block:"nearest"});
 }
 function closeDirect() {
   directPlan = null;
@@ -5521,6 +5560,7 @@ async function changeTraffic(action) {
       directPlan = plan;
       el("direct-rails").textContent = plan.rails.join(", ");
       el("direct-wan").textContent = plan.wan;
+      el("direct-unassigned").hidden = assignedTunnels(latest);
       el("direct-disabled").hidden = !plan.disabled.length;
       el("direct-disabled-rails").textContent = plan.disabled.join(", ");
       dialog.showModal();
@@ -5555,8 +5595,21 @@ el("direct-form").onsubmit = event => {
 el("vpn-resume").onclick = () => changeTraffic("vpn");
 
 let rebootBusy = false;
+function rebootState() {
+  const paused = trafficPaused();
+  el("reboot-paused").hidden = !paused;
+  el("reboot-confirm").hidden = el("reboot-submit").hidden = paused;
+  el("reboot-password").disabled = paused;
+  if (paused) el("reboot-password").value = "";
+}
+el("reboot-resume").onclick = () => {
+  if (el("vpn-resume").hidden || !trafficPaused()) return;
+  el("reboot-dialog").close();
+  changeTraffic("vpn");
+};
 for (const id of ["reboot-overview", "reboot-report"]) el(id).onclick = () => {
-  if (rebootBusy || !token || el(id).hidden) return;
+  if (rebootBusy || !token || latest?.role !== "admin" || el(id).hidden) return;
+  rebootState();
   el("reboot-result").textContent = "";
   el("reboot-dialog").showModal();
 };
@@ -5588,7 +5641,7 @@ async function waitForRouter() {
 }
 el("reboot-form").onsubmit = async event => {
   event.preventDefault();
-  if (rebootBusy || !token || !el("reboot-dialog").open) return;
+  if (rebootBusy || !token || latest?.role !== "admin" || trafficPaused() || !el("reboot-dialog").open) return;
   rebootBusy = el("reboot-submit").disabled = el("reboot-cancel").disabled = true;
   const password = el("reboot-password").value;
   el("reboot-password").value = "";

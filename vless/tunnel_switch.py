@@ -58,26 +58,39 @@ def _check_network(base, cfg):
         raise ValueError(RAIL) from None
 
 
-def _ready(base, runtime, trial):
+def _waiting(base, runtime, trial):
+    """One decision for the button and the commit. Never return raw process errors."""
     cfg = config.read(base / "config.json", {})
     if chain.revision(cfg) != trial["after"]:
-        return False
+        return "changed"
     state = library.status(base, runtime, cfg)
-    if not (
-        state.get("pbr_ok") is True
-        and state.get("kill_switch") is True
-        and state.get("active") in chain.names("primary", cfg)
-        and not state.get("wan_until")
-        and not state.get("connection_group")
-        and not state.get("mtu_test")
-        and not state.get("trial_device")
-    ):
-        return False
-    devices = {chain.device("primary", role, cfg) for role in trial["required"]}
-    for device in devices | {state["active"]}:
-        if not state.get("pids", {}).get(device) or state.get("latency", {}).get(device) is None:
-            return False
-    return True
+    if not state:
+        return "refresh"
+    if any(state.get(k) for k in ("wan_until", "connection_group", "mtu_test", "trial_device")):
+        return "busy"
+    if state.get("pbr_ok") is not True:
+        return "route"
+    if state.get("kill_switch") is not True:
+        return "guard"
+    names = chain.names("primary", cfg)
+    active = state.get("active")
+    required = set(trial["required"])
+    for role, device in zip(chain.roles(names), names):
+        if role not in required and device != active:
+            continue
+        if not state.get("pids", {}).get(device):
+            return "start_" + role
+        if state.get("latency", {}).get(device) is None:
+            return "probe_" + role
+    if active not in names:
+        return "inactive"
+    if not required.issubset(chain.roles(names)):
+        return "changed"
+    return None
+
+
+def _ready(base, runtime, trial):
+    return _waiting(base, runtime, trial) is None
 
 
 def public(base, runtime):
@@ -85,11 +98,13 @@ def public(base, runtime):
     if not trial:
         return None
     left = max(0, min(db.TIMEOUT, int(trial["created"] + db.TIMEOUT - time.monotonic() + 0.999)))
+    waiting = _waiting(base, runtime, trial) if left and not db.expired(trial) else "expired"
     return dict(
         id=trial["id"],
-        remaining=left if not db.expired(trial) else 0,
+        remaining=0 if waiting == "expired" else left,
         roles=trial["required"],
-        ready=not db.expired(trial) and _ready(base, runtime, trial),
+        ready=waiting is None,
+        waiting=waiting,
     )
 
 

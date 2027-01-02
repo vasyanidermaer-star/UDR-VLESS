@@ -70,8 +70,9 @@ class FirstInstall(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse((self.base / "web.json").exists())
 
-    def test_password_mismatch_does_not_block_retry(self):
-        with patch.object(ctl, "secret", side_effect=["first", "second"]):
+    def test_password_mismatch_without_tty_does_not_block_retry(self):
+        with patch.object(ctl.sys.stdin, "isatty", return_value=False), \
+                patch.object(ctl, "secret", side_effect=["first", "second"]):
             with self.assertRaisesRegex(ValueError, "не совпадают"):
                 ctl.setup(self.args)
         self.vps.assert_not_called()

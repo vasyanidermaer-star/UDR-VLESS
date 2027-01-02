@@ -7,8 +7,8 @@ export LC_ALL=C.UTF-8
 BASE=/data/udr-vless
 UNITS=/etc/systemd/system
 REPO=vasyanidermaer-star/UDR-VLESS
-VERSION=1.6.0-rc.96
-MANIFEST=aeb685aec9b5e802b47f5532b5bc2478f653a994406c685a5f2b6a7e5572f938
+VERSION=1.6.0-rc.99
+MANIFEST=d4f5d80e31fa6f41f6cb626a86de123f3c7289bea46e4c534d2c66f9108fec53
 TMP=""
 die() { echo "Ошибка. $*" >&2; exit 1; }
 trap 'if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi' EXIT
@@ -160,21 +160,17 @@ PY
 }
 
 register_services() {
-    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" vacant
-    install -m 644 "$BASE"/app/systemd/*.service "$UNITS/"
-    systemctl daemon-reload
-    systemctl enable udr-vless
-    systemctl restart udr-vless
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" vacant || return 1
+    install -m 644 "$BASE"/app/systemd/*.service "$UNITS/" || return 1
+    systemctl daemon-reload || return 1
+    systemctl enable udr-vless || return 1
+    systemctl restart udr-vless || return 1
     if [[ -s "$BASE/web.json" ]]; then
-        systemctl enable udr-vless-web
-        systemctl restart udr-vless-web
+        systemctl enable udr-vless-web || return 1
+        systemctl restart udr-vless-web || return 1
     fi
-    sleep 2
-    systemctl is-active --quiet udr-vless || die "Проверьте journalctl -u udr-vless -n 30"
-    if [[ -s "$BASE/web.json" ]]; then
-        systemctl is-active --quiet udr-vless-web || die "Проверьте journalctl -u udr-vless-web -n 30"
-    fi
-    echo "Состояние каналов можно посмотреть через 10–15 секунд командой $BASE/udr-vless status"
+    sleep 2 || return 1
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
 }
 
 uninstall() {
@@ -211,7 +207,7 @@ case "${1:-}" in
         [[ -z "$INSTALL_PROXY" ]] || die "Для встроенного обновления выберите --via tunnel или используйте локальный архив."
         shift
         exec "$BASE/udr-vless" update apply "$@" ;;
-    --dry-run)
+    --dry-run|--validate-only)
         [[ $EUID == 0 ]] || die "Запустите проверку по SSH от root на UDR."
         KIT=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
         [[ -s "$KIT/SHA256SUMS" ]] || die "Выполните проверку из распакованного архива."
@@ -279,11 +275,14 @@ fi
 install -d -m 700 "$BASE/nexus-module"
 if [[ "${1:-}" != --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/vless/boot.py" "$BASE" "$UNITS" vacant
-    /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
+    UDR_SETUP_PHASE=validate /usr/bin/python3 -X utf8 -IB "$KIT/ctl.py" setup --validate-only "$@"
 fi
 check_space
 if [[ "${1:-}" == --update && ( -e "$BASE/xray-selected.json" || -L "$BASE/xray-selected.json" ) ]]; then
     /usr/bin/python3 -X utf8 -IB "$KIT/vless/core.py" "$BASE" "$TMP"
+elif [[ "${1:-}" != --update && -f "$BASE/xray" && -z "${XRAY_ZIP:-}" ]] &&
+        /usr/bin/python3 -X utf8 -IB "$KIT/vless/setup_install.py" "$BASE" reuse "$TMP"; then
+    "$TMP/xray" version | grep '^Xray 26\.11\.9 ' || die "Не запускается Xray."
 else
     get_core
 fi
@@ -343,11 +342,16 @@ if [[ "${1:-}" == --update ]]; then
     /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
     exit 0
 fi
-if [[ -e "$BASE/app" ]]; then mv "$BASE/app" "$TMP/old-app"; fi
-mv "$TMP/app" "$BASE/app"
-mv -f "$TMP/xray" "$BASE/xray"
-mv -f "$TMP/udr-vless" "$BASE/udr-vless"
+/usr/bin/python3 -X utf8 -IB "$KIT/vless/setup_install.py" "$BASE" publish "$TMP"
 /usr/bin/python3 -X utf8 -IB "$BASE/app/ctl.py" setup "$@"
-register_services
-/usr/bin/python3 -X utf8 -IB "$BASE/app/vless/boot.py" "$BASE" "$UNITS" link
+expected_panel=none
+if [[ -e "$BASE/web.json" ]]; then expected_panel=web; fi
+for option in "$@"; do
+    case "$option" in --web|--web=*) expected_panel=web ;; esac
+done
+if ! register_services; then
+    /usr/bin/python3 -X utf8 -IB "$BASE/app/vless/setup_install.py" "$BASE" failed
+    exit 1
+fi
+/usr/bin/python3 -X utf8 -IB "$BASE/app/vless/setup_install.py" "$BASE" finish "$expected_panel"
 if ! command -v ssh >/dev/null; then echo 'Для автоматической установки на VPS нужен клиент OpenSSH. Ссылки vless:// можно вводить без него.'; fi

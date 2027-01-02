@@ -8,7 +8,7 @@ import shutil
 import stat
 import subprocess
 
-from . import access, config, links, pbr, profiles, web
+from . import access, config, links, pbr, rail, setup_log, web
 
 METHODS = ("panel", "links", "vps")
 REQUIRED = ("curl", "openssl", "sha256sum", "tar", "ip", "iptables", "ip6tables",
@@ -49,6 +49,7 @@ def normalize(data):
             or data["format"] != "udr-vless-1" or not isinstance(data["rail"], str)
             or not pbr.RAIL.fullmatch(data["rail"]) or data["method"] not in METHODS):
         raise ValueError("Проверьте формат ответов, выбранный профиль и режим мастера.")
+    setup_log.stage("web_bind")
     config.integer(data["port"], 1024, 65535, "Порт HTTPS")
     if data["web"] is not None:
         try:
@@ -58,6 +59,7 @@ def normalize(data):
             raise ValueError("Укажите частный IPv4 для панели.") from None
     elif data["method"] == "panel":
         raise ValueError("Нужен LAN-адрес веб-панели.")
+    setup_log.stage("validation")
     return data
 
 
@@ -85,7 +87,9 @@ def apply(args):
         if set(data) != allowed or not all(isinstance(s, str) and s.strip() for s in data.values()):
             raise ValueError("Неверные поля в файле секретов.")
         if args.web:
+            setup_log.stage("web_password")
             access.valid_password(data["admin_password"])
+            setup_log.stage("validation")
         if args.method == "links":
             try:
                 if args.single:
@@ -96,10 +100,12 @@ def apply(args):
                 raise ValueError("Проверьте ссылки в файле секретов.") from None
         args.supplied = data
     if args.rail is not None and not pbr.RAIL.fullmatch(args.rail):
-        raise ValueError("Выберите профиль UniFi вида wgcltN.")
+        raise setup_log.Problem("RAIL_NOT_FOUND", "Проверьте имя профиля UniFi.")
+    setup_log.stage("web_bind")
     if args.web is not None and not web._local(args.web):
         raise ValueError("Укажите частный IPv4 для панели.")
     config.integer(args.port, 1024, 65535, "Порт HTTPS")
+    setup_log.stage("validation")
 
 
 @contextmanager
@@ -151,8 +157,7 @@ def inspect(args, base=config.BASE):
         rails = []
     if target:
         try:
-            route = pbr.require_dedicated(pbr.detect(target))
-            profiles.require_available(route, profiles.read_registry(base))
+            route = rail.selected(rail.scan(base), target).route
             if installed:
                 checks["binding"] = pbr._validate(config.read(base / "config.json")) == route
             if panel:

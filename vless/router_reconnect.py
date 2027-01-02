@@ -160,6 +160,10 @@ def _kernel(entry, active, flow):
     if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict):
         return False
     route = values[0]
+    if route.get("dst") == flow.dst:
+        route = pbr._resolved_default(route, flow.dst, row["table"], row["mark"].split("/", 1)[0])
+        if not route or route.get("gateway"):
+            return False
     return (route.get("dev") == active and route.get("dst") == "default"
             and str(route.get("table")) == str(row["table"])
             and str(route.get("protocol")) == pbr.PROTO and route.get("metric") == pbr.METRIC)

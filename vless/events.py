@@ -78,8 +78,16 @@ def switches(history):
 
 
 def _valid(item):
-    return (isinstance(item, dict) and set(item) == {"time", "origin", "operation", "ok", "profile"}
-            and type(item["time"]) is int and 0 <= item["time"] < 2**35
+    fields = {"time", "origin", "operation", "ok", "profile"}
+    if not isinstance(item, dict) or not fields <= item.keys():
+        return False
+    if item.keys() != fields:
+        if (item["origin"], item["operation"], item["profile"]) != ("cli", "setup", None):
+            return False
+        from . import setup_log
+        if not setup_log.valid(item, fields):
+            return False
+    return (type(item["time"]) is int and 0 <= item["time"] < 2**35
             and item["origin"] in ORIGINS and type(item["ok"]) is bool
             and isinstance(item["operation"], str) and OPERATION.fullmatch(item["operation"])
             and item["profile"] in ("primary", *tuple("12345678"), None))
@@ -94,8 +102,12 @@ def _open(path, flags):
     return fd
 
 
-def record(origin, operation, ok, profile=None, directory=config.BASE):
+def record(origin, operation, ok, profile=None, directory=config.BASE, *, setup=None):
     item = dict(time=int(time.time()), origin=origin, operation=operation, ok=ok, profile=profile)
+    if setup is not None:
+        if not isinstance(setup, dict) or item.keys() & setup.keys():
+            return False
+        item.update(setup)
     if not _valid(item):
         return False
     try:
@@ -147,6 +159,9 @@ def web_action(path):
 
 def cli_action(args):
     command = args.cmd
+    if command == "setup":
+        # The wizard owns this operation. The installer finishes it after systemd.
+        return None
     if command == "ssh-login" and args.action in ("status", "show"):
         return None
     if command == "profiles" and args.action == "names":

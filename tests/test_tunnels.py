@@ -283,6 +283,22 @@ class Tunnels(unittest.TestCase):
         self.assertEqual(set(catalog["backup"]), {"host", "port", "type", "reserved", "id"})
         self.assertNotIn(AUTH, json.dumps(catalog))
         self.assertNotIn("udr-tunnel:", json.dumps(catalog))
+        for expected, fail in (
+            ("route", dict(pbr_ok=False)),
+            ("guard", dict(kill_switch=False)),
+            ("probe_main", dict(latency={names[1]: 3})),
+            ("probe_backup", dict(latency={names[0]: 3})),
+            ("start_backup", dict(pids={names[0]: 100})),
+            ("start_main", dict(pids={names[1]: 101})),
+            ("refresh", dict(generation=0)),
+            ("inactive", dict(active=None)),
+            ("busy", dict(wan_until=20)),
+        ):
+            self.proof(**fail)
+            check = self.call()["trial"]
+            self.assertFalse(check["ready"])
+            self.assertEqual(check["waiting"], expected)
+            self.call("confirm", 400, id=trial)
         for fail in (
             dict(generation=0),
             dict(pbr_ok=False),
@@ -299,6 +315,7 @@ class Tunnels(unittest.TestCase):
             self.call("confirm", 400, id=trial)
         self.proof()
         self.assertTrue(self.call()["trial"]["ready"])
+        self.assertIsNone(self.call()["trial"]["waiting"])
         self.assertTrue(self.call("confirm", id=trial)["confirmed"])
         self.assertIsNone(self.call()["trial"])
         self.call("plan", 400, rev=self.call()["rev"], choices=dict(main=main))

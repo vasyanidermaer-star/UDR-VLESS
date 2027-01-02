@@ -87,7 +87,12 @@ def review(base, runtime, nonce):
     revision = _revision(base)
     cfg = config.read(base / "config.json", {})
     if not config.configured(cfg):
-        raise ValueError(NOT_READY)
+        # A new installation can have a valid, guarded Rail but no assigned
+        # tunnels yet. Never allow a half-configured pair or an unguarded Rail.
+        if (any(cfg.get(role) != "" for role in config.ROLES) or cfg.get("standbys")
+                or cfg.get("ips") or cfg.get("single") or not cfg.get("rail")
+                or not pbr.verified_forwarding(cfg, None, chain.names("primary", cfg))):
+            raise ValueError(NOT_READY)
     rails = pbr.discover()
     rows = {}
     registry = profiles.read_registry(base)

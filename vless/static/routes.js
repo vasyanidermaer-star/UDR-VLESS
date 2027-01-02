@@ -180,6 +180,7 @@
       if (!items.length) {
         const empty=make("div","rd-empty",make("span","rd-icon",icon("route")),
           caption(t("Пока нет отдельных правил","No custom rules yet"),
+            el("route-board").hasAttribute("data-readonly") ? "" :
             t("Нажмите «Назначить», чтобы отправить сайт, страну или список через другой выход.",
               "Select Assign to route a site, country or list through a different exit.")));
         fragment.append(empty);
@@ -225,6 +226,7 @@
       if (el("rd-scope").textContent!==scope) el("rd-scope").textContent=scope;
       if (!dirty() && el("rd-result").textContent===editFirst) status();
       const key=JSON.stringify([d,data.rail,data.tun_devices,data.channel_catalog,data.display,
+        el("route-board").hasAttribute("data-readonly"),
         data.single,data.running,data.main?.type,data.backup?.type,data.connection_group,
         data.routing_status?.exits,data.routing_status?.ready,data.routing_status?.error,dnsHint()]);
       if (key===listKey) return;

@@ -72,8 +72,10 @@ def _validate(cfg):
     return {"rail": rail, "table": table, "mark": _mark(cfg.get("mark")), "wan": wan}
 
 
-def _named_rules():
-    return {m.groups() for line in _run("ip", "-4", "rule", "show").splitlines()
+def _named_rules(lines=None):
+    if lines is None:
+        lines = _run("ip", "-4", "rule", "show").splitlines()
+    return {m.groups() for line in lines
             if (m := RULE.match(line))}
 
 
@@ -100,9 +102,8 @@ def detect(rail=None, *, snapshot=None):
                       "wan": wan.group(1) if wan else ""})
 
 
-def rails():
-    return sorted({match[3] for line in _run("ip", "-4", "rule", "show").splitlines()
-                   if (match := RULE.match(line))})
+def rails(*, rules=None):
+    return sorted({name for _, _, name in (_named_rules() if rules is None else rules)})
 
 
 def require_dedicated(route, root=Path("/data/awg")):
@@ -515,6 +516,48 @@ def reconcile_wan(cfg, tunnels, gateway):
     _routes(binding, WAN, tunnels=tunnels, gateway=gateway)
 
 
+def _resolved_default(entry, target, table, mark):
+    """Corroborate a resolved lookup on UniFi kernels that ignore RTM_F_FIB_MATCH.
+
+    A successful lookup alone does not prove ownership. Match its mark and
+    selected table against the unique best default in that table. Reject
+    host/subnet overrides, ECMP, ties and any change between both reads.
+    """
+    if (entry.get("dst") != target or entry.get("cache") != []
+            or str(entry.get("table")) != str(table)
+            or type(entry.get("mark")) is not int or entry["mark"] != int(mark, 16)
+            or str(entry.get("type", "1")) not in ("1", "unicast")
+            or not entry.get("dev") or entry.get("flags") or "nexthops" in entry
+            or "nhid" in entry or "encap" in entry or "via" in entry):
+        return None
+    raw = _run("ip", "-j", "-4", "-N", "route", "show", "table", str(table),
+               "match", target + "/32")
+    try:
+        paths = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(paths, list) or not paths:
+        return None
+    for path in paths:
+        if (not isinstance(path, dict) or path.get("dst") != "default"
+                or str(path.get("table", table)) != str(table)
+                or type(path.get("metric", 0)) is not int or path.get("metric", 0) < 0
+                or "tos" in path or "from" in path):
+            return None
+    best = min(path.get("metric", 0) for path in paths)
+    winners = [path for path in paths if path.get("metric", 0) == best]
+    if len(winners) != 1:
+        return None
+    chosen = winners[0]
+    if (chosen.get("dev") != entry["dev"] or chosen.get("gateway") != entry.get("gateway")
+            or str(chosen.get("type", "1")) not in ("1", "unicast")
+            or any(key in chosen for key in ("nexthops", "nhid", "encap", "via", "cache"))
+            or any(flag != "onlink" for flag in (chosen.get("flags") or []))
+            or any(k in entry and str(entry[k]) != str(chosen.get(k)) for k in ("protocol", "metric"))):
+        return None
+    return dict(chosen, table=str(table))
+
+
 def effective_route(cfg, active, gateway=None):
     """Ask the kernel which route a marked packet would use, without sending it."""
     targets = ("1.1.1.1",) if active == WAN else ("192.0.2.1", "198.51.100.1")
@@ -535,6 +578,10 @@ def effective_route(cfg, active, gateway=None):
             continue
         if str(entry.get("type", "unicast")) not in ("1", "unicast"):
             return False
+        if entry.get("dst") == target:
+            entry = _resolved_default(entry, target, cfg["table"], cfg["mark"].split("/", 1)[0])
+            if not entry:
+                return False
         break
     else:
         return False
@@ -543,7 +590,7 @@ def effective_route(cfg, active, gateway=None):
                 and str(entry.get("table")) == str(cfg["table"])
                 and str(entry.get("protocol")) == WAN_PROTO and entry.get("metric") == WAN_METRIC
                 and entry.get("gateway") == gateway)
-    return (entry.get("dev") == active and entry.get("dst") == "default"
+    return (entry.get("dev") == active and entry.get("dst") == "default" and not entry.get("gateway")
             and str(entry.get("table")) == str(cfg["table"])
             and str(entry.get("protocol")) == PROTO and entry.get("metric") == METRIC)
 

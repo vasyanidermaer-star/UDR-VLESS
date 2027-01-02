@@ -460,6 +460,84 @@ def _destinations(d, key, setname=None):
     return rows
 
 
+def single_wan_mark(cfg, mangle, rules):
+    """Identify UniFi's automatic single-WAN choice, never a user-selected exit.
+
+    UniFi runs policy routing, then WAN failover, then our PREROUTING hook.
+    On UDR the latter sees the automatic WAN mark even for a new, otherwise
+    unassigned LAN client. Refuse to infer its meaning from a number alone.
+    """
+    if not re.fullmatch(r"(?:eth|wan)[0-9]+", cfg.get("wan", "")):
+        return None
+    paths = {
+        "PREROUTING": [], "UBIOS_PREROUTING_JUMP": [], "UBIOS_PREROUTING_PBR": [],
+        "UBIOS_WF_PRE_JUMP": [], "UBIOS_WF_GROUP_0_SINGLE": [], "UBIOS_WF_IN_WANS": [],
+        "UBIOS_WF_RESTORE_MARK": [],
+    }
+    for line in mangle.splitlines():
+        prefix = line.split(None, 2)
+        if len(prefix) != 3 or prefix[0] != "-A" or prefix[1] not in paths:
+            continue
+        label, args = pbr.split_comment(netfilter.split_rule(line)[2:])
+        if prefix[1] == "PREROUTING" and args == ["-j", "UVR4P"] and label.startswith(TAG + "."):
+            continue
+        paths[prefix[1]].append(" ".join(args))
+    if (paths["PREROUTING"] != ["-j UBIOS_PREROUTING_JUMP"]
+            or paths["UBIOS_PREROUTING_JUMP"] != ["-j UBIOS_PREROUTING_PBR", "-j UBIOS_WF_PRE_JUMP"]
+            or paths["UBIOS_WF_PRE_JUMP"] != ["-j UBIOS_WF_RESTORE_MARK", "-j UBIOS_WF_IN_WANS",
+                                            "-j UBIOS_WF_GROUP_0_SINGLE"]):
+        return None
+    # A native policy can explicitly select even the same WAN. If a rule
+    # could do that, keep all foreign marks untouched.
+    found = False
+    for args in paths["UBIOS_PREROUTING_PBR"]:
+        head, sep, action = (" " + args).partition(" -j ")
+        if not sep or " -g " in head:
+            return None
+        if action == "RETURN" or action.startswith("NFLOG "):
+            continue
+        if action != "MARK --set-xmark " + cfg["mark"]:
+            return None
+        found = True
+    gate = "-m state ! --state NEW -j RETURN"
+    ingress = paths["UBIOS_WF_IN_WANS"]
+    if (not found or ingress[:1] != [gate] or not all(
+            re.fullmatch(r"-i (?:" + re.escape(cfg["wan"]) + r"|wgclt[0-9]+) -j UBIOS_WF_IFACE_[A-Z0-9_]+",
+                         s) for s in ingress[1:])):
+        return None
+    mask = " --nfmask 0x3ffe0000 --ctmask 0x3ffe0000"
+    if paths["UBIOS_WF_RESTORE_MARK"] != [
+            "-m connmark ! --mark 0x20000000/0x20000000 -j RETURN",
+            "-j CONNMARK --restore-mark" + mask]:
+        return None
+    group = paths["UBIOS_WF_GROUP_0_SINGLE"]
+    if (len(group) != 5 or group[0] != gate or group[-1] != "-j CONNMARK --save-mark" + mask
+            or set(group[1:3]) != {
+                f"-p {proto} -m {proto} --dport 53 -m addrtype --dst-type LOCAL -j RETURN"
+                for proto in ("tcp", "udp")}):
+        return None
+    matched = re.fullmatch(r"-m mark ! --mark 0x20000000/0x20000000 -j MARK --set-xmark "
+                           r"(0x[23][0-9a-f]{7}/0x3ffe0000)", group[3])
+    if not matched:
+        return None
+    try:
+        mark = pbr._mark(matched[1])
+        rail, mask = mark_parts(pbr._mark(cfg["mark"]))
+    except (RuntimeError, ValueError):
+        return None
+    if not rail & 0x20000000 or mask != 0x3ffe0000 or pbr.marks_overlap(cfg["mark"], mark):
+        return None
+    hits = [" ".join(line.split()) for line in rules.splitlines()
+            if re.search(r"\bfwmark\s+" + re.escape(mark) + r"\b", line)]
+    pattern = (r"\d+:\s+from all fwmark " + re.escape(mark)
+               + r" lookup ([0-9]+)\." + re.escape(cfg["wan"]))
+    lookup = re.fullmatch(pattern, hits[0]) if len(hits) == 1 else None
+    if not lookup or int(lookup[1]) in (0, 253, 254, 255, cfg["table"]):
+        return None
+    # A separately set UniFi kill-switch bit is not the default WAN.
+    return "%s/%s" % (mark.partition("/")[0], hex(0x3ffe0000 | KS))
+
+
 def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, peers=None):
     """Build the same precedence for marking and the independent WAN guard."""
     num, mask = mark_parts(cfg["mark"])
@@ -505,10 +583,21 @@ def decision_rules(d, cfg, bridges, extras, local, listset, keep, active, *, pee
 
     def decisions(vpn, direct_action, extra_chain, guard=False, force_base=False):
         result = []
-        # An unrelated VPN's mark is never overwritten by this module.
-        result.append(rule(foreign, "-j RETURN"))
+        default = d.get("_single_wan") if not force_base else None
+        if not default:
+            result.append(rule(foreign, "-j RETURN"))
         for dest in ["-m addrtype --dst-type LOCAL"] + ["-d " + x for x in local]:
             result.append(rule(dest, direct_action))
+        if default:
+            # Only a new connection from a specifically included LAN and with
+            # both automatic marks may join the policy. Established sessions
+            # keep their NAT mapping. Drop if the marking hook failed to run.
+            for dev, net in extras:
+                if dev in bridges:
+                    match = (vpn_match(dev, net) + " -m conntrack --ctstate NEW"
+                             + " -m mark --mark " + default + " -m connmark --mark " + default)
+                    result.append(rule(match, "-j DROP" if guard else "-j MARK --set-xmark " + cfg["mark"]))
+            result.append(rule(foreign, "-j RETURN"))
         if ingress and not force_base:
             from . import connection_policy
             result += connection_policy.actions(ingress,direct_action,clear,guard=guard)
@@ -822,6 +911,7 @@ class Manager:
         self.protected = set()
         self.missing = []
         self.servers = {}
+        self.lan_default = False
         self.last_active = None
         self.prune_pending = False
 
@@ -829,6 +919,7 @@ class Manager:
         d = policy.normalize(cfg.get("routing"))
         with self.lock:
             try:
+                self.lan_default = False
                 entries, skipped = managed_profiles(self.base, self.runtime, cfg) if pbr_ok else ({}, {})
                 self.profile_view = skipped
                 # Only a verified fail-closed rail can replace the UniFi bit
@@ -945,6 +1036,15 @@ class Manager:
                 effective["_exits"] = choices
                 effective["_vpn_exits"] = self.exits.sources
                 effective["_previous_servers"] = tuple(self.servers.values())
+                if any(dev in bridges for dev, _ in extras):
+                    try:
+                        default = single_wan_mark(cfg, pbr.rule_snapshot("iptables", "mangle"),
+                                                  pbr._run("ip", "-4", "rule", "show"))
+                    except (ValueError, RuntimeError, OSError):
+                        default = None
+                    if default and not any(pbr.marks_overlap(default, mark) for mark in peers):
+                        effective["_single_wan"] = default
+                        self.lan_default = True
                 applied={}
                 if group_policies:
                     self.had_group_rules=True
@@ -1092,6 +1192,7 @@ class Manager:
     def status(self):
         with self.lock:
             return dict(ready=self.ready, error=self.error, warning=self.warning,
+                        **({"lan_default": True} if self.lan_default and self.ready else {}),
                         **({"connection_rules":dict(self.group_rules)} if self.group_rules else {}),
                         effective_mode=self.d["mode"] if (self.listset or self.cn_ready) and self.keep is not None else "all",
                         cn_ready=self.cn_ready, geourl=self.domains.status() if policy.use_domains(self.d) else None,

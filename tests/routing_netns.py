@@ -15,6 +15,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 PY=sys.executable
 SCRIPT=str(Path(__file__).resolve())
 IPS=("1.1.1.1","1.0.0.1","8.8.8.8","8.8.4.4","9.9.9.9","4.2.2.2")
+if os.environ.get("UDR_TEST_SINGLE_WAN") == "1":
+    IPS += ("77.88.8.8",)
 
 
 def cmd(*args, capture=False, timeout=15):
@@ -114,6 +116,66 @@ def failover_drill(root, apply, ask):
         print("Failover preview, guarded switch, live packets and normal recovery verified.", flush=True)
 
 
+def single_wan_lan(cfg, mgr, root, apply, ask):
+    """Exercise UniFi WAN classification with real packets in the test router namespace."""
+    from unittest.mock import patch
+    from vless import config, pbr, route_sets, routing
+    from test_routing import single_wan_fixture
+
+    assert os.stat("/proc/self/ns/net").st_ino != os.stat("/proc/1/ns/net").st_ino
+    def mangle(*args):
+        cmd("iptables", "-t", "mangle", *args)
+
+    mangle("-D", "PREROUTING", "-j", "UBIOS_PREROUTING_PBR")
+    mangle("-F", "UBIOS_PREROUTING_PBR")
+    for name in ("PREROUTING_JUMP", "WF_PRE_JUMP", "WF_RESTORE_MARK", "WF_IN_WANS",
+                 "WF_IFACE_WAN0", "WF_GROUP_0_SINGLE"):
+        mangle("-N", "UBIOS_" + name)
+    for rule in single_wan_fixture().splitlines():
+        mangle(*rule.split())
+    cfg["mark"] = "0x21660000/0x3ffe0000"
+    auto = "0x21940000/0x3ffe0000"
+    cmd("ip", "-4", "rule", "del", "priority", "1000")
+    # As on the UDR, restored marks on reply packets must not route
+    # internal destinations back to the egress table after reverse NAT.
+    cmd("ip", "-4", "rule", "add", "priority", "900", "to", "10.77.0.0/24", "lookup", "main")
+    cmd("ip", "-4", "rule", "add", "priority", "1000", "fwmark", cfg["mark"], "lookup", "179")
+    cmd("ip", "-4", "rule", "add", "priority", "1100", "fwmark", auto, "lookup", "201")
+    cmd("ip", "route", "add", "default", "via", "192.0.2.2", "dev", "wan0", "table", "201")
+    # Only UniFi's iproute2 table alias is simulated; do not edit /etc/iproute2.
+    original = pbr._run
+    def named(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if args == ("ip", "-4", "rule", "show"):
+            return out.replace("lookup 201", "lookup 201.wan0")
+        return out
+
+    assignment = dict(kind="country", value="ru", target="wan")
+    included, untouched = "10.77.0.11", "10.77.0.12"
+    cfg["routing"] = dict(assignments=[assignment], extra_subnets=included + "/32", extra_mode="policy")
+    record = route_sets.name(assignment)
+    config.save(root / route_sets.CACHE, {record:dict(timestamp=int(time.time()), nets=["77.88.8.8/32"], token=None)})
+    with patch.object(pbr, "_run", side_effect=named):
+        for active, via in (("vlmain", "MAIN"), ("vlbackup", "BACKUP"), (None, "BLOCK"), ("vlmain", "MAIN")):
+            state = apply(active)
+            assert state.get("lan_default"), (state, cmd("iptables", "-t", "mangle", "-S", capture=True))
+            assert state["exits"]["counts"].get(record) == 1, state
+            for src in ("10.77.0.10", included):
+                ask("77.88.8.8", "WAN", src)
+                ask("8.8.8.8", via, src)
+            ask("8.8.8.8", "WAN", untouched)
+            print("PASS single WAN", via, "native and extra LAN, country WAN, unrelated client unchanged", flush=True)
+        mgr.chains.sync(routing.TABLES[0])
+        ask("8.8.8.8", "BLOCK", included)
+        ask("8.8.8.8", "WAN", untouched)
+        assert apply("vlmain").get("lan_default")
+        ask("8.8.8.8", "MAIN", included)
+        mangle("-I", "UBIOS_PREROUTING_PBR", "1", "-s", included, "-j", "MARK", "--set-xmark", auto)
+        assert not apply("vlmain").get("lan_default")
+        ask("8.8.8.8", "WAN", included)
+        print("PASS single WAN guard, repair, precedence of an explicit WAN policy", flush=True)
+
+
 def router(lan,extra,wireguard,base):
     # Each packet probe starts a fresh client. Load the control plane only on the router.
     from vless import accounting, active_clients, config, dns, pbr, routing, routeconfig as policy, routelists, wan, wantrace
@@ -173,6 +235,9 @@ def router(lan,extra,wireguard,base):
         pbr._firewall(cfg,active)
         pbr._routes(cfg,active)
         mgr.reconcile(cfg,active,[])
+        if mgr.exits.bank.thread:
+            mgr.exits.bank.thread.join(15)
+            assert not mgr.exits.bank.busy()
         if mgr.lists.thread and mgr.lists.thread.is_alive():
             mgr.lists.thread.join(10)
         mgr.reconcile(cfg,active,[])
@@ -210,6 +275,9 @@ def router(lan,extra,wireguard,base):
         mgr.learn(msg, answer(msg, ip, ttl=ttl))
 
     try:
+        if os.environ.get("UDR_TEST_SINGLE_WAN") == "1":
+            single_wan_lan(cfg, mgr, p, apply, ask)
+            return
         cache(["1.1.1.1/32","1.0.0.1/32"])
         state=apply("vlmain")
         assert "DNS-правил: 2" in state["native_reason"], state
@@ -504,6 +572,8 @@ def run():
         link(1,r,"br7","10.77.0.1/24",c,"eth0","10.77.0.10/24")
         ip(c,"link","set","eth0","address","02:00:00:00:00:10")
         ip(c,"addr","add","10.77.0.11/24","dev","eth0")
+        if os.environ.get("UDR_TEST_SINGLE_WAN") == "1":
+            ip(c,"addr","add","10.77.0.12/24","dev","eth0")
         link(2,r,"tlprt0","10.88.0.1/24",x,"eth0","10.88.0.2/24")
         link(6,r,"wgsrv0","10.89.0.1/24",g,"eth0","10.89.0.2/24")
         link(3,r,"vlmain","198.18.253.1/32",m,"eth0","203.0.113.1/32")

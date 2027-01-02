@@ -24,6 +24,76 @@ def answer(msg, address, *, ttl=90):
             + ip.packed)
 
 
+def single_wan_fixture():
+    return """-A PREROUTING -j UBIOS_PREROUTING_JUMP
+-A UBIOS_PREROUTING_JUMP -j UBIOS_PREROUTING_PBR
+-A UBIOS_PREROUTING_JUMP -j UBIOS_WF_PRE_JUMP
+-A UBIOS_PREROUTING_PBR -s 10.77.0.10/32 -j MARK --set-xmark 0x21660000/0x3ffe0000
+-A UBIOS_PREROUTING_PBR -s 10.77.0.10/32 -j RETURN
+-A UBIOS_WF_PRE_JUMP -j UBIOS_WF_RESTORE_MARK
+-A UBIOS_WF_PRE_JUMP -j UBIOS_WF_IN_WANS
+-A UBIOS_WF_PRE_JUMP -j UBIOS_WF_GROUP_0_SINGLE
+-A UBIOS_WF_RESTORE_MARK -m connmark ! --mark 0x20000000/0x20000000 -j RETURN
+-A UBIOS_WF_RESTORE_MARK -j CONNMARK --restore-mark --nfmask 0x3ffe0000 --ctmask 0x3ffe0000
+-A UBIOS_WF_IN_WANS -m state ! --state NEW -j RETURN
+-A UBIOS_WF_IN_WANS -i wan0 -j UBIOS_WF_IFACE_WAN0
+-A UBIOS_WF_GROUP_0_SINGLE -m state ! --state NEW -j RETURN
+-A UBIOS_WF_GROUP_0_SINGLE -p tcp -m tcp --dport 53 -m addrtype --dst-type LOCAL -j RETURN
+-A UBIOS_WF_GROUP_0_SINGLE -p udp -m udp --dport 53 -m addrtype --dst-type LOCAL -j RETURN
+-A UBIOS_WF_GROUP_0_SINGLE -m mark ! --mark 0x20000000/0x20000000 -j MARK --set-xmark 0x21940000/0x3ffe0000
+-A UBIOS_WF_GROUP_0_SINGLE -j CONNMARK --save-mark --nfmask 0x3ffe0000 --ctmask 0x3ffe0000
+"""
+
+
+class SingleWAN(unittest.TestCase):
+    cfg = dict(rail="wgclt1", table=179, mark="0x21660000/0x3ffe0000", wan="wan0")
+    lookup = "1100:\tfrom all fwmark 0x21940000/0x3ffe0000 lookup 201.wan0\n"
+
+    def test_require_unambiguous_automatic_wan_path(self):
+        native = single_wan_fixture()
+        detect = routing.single_wan_mark
+        self.assertEqual(detect(self.cfg, native, self.lookup), "0x21940000/0x3fff0000")
+        for other in (
+            native + "-A PREROUTING -j THIRD_PARTY",
+            native + "-A UBIOS_PREROUTING_PBR -j MARK --set-xmark 0x21940000/0x3ffe0000",
+            native + "-A UBIOS_PREROUTING_PBR -g RETURN",
+            native.replace("GROUP_0_SINGLE", "GROUP_1_MULTI"),
+            native.replace("UBIOS_WF_RESTORE_MARK", "NO_RESTORE"),
+            native.replace("! --state NEW", "--state NEW"),
+            native.replace("-i wan0", "-i br0"),
+            native.replace("-i wan0", "-i eth2"),
+            native.replace("0x21940000", "0x21660000"),
+            native.replace("0x21940000", "0x21940001"),
+            native.replace("0x3ffe0000", "0x3fff0000"),
+            native.replace("-j MARK --set-xmark 0x21660000/0x3ffe0000", "-j RETURN"),
+        ):
+            with self.subTest(rule=other):
+                self.assertIsNone(detect(self.cfg, other, self.lookup))
+        for rule in ("", self.lookup*2, self.lookup.replace("201.", "179."),
+                     self.lookup.replace("wan0", "wan1"), self.lookup.replace("all ", "all iif br0 ")):
+            with self.subTest(lookup=rule):
+                self.assertIsNone(detect(self.cfg, native, rule))
+
+    def test_extra_lan_only_new_connections_with_verified_marks(self):
+        d = policy.normalize(dict(extra_subnets="10.77.0.11/32\n10.88.0.0/24", extra_mode="policy"))
+        extras = [("br7", "10.77.0.11/32"), ("wgsrv1", "10.88.0.0/24")]
+        def rules():
+            return routing.decision_rules(d, self.cfg, ["br7", "br8"], extras, ["10.0.0.0/8"],
+                                          None, [], "vlmain")[:2]
+        self.assertNotIn("0x21940000", str(rules()))
+        d["_single_wan"] = "0x21940000/0x3fff0000"
+        mangle, guard = rules()
+        selector = ("-i br7 -s 10.77.0.11/32 -m conntrack --ctstate NEW "
+                    "-m mark --mark 0x21940000/0x3fff0000 -m connmark --mark 0x21940000/0x3fff0000")
+        for table, chain, action in [(mangle, "UVR4C", "MARK --set-xmark " + self.cfg["mark"]),
+                                      (guard, "UVR4Q", "DROP")]:
+            special = [rule for values in table.values() for rule in values if "0x21940000" in rule]
+            self.assertEqual(special, [selector + " -j " + action])
+            before = table[chain][:table[chain].index(special[0])]
+            self.assertTrue(any("-d 10.0.0.0/8" in rule for rule in before))
+            self.assertFalse(any("! --mark" in rule for rule in before))
+
+
 class Policy(unittest.TestCase):
     def test_discovered_vpn_routes_exclude_ambiguous_networks(self):
         routes = [

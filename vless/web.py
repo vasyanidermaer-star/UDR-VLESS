@@ -276,6 +276,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not post and self.path == "/api/status":
                 original_status = server.status()
                 status = _public(original_status)
+                status["panel_version"] = system_info.RUNNING
                 if role == "admin" and original_status.get("connection_group"):
                     status["connection_group"] = original_status["connection_group"]
                 status["display"] = display.public(server.directory)

@@ -356,6 +356,47 @@ class PBRTest(unittest.TestCase):
 
 
 class KernelRouteTest(unittest.TestCase):
+    def test_resolved_result_on_unifi_44_requires_matching_fib(self):
+        cfg = dict(table=178, mark="0x21660000/0x3ffe0000", wan="eth4")
+        hit = dict(dst="192.0.2.1", dev="vlmain", table="178", prefsrc="198.18.253.1",
+                   mark=0x21660000, flags=[], uid=0, cache=[])
+        route = dict(dst="default", dev="vlmain", protocol="196", metric=5, flags=[])
+        guard = dict(type="6", dst="default", protocol="196", metric=6, flags=[])
+        for dev in ("vlmain", "vlbackup"):
+            with patch.object(pbr, "_run", side_effect=[
+                json.dumps([dict(hit, dev=dev)]), json.dumps([guard, dict(route, dev=dev)])
+            ]) as command:
+                self.assertTrue(pbr.effective_route(cfg, dev))
+                command.assert_called_with("ip", "-j", "-4", "-N", "route", "show",
+                                           "table", "178", "match", "192.0.2.1/32")
+        for change in (dict(mark=0), dict(table=201), dict(cache=None), dict(dev="eth4"),
+                       dict(type="blackhole"), dict(flags=["linkdown"]), dict(gateway="192.0.2.2"),
+                       dict(dst="198.51.100.1"), dict(protocol="4"), dict(metric=900)):
+            with self.subTest(change=change), patch.object(pbr, "_run", side_effect=[
+                json.dumps([dict(hit, **change)]), json.dumps([route, guard])
+            ]):
+                self.assertFalse(pbr.effective_route(cfg, "vlmain"))
+        for paths in ([], [guard], [route, route], [None], {"unexpected": True}, [dict(route, metric=4)],
+                      [dict(route, flags=["linkdown"])], [dict(route, protocol="4")],
+                      [dict(route, dev="vlbackup")], [dict(route, type="6")], [dict(route, table=201)],
+                      [dict(route, nexthops=[])], [route, dict(guard, metric=4)], [dict(route, metric="5")],
+                      [route, dict(route, dst="192.0.2.0/24")], [dict(route, gateway="198.51.100.1")]):
+            with self.subTest(paths=paths), patch.object(pbr, "_run", side_effect=[
+                json.dumps([hit]), json.dumps(paths)
+            ]):
+                self.assertFalse(pbr.effective_route(cfg, "vlmain"))
+
+    def test_resolved_wan_requires_matching_gateway_and_protocol(self):
+        cfg = dict(table=178, mark="0x21660000/0x3ffe0000", wan="eth4")
+        via = "198.51.100.1"
+        hit = dict(dst="1.1.1.1", dev="eth4", table="178", gateway=via, mark=0x21660000, cache=[], flags=[])
+        path = dict(dst="default", dev="eth4", gateway=via, protocol="199", metric=4, flags=["onlink"])
+        for gateway, changes, ok in ((via, {}, True), ("198.51.100.2", {}, False),
+                                     (via, dict(gateway="198.51.100.2"), False),
+                                     (via, dict(protocol="16"), False)):
+            with patch.object(pbr, "_run", side_effect=[json.dumps([hit]), json.dumps([dict(path, **changes)])]):
+                self.assertIs(pbr.effective_route(cfg, pbr.WAN, gateway), ok)
+
     def test_only_exact_router_address_can_skip_the_first_route_probe(self):
         cfg = {"table": 179, "mark": "0x200000/0x3ffe0000"}
         local = dict(type="2", dst="192.0.2.1", table="255", dev="wan0")

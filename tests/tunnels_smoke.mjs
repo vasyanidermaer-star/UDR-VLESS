@@ -12,6 +12,17 @@ const newItem={...samples[2],id:"a".repeat(20),name:"Berlin test",server:host,po
 const empty=()=>({items:structuredClone(samples),rev:"a".repeat(32),rail:"wgclt1",wan:"eth3",trial:null,
   roles:{main:samples[0].id,backup:samples[1].id},engines:Object.fromEntries(kinds.map(k=>[k,true]))});
 let state=empty(),lastPlan,seen=[];
+export function largeInventory(size,assigned) {
+  state=empty();
+  if (!size) return;
+  const first=assigned?2:0;
+  if (!assigned) state.roles={};
+  state.items=Array.from({length:size},(_,n)=>({
+    ...samples[n%samples.length], id:String(n+1).padStart(20,"0"),
+    name:"Tunnel "+(n+1)+" / "+"example".repeat(6), assigned:n<first, active:assigned && !n,
+    role:n<first?samples[n].role:null, removable:n>=first
+  }));
+}
 export function tunnelsAPI(req,res) {
   function send(value,status=200) {
     res.writeHead(status,{"Content-Type":"application/json","Cache-Control":"no-store"});
@@ -69,7 +80,8 @@ export function tunnelsAPI(req,res) {
         assert.deepEqual(data.choices,lastPlan);
         assert.ok(data.ack);
         if (data.password!==key) return send({error:"Check password"},403);
-        state.trial={id:"trial",remaining:120,ready:false,roles:Object.keys(data.choices)};
+        state.trial={id:"trial",remaining:67,ready:false,roles:Object.keys(data.choices),
+          waiting:data.choices.main?"route":"probe_backup"};
         return send({trial:state.trial});
       case "confirm": case "revert":
         assert.equal(state.trial.id,data.id);
@@ -173,6 +185,9 @@ export async function checkTunnels({lang,ev,click,viewport,wait,loaded}) {
     await press(".tn-apply");
     await until(".tn-revert");
     assert.ok(await ev(get(".tn-confirm")+".disabled"));
+    const trialMessage=await ev(get(".tn-trial")+".innerText");
+    assert.ok(trialMessage.includes("67"));
+    assert.match(trialMessage,role==="main"?/не подтвердил маршрут|Route not verified/:/Резервный туннель|backup tunnel/);
     assert.ok(await ev("el('editors').disabled"));
     await fit("trial");
     if (role==="main") {

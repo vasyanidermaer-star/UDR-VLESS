@@ -18,7 +18,7 @@
 </head>
 <body>
   <header><div class="wrap row">
-    <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">UDR <span>VLESS</span></div>
+    <div class="brand"><img src="/icon.svg" width="34" height="34" alt=""><div>UDR <span>VLESS</span><small id="brand-version" hidden></small></div></div>
     <a id="language" href="/en" lang="en" hreflang="en">English</a>
     <label class="theme-picker" title="Оформление">
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -121,6 +121,7 @@
           <div><span>Выход</span><strong id="direct-wan"></strong></div>
         </div>
         <p id="direct-disabled" hidden>Клиенты выключенных профилей тоже выйдут напрямую. Проверьте назначение в UniFi для <strong id="direct-disabled-rails"></strong>.</p>
+        <p id="direct-unassigned" hidden>Основной туннель ещё не назначен. При выходе из прямого режима трафик профиля будет заблокирован до настройки туннеля.</p>
         <p>Панель останется доступной. Нажмите «Включить VPN» для возврата. Перезапуск контроллера или роутера тоже вернёт режим VPN.</p>
         <label>Текущий пароль администратора<input type="password" id="direct-password" autocomplete="current-password" maxlength="256" required></label>
         <p id="direct-result" role="alert"></p>
@@ -133,8 +134,14 @@
     <dialog class="box" id="reboot-dialog" aria-labelledby="reboot-title">
       <form method="post" id="reboot-form">
         <h2 id="reboot-title">Перезагрузить UDR?</h2>
+        <div id="reboot-paused" hidden>
+          <p>Перед перезагрузкой нужно выйти из прямого режима. Затем подтвердите перезагрузку отдельно.</p>
+          <button type="button" id="reboot-resume">Включить VPN</button>
+        </div>
+        <div id="reboot-confirm">
         <p>Все устройства временно потеряют доступ к сети. Перезагрузка начнётся через 5 секунд после подтверждения.</p>
         <label>Текущий пароль администратора<input type="password" id="reboot-password" autocomplete="current-password" maxlength="256" required></label>
+        </div>
         <p id="reboot-result" role="alert"></p>
         <div class="row"><button id="reboot-cancel" class="quiet" type="button" autofocus>Отмена</button>
           <button type="submit" id="reboot-submit">Перезагрузить UDR</button></div>
@@ -156,18 +163,23 @@
           <a href="#/logs" data-page="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4"/></svg><span>Журналы</span></a>
           <a href="#/settings" data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m4 0h11 M3 17h11m4 0h3 M6 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M14 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/></svg><span>Настройки</span></a>
         </div>
+        <div id="router-actions" hidden>
+          <button type="button" id="routing-quick" class="quiet">Маршрутизация</button>
+          <button type="button" id="direct-open" class="quiet" aria-haspopup="dialog" aria-controls="direct-dialog" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg>
+            Трафик через роутер
+          </button>
+          <button type="button" id="vpn-resume" hidden>Включить VPN</button>
+          <button type="button" id="reboot-overview" class="quiet" aria-haspopup="dialog" aria-controls="reboot-dialog" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a8 8 0 1 1 2 6M4 4v7h7"/></svg>
+            Перезагрузить UDR
+          </button>
+        </div>
       </nav>
       <div id="page-body">
         <div class="row heading">
           <h1 id="page-heading" tabindex="-1">Обзор</h1>
-          <div class="row overview-tools">
-            <span id="timestamp"></span>
-            <button type="button" id="direct-open" class="quiet" aria-haspopup="dialog" aria-controls="direct-dialog" hidden>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg>
-              Весь трафик напрямую
-            </button>
-            <button type="button" id="reboot-overview" class="quiet" hidden>Перезагрузить UDR</button>
-          </div>
+          <span id="timestamp"></span>
         </div>
         <section class="box" id="traffic-banner" aria-labelledby="traffic-title" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-6 5-6 13 0 18M12 3c6 5 6 13 0 18"/></svg>
@@ -176,7 +188,6 @@
             <p id="traffic-note"></p>
             <p id="traffic-pending" hidden>Для доменов UniFi ожидается обновление dnsmasq.</p>
           </div>
-          <button type="button" id="vpn-resume" hidden>Включить VPN</button>
         </section>
         <p id="traffic-error" role="alert" hidden></p>
         <section id="page-overview" class="page" hidden>
@@ -587,6 +598,11 @@
             </details>
         </section>
         <section id="page-routing" class="page" hidden>
+          <section class="box tuning" id="routing-wait" hidden>
+            <h2 id="routing-wait-title"></h2>
+            <p id="routing-wait-note"></p>
+            <a href="#/tunnels" id="routing-choose">Выбрать основной туннель</a>
+          </section>
           <div id="route-board" hidden>
             <section id="rd-default" class="box tuning">
               <div class="rd-head"><h2>Маршрут по умолчанию</h2><span id="rd-mode"></span></div>
@@ -596,6 +612,7 @@
                 <a href="#/tunnels">Мои туннели</a>
               </div>
               <p id="rd-scope" class="dns-note"></p>
+              <button type="button" class="quiet" id="router-traffic-jump">Трафик самого роутера</button>
             </section>
             <section class="box tuning" id="rd-rules">
               <div class="rd-head">
@@ -914,8 +931,8 @@
                 <label>MAC vpn / MAC direct, по одному на строку<textarea id="rt-devices" rows="4" maxlength="8192" placeholder="aa:bb:cc:dd:ee:ff vpn"></textarea></label>
               </details>
               <details>
-                <summary>Общий режим для VPN-подсетей</summary>
-                <p class="dns-note">Здесь настраивается общий режим. Для отдельного выхода выберите подсеть в разделе «VPN · Site-to-Site».</p>
+                <summary>Дополнительные подсети LAN и VPN</summary>
+                <p class="dns-note">Введите по одной подсети IPv4 в строке. Чтобы применить к ним те же правила стран и доменов, выберите «По спискам и исключениям». Для отдельного выхода выберите подсеть в разделе «VPN · Site-to-Site».</p>
                 <button type="button" class="quiet" id="rt-vpn-exit">Выбрать выход для VPN</button>
                 <div class="routing-pair">
                   <label>IPv4-подсети<textarea id="rt-extra_subnets" rows="3" maxlength="8192" placeholder="10.8.0.0/24@wgsrv0"></textarea></label>

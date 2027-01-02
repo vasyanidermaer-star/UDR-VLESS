@@ -1466,6 +1466,13 @@ class TestHTTPS(unittest.TestCase):
         self.assertEqual(json.loads(self.call("/api/status")[1])["display"]["primary"], record)
         self.assertEqual(config.read(self.dir/"config.json")["backup"],"vless://private-backup")
 
+    def test_header_version_comes_from_running_panel_after_login(self):
+        self.assertEqual(self.call("/api/status")[0], 401)
+        self.login()
+        for release in ("1.6.0-rc.123", None):
+            with patch("vless.system_info.RUNNING", release):
+                self.assertEqual(json.loads(self.call("/api/status")[1])["panel_version"], release)
+
     def test_drift_is_an_admin_read_only_operation(self):
         path = "/api/drift"
         self.assertEqual(self.call(path)[0], 401)
